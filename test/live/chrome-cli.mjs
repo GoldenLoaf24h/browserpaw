@@ -80,18 +80,23 @@ const fixture = createServer((request, response) => {
         body { margin: 0; }
         h1 { margin: 0; height: 34px; }
         .controls { display: flex; align-items: center; height: 32px; }
-        .spacer { height: calc(100vh - 116px); }
+        .mid-spacer { height: 174px; }
+        .mid-input { display: block; box-sizing: border-box; height: 30px; }
+        .spacer { height: calc(100vh - 398px); }
         textarea { display: block; box-sizing: border-box; height: 30px; }
-        footer { position: fixed; inset: auto 0 0; height: 100px; background: white; }
+        .mid-floating { position: fixed; inset: 220px 0 auto; height: 96px; background: white; }
+        footer { position: fixed; inset: auto 0 48px; height: 100px; background: white; }
+        .bottom-strip { position: fixed; inset: auto 0 0; height: 48px; background: #eee; }
       </style><main>
         <h1>Slow destination</h1>
         <div class="controls">
           <input id="destination" autofocus>
           <select><option value="chosen">Selected label</option><option value="other">Other label</option></select>
         </div>
+        <div class="mid-spacer"></div><input id="mid-note" class="mid-input" aria-label="Mid-covered note">
         <div class="spacer"></div><textarea id="note" aria-label="Covered note"></textarea>
         <div style="height: 300px"></div>
-      </main><footer>Fixed bar</footer>`);
+      </main><div class="mid-floating">Mid floating panel</div><footer>Floating bar</footer><aside class="bottom-strip">Bottom strip</aside><div id="scrim" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.45)"></div>`);
     }, 1050);
     return;
   }
@@ -790,12 +795,21 @@ try {
     crossed.navigation.documentId,
   );
   observed = await task('observe-occluded-control', ['observe', '--selector', 'main', ...owned]);
+  assert.match(observed.treeString, /Mid-covered note.*scroll down to reveal/);
   assert.match(observed.treeString, /Covered note.*scroll down to reveal/);
+  const midNote = lookup('Mid-covered note');
   const note = lookup('Covered note');
   assert.equal(
     crossed.perceptiveDelta?.activeInputs.find((input) => input.tagName === 'select')?.value,
     'chosen',
   );
+  const filledMidNote = await task('fill-mid-floating-occluded', [
+    'fill',
+    midNote,
+    'Revealed past mid panel',
+    ...owned,
+  ]);
+  assert.equal(filledMidNote.chainedSnapshot?.activeElement?.id, 'mid-note');
   const longValue = 'First line\n' + 'Long note text. '.repeat(10);
   const filledNote = await task('fill-occluded-long-value', ['fill', note, longValue, ...owned]);
   assert.equal(filledNote.chainedSnapshot?.activeElement?.id, 'note');
@@ -807,6 +821,19 @@ try {
     assert.equal(preview.valueLength, longValue.length);
     assert.equal(preview.valueTruncated, true);
   }
+  await task('show-classless-scrim', [
+    'eval',
+    ...owned,
+    'document.getElementById("scrim").style.display = "block"; "scrim-visible"',
+  ]);
+  const scrimObserved = await task('observe-under-classless-scrim', [
+    'observe',
+    '--selector',
+    'main',
+    ...owned,
+  ]);
+  assert.doesNotMatch(scrimObserved.treeString, /Mid-covered note/);
+  assert.doesNotMatch(scrimObserved.treeString, /Covered note/);
   await task('task-finish', ['task', 'finish']);
   assert.equal(formSubmissions, 1, 'Task recovery must never replay the form submission.');
   const inventory = await run('tabs-after-finish', ['tabs']);

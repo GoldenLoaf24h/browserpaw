@@ -85,6 +85,7 @@ import { renderCompactElementLine } from './dom-indexer/compact-renderer';
 import { isClippedOutOfView } from './dom-indexer/inpage-interactions';
 import {
   OVERLAY_OCCLUDER_SELECTOR,
+  planScrollToReveal,
   scrollToRevealOccludedControl,
 } from './dom-indexer/occlusion-scroll';
 
@@ -2589,6 +2590,65 @@ export function extractElementLocationDetails(
         while (anc && anc !== win.document.body && anc !== win.document.documentElement) {
           anc.scrollBy?.({ top: delta, behavior: 'instant' as any });
           anc = composedParent(anc);
+        }
+      }
+    } catch {}
+  }
+
+  // Exact occlusion-aware scroll recovery: if the target center is still occluded by a
+  // stationary bar or floating layer (at any inset or viewport position), scroll the exact
+  // ancestor container into the verified clear slot.
+  if (allowScroll && vw > 0 && vh > 0) {
+    try {
+      const postRect = el.getBoundingClientRect();
+      if (postRect.width > 0 && postRect.height > 0 && !isClippedOutOfView(el, postRect, win)) {
+        const centerX = postRect.left + postRect.width / 2;
+        const centerY = postRect.top + postRect.height / 2;
+        if (centerX >= 0 && centerX < vw && centerY >= 0 && centerY < vh) {
+          const doc = el.ownerDocument;
+          const hit =
+            deepElementFromPoint(centerX, centerY, doc) ||
+            (typeof doc.elementFromPoint === 'function'
+              ? doc.elementFromPoint(centerX, centerY)
+              : null);
+          const isTargetLabel =
+            hit !== null &&
+            hit.tagName.toLowerCase() === 'label' &&
+            ((hit as HTMLLabelElement).control === el ||
+              (Boolean(el.id) && (hit as HTMLLabelElement).htmlFor === el.id));
+          if (
+            hit &&
+            hit !== el &&
+            !isTargetLabel &&
+            !composedContains(el, hit) &&
+            !composedContains(hit, el)
+          ) {
+            const plan = planScrollToReveal(el, postRect, new Set([hit]), createDomQueryCache());
+            if (plan && plan.deltaY !== 0) {
+              const root = doc.scrollingElement || doc.documentElement;
+              if (plan.container === root) {
+                try {
+                  if (typeof win.scrollBy === 'function') {
+                    win.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
+                  } else {
+                    plan.container.scrollTop += plan.deltaY;
+                  }
+                } catch {
+                  plan.container.scrollTop += plan.deltaY;
+                }
+              } else {
+                try {
+                  if (typeof plan.container.scrollBy === 'function') {
+                    plan.container.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
+                  } else {
+                    plan.container.scrollTop += plan.deltaY;
+                  }
+                } catch {
+                  plan.container.scrollTop += plan.deltaY;
+                }
+              }
+            }
+          }
         }
       }
     } catch {}
