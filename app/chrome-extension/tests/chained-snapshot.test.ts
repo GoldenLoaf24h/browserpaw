@@ -37,7 +37,9 @@ describe('Chained Snapshot Enhancement (v3.4.0)', () => {
               id: 'search-box',
               role: 'combobox',
               isInput: true,
-              value: 'browser automation',
+              value: 'a'.repeat(60),
+              valueLength: 100,
+              valueTruncated: true,
               hasActiveModal: false,
             },
           },
@@ -82,6 +84,11 @@ describe('Chained Snapshot Enhancement (v3.4.0)', () => {
     expect(summary.activeElement?.tagName).toBe('input');
     expect(summary.activeElement?.id).toBe('search-box');
     expect(summary.activeElement?.isInput).toBe(true);
+    expect(summary.activeElement).toMatchObject({
+      value: 'a'.repeat(60),
+      valueLength: 100,
+      valueTruncated: true,
+    });
     expect(summary.hasActiveModal).toBe(false);
     expect(summary.deltaSummary.added).toBe(1);
     expect(summary.keyChanges.length).toBe(1);

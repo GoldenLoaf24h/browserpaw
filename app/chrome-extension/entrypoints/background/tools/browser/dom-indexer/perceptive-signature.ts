@@ -4,21 +4,23 @@ import {
   indexElement,
   querySelectorAllDeep,
 } from '../dom-indexer';
+import { getInputValuePreview, type InputValuePreview } from './input-value-preview';
 
 export interface PerceptiveSignature {
   question?: string;
   progress?: string;
   stepCurrent?: number;
   stepTotal?: number;
-  activeInputs: Array<{
-    index?: number;
-    tagName: string;
-    type?: string;
-    name?: string;
-    placeholder?: string;
-    ariaLabel?: string;
-    value?: string;
-  }>;
+  activeInputs: Array<
+    InputValuePreview & {
+      index?: number;
+      tagName: string;
+      type?: string;
+      name?: string;
+      placeholder?: string;
+      ariaLabel?: string;
+    }
+  >;
   alerts: string[];
   url: string;
   title: string;
@@ -172,10 +174,6 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
     const name = inp.getAttribute('name') || undefined;
     const placeholder = inp.getAttribute('placeholder') || undefined;
     const ariaLabel = inp.getAttribute('aria-label') || undefined;
-    const value =
-      inp instanceof HTMLInputElement || inp instanceof HTMLTextAreaElement
-        ? inp.value
-        : (inp as HTMLElement).innerText?.trim() || undefined;
 
     let inpIndex = indexLookup.get(inp);
     if (typeof inpIndex !== 'number') {
@@ -190,7 +188,7 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
       name,
       placeholder,
       ariaLabel,
-      value: value ? value.slice(0, 80) : undefined,
+      ...getInputValuePreview(inp as HTMLElement, 80),
     });
   }
 

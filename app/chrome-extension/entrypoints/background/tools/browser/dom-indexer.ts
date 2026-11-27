@@ -83,6 +83,10 @@ import {
 } from './dom-indexer/smart-scroll';
 import { renderCompactElementLine } from './dom-indexer/compact-renderer';
 import { isClippedOutOfView } from './dom-indexer/inpage-interactions';
+import {
+  OVERLAY_OCCLUDER_SELECTOR,
+  scrollToRevealOccludedControl,
+} from './dom-indexer/occlusion-scroll';
 
 export {
   derefElement,
@@ -1576,6 +1580,7 @@ export function inPageDOMPruner(options?: {
     isFullyOccluded: boolean;
     isOccluded: boolean;
     occludedBy?: string;
+    occludingElements?: Set<Element>;
     safeClickPoint: { x: number; y: number; offsetX: number; offsetY: number };
   }
 
@@ -1618,6 +1623,7 @@ export function inPageDOMPruner(options?: {
     let totalSampled = 0;
     let occludedCount = 0;
     let primaryOccluder: string | undefined = undefined;
+    let occludingElements: Set<Element> | undefined;
     const clearPoints: Array<{ x: number; y: number; offsetX: number; offsetY: number }> = [];
     let centerClearPoint: { x: number; y: number; offsetX: number; offsetY: number } | null = null;
 
@@ -1651,18 +1657,15 @@ export function inPageDOMPruner(options?: {
           if (!topStyle) continue;
           const isVisible = topStyle.display !== 'none' && topStyle.visibility !== 'hidden';
           const isPointerBlocking = topStyle.pointerEvents !== 'none';
-          const isBackdropOrOverlay =
-            topEl.matches?.(
-              'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal, .modal-backdrop, [class*="backdrop"], [class*="mask"], [class*="overlay"]',
-            ) ||
-            composedClosest(
-              topEl,
-              'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal, .modal-backdrop, [class*="backdrop"], [class*="mask"], [class*="overlay"]',
-            );
           const hasSignificantOpacity = parseFloat(topStyle.opacity || '1') >= 0.35;
 
-          if (isVisible && isPointerBlocking && (hasSignificantOpacity || isBackdropOrOverlay)) {
+          if (
+            isVisible &&
+            isPointerBlocking &&
+            (hasSignificantOpacity || composedClosest(topEl, OVERLAY_OCCLUDER_SELECTOR))
+          ) {
             occludedCount++;
+            (occludingElements ??= new Set()).add(topEl);
             if (!primaryOccluder) {
               const tag = topEl.tagName?.toLowerCase() || 'element';
               const id = topEl.id ? `#${topEl.id}` : '';
@@ -1683,6 +1686,7 @@ export function inPageDOMPruner(options?: {
         isFullyOccluded: true,
         isOccluded: true,
         occludedBy: primaryOccluder,
+        occludingElements,
         safeClickPoint: defaultCenter,
       };
     }
@@ -1744,10 +1748,6 @@ export function inPageDOMPruner(options?: {
       occludedBy: isPartiallyOccluded ? primaryOccluder : undefined,
       safeClickPoint: safePoint,
     };
-  }
-
-  function checkOcclusion(el: Element, rect: DOMRect): boolean {
-    return checkOcclusionGrid(el, rect).isFullyOccluded;
   }
 
   function isAdOrTrackingElement(el: Element): boolean {
@@ -1927,9 +1927,18 @@ export function inPageDOMPruner(options?: {
     }
 
     const occlusion = checkOcclusionGrid(cand.node, cand.rect);
-    if (occlusion.isFullyOccluded) continue;
-
-    safeClickPointWeakMap.set(cand.node, occlusion.safeClickPoint);
+    const scrollToReveal =
+      occlusion.occludingElements &&
+      (!interactionScope?.focusTrapped ||
+        interactionScope.roots.some((root) => composedContains(root, cand.node)))
+        ? scrollToRevealOccludedControl(cand.node, cand.rect, occlusion.occludingElements, domCache)
+        : undefined;
+    if (occlusion.isFullyOccluded) {
+      safeClickPointWeakMap.delete(cand.node);
+      if (!scrollToReveal) continue;
+    } else {
+      safeClickPointWeakMap.set(cand.node, occlusion.safeClickPoint);
+    }
 
     const assignedIndex = indexElement(cand.node, '', startingIndex);
 
@@ -2160,9 +2169,10 @@ export function inPageDOMPruner(options?: {
       ...(withinObservationFocusScope(cand.node, focusScope) ? { withinFocusScope: true } : {}),
       isOccluded: occlusion.isOccluded,
       occludedBy: occlusion.occludedBy,
+      ...(scrollToReveal ? { scrollToReveal } : {}),
       inShadowDom: cand.inShadowDom,
       safeClickPoint:
-        cand.isTableStructure && !cand.isInteractive
+        occlusion.isFullyOccluded || (cand.isTableStructure && !cand.isInteractive)
           ? undefined
           : {
               x: occlusion.safeClickPoint.x,
@@ -2235,7 +2245,9 @@ export function inPageDOMPruner(options?: {
       const valPart = el.value ? ` value="${el.value}"` : '';
       const textPart = el.text ? ` "${el.text}"` : '';
       const occludedPart = el.isOccluded
-        ? ` [occluded: partially by ${el.occludedBy || 'overlay'}]`
+        ? el.scrollToReveal
+          ? ` [occluded by ${el.occludedBy || 'overlay'}, scroll ${el.scrollToReveal} to reveal]`
+          : ` [occluded: partially by ${el.occludedBy || 'overlay'}]`
         : '';
       const shadowPart = el.isClosedShadowHost
         ? ' [closed-shadow-host]'
@@ -2273,7 +2285,7 @@ export function inPageDOMPruner(options?: {
 
   // Handle visual Set-of-Mark badges if highlight is enabled
   if (options?.highlight) {
-    inPageRenderHighlights(indexedElements);
+    inPageRenderHighlights(indexedElements.filter((element) => !element.scrollToReveal));
   }
 
   (globalThis as any)[Symbol.for('__browser_use_page_assets__')] = assetRegistry;

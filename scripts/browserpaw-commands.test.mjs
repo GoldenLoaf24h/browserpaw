@@ -65,6 +65,27 @@ test('legacy inventory and select flags resolve to canonical commands without ap
   assert.doesNotMatch(commandHelp('select'), /--list/);
 });
 
+test('observe treats --selector as a documented alias for --scope', () => {
+  const scoped = parseCommand(['observe', '--scope', 'css:main']);
+  assert.deepEqual(parseCommand(['observe', '--selector=css:main']), scoped);
+  assert.deepEqual(parseCommand(['observe', '--scope', 'css:main', '--selector', 'main']), scoped);
+  assert.throws(
+    () => parseCommand(['observe', '--scope', 'main', '--selector', 'aside']),
+    /--scope and --selector must match/,
+  );
+  assert.match(commandHelp('observe'), /--scope CSS\|--selector CSS/);
+});
+
+test('scroll suggests the flag for a direction passed as its target', () => {
+  for (const direction of ['up', 'down', 'top', 'bottom']) {
+    assert.throws(
+      () => parseCommand(['scroll', direction]),
+      new RegExp(`Use the --${direction} flag`),
+    );
+    assert.equal(parseCommand(['scroll', 'css:main', `--${direction}`]).options[direction], true);
+  }
+});
+
 test('help is available offline and contains supported command topics', () => {
   assert.match(commandHelp(), /task start.*observe/);
   assert.match(commandHelp('task'), /task finish/);

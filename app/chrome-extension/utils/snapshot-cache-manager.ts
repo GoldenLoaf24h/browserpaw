@@ -1,3 +1,5 @@
+import type { IndexedElement } from 'chrome-mcp-shared';
+
 export interface ElementFingerprint {
   tagName: string;
   text?: string;
@@ -6,6 +8,7 @@ export interface ElementFingerprint {
   value?: string;
   scopeHash?: string;
   attributes?: Record<string, string>;
+  scrollToReveal?: IndexedElement['scrollToReveal'];
 }
 
 export function computeScopeHash(text: string): string {
@@ -217,6 +220,9 @@ export function compactDeltaElement(el: any): any {
         ? { attributes: el.attributes }
         : {}),
     isInteractive: Boolean(el.isInteractive),
+    ...(el.scrollToReveal
+      ? { scrollToReveal: el.scrollToReveal, isOccluded: true, occludedBy: el.occludedBy }
+      : {}),
     ...(el.diffHints ? { diffHints: el.diffHints } : {}),
   };
 }
@@ -299,6 +305,7 @@ export class SnapshotCacheManager {
               el.attributes?.['data-scope-hash'] ||
               (el.scopeText ? computeScopeHash(el.scopeText) : undefined),
             attributes: fingerprintAttributes(el.attributes),
+            scrollToReveal: el.scrollToReveal,
           });
         }
       }
@@ -392,6 +399,7 @@ export class SnapshotCacheManager {
         const valChanged = (el.value || '') !== (old.value || '');
         const currentAttributes = fingerprintAttributes(el.attributes);
         const stateChanged = attributesChanged(old.attributes, currentAttributes);
+        const scrollRevealChanged = old.scrollToReveal !== el.scrollToReveal;
 
         const isTimerNoise =
           filterNoise &&
@@ -400,11 +408,17 @@ export class SnapshotCacheManager {
           !interactiveChanged &&
           !valChanged &&
           !stateChanged &&
+          !scrollRevealChanged &&
           isClockOrTimerNoise(old.text, el.text);
 
         if (
           !isTimerNoise &&
-          (textChanged || roleChanged || interactiveChanged || valChanged || stateChanged)
+          (textChanged ||
+            roleChanged ||
+            interactiveChanged ||
+            valChanged ||
+            stateChanged ||
+            scrollRevealChanged)
         ) {
           modified.push({
             ...el,

@@ -6,10 +6,15 @@ import {
   getIsolatedIndexMap,
   inPageDOMPruner,
   inPageDetectPerceptiveSignature,
+  inPageGetActiveElementSummary,
   inPageLocateByText,
   inPageVerifyInputCommitment,
   wrapElement,
 } from '../entrypoints/background/tools/browser/dom-indexer';
+
+function placeInViewport(element: HTMLElement) {
+  element.getBoundingClientRect = () => new DOMRect(20, 100, 230, 30);
+}
 
 describe('Input commitment and strict locator contracts', () => {
   beforeEach(() => {
@@ -86,6 +91,64 @@ describe('Input commitment and strict locator contracts', () => {
         { activeInputs: [], alerts: [] },
       ),
     ).toMatchObject({ advanced: true, questionChanged: true, progressChanged: true });
+  });
+
+  it('identifies truncated form values without splitting an emoji', () => {
+    const field = document.createElement('textarea');
+    const focusedPreview = `${'a'.repeat(58)}\n`;
+    const perceptivePreview = `${focusedPreview}🧪${'b'.repeat(18)}`;
+    field.value = `${perceptivePreview}🧪${'c'.repeat(30)}`;
+    document.body.append(field);
+    placeInViewport(field);
+    field.focus();
+
+    const metadata = { valueLength: field.value.length, valueTruncated: true };
+    expect(inPageGetActiveElementSummary()).toMatchObject({ value: focusedPreview, ...metadata });
+    expect(
+      computePerceptiveDelta(null, inPageDetectPerceptiveSignature())?.activeInputs,
+    ).toMatchObject([{ value: perceptivePreview, ...metadata }]);
+  });
+
+  it('reports the selected value and preserves an explicitly selected empty value', () => {
+    const select = document.createElement('select');
+    select.append(new Option('Default', ''), new Option('Selected label', 'selected-value'));
+    select.value = 'selected-value';
+    document.body.append(select);
+    placeInViewport(select);
+    select.focus();
+
+    expect(inPageGetActiveElementSummary()).toMatchObject({
+      value: 'selected-value',
+      text: 'Selected label',
+    });
+    expect(inPageDetectPerceptiveSignature().activeInputs[0]).toMatchObject({
+      value: 'selected-value',
+    });
+    select.value = '';
+    expect(inPageDetectPerceptiveSignature().activeInputs[0]).toMatchObject({ value: '' });
+  });
+
+  it('omits the value and its length for password and file inputs', () => {
+    const password = document.createElement('input');
+    password.type = 'password';
+    password.value = 'p'.repeat(100);
+    const file = document.createElement('input');
+    file.type = 'file';
+    document.body.append(password, file);
+
+    for (const field of [password, file]) {
+      placeInViewport(field);
+      field.focus();
+      expect(inPageGetActiveElementSummary()).not.toHaveProperty('value');
+      expect(inPageGetActiveElementSummary()).not.toHaveProperty('valueLength');
+    }
+
+    const { activeInputs } = inPageDetectPerceptiveSignature();
+    expect(activeInputs.map(({ type }) => type)).toEqual(['password', 'file']);
+    for (const item of activeInputs) {
+      expect(item).not.toHaveProperty('value');
+      expect(item).not.toHaveProperty('valueLength');
+    }
   });
 
   it('prunes inert, hidden, and horizontally offscreen nodes', () => {

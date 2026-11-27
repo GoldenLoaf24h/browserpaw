@@ -43,8 +43,9 @@ export const COMMANDS = {
   'tab focus': { usage: 'tab focus ID', summary: 'Bring the selected tab to the foreground.' },
   'tab close': { usage: 'tab close ID...', summary: 'Close explicitly named tabs.' },
   observe: {
-    usage: 'observe [--scope CSS] [--delta] [--max N]',
-    summary: 'Read page structure, frame IDs, and actionable refs.',
+    usage: 'observe [--scope CSS|--selector CSS] [--delta] [--max N]',
+    summary:
+      'Read page structure, frame IDs, and actionable refs. --selector is an alias for --scope.',
     keywords: ['DOM snapshot', 'inspect elements', '网页结构', '元素定位'],
   },
   find: {
@@ -120,7 +121,8 @@ export const COMMANDS = {
   },
   'task resume': {
     usage: 'task resume --task ID [--adopt]',
-    summary: 'Revalidate task pages. After inspecting the page, use --adopt to accept a recorded pending document.',
+    summary:
+      'Revalidate task pages. After inspecting the page, use --adopt to accept a recorded pending document.',
     keywords: ['recover task', 'pending navigation', 'document identity', '恢复任务', '文档身份'],
   },
   'task finish': {
@@ -257,6 +259,19 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
     if (operands.length !== 1) throw new Error('Use select TARGET to list available choices.');
     delete options.list;
   }
+  if (name === 'observe' && typeof options.selector === 'string') {
+    if (
+      typeof options.scope === 'string' &&
+      options.scope.replace(/^css:/, '') !== options.selector.replace(/^css:/, '')
+    )
+      throw new Error('--scope and --selector must match when both are supplied.');
+    options.scope ??= options.selector;
+    delete options.selector;
+  }
+  if (name === 'scroll' && ['up', 'down', 'top', 'bottom'].includes(operands[0])) {
+    const [direction] = operands;
+    throw new Error(`Invalid scroll target "${direction}". Use the --${direction} flag.`);
+  }
   return { name, operands, options };
 }
 
@@ -276,7 +291,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
     'setup --browser chromium --skill-dir ./custom-skills',
   ],
   open: ['open https://example.com --task TASK_ID', 'open https://example.com --foreground'],
-  observe: ['observe --task TASK_ID --json', 'observe --scope css:main --tab 12'],
+  observe: ['observe --task TASK_ID --json', 'observe --selector main --tab 12'],
   click: ['click 7 --task TASK_ID --frame 0', 'click @120,240 --capture CAPTURE_ID --tab 12'],
   fill: ['fill label:Email agent@example.com --tab 12', 'fill 8 --task TASK_ID --input draft.txt'],
   select: ['select 19 --tab 12', 'select 19 blue red --tab 12'],
@@ -338,7 +353,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
   'group ungroup': ['group ungroup 12 13'],
   'group close': ['group close 8'],
   text: ['text --links --tab 12', 'text css:article --tab 12'],
-  scroll: ['scroll --until Results --max 10 --tab 12'],
+  scroll: ['scroll --down --tab 12', 'scroll --until Results --max 10 --tab 12'],
   dismiss: ['dismiss --tab 12'],
 };
 

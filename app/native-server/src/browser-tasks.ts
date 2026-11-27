@@ -648,8 +648,10 @@ export class BrowserTaskManager {
       }
       if (cancellationReason()) return cancelledResult(undefined, false);
       this.requireActiveTask(task);
+      const observingPendingDocument =
+        name === 'chrome_read_dom' && pendingIdentityCanBeAdopted(task, target, before);
       try {
-        this.assertObservedPage(task, target, before);
+        if (!observingPendingDocument) this.assertObservedPage(task, target, before);
         if (name === 'chrome_handle_download' && !callArgs.directUrl)
           assertSourceDownloadRequest(callArgs, before.sourceDownloads);
         await this.refreshDownloads(taskId, before);
@@ -704,6 +706,13 @@ export class BrowserTaskManager {
       try {
         await this.refreshDownloads(taskId, before, result, target.tabId);
         let after = await this.readInventory(sessionId);
+        if (observingPendingDocument && !pendingIdentityCanBeAdopted(task, target, after)) {
+          return blockedMutationResult(
+            new Error(
+              `Tab ${target.tabId} changed during observation; the pending document could not be verified.`,
+            ),
+          );
+        }
         const popupSync = await this.syncOwnedPopups(
           taskId,
           after,
@@ -741,7 +750,11 @@ export class BrowserTaskManager {
         if (cancellationReason()) return cancelledResult(result, true);
         if (result.isError || observationOnly) return result;
         this.requireActiveTask(task);
-        if (this.isDelayedNavigationLoading(after, target)) {
+        const navigation =
+          name === 'chrome_interact_index' ? tryParseCallResult(result)?.navigation : undefined;
+        const observedNavigation = isRecord(navigation) ? navigation : undefined;
+        const pendingNavigation = observedNavigation?.status === 'pending';
+        if (pendingNavigation || this.isDelayedNavigationLoading(after, target)) {
           this.activeTaskCalls.set(taskId, activeCalls);
           activeCalls.add(controller);
           signal?.addEventListener('abort', forwardAbort, { once: true });
@@ -782,7 +795,10 @@ export class BrowserTaskManager {
             !observed ||
             after.browserInstanceId !== page.browserInstanceId ||
             observed.browserInstanceId !== page.browserInstanceId ||
-            !observed.documentId
+            !observed.documentId ||
+            (page.ownership === 'owned' && observed.isAgentManaged !== true) ||
+            (observedNavigation?.status === 'committed' &&
+              observedNavigation.documentId !== observed.documentId)
           ) {
             throw new Error(
               `${name} ran, but tab ${page.tabId} identity could not be recorded; the action was not rolled back`,
@@ -2530,7 +2546,7 @@ export class BrowserTaskManager {
     throw new Error(
       `Tab ${page.tabId} failed browser/document identity verification; refusing to mutate it` +
         (canAdopt
-          ? `. Inspect the current page, then run browserpaw task resume --task ${task.id} --adopt to confirm the pending document.`
+          ? `. Inspect the pending page with browserpaw observe --tab ${page.tabId} --task ${task.id}, then run browserpaw task resume --task ${task.id} --adopt to confirm it.`
           : ''),
     );
   }

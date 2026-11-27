@@ -164,7 +164,8 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
   }
 
   if (el.isOccluded) {
-    parts.push(`[occluded${el.occludedBy ? ` by ${el.occludedBy}` : ''}]`);
+    const hint = el.scrollToReveal ? `, scroll ${el.scrollToReveal} to reveal` : '';
+    parts.push(`[occluded${el.occludedBy ? ` by ${el.occludedBy}` : ''}${hint}]`);
   }
 
   return parts.join(' ');

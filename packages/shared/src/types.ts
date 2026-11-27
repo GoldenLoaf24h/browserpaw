@@ -47,6 +47,7 @@ export interface IndexedElement {
   backendNodeId?: number;
   isOccluded?: boolean;
   occludedBy?: string;
+  scrollToReveal?: 'up' | 'down';
   /** True when the element was reached by piercing one or more shadow roots */
   inShadowDom?: boolean;
   safeClickPoint?: { x: number; y: number };

@@ -8,3 +8,6 @@ This ledger tracks changes queued after the current release baseline.
 ## Queued Post-v5.0.1 Changes
 
 - **Conditional Chrome Extension Releases & Asset-Aware Popup Update Check:** Made `browserpaw-extension.zip` optional in `scripts/release-notes.mjs`, `docs/releases/TEMPLATE.md`, and `docs/releases/RELEASING.md` so releases without extension changes omit the extension archive; updated `checkVersionUpdate` / `checkExtensionVersionUpdate`, the extension popup footer badge, and CLI status/setup release URLs (`LATEST_EXTENSION_VERSION`) to only flag extension updates for published GitHub releases that actually attach `browserpaw-extension.zip`.
+- **Click navigation and task recovery:** Wait for a same-tab main-frame commit before collecting click snapshots when navigation is pending. Task-scoped `observe` can inspect a recorded pending document while mutations and cleanup continue to require explicit `task resume --adopt`.
+- **Form observation:** Keep editable controls discoverable when scrolling can uncover them beneath a fixed or sticky bar. Label truncated value previews with their original length and report the selected value for dropdowns.
+- **CLI arguments:** Accept `observe --selector` as an alias for `--scope` and suggest the direction flag when a bare direction is passed to `scroll`.

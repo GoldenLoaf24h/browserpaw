@@ -12,6 +12,7 @@ import {
   detectEditorSemantics,
   buildScopedScrollInfo,
 } from '../dom-indexer';
+import { getInputValuePreview, type InputValuePreview } from './input-value-preview';
 
 export function cleanAndNormalizeText(str: string): string {
   return str
@@ -126,13 +127,12 @@ export function inPageVerifyActiveElement(
  * Chained Snapshot Helper: extracts lightweight active element & modal state
  * for instant post-action feedback without requiring a full DOM re-scan.
  */
-export function inPageGetActiveElementSummary(): {
+export function inPageGetActiveElementSummary(): InputValuePreview & {
   tagName?: string;
   id?: string;
   role?: string;
   type?: string;
   isInput?: boolean;
-  value?: string;
   text?: string;
   hasActiveModal?: boolean;
   activeModal?: string;
@@ -170,13 +170,11 @@ export function inPageGetActiveElementSummary(): {
     const isInput =
       ['input', 'textarea', 'select'].includes(tagName) ||
       targetEl.getAttribute('contenteditable') === 'true';
-    const value =
-      isInput &&
-      !['password', 'file', 'hidden'].includes((type || '').toLowerCase()) &&
-      'value' in targetEl
-        ? String((targetEl as any).value ?? '').slice(0, 60)
-        : undefined;
-    const text = targetEl.textContent?.trim()?.slice(0, 60) || undefined;
+    const label =
+      targetEl instanceof HTMLSelectElement
+        ? targetEl.selectedOptions[0]?.label
+        : targetEl.textContent;
+    const text = label?.trim().slice(0, 60) || undefined;
 
     return {
       tagName,
@@ -184,7 +182,7 @@ export function inPageGetActiveElementSummary(): {
       role,
       type,
       isInput,
-      value,
+      ...(isInput ? getInputValuePreview(targetEl, 60) : {}),
       text,
       ...modalState,
     };

@@ -4,6 +4,7 @@ import {
   ToolResult,
 } from '../../../../common/tool-handler';
 import { throwIfAborted, waitWithAbort, TaskCancelledError } from '../../../../utils/action-abort';
+import { watchActionNavigation } from '../../../../utils/action-navigation';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES, type CaptureNetworkOptions } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '../../../../utils/cdp-session-manager';
@@ -431,6 +432,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
       // exit path: rejected visual clicks return before waitForHandover() runs.
       let handoverTracker: ReturnType<typeof sessionTabAffinity.startHandoverTracking> | null =
         null;
+      let navigationWatch: ReturnType<typeof watchActionNavigation> | undefined;
       const cancelHandoverTracker = () => {
         handoverTracker?.cancel();
         handoverTracker = null;
@@ -899,6 +901,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             if (coordResult.isSelectOption && (action === 'click' || !action)) {
               await assertObservedTarget(tabId, args.index, targetFrameId, args.expectedGuard);
               throwIfAborted(signal, 'before observed option selection');
+              navigationWatch ??= watchActionNavigation(tabId);
               const selectRes = (
                 await executeInPage(
                   targetFrameId ? { tabId, frameIds: [targetFrameId] } : { tabId },
@@ -1405,6 +1408,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                           await assertCaptureBinding();
                         }
 
+                        navigationWatch ??= watchActionNavigation(tabId);
                         physicalPressDispatched = true;
                         actionDispatched = true;
                         return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
@@ -1455,6 +1459,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   await animateAgentCursorClick(tabId, x, y, actNote);
                   // First click
                   throwIfAborted(signal, 'before double_click first press');
+                  navigationWatch ??= watchActionNavigation(tabId);
                   const firstClickGuard = createMousePressGuard(
                     (params) => raceCdp(tabId, 'Input.dispatchMouseEvent', params),
                     {
@@ -1651,6 +1656,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                 );
               }
               const frameTarget = targetFrameId ? { tabId, frameIds: [targetFrameId] } : { tabId };
+              if (isClickAction) navigationWatch ??= watchActionNavigation(tabId);
               const fallbackResults = await executeInPage(frameTarget, 'inPageInteractIndex', [
                 args.index,
                 action,
@@ -1716,36 +1722,54 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             ? `screenshot coordinate context expires in ${Math.round(ctxTtlMs / 1000)}s; re-capture to refresh`
             : undefined;
 
+        // Spend the existing popup detection window before sampling the current document.
+        const [networkResult, tabHandover] = await Promise.all([
+          netCapture.waitForResult(),
+          handoverTracker ? handoverTracker.waitForHandover(800) : null,
+        ]);
+        if (navigationWatch) {
+          const pending = await chrome.tabs.get(tabId).catch(() => null);
+          await navigationWatch.waitForCommit(signal, pending?.pendingUrl);
+        }
+        const observedNavigation = navigationWatch?.state;
+        const canObserve = observedNavigation?.status !== 'pending';
         const observation =
-          !args.expectedGuard && args.includeDelta !== false
+          canObserve && !args.expectedGuard && args.includeDelta !== false
             ? await captureChainedSnapshot(tabId, previousUrl, {
                 maxItems: 10,
                 delayMs: 80,
-                frameId: targetFrameId,
+                frameId: observedNavigation?.status === 'committed' ? 0 : targetFrameId,
               })
             : undefined;
-        const chainedSnapshot = observation?.summary;
-        const delta = args.includeDelta === true ? observation?.delta : undefined;
 
-        let currentUrl = previousUrl;
-        try {
-          const updatedTab = await chrome.tabs.get(tabId);
-          currentUrl = updatedTab.url || previousUrl;
-        } catch {}
-        const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
+        const postSignature = canObserve
+          ? await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
+              .then((r) => r?.[0]?.result)
+              .catch(() => null)
+          : null;
 
-        const networkResult = await netCapture.waitForResult();
+        const goalObservation =
+          canObserve && args.expectedGuard
+            ? await captureGoalObservation(tabId, args.sessionId || args.sessionContext)
+            : undefined;
 
-        const postSignature = await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
-          .then((r) => r?.[0]?.result)
-          .catch(() => null);
-        const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
-
-        const goalObservation = args.expectedGuard
-          ? await captureGoalObservation(tabId, args.sessionId || args.sessionContext)
+        const updatedTab = await chrome.tabs.get(tabId).catch(() => null);
+        const currentUrl = updatedTab?.url || previousUrl;
+        const navigation = navigationWatch?.state;
+        const navigationPending =
+          Boolean(updatedTab?.pendingUrl) || navigation?.status === 'pending';
+        const observationIsCurrent =
+          canObserve && !navigationPending && observedNavigation === navigation;
+        const chainedSnapshot =
+          observationIsCurrent && observation?.summary.currentUrl === currentUrl
+            ? observation.summary
+            : undefined;
+        const delta =
+          chainedSnapshot && args.includeDelta === true ? observation?.delta : undefined;
+        const perceptiveDelta = observationIsCurrent
+          ? computePerceptiveDelta(preSignature, postSignature)
           : undefined;
-
-        const tabHandover = handoverTracker ? await handoverTracker.waitForHandover(800) : null;
+        const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
 
         return {
           content: [
@@ -1758,6 +1782,11 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   urlChanged,
                   previousUrl,
                   currentUrl,
+                  ...(navigationPending
+                    ? { navigation: { status: 'pending' } }
+                    : navigation?.status === 'committed'
+                      ? { navigation }
+                      : {}),
                   index: args.index ?? null,
                   action,
                   tagName,
@@ -1801,7 +1830,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   ...(delta ? { delta } : {}),
                   ...(chainedSnapshot ? { chainedSnapshot } : {}),
                   ...(perceptiveDelta ? { perceptiveDelta } : {}),
-                  ...(goalObservation ? { goalObservation } : {}),
+                  ...(observationIsCurrent && goalObservation ? { goalObservation } : {}),
                   ...(deliveryVerified === undefined
                     ? {}
                     : deliveryVerified
@@ -1828,6 +1857,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         // Every exit path must release the tracker, otherwise its navigation and tab
         // listeners leak for the life of the extension.
         cancelHandoverTracker();
+        navigationWatch?.stop();
       }
     } catch (error) {
       if ((error as any)?.status === 'blocked' && (error as any)?.requestDispatched === false) {

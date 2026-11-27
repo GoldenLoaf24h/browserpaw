@@ -58,7 +58,10 @@ describe('BrowserPaw CLI dispatch regressions', () => {
       dispatchCommand(parseCommand(['task', 'resume', ...args]), new AbortController().signal);
 
     await expect(resume('--adopt')).rejects.toThrow('Select a task with --task ID.');
-    for (const [option, value] of [['--tab', '12'], ['--frame', '0']]) {
+    for (const [option, value] of [
+      ['--tab', '12'],
+      ['--frame', '0'],
+    ]) {
       await expect(resume('--task', id, option, value, '--adopt')).rejects.toThrow(
         'Task resume applies to the whole task.',
       );
@@ -82,6 +85,22 @@ describe('BrowserPaw CLI dispatch regressions', () => {
         requestUrlPattern: 'api.example.com',
         tabId: 12,
       },
+      'cli-tab:12',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('passes the observe selector alias to the scoped read backend', async () => {
+    mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
+
+    await dispatchCommand(
+      parseCommand(['observe', '--selector', 'css:main > article', '--tab', '12', '--delta']),
+      new AbortController().signal,
+    );
+
+    expect(mockedBrowserCall).toHaveBeenCalledWith(
+      'chrome_read_dom',
+      { tabId: 12, selector: 'main > article', deltaOnly: true },
       'cli-tab:12',
       expect.any(AbortSignal),
     );

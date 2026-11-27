@@ -73,10 +73,34 @@ const fixture = createServer((request, response) => {
       '<!doctype html><meta charset="utf-8"><title>Recipe Target Page</title><h1>Recipe Target Heading</h1>',
     );
   }
+  if (request.url === '/slow-destination') {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    setTimeout(() => {
+      response.end(`<!doctype html><style>
+        body { margin: 0; }
+        h1 { margin: 0; height: 34px; }
+        .controls { display: flex; align-items: center; height: 32px; }
+        .spacer { height: calc(100vh - 116px); }
+        textarea { display: block; box-sizing: border-box; height: 30px; }
+        footer { position: fixed; inset: auto 0 0; height: 100px; background: white; }
+      </style><main>
+        <h1>Slow destination</h1>
+        <div class="controls">
+          <input id="destination" autofocus>
+          <select><option value="chosen">Selected label</option><option value="other">Other label</option></select>
+        </div>
+        <div class="spacer"></div><textarea id="note" aria-label="Covered note"></textarea>
+        <div style="height: 300px"></div>
+      </main><footer>Fixed bar</footer>`);
+    }, 1050);
+    return;
+  }
   response.setHeader('content-type', 'text/html; charset=utf-8');
   if (request.url === '/' && request.method === 'POST') {
     formSubmissions++;
-    return response.end('<!doctype html><h1>Fixture form submitted</h1>');
+    return response.end(
+      '<!doctype html><h1>Fixture form submitted</h1><a href="/slow-destination">Open slow destination</a>',
+    );
   }
   response.end(`<!doctype html><meta charset="utf-8"><title>BrowserPaw test</title>
   <label>Public name<input id="name"></label>
@@ -738,7 +762,7 @@ try {
   assert.equal(pending.documentId, pageBefore.documentId);
   assert.ok(pending.pendingDocumentId);
   assert.notEqual(pending.pendingDocumentId, pending.documentId);
-  const inspected = await run('observe-submitted-tab', ['observe', ...owned]);
+  const inspected = await task('observe-submitted-tab', ['observe', ...owned]);
   assert.equal(inspected.tabUrl, pageBefore.url);
   assert.match(inspected.treeString, /Fixture form submitted/);
   await task('task-resume-without-adopt', ['task', 'resume'], 1);
@@ -747,8 +771,42 @@ try {
   assert.equal(verified.identityVerified, true);
   assert.equal(verified.documentId, pending.pendingDocumentId);
   assert.equal(verified.pendingDocumentId, undefined);
-  const observedAfterResume = await task('observe-after-resume', ['observe', ...owned]);
-  assert.match(observedAfterResume.treeString, /Fixture form submitted/);
+  observed = await task('observe-after-resume', ['observe', ...owned]);
+  assert.match(observed.treeString, /Fixture form submitted/);
+  const crossed = await task('click-delayed-navigation', [
+    'click',
+    lookup('Open slow destination'),
+    ...owned,
+  ]);
+  assert.equal(crossed.navigation?.status, 'committed');
+  assert.equal(crossed.urlChanged, true);
+  assert.equal(crossed.chainedSnapshot?.currentUrl, url + '/slow-destination');
+  assert.equal(crossed.chainedSnapshot.activeElement?.id, 'destination');
+  const inspectedDestination = await task('observe-delayed-navigation', ['observe', ...owned]);
+  assert.match(inspectedDestination.treeString, /Slow destination/);
+  const adoptedDestination = await task('adopt-delayed-navigation', ['task', 'resume', '--adopt']);
+  assert.equal(
+    adoptedDestination.task.pages.find((page) => page.tabId === ownedTabId)?.documentId,
+    crossed.navigation.documentId,
+  );
+  observed = await task('observe-occluded-control', ['observe', '--selector', 'main', ...owned]);
+  assert.match(observed.treeString, /Covered note.*scroll down to reveal/);
+  const note = lookup('Covered note');
+  assert.equal(
+    crossed.perceptiveDelta?.activeInputs.find((input) => input.tagName === 'select')?.value,
+    'chosen',
+  );
+  const longValue = 'First line\n' + 'Long note text. '.repeat(10);
+  const filledNote = await task('fill-occluded-long-value', ['fill', note, longValue, ...owned]);
+  assert.equal(filledNote.chainedSnapshot?.activeElement?.id, 'note');
+  for (const [preview, length] of [
+    [filledNote.chainedSnapshot.activeElement, 60],
+    [filledNote.perceptiveDelta?.activeInputs.find((input) => input.tagName === 'textarea'), 80],
+  ]) {
+    assert.equal(preview?.value, longValue.slice(0, length));
+    assert.equal(preview.valueLength, longValue.length);
+    assert.equal(preview.valueTruncated, true);
+  }
   await task('task-finish', ['task', 'finish']);
   assert.equal(formSubmissions, 1, 'Task recovery must never replay the form submission.');
   const inventory = await run('tabs-after-finish', ['tabs']);

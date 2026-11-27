@@ -845,6 +845,7 @@ describe('BrowserTaskManager', () => {
       }
       if (name === 'get_windows_and_tabs') return inventory;
       if (name === 'chrome_interact_index') return result({ success: true, tabId: args.tabId });
+      if (name === 'chrome_read_dom') return result({ success: true, marker: 'inspected' });
       throw new Error(`unexpected ${name}`);
     });
     const manager = new BrowserTaskManager({ call, storageDir });
@@ -871,6 +872,13 @@ describe('BrowserTaskManager', () => {
     );
     expect(call.mock.calls.filter(([name]) => name === 'chrome_interact_index')).toHaveLength(0);
 
+    const inspected = await manager.callTool(task!.id, 'chrome_read_dom', {});
+    expect(inspected.isError).toBe(false);
+    expect(JSON.parse((inspected.content[0] as { text: string }).text).marker).toBe('inspected');
+    expect((await manager.execute({ action: 'status', taskId: task!.id })).task?.pages[0]).toEqual(
+      expect.objectContaining({ documentId: 'doc-first', pendingDocumentId: 'doc-second' }),
+    );
+
     const withoutAdopt = await manager.execute({ action: 'resume', taskId: task!.id });
     expect(withoutAdopt.ok).toBe(false);
     const adopted = await manager.execute({
@@ -883,6 +891,35 @@ describe('BrowserTaskManager', () => {
     await expect(
       manager.callTool(task!.id, 'chrome_interact_index', { action: 'click' }),
     ).resolves.toBeDefined();
+  });
+
+  it('does not record a second navigation that replaced the committed document from the click receipt', async () => {
+    const storageDir = testDir('superseded-action-navigation');
+    let inventory = live([tab(310, 'https://first.example/', true, 'doc-first')]);
+    const call = jest.fn<BrowserCall>(async (name, args) => {
+      if (name === 'chrome_navigate') return opened(310, String(args.url));
+      if (name === 'get_windows_and_tabs') return inventory;
+      if (name === 'chrome_interact_index') {
+        inventory = live([tab(310, 'https://different.example/', true, 'doc-unrelated')]);
+        return result({
+          success: true,
+          navigation: { status: 'committed', documentId: 'doc-click' },
+        });
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'Superseded click' });
+    await manager.execute({ action: 'open', taskId: task!.id, url: 'https://first.example/' });
+
+    const click = await manager.callTool(task!.id, 'chrome_interact_index', { action: 'click' });
+    expect(click.structuredContent).toEqual(
+      expect.objectContaining({ status: 'unknown', retry: false }),
+    );
+    expect(call.mock.calls.filter(([name]) => name === 'chrome_interact_index')).toHaveLength(1);
+    const resumed = await manager.execute({ action: 'resume', taskId: task!.id, adopt: true });
+    expect(resumed.ok).toBe(false);
+    expect(resumed.task?.pages[0]).not.toHaveProperty('pendingDocumentId');
   });
 
   it('records delayed navigation after a successful action and adopts only its observed pending document', async () => {

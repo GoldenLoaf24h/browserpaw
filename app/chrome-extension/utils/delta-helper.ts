@@ -1,4 +1,5 @@
 import { executeInPage } from '../entrypoints/background/tools/browser/in-page-engine';
+import type { InputValuePreview } from '../entrypoints/background/tools/browser/dom-indexer/input-value-preview';
 import {
   snapshotCacheManager,
   snapshotObservationKey,
@@ -188,13 +189,12 @@ export async function captureDeltaIfRequested(
 export interface ChainedSnapshotSummary {
   urlChanged: boolean;
   currentUrl: string;
-  activeElement?: {
+  activeElement?: InputValuePreview & {
     tagName?: string;
     id?: string;
     role?: string;
     type?: string;
     isInput?: boolean;
-    value?: string;
     text?: string;
   };
   hasActiveModal: boolean;
@@ -312,6 +312,8 @@ export async function captureChainedSnapshot(
           type: activeElInfo.type,
           isInput: activeElInfo.isInput,
           value: activeElInfo.value,
+          valueLength: activeElInfo.valueLength,
+          valueTruncated: activeElInfo.valueTruncated,
           text: activeElInfo.text,
         }
       : undefined,
