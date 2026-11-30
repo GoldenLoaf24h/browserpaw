@@ -21,7 +21,6 @@ app/chrome-extension/
 │   ├── session-tab-affinity.ts # Multi-turn tab binding backed by chrome.storage.session
 │   ├── tab-group-manager.ts    # Agent tab grouping and orphan cleanup backed by storage.session
 │   ├── tab-favicon.ts          # Agent glowing favicon state backed by storage.session
-│   ├── screenshot-ring-buffer.ts # In-memory bounded ring buffer (cap: 1) for zero-disk screenshots
 │   └── action-watchdog.ts      # MutationObserver & network in-flight settle detectors
 └── tests/                      # Vitest regression tests (counts recorded by pnpm verify)
 ```

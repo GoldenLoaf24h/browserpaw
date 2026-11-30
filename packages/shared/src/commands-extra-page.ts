@@ -60,9 +60,11 @@ export const pageCommands = {
     usage:
       'scroll [TARGET] [--up|--down|--top|--bottom] [--by PX] [--until TEXT|--selector CSS] [--max N] [--step PX] [--timeout MS] [--regex]',
     summary: 'Scroll the page or a scroll container, optionally until text or a selector is found.',
+    keywords: ['scroll until', '滚动查找元素', '滚动查找', '滚动'],
   },
   dismiss: {
     usage: 'dismiss [--max N]',
     summary: 'Dismiss visible overlays on the selected page.',
+    keywords: ['close popup', 'dismiss overlay', '关闭弹窗', '关闭遮挡'],
   },
 } as const;

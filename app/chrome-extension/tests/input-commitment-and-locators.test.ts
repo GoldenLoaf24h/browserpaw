@@ -90,7 +90,7 @@ describe('Input commitment and strict locator contracts', () => {
         { question: 'Final', progress: '5 / 5', activeInputs: [], alerts: [] },
         { activeInputs: [], alerts: [] },
       ),
-    ).toMatchObject({ advanced: true, questionChanged: true, progressChanged: true });
+    ).toMatchObject({ advanced: false, questionChanged: true, progressChanged: true });
   });
 
   it('identifies truncated form values without splitting an emoji', () => {

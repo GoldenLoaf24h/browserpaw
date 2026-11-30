@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TOOL_MESSAGE_TYPES } from '../common/message-types';
 import { screenshotTool } from '../entrypoints/background/tools/browser/screenshot';
 import * as imageUtils from '../utils/image-utils';
 import {
@@ -117,6 +118,94 @@ describe('full-page screenshot coverage and inner-scroll validity', () => {
     const canvas = await imageUtils.stitchImages([{ dataUrl: VALID_PNG, y: 0 }], 1200, 600);
     expect(canvas.width).toBe(900);
   });
+
+  it.each([false, true])(
+    'validates full-page container geometry after restoration (layout shift: %s)',
+    async (layoutShifted) => {
+      const originalScrollY = 80;
+      let scrollY = originalScrollY;
+      let geometryShift = 0;
+      const probeScrolls: number[] = [];
+      const restoredScrolls: number[] = [];
+      const executionProbe = vi.fn(async () => {
+        probeScrolls.push(scrollY);
+        return [
+          {
+            frameId: 0,
+            result: {
+              documentId: 'full-page-document',
+              width: 900,
+              height: 600,
+              scrollX: 0,
+              scrollY,
+              dpr: 1,
+              domRevision: 0,
+              observerInitializedNow: false,
+              scrollContainers: [
+                {
+                  key: 'BODY:1/DIV:0',
+                  scrollTop: 10,
+                  scrollLeft: 0,
+                  rect: { x: 30, y: 200 - scrollY + geometryShift, width: 250, height: 400 },
+                },
+              ],
+            },
+          },
+        ];
+      });
+      vi.stubGlobal('chrome', { ...chrome, scripting: { executeScript: executionProbe } });
+      vi.spyOn(screenshotTool as any, 'resolveAffinityTab').mockResolvedValue({
+        id: 5151,
+        windowId: 1,
+        url: 'https://example.com/',
+      });
+      vi.spyOn(screenshotTool as any, 'injectScreenshotHelper').mockResolvedValue(undefined);
+      vi.spyOn(screenshotTool as any, 'captureTabPngWithRetry').mockResolvedValue(VALID_PNG);
+      const dimensions = {
+        totalWidth: 900,
+        totalHeight: 1200,
+        viewportWidth: 900,
+        viewportHeight: 600,
+        devicePixelRatio: 1,
+        currentScrollX: 0,
+      };
+      vi.spyOn(screenshotTool as any, 'sendMessageToTab').mockImplementation(
+        async (_tabId: unknown, message: any) => {
+          if (message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE) {
+            scrollY = 100;
+          } else if (message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_GET_PAGE_DETAILS) {
+            return { ...dimensions, currentScrollY: scrollY };
+          } else if (message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE) {
+            scrollY = message.y;
+            if (layoutShifted && scrollY > 0) geometryShift = 24;
+            return { ...dimensions, success: true, newScrollY: scrollY };
+          } else if (message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE) {
+            restoredScrolls.push(message.scrollY);
+            scrollY = message.scrollY;
+          }
+          return { success: true };
+        },
+      );
+
+      const result = await screenshotTool.execute({ tabId: 5151, fullPage: true });
+
+      expect(probeScrolls).toEqual([originalScrollY, originalScrollY]);
+      expect(restoredScrolls).toEqual([originalScrollY]);
+      expect(result.isError).toBe(layoutShifted);
+      if (layoutShifted) {
+        expect(result.content[0].text).toMatch(/inner scroll container.*moved or resized/i);
+        expect(result.content.some((part) => part.type === 'image')).toBe(false);
+      } else {
+        expect(JSON.parse(result.content[0].text as string)).toMatchObject({
+          success: true,
+          capturedHeight: 1200,
+          totalHeight: 1200,
+          truncated: false,
+          coordinateValidation: { supported: false },
+        });
+      }
+    },
+  );
 
   it('invalidates stale coordinates when an inner scroll container moved', () => {
     const before: ScreenshotPageState = {

@@ -123,6 +123,21 @@ export function createBrowserServices(
     }
     const id = typeof args.id === 'string' ? args.id : '';
     const action = String(args.action ?? '');
+    if (
+      (action === 'run' || action === 'validate') &&
+      (args.tabId !== undefined ||
+        args.frameId !== undefined ||
+        (action === 'validate' && args.taskId !== undefined))
+    ) {
+      return withStructuredPayload(undefined, {
+        success: false,
+        status: 'blocked',
+        code: 'unsupported_skill_context',
+        retry: false,
+        requestDispatched: false,
+        error: 'Verified skills use a new page. Validation also uses independent tasks.',
+      });
+    }
     const needsFullIndex = action === 'find' || action === 'list' || !id;
     if (needsFullIndex) {
       const bundledDir = bundledRecipesDir ?? resolveBundledRecipesDir();

@@ -299,8 +299,7 @@ describe('interact-index click delivery safety (D1)', () => {
     expect(dispatchedEvents.filter((e) => e.type === 'mousePressed')).toHaveLength(1);
     // Must NOT replay synthetic click despite maskPierced
     expect(syntheticClicks).toBe(0);
-    expect(parsed.piercedOverlay).toBeDefined();
-    expect(parsed.piercedOverlay.description).toBe('promo-toast-banner');
+    expect(parsed.piercedOverlay).toBeUndefined();
     expect(parsed.isTrusted).toBe(true);
     expect(parsed.deliveryVerified).toBe(true);
   });

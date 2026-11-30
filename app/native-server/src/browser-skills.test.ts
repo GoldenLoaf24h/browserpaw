@@ -110,6 +110,19 @@ describe('verified browser skills', () => {
     expect(await store.find('https://example.com.attacker.test/', 'documentation')).toEqual([]);
   });
 
+  it('keeps valid skills discoverable when neighboring records are damaged', async () => {
+    await store.propose(definition());
+    await store.validate('example-search');
+    fs.writeFileSync(path.join(root, 'bad-json.json'), '{');
+    fs.writeFileSync(
+      path.join(root, 'bad-version.json'),
+      JSON.stringify({ id: 'bad-version', versions: [null] }),
+    );
+    expect(store.list()).toEqual([expect.objectContaining({ id: 'example-search' })]);
+    expect(await store.find('https://example.com/', 'documentation')).toHaveLength(1);
+    expect(() => store.get('bad-json')).toThrow('Invalid skill record JSON');
+  });
+
   it('rejects duplicated verification inputs and invalid inputs before opening a page', async () => {
     const bad = definition();
     bad.tests[1].inputs = { query: 'alpha' };

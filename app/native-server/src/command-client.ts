@@ -262,6 +262,12 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
         'outcome',
         'outputPath',
         'captureId',
+        'completedSteps',
+        'totalSteps',
+        'failedStepIndex',
+        'totalCandidates',
+        'omittedCandidates',
+        'coverage',
       ]) {
         if (view[key] !== undefined) control[key] = view[key];
       }

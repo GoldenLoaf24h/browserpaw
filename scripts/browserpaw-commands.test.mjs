@@ -115,6 +115,10 @@ test('command search ranks exact names and finds English and Chinese keywords an
     ['print to PDF', 'pdf'],
     ['read localStorage', 'storage get'],
     ['search across tabs', 'tabs'],
+    ['how to capture a screenshot on windows', 'screenshot'],
+    ['scroll until button', 'scroll'],
+    ['滚动查找元素', 'scroll'],
+    ['关闭弹窗', 'dismiss'],
   ]) {
     assert.equal(searchCommands(query)[0]?.name, name, query);
   }

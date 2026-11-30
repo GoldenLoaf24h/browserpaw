@@ -1,13 +1,10 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   getLastMarkdownExtractionReport,
   inPageExtractMarkdown,
 } from '../entrypoints/background/tools/browser/dom-indexer/semantic-markdown';
 
-const a11yHelperPath = path.resolve(__dirname, '../inject-scripts/accessibility-tree-helper.js');
-const a11yHelperSource = fs.readFileSync(a11yHelperPath, 'utf8');
+import { installAccessibilityTreeHelper } from '../inject-scripts/accessibility-tree-helper.js';
 
 interface AccessibilityTreeResult {
   pageContent: string;
@@ -41,7 +38,7 @@ function loadAccessibilityTreeHelper(): void {
   delete win.__mcpElementReverseMap;
   delete win.__mcpElementReverseMapSource;
   delete win.__generateAccessibilityTree;
-  (0, eval)(a11yHelperSource);
+  installAccessibilityTreeHelper();
 }
 
 describe('semantic markdown main-content extraction', () => {

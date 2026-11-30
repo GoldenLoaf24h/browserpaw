@@ -12,8 +12,7 @@ import {
 import { waitForPageSettle } from '@/utils/action-watchdog';
 import { executeInPage } from './in-page-engine';
 import { scrollUntilFoundTool, type ScrollUntilFoundParams } from './scroll-until-found';
-import type { SmartScrollTargetInfo } from './dom-indexer';
-import type { SmartScrollDirection } from './dom-indexer/smart-scroll';
+import type { SmartScrollDirection, SmartScrollTargetInfo } from './dom-indexer/smart-scroll';
 import { parseUnifiedCoordinate, type PolymorphicCoordinate } from '@/utils/coordinate-parser';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { animateAgentCursor } from './agent-cursor';
@@ -130,6 +129,7 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
             ref: refIndex,
             coordinate: resolvedCoordinate,
             direction,
+            allowAtEdge: edgeScroll,
           },
         ]);
 
@@ -191,12 +191,11 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
 
         let deltaX = 0;
         let deltaY = 0;
-        if (performEdgeJump) {
-          deltaY = axisDirection === 'up' ? -1_000_000_000 : 1_000_000_000;
-        } else if (axisDirection === 'down') deltaY = pixelDistance;
-        else if (axisDirection === 'up') deltaY = -pixelDistance;
-        else if (axisDirection === 'right') deltaX = pixelDistance;
-        else if (axisDirection === 'left') deltaX = -pixelDistance;
+        const step = performEdgeJump ? 1 : pixelDistance;
+        if (axisDirection === 'down') deltaY = step;
+        else if (axisDirection === 'up') deltaY = -step;
+        else if (axisDirection === 'right') deltaX = step;
+        else deltaX = -step;
 
         let isBackground = false;
         try {
@@ -325,6 +324,8 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
             deltaX,
             deltaY,
             args.smooth !== false,
+            target.selector ? undefined : refIndex,
+            performEdgeJump,
           ]);
           inPageScrollResult = inPageRes?.[0]?.result as typeof inPageScrollResult;
           if (inPageScrollResult && inPageScrollResult.success === false) {
@@ -349,18 +350,22 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
           const updateCheck = await executeInPage({ tabId }, 'inPageFindSmartScrollTarget', [
             {
               selector: target.isWindow ? undefined : target.selector,
-              ref: args.ref,
+              ref: target.selector ? undefined : refIndex,
               direction,
               isWindow: target.isWindow,
+              measureOnly: true,
             },
           ]);
-          updatedStatus = updateCheck?.[0]?.result as SmartScrollTargetInfo;
+          const measured = updateCheck?.[0]?.result as SmartScrollTargetInfo | undefined;
+          if (measured?.found === true) updatedStatus = measured;
         } catch {}
 
-        const hasObservedPostScroll =
-          Boolean(updatedStatus) ||
-          typeof inPageScrollResult?.newScrollTop === 'number' ||
-          typeof inPageScrollResult?.newScrollLeft === 'number';
+        const horizontal = axisDirection === 'left' || axisDirection === 'right';
+        const hasObservedPostScroll = Number.isFinite(
+          horizontal
+            ? (updatedStatus?.scrollLeft ?? inPageScrollResult?.newScrollLeft)
+            : (updatedStatus?.scrollTop ?? inPageScrollResult?.newScrollTop),
+        );
         const currentScrollTop = updatedStatus
           ? updatedStatus.scrollTop
           : typeof inPageScrollResult?.newScrollTop === 'number'
@@ -414,11 +419,19 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
               : axisDirection === 'right'
                 ? currentScrollLeft > target.scrollLeft
                 : currentScrollLeft < target.scrollLeft;
-        const verification = !hasObservedPostScroll
-          ? 'not_requested'
-          : moved
-            ? 'verified'
-            : 'failed';
+        const success = hasObservedPostScroll && (performEdgeJump ? atEdge : moved);
+        const verification = success
+          ? 'verified'
+          : hasObservedPostScroll
+            ? 'failed'
+            : 'not_requested';
+        const reason = success
+          ? undefined
+          : hasObservedPostScroll
+            ? performEdgeJump
+              ? 'scroll_edge_not_reached'
+              : 'scroll_not_observed'
+            : 'scroll_position_unverified';
 
         return {
           content: [
@@ -426,7 +439,19 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
               type: 'text' as const,
               text: JSON.stringify(
                 {
-                  success: true,
+                  success,
+                  ...(success
+                    ? {}
+                    : {
+                        status: hasObservedPostScroll ? 'failed' : 'unknown',
+                        code: reason,
+                        error: !hasObservedPostScroll
+                          ? 'Could not verify the scroll container position after dispatch. Observe before retrying.'
+                          : performEdgeJump
+                            ? 'The scroll container did not reach the requested edge.'
+                            : 'The scroll container did not move in the requested direction.',
+                        ...(hasObservedPostScroll ? {} : { retry: false }),
+                      }),
                   direction,
                   ...(performEdgeJump ? { toEdge: true } : { requestedPixels: pixelDistance }),
                   scrolledPixels: observedScrolledPixels,
@@ -453,7 +478,7 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
                   interaction: makeInteractionOutcome(
                     scrollDispatched ? 'dispatched' : 'not_dispatched',
                     verification,
-                    verification === 'failed' ? 'scroll_not_observed' : undefined,
+                    reason,
                     scrollDispatched ? 1 : 0,
                   ),
                 },
@@ -462,7 +487,7 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
               ),
             },
           ],
-          isError: false,
+          isError: !success,
         };
       });
     } catch (error) {

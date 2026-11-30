@@ -1,0 +1,738 @@
+import { renderCompactElementLine } from './compact-renderer';
+import {
+  composedClosest,
+  composedContains,
+  composedParent,
+  extractComposedVisibleText,
+  getShadowRoot,
+  isCustomElement,
+} from './composed-dom';
+import { getDeepActiveElement } from './composed-focus';
+import { flattenCompositeCards } from './composite-cards';
+import { querySelectorAllDeep } from './deep-query';
+import { createDomQueryCache, getCachedComputedStyle } from './dom-cache';
+import { detectEditorSemantics, isInteractiveSvgNode } from './element-semantics';
+import { extractCleanElementText } from './element-text';
+import {
+  isAriaInvalidToken,
+  observationFocusScope,
+  readFormObservationMetadata,
+  withinObservationFocusScope,
+} from './form-observation';
+import { inPageRenderHighlights } from './highlights';
+import { indexElement, pruneDetachedIndices, safeClickPointWeakMap } from './index-state';
+import {
+  buildScopedScrollInfo,
+  computeInteractionScope,
+  type InteractionScopeInfo,
+} from './modal-scope';
+import { buildExcludeChecker, queryWithHasText } from './observation-selectors';
+import {
+  isAdOrTrackingElement,
+  isInformationalNode,
+  isInteractive,
+} from './observation-node-classification';
+import { createVisualShapeInference } from './visual-shape';
+import { scrollToRevealOccludedControl } from './occlusion-scroll';
+import { samplePage, type SamplingCandidate } from './page-sampling';
+import { createPointerProbeBudget } from './pointer-probe-budget';
+import {
+  deepElementFromPoint,
+  getHitStackAt,
+  type PointerPoint,
+  probeElementPointerReachability,
+} from './pointer-reachability';
+import { computeElementScopeHash } from './scope-identity';
+import {
+  buildTableObservation,
+  createTableObservationCache,
+  getTableObservationRole,
+} from './table-observation';
+import { observationPriority } from '@/utils/observation-priority';
+import { type IndexedElement, type PrunedDOMTreeResult } from 'chrome-mcp-shared';
+
+/**
+ * Extract clean, high-signal text from an element:
+ * - For <select>, extracts only currently selected option text (saving 90%+ tokens and exposing form state)
+ * - For elements without text, checks ::before and ::after pseudo-element content
+ */
+const PRUNER_ATTRS_TO_KEEP = [
+  'id',
+  'name',
+  'type',
+  'placeholder',
+  'aria-label',
+  'role',
+  'href',
+  'title',
+  'disabled',
+  'aria-disabled',
+  'readonly',
+  'aria-readonly',
+  'contenteditable',
+  'aria-checked',
+  'aria-selected',
+  'aria-expanded',
+  'aria-pressed',
+  'aria-haspopup',
+  'aria-current',
+  'aria-valuenow',
+  'aria-invalid',
+  'aria-required',
+  'aria-describedby',
+  'aria-errormessage',
+  'multiple',
+  'size',
+] as const;
+
+const FORM_CONSTRAINT_ATTRS = ['pattern', 'min', 'max', 'minlength', 'maxlength', 'step'] as const;
+
+/**
+ * DOM In-Page Indexer & Pruner
+ * Evaluated inside the active tab context.
+ */
+export const STANDARD_OBSERVATION_ELEMENT_LIMIT = 500;
+
+const STANDARD_OBSERVATION_PROBE_LIMIT = STANDARD_OBSERVATION_ELEMENT_LIMIT * 8;
+
+export function inPageDOMPruner(options?: {
+  viewportThreshold?: number;
+  highlight?: boolean;
+  startingIndex?: number;
+  frameId?: string;
+  maxElements?: number;
+  maxTextLength?: number;
+  format?: 'compact' | 'html';
+  viewportOnly?: boolean;
+  activeViewportOnly?: boolean;
+  selector?: string;
+  scope?: string;
+  exclude?: string | string[];
+  isolateModal?: boolean;
+  virtualizeViewport?: boolean;
+  flattenCards?: boolean;
+}): PrunedDOMTreeResult {
+  const isActiveViewportOnly =
+    options?.activeViewportOnly === true || (options?.activeViewportOnly as any) === 'true';
+  const isViewportOnly =
+    options?.viewportOnly === true || (options?.viewportOnly as any) === 'true';
+  const threshold = isActiveViewportOnly
+    ? 0
+    : isViewportOnly
+      ? 150
+      : (options?.viewportThreshold ?? 1000);
+  const startingIndex = options?.startingIndex ?? 1;
+  const frameId = options?.frameId;
+  const tableObservationCache = createTableObservationCache();
+
+  const isExcluded = buildExcludeChecker(options?.exclude);
+  const maxTextLength =
+    typeof options?.maxTextLength === 'number' && options.maxTextLength > 0
+      ? options.maxTextLength
+      : 120;
+  const outputFormat = options?.format === 'html' ? 'html' : 'compact';
+  const winHeight = window.innerHeight;
+  const winWidth = window.innerWidth;
+  const requestedElements = options?.maxElements;
+  const maxElements =
+    requestedElements && Number.isSafeInteger(requestedElements) && requestedElements > 0
+      ? Math.min(requestedElements, STANDARD_OBSERVATION_ELEMENT_LIMIT)
+      : STANDARD_OBSERVATION_ELEMENT_LIMIT;
+
+  // Number of nodes retained in the pruned tree (interactive + informational + files).
+  // Previously this counter was never incremented, so elementCount was always 0 and
+  // compressionRatio was always 1 — both self-contradictory next to interactiveCount.
+  let prunedElementCount = 0;
+  const indexedElements: IndexedElement[] = [];
+  const indexMap: Record<
+    number,
+    { selector?: string; backendNodeId?: number; frameId?: string; tagName?: string }
+  > = {};
+
+  const g = globalThis as any;
+  g[Symbol.for('__browser_use_last_snapshot_type__')] = 'standard';
+  pruneDetachedIndices();
+  const domCache = createDomQueryCache();
+  const scopeHashes = new WeakMap<Element, string>();
+  const pointerBudget = createPointerProbeBudget(
+    STANDARD_OBSERVATION_PROBE_LIMIT,
+    (x, y) => deepElementFromPoint(x, y, document),
+    (x, y) => getHitStackAt(x, y, document),
+  );
+
+  interface OcclusionResult {
+    isFullyOccluded: boolean;
+    isOccluded: boolean;
+    occludedBy?: string;
+    occludingElements?: Set<Element>;
+    safeClickPoint?: PointerPoint;
+  }
+
+  function checkOcclusionGrid(el: Element, rect: DOMRect): OcclusionResult {
+    const probe = probeElementPointerReachability(el, rect, window, {
+      budget: pointerBudget,
+      domCache,
+    });
+    return {
+      isFullyOccluded: probe.status === 'blocked',
+      isOccluded: probe.blockedSamples > 0,
+      occludedBy: probe.occludedBy,
+      occludingElements: probe.blockers.size > 0 ? probe.blockers : undefined,
+      safeClickPoint: probe.point,
+    };
+  }
+
+  const shouldVirtualize =
+    options?.virtualizeViewport === true ||
+    (options?.virtualizeViewport !== false && !options?.selector && !options?.scope);
+  const focusForVirtualization = getDeepActiveElement();
+
+  let roots: Element[] = [];
+  let selectorMatched = false;
+  let modalIsolated = false;
+  let interactionScope: InteractionScopeInfo | undefined;
+
+  const targetSelector = options?.scope || options?.selector;
+  if (targetSelector) {
+    interactionScope = computeInteractionScope(window, { explicitScope: true });
+    try {
+      const allRoots = targetSelector.includes(':has-text(')
+        ? queryWithHasText(document, targetSelector, false)
+        : querySelectorAllDeep(targetSelector, document);
+      selectorMatched = allRoots.length > 0;
+      const matchingRoots = new Set(allRoots);
+      const ancestorMatches = new WeakMap<Element, boolean>();
+      roots = allRoots.filter((root) => {
+        const path: Element[] = [];
+        let matched = false;
+        for (let ancestor = composedParent(root); ancestor; ancestor = composedParent(ancestor)) {
+          const cached = ancestorMatches.get(ancestor);
+          if (matchingRoots.has(ancestor) || cached !== undefined) {
+            matched = matchingRoots.has(ancestor) || cached === true;
+            break;
+          }
+          path.push(ancestor);
+        }
+        for (const ancestor of path) ancestorMatches.set(ancestor, matched);
+        return !matched;
+      });
+    } catch {
+      roots = [];
+      selectorMatched = false;
+    }
+  } else if (options?.isolateModal !== false) {
+    interactionScope = computeInteractionScope(window);
+    roots = interactionScope.roots;
+    modalIsolated = interactionScope.modalIsolated;
+    selectorMatched = roots.length > 0;
+  } else if (document.body) {
+    interactionScope = {
+      ...computeInteractionScope(window, { explicitScope: true }),
+      roots: [document.body],
+    };
+    roots = [document.body];
+    selectorMatched = true;
+  }
+
+  const {
+    candidates,
+    assets,
+    assetRegistry,
+    totalOriginalNodes,
+    selectOptionOmissions,
+    virtualizedCount,
+    virtualizedSummary,
+  } = samplePage({
+    roots,
+    winWidth,
+    winHeight,
+    threshold,
+    shouldVirtualize,
+    focusForVirtualization,
+    isExcluded,
+    isInteractive,
+    isAdOrTrackingElement: (element) => isAdOrTrackingElement(element, domCache),
+    isInformationalNode: (element) => isInformationalNode(element, domCache),
+    getShadowRoot,
+    isInteractiveSvgNode,
+    isCustomElement,
+    getTableObservationRole,
+    composedContains,
+    domCache,
+  });
+
+  type TreeOutputItem = { type: 'element'; el: IndexedElement } | { type: 'marker'; line: string };
+  const treeOutputItems: TreeOutputItem[] = [];
+
+  const inferVisualShape = createVisualShapeInference();
+
+  // Phase 2: Decoupled batch hit-testing & indexing pass (eliminates layout thrashing)
+  let flattenedCardCount = 0;
+  if (options?.flattenCards !== false) {
+    flattenedCardCount = flattenCompositeCards(candidates as any, maxTextLength, domCache);
+  }
+
+  const deepActiveElement = getDeepActiveElement();
+  const focusScope = observationFocusScope(deepActiveElement);
+  const eligible = candidates.filter(
+    (candidate) => !(candidate as any).isCardSecondary && !(candidate as any).isVirtualMarker,
+  );
+  const totalCandidates = eligible.length;
+  const omittedCandidates = Math.max(0, totalCandidates - maxElements);
+  let selectedCandidates: Set<SamplingCandidate> | undefined;
+  if (omittedCandidates > 0) {
+    const buckets: Array<SamplingCandidate[] | undefined> = [];
+    for (const candidate of eligible) {
+      const node = candidate.parentSelect ?? candidate.node;
+      const { rect } = candidate;
+      const onScreen =
+        rect.right > 0 && rect.bottom > 0 && rect.left < winWidth && rect.top < winHeight;
+      const priority = observationPriority({
+        focused: candidate.node === deepActiveElement,
+        invalid:
+          isAriaInvalidToken(node.getAttribute('aria-invalid')) ||
+          (node as HTMLInputElement).validity?.valid === false,
+        role: node.getAttribute('role') ?? undefined,
+        attributes: { 'aria-live': node.getAttribute('aria-live') ?? undefined },
+        withinFocusScope: withinObservationFocusScope(node, focusScope),
+      });
+      const rank = priority * 4 + Number(onScreen) * 2 + Number(candidate.isInteractive);
+      const bucket = (buckets[rank] ??= []);
+      bucket.push(candidate);
+    }
+    selectedCandidates = new Set(
+      buckets
+        .reverse()
+        .flatMap((bucket) => bucket ?? [])
+        .slice(0, maxElements),
+    );
+  }
+  const selectedNodes = selectedCandidates
+    ? new Set(Array.from(selectedCandidates, (candidate) => candidate.node))
+    : undefined;
+  const indexTableReference = selectedNodes
+    ? (node: Element) =>
+        selectedNodes.has(node) ? indexElement(node, '', startingIndex) : undefined
+    : undefined;
+
+  for (const cand of candidates) {
+    if ((cand as any).isCardSecondary) {
+      continue;
+    }
+
+    if ((cand as any).isVirtualMarker) {
+      const virtualMarkerText =
+        outputFormat === 'html'
+          ? `<!-- [virtualized: ${(cand as any).virtualCount} similar offscreen items in <${(cand as any).virtualSig}> folded (scroll down or use scope/selector to reveal)] -->`
+          : `~ [virtualized: ${(cand as any).virtualCount} similar offscreen items in <${(cand as any).virtualSig}> folded (scroll down or use selector to reveal)]`;
+      treeOutputItems.push({ type: 'marker', line: virtualMarkerText });
+      continue;
+    }
+
+    if (selectedCandidates && !selectedCandidates.has(cand)) continue;
+
+    const occlusion = checkOcclusionGrid(cand.node, cand.rect);
+    const scrollToReveal =
+      !occlusion.safeClickPoint &&
+      occlusion.occludingElements &&
+      !pointerBudget.exhausted &&
+      (!interactionScope?.focusTrapped ||
+        interactionScope.roots.some((root) => composedContains(root, cand.node)))
+        ? scrollToRevealOccludedControl(
+            cand.node,
+            cand.rect,
+            occlusion.occludingElements,
+            domCache,
+            pointerBudget,
+          )
+        : undefined;
+    if (occlusion.safeClickPoint) {
+      safeClickPointWeakMap.set(cand.node, occlusion.safeClickPoint);
+    } else {
+      safeClickPointWeakMap.delete(cand.node);
+      if (occlusion.isFullyOccluded && !scrollToReveal && !pointerBudget.exhausted) continue;
+    }
+
+    const assignedIndex = indexElement(cand.node, '', startingIndex);
+
+    // Detect visual geometric shape if styled or transformed (diamond, circle, hex, triangle, square)
+    let detectedShape: string | undefined = undefined;
+    try {
+      detectedShape = inferVisualShape(cand.node) ?? undefined;
+    } catch {}
+
+    const attributes: Record<string, string> = {};
+    for (const attr of PRUNER_ATTRS_TO_KEEP) {
+      const val = cand.node.getAttribute(attr);
+      if (val) {
+        attributes[attr] = val.slice(0, 100);
+      } else if (val !== null && attr === 'multiple') {
+        attributes[attr] = '';
+      }
+    }
+    if (typeof cand.node.getAttributeNames === 'function') {
+      for (const attr of cand.node.getAttributeNames()) {
+        if (attr.startsWith('data-') && !attributes[attr]) {
+          const val = cand.node.getAttribute(attr);
+          if (val) attributes[attr] = val.slice(0, 100);
+        }
+      }
+    }
+    if (cand.isFile) {
+      attributes['type'] = 'file';
+    }
+    if (detectedShape) {
+      attributes['visual-shape'] = detectedShape;
+    }
+
+    // Task B1: Compute scopeHash for Local Scope Guard
+    const scopeHash = computeElementScopeHash(cand.node, scopeHashes, domCache);
+    if (scopeHash) {
+      attributes['data-scope-hash'] = scopeHash;
+    }
+
+    // Task B4: Select option attributes
+    if (cand.isSelectOption) {
+      if (cand.optionValue !== undefined) {
+        attributes['value'] = cand.optionValue;
+      }
+      attributes['selected'] = (cand.node as HTMLOptionElement).selected ? 'true' : 'false';
+    }
+
+    if (
+      (cand.node as HTMLElement).isContentEditable ||
+      cand.node.getAttribute('contenteditable') === 'true' ||
+      cand.node.getAttribute('contenteditable') === '' ||
+      cand.node.getAttribute('contenteditable') === 'plaintext-only'
+    ) {
+      attributes['contenteditable'] = 'true';
+    }
+    if (
+      (cand.node as any).disabled ||
+      cand.node.hasAttribute('disabled') ||
+      cand.node.getAttribute('aria-disabled') === 'true'
+    ) {
+      attributes['disabled'] = 'true';
+    }
+    if (
+      (cand.node as any).readOnly === true ||
+      cand.node.hasAttribute('readonly') ||
+      cand.node.getAttribute('aria-readonly') === 'true'
+    ) {
+      attributes['readonly'] = 'true';
+    }
+
+    // Expose live toggle state. React controlled inputs update the IDL property
+    // (`el.checked`) without touching the content attribute, so the attribute
+    // layer alone cannot tell a checked box from an unchecked one — agents had
+    // to fall back to screenshots to verify form state.
+    try {
+      const node = cand.node as HTMLInputElement;
+      const inputType = (attributes.type || node.getAttribute('type') || '').toLowerCase();
+      if (cand.tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
+        attributes['checked'] =
+          inputType === 'checkbox' && node.indeterminate ? 'mixed' : String(node.checked);
+      }
+      if (cand.tag === 'option') {
+        attributes['selected'] = (node as unknown as HTMLOptionElement).selected ? 'true' : 'false';
+      }
+    } catch {}
+
+    // Scrollable container hint (P1-7)
+    try {
+      if (
+        cand.node.scrollHeight > cand.node.clientHeight + 2 &&
+        /(auto|scroll)/.test(getCachedComputedStyle(cand.node, window, domCache)?.overflowY || '')
+      ) {
+        attributes['scrollable'] = 'true';
+      }
+    } catch {}
+
+    // Form validation state. Agents previously had to submit a form and watch
+    // for a re-render to learn whether a field was valid, and React/Angular
+    // validators set aria-invalid without ever setting the DOM validity flags.
+    // Report both: the native constraint state and the ARIA hint.
+    try {
+      const el = cand.node as HTMLInputElement;
+      const supportsValidity =
+        cand.tag === 'input' || cand.tag === 'textarea' || cand.tag === 'select';
+      const formMeta = readFormObservationMetadata(cand.node);
+      if (formMeta?.valid !== undefined) attributes['valid'] = String(formMeta.valid);
+      if (formMeta?.invalidReason) attributes['invalidReason'] = formMeta.invalidReason;
+      if (formMeta?.validationMessage) attributes['validationMessage'] = formMeta.validationMessage;
+      if (formMeta?.required) attributes['required'] = 'true';
+      // Constraint hints so an agent can satisfy the field without guessing.
+      for (const attr of FORM_CONSTRAINT_ATTRS) {
+        if (attributes[attr]) continue;
+        const val = cand.node.getAttribute(attr);
+        if (val) attributes[attr] = val.slice(0, 100);
+      }
+
+      if (formMeta) {
+        const rawValue = supportsValidity
+          ? typeof (el as any).value === 'string'
+            ? String((el as any).value).trim()
+            : ''
+          : (cand.node.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+        if (formMeta.label && formMeta.label !== rawValue) {
+          attributes['label'] = formMeta.label;
+        }
+        if (formMeta.invalid) {
+          attributes['invalid'] = 'true';
+          delete attributes['valid'];
+          if (!attributes['invalidReason']) attributes['invalidReason'] = 'aria-invalid';
+          if (formMeta.invalidRaw) attributes['aria-invalid'] = formMeta.invalidRaw;
+        } else {
+          delete attributes['aria-errormessage'];
+        }
+
+        const existingTexts = new Set(
+          [attributes['validationMessage'], attributes['label'], rawValue].filter(Boolean),
+        );
+        if (formMeta.errormessage && !existingTexts.has(formMeta.errormessage)) {
+          attributes['errormessage'] = formMeta.errormessage;
+          existingTexts.add(formMeta.errormessage);
+        }
+        if (formMeta.description && !existingTexts.has(formMeta.description)) {
+          attributes['description'] = formMeta.description;
+        }
+      }
+    } catch {}
+
+    if (deepActiveElement === cand.node) {
+      attributes['focused'] = 'true';
+    }
+
+    // Dialog / modal status (P1-7)
+    try {
+      if (composedClosest(cand.node, 'dialog, [role="dialog"], [role="alertdialog"], .modal')) {
+        attributes['dialog'] = 'true';
+      }
+    } catch {}
+
+    // Form value extraction with sensitive field masking (P1-7)
+    let elemValue: string | undefined = undefined;
+    if (cand.tag === 'input' || cand.tag === 'textarea' || cand.tag === 'select') {
+      try {
+        const rawVal = (cand.node as any).value;
+        if (typeof rawVal === 'string' && rawVal.length > 0) {
+          const type = (attributes.type || cand.node.getAttribute('type') || '').toLowerCase();
+          const name = (attributes.name || cand.node.getAttribute('name') || '').toLowerCase();
+          const id = (attributes.id || cand.node.getAttribute('id') || '').toLowerCase();
+          const autocomplete = (cand.node.getAttribute('autocomplete') || '').toLowerCase();
+          const ariaLabel = (
+            attributes['aria-label'] ||
+            cand.node.getAttribute('aria-label') ||
+            ''
+          ).toLowerCase();
+          const isSensitive =
+            type === 'password' ||
+            /(password|passcode|secret|cc-|credit-card|cvv|cvc|card-number|one-time-code|otp|token)/i.test(
+              `${name} ${id} ${autocomplete} ${ariaLabel}`,
+            );
+
+          if (isSensitive) {
+            elemValue = '••••••••';
+          } else {
+            elemValue = rawVal.slice(0, 200);
+          }
+        }
+      } catch {}
+    }
+
+    const isCard = (cand as any).isCard === true;
+    const tableObservation = cand.isTableStructure
+      ? buildTableObservation(cand.node, maxTextLength, tableObservationCache, indexTableReference)
+      : null;
+    let text = tableObservation
+      ? tableObservation.text || ''
+      : isCard
+        ? (cand as any).aggregatedText
+        : extractCleanElementText(cand.node, maxTextLength, domCache);
+    const editorSemantics = detectEditorSemantics(cand.node);
+    let role =
+      tableObservation?.role || (isCard ? 'card' : cand.node.getAttribute('role') || undefined);
+    if (tableObservation) Object.assign(attributes, tableObservation.attributes);
+
+    // Task B4: Virtual select option text and role
+    if (cand.isSelectOption) {
+      const parentName =
+        cand.parentSelect?.getAttribute('name') ||
+        cand.parentSelect?.getAttribute('aria-label') ||
+        cand.parentSelect?.getAttribute('id') ||
+        'select';
+      const optText =
+        cand.optionLabel || (cand.node as HTMLOptionElement).text || cand.optionValue || '';
+      text = `${parentName} → ${optText}`;
+      role = 'option';
+      if (!elemValue && cand.optionValue !== undefined) {
+        elemValue = cand.optionValue;
+      }
+    }
+
+    const indexedElem: IndexedElement = {
+      index: assignedIndex,
+      tagName: cand.tag,
+      role: role,
+      text: text || undefined,
+      value: elemValue,
+      attributes,
+      rect: {
+        x: Math.round(cand.rect.x),
+        y: Math.round(cand.rect.y),
+        width: Math.round(cand.rect.width),
+        height: Math.round(cand.rect.height),
+      },
+      isInteractive: cand.isInteractive,
+      ...(withinObservationFocusScope(cand.node, focusScope) ? { withinFocusScope: true } : {}),
+      isOccluded: occlusion.isOccluded,
+      occludedBy: occlusion.occludedBy,
+      ...(scrollToReveal ? { scrollToReveal } : {}),
+      inShadowDom: cand.inShadowDom,
+      safeClickPoint:
+        !occlusion.safeClickPoint || (cand.isTableStructure && !cand.isInteractive)
+          ? undefined
+          : {
+              x: occlusion.safeClickPoint.x,
+              y: occlusion.safeClickPoint.y,
+            },
+      isComposer: editorSemantics.isComposer || undefined,
+      isEditor: editorSemantics.isEditor || undefined,
+      isSearch: editorSemantics.isSearch || undefined,
+      isClosedShadowHost: cand.isClosedShadowHost || undefined,
+      isActionTrigger: (cand as any).isActionTrigger || undefined,
+      actionTriggerType: (cand as any).actionTriggerType || undefined,
+    };
+
+    indexedElements.push(indexedElem);
+    treeOutputItems.push({ type: 'element', el: indexedElem });
+    prunedElementCount++;
+    indexMap[assignedIndex] = {
+      selector: attributes.id ? `#${attributes.id}` : `${cand.tag}`,
+      frameId,
+      tagName: cand.tag,
+    };
+
+    const omittedOptions =
+      cand.tag === 'select' ? selectOptionOmissions.get(cand.node as HTMLSelectElement) : undefined;
+    if (omittedOptions) {
+      const omitted = omittedOptions.total - omittedOptions.shown;
+      const selectName =
+        attributes.label ||
+        attributes.name ||
+        attributes.id ||
+        cand.node.textContent?.replace(/\s+/g, ' ').trim().slice(0, 60) ||
+        'select';
+      const readPath = `browserpaw select ${assignedIndex}`;
+      const message = `${omitted} enabled options omitted for select "${selectName}" (showing ${omittedOptions.shown} of ${omittedOptions.total}); use ${readPath} to read all`;
+      treeOutputItems.push({
+        type: 'marker',
+        line: outputFormat === 'html' ? `<!-- [${message}] -->` : `~ [${message}]`,
+      });
+    }
+  }
+
+  // Scroll guidance uses the same roots as the observation. Explicit scope is
+  // allowed to inspect background content, but the default modal scope never
+  // falls back to scrolling the obscured page.
+  const usePrecomputedContainers =
+    !targetSelector && options?.isolateModal !== false && interactionScope !== undefined;
+  const scrollInfo = buildScopedScrollInfo(roots, window, {
+    modalActive: Boolean(
+      interactionScope?.focusTrapped && !targetSelector && options?.isolateModal !== false,
+    ),
+    ...(usePrecomputedContainers ? { containers: interactionScope?.scrollContainers ?? [] } : {}),
+  });
+  const pages_up = scrollInfo.pages_up;
+  const pages_down = scrollInfo.pages_down;
+
+  const compressionRatio =
+    totalOriginalNodes > 0
+      ? Number(((totalOriginalNodes - prunedElementCount) / totalOriginalNodes).toFixed(4))
+      : 0;
+
+  const treeLines = treeOutputItems.map((item) => {
+    if (item.type === 'marker') {
+      return item.line;
+    }
+    const el = item.el;
+    if (outputFormat === 'html') {
+      const attrStr = Object.entries(el.attributes)
+        .map(([k, v]) => `${k}="${v}"`)
+        .join(' ');
+      const valPart = el.value ? ` value="${el.value}"` : '';
+      const textPart = el.text ? ` "${el.text}"` : '';
+      const occludedPart = el.isOccluded
+        ? el.scrollToReveal
+          ? ` [occluded by ${el.occludedBy || 'overlay'}, scroll ${el.scrollToReveal} to reveal]`
+          : ` [occluded: partially by ${el.occludedBy || 'overlay'}]`
+        : '';
+      const shadowPart = el.isClosedShadowHost
+        ? ' [closed-shadow-host]'
+        : el.inShadowDom
+          ? ' [shadow]'
+          : '';
+      return `[${el.index}]${shadowPart} <${el.tagName}${attrStr ? ' ' + attrStr : ''}${valPart}>${textPart}</${el.tagName}>${occludedPart}`;
+    }
+    return renderCompactElementLine(el);
+  });
+
+  let treeString = treeLines.join('\n');
+
+  const activeModal = interactionScope?.activeModal;
+  const focusTrapped = interactionScope?.focusTrapped === true;
+  const isConfirmationTrap = interactionScope?.isConfirmationTrap === true;
+
+  if (activeModal) {
+    const modalNotice = isConfirmationTrap
+      ? `[Modal Guidance: CRITICAL CONFIRMATION TRAP DETECTED (${activeModal}). A secondary confirmation dialog is open ("Discard / Confirm" / "放弃帖子？"). You MUST dismiss or confirm this dialog (e.g. click "Discard" or "Cancel") before attempting any other actions on the page.]\n`
+      : `[Modal Guidance: Active modal focus trap (${activeModal}). Prioritize interacting with modal elements or dismissing it.]\n`;
+    treeString = modalNotice + treeString;
+  }
+
+  if (modalIsolated) {
+    const isolateNotice = `[MODAL_ACTIVE: Focus locked to active modal "${activeModal || 'dialog'}". Background page elements pruned to prevent misclicks. Dismiss modal or submit to return to main page.]\n`;
+    treeString = isolateNotice + treeString;
+  }
+
+  if (pages_down > 0 || pages_up > 0) {
+    treeString =
+      `[Scroll Guidance: ${pages_up} pages above, ${pages_down} pages below. Use browserpaw click / scroll to reveal more content.]\n` +
+      treeString;
+  }
+
+  // Handle visual Set-of-Mark badges if highlight is enabled
+  if (options?.highlight) {
+    inPageRenderHighlights(indexedElements.filter((element) => !element.scrollToReveal));
+  }
+
+  (globalThis as any)[Symbol.for('__browser_use_page_assets__')] = assetRegistry;
+
+  return {
+    treeString,
+    elementCount: prunedElementCount,
+    totalCandidates,
+    ...(omittedCandidates > 0 ? { omittedCandidates } : {}),
+    ...(pointerBudget.exhausted ? { occlusionBudgetExhausted: true } : {}),
+    // Informational nodes (h1-h6, th, role=alert/status/heading, aria-live) are
+    // indexed with isInteractive:false, so counting every indexed element here
+    // made interactiveCount identical to elementCount and told the agent nothing.
+    interactiveCount: indexedElements.filter((el) => el.isInteractive).length,
+    compressionRatio,
+    indexMap,
+    indexedElements,
+    assets,
+    pages_up,
+    pages_down,
+    scrollInfo,
+    activeModal,
+    focusTrapped: focusTrapped || undefined,
+    isConfirmationTrap: isConfirmationTrap || undefined,
+    selectorMatched:
+      options?.selector !== undefined || options?.scope !== undefined ? selectorMatched : undefined,
+    modalIsolated: modalIsolated || undefined,
+    virtualizedCount: virtualizedCount > 0 ? virtualizedCount : undefined,
+    virtualizedSummary: virtualizedSummary.length > 0 ? virtualizedSummary : undefined,
+    flattenedCardCount: flattenedCardCount > 0 ? flattenedCardCount : undefined,
+  };
+}

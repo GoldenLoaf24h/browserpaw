@@ -131,7 +131,7 @@ describe('scoped download production chain', () => {
     expect((globalThis as any).chrome.downloads.cancel).not.toHaveBeenCalled();
   }
 
-  it('keeps the legacy filename waiter and does not require a page scope', async () => {
+  it('requires download identity for the browser-wide command', async () => {
     const result = await waitForDownload({ filenameContains: 'a.pdf', timeoutMs: 1000 });
     expect(result).toMatchObject({
       id: 99,
@@ -139,9 +139,34 @@ describe('scoped download production chain', () => {
       filename: 'C:/Users/Lenovo/Downloads/a.pdf',
     });
 
-    const tool = await handleDownloadTool.execute({ filenameContains: 'a.pdf', timeoutMs: 1000 });
+    const unscoped = await handleDownloadTool.execute({
+      filenameContains: 'a.pdf',
+      timeoutMs: 1000,
+    });
+    expect(payloadOf(unscoped)).toMatchObject({
+      success: false,
+      status: 'blocked',
+      dispatched: false,
+    });
+    const tool = await handleDownloadTool.execute({ downloadId: 99, timeoutMs: 1000 });
     expect(payloadOf(tool)).toMatchObject({ success: true, download: { id: 99 } });
     expect(clickCount).toBe(0);
+  });
+
+  it('can look up an exact completed download by ID regardless of its age', async () => {
+    chrome.downloads.search = vi.fn().mockResolvedValue([
+      {
+        id: 35,
+        filename: 'archive.pdf',
+        state: 'complete',
+        startTime: '2024-01-01T00:00:00.000Z',
+        endTime: '2024-01-01T00:01:00.000Z',
+      },
+    ]);
+
+    const result = await handleDownloadTool.execute({ downloadId: 35, timeoutMs: 1000 });
+    expect(payloadOf(result)).toMatchObject({ success: true, download: { id: 35 } });
+    expect(chrome.downloads.search).toHaveBeenCalledWith({ id: 35 });
   });
 
   it('does not let another tab with the same filename satisfy a scoped click', async () => {
@@ -857,7 +882,7 @@ describe('scoped download production chain', () => {
 
     const during = new AbortController();
     const pending = handleDownloadTool.execute(
-      { filenameContains: 'missing-file', timeoutMs: 5000 },
+      { downloadId: 999, timeoutMs: 5000 },
       { signal: during.signal },
     );
     await vi.waitFor(() =>

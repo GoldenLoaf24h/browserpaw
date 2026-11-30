@@ -4,8 +4,19 @@ import type {
   BrowserTaskInventory,
   BrowserTaskPageInventory,
   BrowserTaskSummary,
+  TaskLedger,
   TaskPage,
 } from './browser-task-types';
+
+export type PageLeaseConflictKind = 'other_task' | 'same_task_duplicate' | 'same_task_existing';
+
+export interface PageLeaseConflict {
+  kind: PageLeaseConflictKind;
+  taskId: string;
+  tabId: number;
+  browserInstanceId: string;
+  documentId?: string;
+}
 
 export function pageInventory(page: TaskPage): BrowserTaskPageInventory {
   return {
@@ -117,4 +128,48 @@ export function isUnknownPending(pending: { tabId?: number; unknownId?: string }
     typeof pending.unknownId === 'string' &&
     pending.unknownId.trim().length > 0
   );
+}
+
+export function findPageLeaseConflict(
+  ledger: TaskLedger,
+  taskId: string,
+  tabId: number,
+  browserInstanceId: string,
+  documentId: string | undefined,
+  options: {
+    ignorePage?: Pick<TaskPage, 'tabId' | 'browserInstanceId'>;
+    rejectSameTaskExisting?: boolean;
+  } = {},
+): PageLeaseConflict | undefined {
+  for (const task of Object.values(ledger.tasks)) {
+    if (task.status !== 'active') continue;
+    const page = task.pages.find(
+      (candidate) =>
+        candidate.state === 'active' &&
+        candidate.tabId === tabId &&
+        candidate.browserInstanceId === browserInstanceId &&
+        candidate !== options.ignorePage,
+    );
+    if (!page) continue;
+    const sameDocument = documentId !== undefined && page.documentId === documentId;
+    if (task.id !== taskId) {
+      return {
+        kind: 'other_task',
+        taskId: task.id,
+        tabId,
+        browserInstanceId,
+        documentId: page.documentId,
+      };
+    }
+    if (!sameDocument || options.rejectSameTaskExisting) {
+      return {
+        kind: sameDocument ? 'same_task_existing' : 'same_task_duplicate',
+        taskId: task.id,
+        tabId,
+        browserInstanceId,
+        documentId: page.documentId,
+      };
+    }
+  }
+  return undefined;
 }

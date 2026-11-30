@@ -1,0 +1,591 @@
+import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
+import { canvasToDataURL, createImageBitmapFromUrl, stitchImages } from '@/utils/image-utils';
+import { executeInPage } from './in-page-engine';
+import { MAX_CANVAS_AREA, MAX_CANVAS_DIM, clampCanvasDimensions } from './screenshot-image';
+
+export const SCREENSHOT_CONSTANTS = {
+  SCROLL_DELAY_MS: 350, // Time to wait after scroll for rendering and lazy loading
+  CAPTURE_STITCH_DELAY_MS: 50, // Small delay between captures in a scroll sequence
+  MAX_CAPTURE_PARTS: 50, // Maximum number of parts to capture (for infinite scroll pages)
+  MAX_CAPTURE_HEIGHT_PX: 50000, // Maximum height in pixels to capture
+  PIXEL_TOLERANCE: 1,
+  SCRIPT_INIT_DELAY: 100, // Delay for script initialization
+} as {
+  readonly SCROLL_DELAY_MS: number;
+  CAPTURE_STITCH_DELAY_MS: number; // This one is mutable
+  readonly MAX_CAPTURE_PARTS: number;
+  readonly MAX_CAPTURE_HEIGHT_PX: number;
+  readonly PIXEL_TOLERANCE: number;
+  readonly SCRIPT_INIT_DELAY: number;
+};
+
+// Adjust CAPTURE_STITCH_DELAY_MS to respect Chrome's capture rate if available in runtime
+// Some TS typings don't expose MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND; use a safe cast with a sane fallback.
+const __MAX_CAP_RATE: number | undefined = (chrome.tabs as any)
+  ?.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND;
+if (typeof __MAX_CAP_RATE === 'number' && __MAX_CAP_RATE > 0) {
+  // Minimum interval between consecutive captureVisibleTab calls (ms)
+  const minIntervalMs = Math.ceil(1000 / __MAX_CAP_RATE);
+  // Our capture loop already waits SCROLL_DELAY_MS between scroll and capture; add any extra delay needed
+  const requiredExtraDelay = Math.max(0, minIntervalMs - SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS);
+  SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS = Math.max(
+    requiredExtraDelay,
+    SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS,
+  );
+}
+
+export interface ScreenshotToolParams {
+  name?: string;
+  selector?: string;
+  targetIndex?: number;
+  index?: number; // Alias for targetIndex
+  padding?: number;
+  format?: 'png' | 'jpeg';
+  quality?: number; // 0-100
+  tabId?: number;
+  background?: boolean;
+  windowId?: number;
+  width?: number;
+  height?: number;
+  storeBase64?: boolean;
+  fullPage?: boolean;
+  savePng?: boolean;
+  saveToDisk?: boolean;
+  maxHeight?: number; // Maximum height to capture in pixels (for infinite scroll pages)
+  maxWidth?: number; // Maximum width to capture in pixels
+  maxDimension?: number; // Maximum long edge in pixels for vision output
+  maxPixels?: number; // Maximum total pixels for vision output
+  zoom?: number; // Super-sampling / zoom factor for element crop
+  grid?: boolean | string; // Overlay coordinate reference grid ('ruler' | 'crosshair' | 'classic' | '1000' | true)
+  enableGrid?: boolean | string; // Alias for grid
+  expandSearchArea?: boolean; // Adaptively expand crop box for small elements (<100x100)
+  autoExpand?: boolean;
+  som?: boolean; // Overlay Set-of-Mark numbered badges on interactive elements before capture
+  highlight?: boolean; // Alias for som
+  setOfMark?: boolean; // Alias for som
+  /** View a single visual asset listed by chrome_read_dom (1-based asset index). Bytes first, viewport-crop fallback */
+  assetIndex?: number;
+  /** Sub-region ROI crop (lossless zoom into specified bounding box [ymin, xmin, ymax, xmax] or { x0, y0, x1, y1 }) */
+  region?:
+    | {
+        x0?: number;
+        y0?: number;
+        x1?: number;
+        y1?: number;
+        xmin?: number;
+        ymin?: number;
+        xmax?: number;
+        ymax?: number;
+      }
+    | [number, number, number, number]
+    | any;
+  crop?:
+    | {
+        x0?: number;
+        y0?: number;
+        x1?: number;
+        y1?: number;
+        xmin?: number;
+        ymin?: number;
+        xmax?: number;
+        ymax?: number;
+      }
+    | [number, number, number, number]
+    | any;
+  highClarity?: boolean; // Prioritize 100% full-resolution clarity without downsampling
+  allowDimensionScaling?: boolean; // Allow downscaling image dimensions for transport budget
+  sessionId?: string;
+  sessionContext?: string;
+}
+
+/** Page details returned by screenshot-helper content script */
+export interface ScreenshotPageDetails {
+  totalWidth: number;
+  totalHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  devicePixelRatio: number;
+  currentScrollX: number;
+  currentScrollY: number;
+}
+
+const PAGE_DETAILS_REQUIRED_FIELDS: Array<keyof ScreenshotPageDetails> = [
+  'totalWidth',
+  'totalHeight',
+  'viewportWidth',
+  'viewportHeight',
+  'devicePixelRatio',
+  'currentScrollX',
+  'currentScrollY',
+];
+
+/**
+ * Validates and asserts that the response from content script contains valid page details
+ */
+export function assertValidPageDetails(details: unknown): ScreenshotPageDetails {
+  if (!details || typeof details !== 'object') {
+    throw new Error(
+      'Screenshot helper did not respond. The content script may not be injected or cannot run on this page.',
+    );
+  }
+
+  const candidate = details as Partial<ScreenshotPageDetails>;
+  const invalidFields = PAGE_DETAILS_REQUIRED_FIELDS.filter(
+    (field) => typeof candidate[field] !== 'number' || !Number.isFinite(candidate[field]),
+  );
+
+  if (invalidFields.length > 0) {
+    throw new Error(
+      `Screenshot helper returned invalid page details (missing/invalid: ${invalidFields.join(', ')}).`,
+    );
+  }
+
+  return candidate as ScreenshotPageDetails;
+}
+
+export interface ScreenshotCaptureTransport {
+  sendHelperMessage(tabId: number, message: object): Promise<any>;
+  sendMessage(tabId: number, message: object): Promise<any>;
+  captureTabPng(tab: chrome.tabs.Tab): Promise<string>;
+  logInfo(message: string): void;
+}
+
+export async function captureElementScreenshot(
+  transport: ScreenshotCaptureTransport,
+  tabId: number,
+  options: ScreenshotToolParams,
+  pageDpr: number,
+  windowId?: number,
+): Promise<{
+  dataUrl: string;
+  widthCss: number;
+  heightCss: number;
+  originX: number;
+  originY: number;
+  originalCropWidth?: number;
+  originalCropHeight?: number;
+  fullResolutionDataUrl?: string;
+}> {
+  let cropRectPx: { x: number; y: number; width: number; height: number };
+  let dpr = pageDpr || 1;
+
+  if (typeof options.targetIndex === 'number') {
+    const results = await executeInPage({ tabId, allFrames: true }, 'inPageGetIndexCropRect', [
+      options.targetIndex,
+      options.padding ?? 0,
+      options.expandSearchArea ?? options.autoExpand ?? true,
+    ]);
+    const match = results?.find((r) => r.result?.success);
+    const outcome = match?.result;
+    if (!outcome?.success || !outcome.rect) {
+      throw new Error(
+        outcome?.error || `Element with index [${options.targetIndex}] not found for screenshot`,
+      );
+    }
+    dpr = outcome.devicePixelRatio || pageDpr || 1;
+    cropRectPx = {
+      x: Math.round(outcome.rect.x * dpr),
+      y: Math.round(outcome.rect.y * dpr),
+      width: Math.round(outcome.rect.width * dpr),
+      height: Math.round(outcome.rect.height * dpr),
+    };
+  } else {
+    const elementDetails = await transport.sendHelperMessage(tabId, {
+      action: TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS,
+      selector: options.selector,
+    });
+
+    dpr = elementDetails.devicePixelRatio || pageDpr || 1;
+    const pad = Math.max(0, options.padding ?? 0);
+    cropRectPx = {
+      x: Math.max(0, Math.round((elementDetails.rect.x - pad) * dpr)),
+      y: Math.max(0, Math.round((elementDetails.rect.y - pad) * dpr)),
+      width: Math.round((elementDetails.rect.width + pad * 2) * dpr),
+      height: Math.round((elementDetails.rect.height + pad * 2) * dpr),
+    };
+  }
+
+  // Re-align Set-of-Mark visual badges overlay after implicit scrollIntoView (for targetIndex and selector)
+  const enableSoM =
+    options.som === true || options.highlight === true || options.setOfMark === true;
+  if (enableSoM) {
+    try {
+      await executeInPage({ tabId, allFrames: true }, 'inPageRealignHighlights', []);
+    } catch {}
+  }
+
+  // Small delay to ensure element is fully rendered after scrollIntoView
+  await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
+
+  const targetTab = await Promise.resolve(
+    typeof chrome !== 'undefined' && chrome.tabs?.get ? chrome.tabs.get(tabId) : null,
+  ).catch(() => null);
+  const visibleCaptureDataUrl = targetTab
+    ? await transport.captureTabPng(targetTab)
+    : typeof windowId === 'number'
+      ? await chrome.tabs.captureVisibleTab(windowId, { format: 'png' })
+      : await chrome.tabs.captureVisibleTab({ format: 'png' });
+  if (!visibleCaptureDataUrl) {
+    throw new Error('Failed to capture visible tab for element cropping');
+  }
+
+  // DPR 1:1 Normalization: enforce output dimensions to exact CSS pixel dimensions
+  const zoom =
+    typeof options.zoom === 'number' && Number.isFinite(options.zoom) && options.zoom > 0
+      ? options.zoom
+      : 1;
+  const baseWidth = Math.max(1, Math.round(cropRectPx.width / dpr));
+  const baseHeight = Math.max(1, Math.round(cropRectPx.height / dpr));
+  const rawWidthCss = options.width ?? Math.round(baseWidth * zoom);
+  const rawHeightCss = options.height ?? Math.round(baseHeight * zoom);
+  const { width: finalWidthCss, height: finalHeightCss } = clampCanvasDimensions(
+    rawWidthCss,
+    rawHeightCss,
+  );
+
+  const croppedCanvas = new OffscreenCanvas(finalWidthCss, finalHeightCss);
+  const ctx = croppedCanvas.getContext('2d');
+  if (!ctx) throw new Error('Failed to get 2D context from OffscreenCanvas');
+
+  const rawImg = await createImageBitmapFromUrl(visibleCaptureDataUrl);
+  try {
+    ctx.drawImage(
+      rawImg,
+      cropRectPx.x,
+      cropRectPx.y,
+      cropRectPx.width,
+      cropRectPx.height,
+      0,
+      0,
+      finalWidthCss,
+      finalHeightCss,
+    );
+
+    const format = options.format === 'png' ? 'png' : 'jpeg';
+    const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const qualityFraction =
+      typeof options.quality === 'number' ? Math.max(0, Math.min(1, options.quality / 100)) : 0.85;
+
+    const dataUrl = await canvasToDataURL(croppedCanvas, mimeType, qualityFraction);
+    let fullResolutionDataUrl: string | undefined;
+    if (options.savePng === true || options.saveToDisk === true) {
+      const fullCrop = clampCanvasDimensions(cropRectPx.width, cropRectPx.height);
+      const fullCanvas = new OffscreenCanvas(fullCrop.width, fullCrop.height);
+      const fullCtx = fullCanvas.getContext('2d');
+      if (fullCtx) {
+        fullCtx.drawImage(
+          rawImg,
+          cropRectPx.x,
+          cropRectPx.y,
+          cropRectPx.width,
+          cropRectPx.height,
+          0,
+          0,
+          fullCrop.width,
+          fullCrop.height,
+        );
+        fullResolutionDataUrl = await canvasToDataURL(fullCanvas, 'image/png');
+      }
+    }
+    return {
+      dataUrl,
+      widthCss: finalWidthCss,
+      heightCss: finalHeightCss,
+      originX: Math.round(cropRectPx.x / dpr),
+      originY: Math.round(cropRectPx.y / dpr),
+      originalCropWidth: baseWidth,
+      originalCropHeight: baseHeight,
+      ...(fullResolutionDataUrl ? { fullResolutionDataUrl } : {}),
+    };
+  } finally {
+    if (typeof (rawImg as any).close === 'function') (rawImg as any).close();
+  }
+}
+
+/**
+ * Capture full page with GoFullPage-grade industrial features:
+ * - StyleStack fixed/sticky header de-duplication across slices
+ * - Page warmup to trigger lazy loading / IntersectionObserver / skeletons
+ * - Dynamic height change auto-recovery during scrolling
+ * - captureVisibleTab quota error exponential backoff retry
+ * - Safe OffscreenCanvas stitching with max dimension bounds
+ * - DPR 1:1 CSS pixel normalization
+ */
+export async function captureFullPageScreenshot(
+  transport: ScreenshotCaptureTransport,
+  tabId: number,
+  options: ScreenshotToolParams,
+  initialPageDetails: ScreenshotPageDetails,
+  windowId?: number,
+): Promise<{
+  dataUrl: string;
+  widthCss: number;
+  heightCss: number;
+  originalCaptureWidth: number;
+  originalCaptureHeight: number;
+  fullResolutionDataUrl?: string;
+  coverage: {
+    capturedWidth: number;
+    capturedHeight: number;
+    totalWidth: number;
+    totalHeight: number;
+    truncated: boolean;
+    truncationReason?: 'max_parts' | 'max_height' | 'viewport_width_only';
+    truncationReasons: Array<'max_parts' | 'max_height' | 'viewport_width_only'>;
+  };
+}> {
+  // 1. Warmup page: quick down-and-up scroll to trigger lazy loading, IntersectionObserver & skeleton screens
+  try {
+    transport.logInfo('Warming up page for lazy loading and skeleton rendering...');
+    const warmupResp = await transport.sendHelperMessage(tabId, {
+      action: TOOL_MESSAGE_TYPES.SCREENSHOT_WARMUP_PAGE,
+    });
+    if (warmupResp && typeof warmupResp.totalHeight === 'number' && warmupResp.totalHeight > 0) {
+      initialPageDetails.totalHeight = warmupResp.totalHeight;
+      if (typeof warmupResp.totalWidth === 'number' && warmupResp.totalWidth > 0) {
+        initialPageDetails.totalWidth = warmupResp.totalWidth;
+      }
+    }
+  } catch (warmupErr) {
+    console.warn('Page warmup failed, proceeding with initial dimensions:', warmupErr);
+  }
+
+  const dpr = initialPageDetails.devicePixelRatio || 1;
+  const totalWidthCss = initialPageDetails.totalWidth;
+  let totalHeightCss = initialPageDetails.totalHeight;
+
+  // Apply maximum height limit for infinite scroll pages
+  const maxHeightPx = options.maxHeight || SCREENSHOT_CONSTANTS.MAX_CAPTURE_HEIGHT_PX;
+  let limitedHeightCss = Math.min(totalHeightCss, maxHeightPx / dpr);
+
+  const totalWidthPx = totalWidthCss * dpr;
+  let totalHeightPx = limitedHeightCss * dpr;
+
+  transport.logInfo(
+    `Viewport size: ${initialPageDetails.viewportWidth}x${initialPageDetails.viewportHeight} CSS pixels`,
+  );
+  transport.logInfo(
+    `Page dimensions: ${totalWidthCss}x${totalHeightCss} CSS pixels (limited to ${limitedHeightCss} height)`,
+  );
+
+  const viewportHeightCss = initialPageDetails.viewportHeight;
+  const viewportWidthCss = initialPageDetails.viewportWidth;
+  // captureVisibleTab only covers the viewport. Allocating the document width
+  // here would leave an uncaptured blank strip on the right, so stitch at the
+  // width that is actually visible and report the shortfall as coverage.
+  const stitchWidthPx = Math.max(1, Math.min(totalWidthPx, Math.round(viewportWidthCss * dpr)));
+
+  // Ensure initial scroll position is (0, 0) before slice 0
+  await transport
+    .sendMessage(tabId, {
+      action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
+      x: 0,
+      y: 0,
+      scrollDelay: 50,
+    })
+    .catch(() => {});
+
+  const capturedParts: { dataUrl: string; y: number }[] = [];
+  let currentScrollYCss = 0;
+  let capturedHeightPx = 0;
+  let partIndex = 0;
+
+  while (capturedHeightPx < totalHeightPx && partIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
+    const isLastStep =
+      currentScrollYCss + viewportHeightCss >=
+      limitedHeightCss - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE;
+
+    transport.logInfo(
+      `Capturing part ${partIndex + 1}... (${Math.round((capturedHeightPx / totalHeightPx) * 100)}%) [lastStep: ${isLastStep}]`,
+    );
+
+    // 1. Scroll to slice position FIRST (part 0 skips scroll if already at top)
+    // Executing scroll first triggers scroll events, lazy loading, and sticky header activation
+    if (currentScrollYCss > 0) {
+      const scrollResp = await transport.sendMessage(tabId, {
+        action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
+        x: 0,
+        y: currentScrollYCss,
+        scrollDelay: SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS,
+      });
+
+      // 2. Dynamic height change recovery: detect page expansion/collapse between steps
+      if (
+        scrollResp &&
+        typeof scrollResp.totalHeight === 'number' &&
+        Math.abs(scrollResp.totalHeight - totalHeightCss) > 5
+      ) {
+        const diff = scrollResp.totalHeight - totalHeightCss;
+        transport.logInfo(
+          `Dynamic height change detected: ${diff > 0 ? '+' : ''}${diff}px (old: ${totalHeightCss}, new: ${scrollResp.totalHeight})`,
+        );
+        totalHeightCss = scrollResp.totalHeight;
+        limitedHeightCss = Math.min(totalHeightCss, maxHeightPx / dpr);
+        totalHeightPx = limitedHeightCss * dpr;
+      }
+
+      if (scrollResp && typeof scrollResp.newScrollY === 'number') {
+        currentScrollYCss = scrollResp.newScrollY;
+      }
+    }
+
+    // 3. Prepare slice in DOM: GoFullPage StyleStack fixed header hiding / sticky conversion / bottom banner management
+    // Executed AFTER scrolling so elements that become sticky/fixed on scroll are accurately detected and handled
+    await transport
+      .sendHelperMessage(tabId, {
+        action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
+        stepIndex: partIndex,
+        isLastStep,
+      })
+      .catch((err) => {
+        console.warn(`prepareSlice failed on step ${partIndex}:`, err);
+      });
+
+    // 4. Ensure rendering after DOM updates
+    await new Promise((resolve) =>
+      setTimeout(resolve, SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS),
+    );
+
+    // 5. Capture with quota retry
+    const targetTab = await Promise.resolve(
+      typeof chrome !== 'undefined' && chrome.tabs?.get ? chrome.tabs.get(tabId) : null,
+    ).catch(() => null);
+    const dataUrl = targetTab
+      ? await transport.captureTabPng(targetTab)
+      : typeof windowId === 'number'
+        ? await chrome.tabs.captureVisibleTab(windowId, { format: 'png' })
+        : await chrome.tabs.captureVisibleTab({ format: 'png' });
+    if (!dataUrl) throw new Error('captureVisibleTab returned empty during full page capture');
+
+    const yOffsetPx = currentScrollYCss * dpr;
+    capturedParts.push({ dataUrl, y: yOffsetPx });
+
+    // 6. Immediately pop slice-specific fixed modifications so DOM returns to natural state before next scroll
+    await transport
+      .sendMessage(tabId, {
+        action: TOOL_MESSAGE_TYPES.SCREENSHOT_POP_SLICE_FIXED,
+      })
+      .catch(() => {});
+
+    const imgForHeight = await createImageBitmapFromUrl(dataUrl);
+    const lastPartEffectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
+    imgForHeight.close?.();
+    capturedHeightPx = yOffsetPx + lastPartEffectiveHeightPx;
+
+    if (capturedHeightPx >= totalHeightPx - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) break;
+
+    currentScrollYCss += viewportHeightCss;
+    // Prevent overscrolling past the document height for the next scroll command
+    if (
+      currentScrollYCss > limitedHeightCss - viewportHeightCss &&
+      currentScrollYCss < limitedHeightCss
+    ) {
+      currentScrollYCss = limitedHeightCss - viewportHeightCss;
+    }
+    partIndex++;
+  }
+
+  if (partIndex >= SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
+    transport.logInfo(
+      `Reached maximum number of capture parts (${SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS}). This may be an infinite scroll page.`,
+    );
+  }
+  if (totalHeightCss > limitedHeightCss) {
+    transport.logInfo(
+      `Page height (${totalHeightCss}px) exceeds maximum capture height (${maxHeightPx / dpr}px). Capturing limited portion.`,
+    );
+  }
+
+  const actualCapturedHeightPx = Math.min(
+    totalHeightPx,
+    capturedHeightPx > 0 ? capturedHeightPx : totalHeightPx,
+  );
+  const capturedHeightCss = Math.max(1, Math.round(actualCapturedHeightPx / dpr));
+  const capturedWidthCss = Math.max(1, Math.round(stitchWidthPx / dpr));
+
+  transport.logInfo('Stitching image with canvas boundary safety...');
+  const finalCanvas = await stitchImages(capturedParts, stitchWidthPx, actualCapturedHeightPx);
+
+  const truncationReasons: Array<'max_parts' | 'max_height' | 'viewport_width_only'> = [];
+  if (
+    partIndex >= SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS &&
+    capturedHeightPx < totalHeightPx - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE
+  ) {
+    truncationReasons.push('max_parts');
+  }
+  if (totalHeightCss > limitedHeightCss + SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) {
+    truncationReasons.push('max_height');
+  }
+  if (totalWidthCss > capturedWidthCss + SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) {
+    truncationReasons.push('viewport_width_only');
+  }
+  const coverage = {
+    capturedWidth: capturedWidthCss,
+    capturedHeight: capturedHeightCss,
+    totalWidth: Math.max(1, Math.round(totalWidthCss)),
+    totalHeight: Math.max(1, Math.round(totalHeightCss)),
+    truncated: truncationReasons.length > 0,
+    truncationReason: truncationReasons[0],
+    truncationReasons,
+  };
+
+  // DPR 1:1 Normalization: enforce output dimensions to standard CSS pixels
+  let targetWidthCss = capturedWidthCss;
+  let targetHeightCss = capturedHeightCss;
+
+  if (options.width && !options.height) {
+    targetWidthCss = options.width;
+    const aspectRatio = finalCanvas.height / finalCanvas.width;
+    targetHeightCss = Math.round(targetWidthCss * aspectRatio);
+  } else if (options.height && !options.width) {
+    targetHeightCss = options.height;
+    const aspectRatio = finalCanvas.width / finalCanvas.height;
+    targetWidthCss = Math.round(targetHeightCss * aspectRatio);
+  } else if (options.width && options.height) {
+    targetWidthCss = options.width;
+    targetHeightCss = options.height;
+  }
+
+  if (
+    targetWidthCss > MAX_CANVAS_DIM ||
+    targetHeightCss > MAX_CANVAS_DIM ||
+    targetWidthCss * targetHeightCss > MAX_CANVAS_AREA
+  ) {
+    const dimScale = Math.min(MAX_CANVAS_DIM / targetWidthCss, MAX_CANVAS_DIM / targetHeightCss);
+    const areaScale = Math.sqrt(MAX_CANVAS_AREA / (targetWidthCss * targetHeightCss));
+    const scale = Math.min(dimScale, areaScale);
+    targetWidthCss = Math.max(1, Math.floor(targetWidthCss * scale));
+    targetHeightCss = Math.max(1, Math.floor(targetHeightCss * scale));
+  }
+
+  let outputCanvas: any;
+  if (typeof OffscreenCanvas !== 'undefined') {
+    outputCanvas = new OffscreenCanvas(targetWidthCss, targetHeightCss);
+    const ctx = outputCanvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(finalCanvas, 0, 0, targetWidthCss, targetHeightCss);
+    }
+  } else {
+    outputCanvas = finalCanvas;
+  }
+
+  const format = options.format === 'png' ? 'png' : 'jpeg';
+  const targetMime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+  const qualityFraction =
+    typeof options.quality === 'number' ? Math.max(0, Math.min(1, options.quality / 100)) : 0.85;
+  const finalDataUrl = await canvasToDataURL(outputCanvas, targetMime, qualityFraction);
+  let fullResolutionDataUrl: string | undefined;
+  if (options.savePng === true || options.saveToDisk === true) {
+    fullResolutionDataUrl = await canvasToDataURL(finalCanvas, 'image/png');
+  }
+
+  return {
+    dataUrl: finalDataUrl,
+    widthCss: targetWidthCss,
+    heightCss: targetHeightCss,
+    originalCaptureWidth: capturedWidthCss,
+    originalCaptureHeight: capturedHeightCss,
+    coverage,
+    ...(fullResolutionDataUrl ? { fullResolutionDataUrl } : {}),
+  };
+}

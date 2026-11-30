@@ -356,6 +356,7 @@ describe('Verification Runner Core Contract', () => {
       assert.ok(REQUIRED_STEP_NAMES.includes('prepare-shared-and-types'));
       assert.ok(REQUIRED_STEP_NAMES.includes('extension-vitest'));
       assert.ok(REQUIRED_STEP_NAMES.includes('extension-artifacts-check'));
+      assert.ok(findScriptTestFiles().some((file) => file.endsWith('version.test.mjs')));
     });
   });
 

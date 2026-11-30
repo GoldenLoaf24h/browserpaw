@@ -1,4 +1,5 @@
-import { findIndexedElement, getDeepActiveElement } from '../dom-indexer';
+import { getDeepActiveElement } from './composed-focus';
+import { findIndexedElement } from './index-state';
 
 export interface InsertMediaOptions {
   base64Data: string;

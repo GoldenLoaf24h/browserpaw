@@ -3,7 +3,6 @@ import {
   fastSnapshot,
   inPageCheckOcclusion,
   getNativeValueSetter,
-  getNativeCheckedSetter,
   getClawFastCache,
 } from '../entrypoints/background/tools/browser/fast-snapshot';
 import { readDOMTool } from '../entrypoints/background/tools/browser/read-dom';
@@ -338,32 +337,6 @@ describe('BrowserPaw High-Precision DOM Perception & Execution Pipeline (F1 - M3
 
       expect(reactInstanceSetterCalled).toBe(false); // Instance setter bypassed!
       expect(reactInternalState).toBe('Penetrated React Value');
-    });
-
-    it('penetrates native checked setter for checkboxes and radios', () => {
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      document.body.appendChild(checkbox);
-
-      const protoChecked = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')!;
-      let reactCheckedSetterCalled = false;
-
-      Object.defineProperty(checkbox, 'checked', {
-        get() {
-          return protoChecked.get!.call(this);
-        },
-        set(v) {
-          reactCheckedSetterCalled = true;
-          protoChecked.set!.call(this, v);
-        },
-        configurable: true,
-      });
-
-      const checkedSetter = getNativeCheckedSetter(checkbox);
-      expect(checkedSetter).not.toBeNull();
-      checkedSetter!.call(checkbox, true);
-      expect(reactCheckedSetterCalled).toBe(false); // Instance setter bypassed!
-      expect(checkbox.checked).toBe(true);
     });
   });
 
@@ -734,11 +707,9 @@ describe('BrowserPaw High-Precision DOM Perception & Execution Pipeline (F1 - M3
       expect(detachedRes).toBeNull();
     });
 
-    it('gracefully handles null or non-element inputs in native setters', () => {
+    it('gracefully handles null or non-element inputs in the native value setter', () => {
       expect(getNativeValueSetter(null as any)).toBeNull();
-      expect(getNativeCheckedSetter(null as any)).toBeNull();
       expect(getNativeValueSetter(document.createElement('div'))).toBeNull();
-      expect(getNativeCheckedSetter(document.createElement('div'))).toBeNull();
     });
   });
 

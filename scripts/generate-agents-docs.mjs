@@ -146,112 +146,6 @@ const METADATA = {
     externalDeps: ['wxt', 'vue', 'tailwindcss', 'vitest'],
   },
 
-  'app/chrome-extension/_locales': {
-    title: '_locales',
-    purpose:
-      'Container directory for internationalization locale message files supporting multi-language extension user interfaces.',
-    keyFiles: [],
-    instructions: [
-      'Ensure message keys match across all language subdirectories when adding new UI strings.',
-    ],
-    testing: 'Validate JSON syntax in each messages.json file.',
-    patterns: 'Chrome extension i18n message bundle schema.',
-    internalDeps: [],
-    externalDeps: [],
-  },
-
-  'app/chrome-extension/_locales/de': {
-    title: 'de',
-    purpose: 'German language localization bundle for the Chrome extension popup and UI prompts.',
-    keyFiles: [
-      {
-        name: 'messages.json',
-        desc: 'German localization key-value mapping for extension messages',
-      },
-    ],
-    instructions: ['Maintain German translations aligned with en/messages.json keys.'],
-    testing: 'Validate JSON formatting.',
-    patterns: 'Chrome i18n JSON dictionary.',
-    internalDeps: [],
-    externalDeps: [],
-  },
-
-  'app/chrome-extension/_locales/en': {
-    title: 'en',
-    purpose:
-      'Default English language localization bundle defining canonical UI strings and descriptions.',
-    keyFiles: [{ name: 'messages.json', desc: 'Canonical English localization key-value mapping' }],
-    instructions: ['Treat as canonical source for all locale key definitions.'],
-    testing: 'Validate JSON formatting.',
-    patterns: 'Chrome i18n JSON dictionary.',
-    internalDeps: [],
-    externalDeps: [],
-  },
-
-  'app/chrome-extension/_locales/ja': {
-    title: 'ja',
-    purpose: 'Japanese language localization bundle for the Chrome extension.',
-    keyFiles: [
-      {
-        name: 'messages.json',
-        desc: 'Japanese localization key-value mapping for extension messages',
-      },
-    ],
-    instructions: ['Maintain Japanese translations aligned with en/messages.json keys.'],
-    testing: 'Validate JSON formatting.',
-    patterns: 'Chrome i18n JSON dictionary.',
-    internalDeps: [],
-    externalDeps: [],
-  },
-
-  'app/chrome-extension/_locales/ko': {
-    title: 'ko',
-    purpose: 'Korean language localization bundle for the Chrome extension.',
-    keyFiles: [
-      {
-        name: 'messages.json',
-        desc: 'Korean localization key-value mapping for extension messages',
-      },
-    ],
-    instructions: ['Maintain Korean translations aligned with en/messages.json keys.'],
-    testing: 'Validate JSON formatting.',
-    patterns: 'Chrome i18n JSON dictionary.',
-    internalDeps: [],
-    externalDeps: [],
-  },
-
-  'app/chrome-extension/_locales/zh_CN': {
-    title: 'zh_CN',
-    purpose: 'Simplified Chinese language localization bundle for the Chrome extension.',
-    keyFiles: [
-      {
-        name: 'messages.json',
-        desc: 'Simplified Chinese localization key-value mapping for extension messages',
-      },
-    ],
-    instructions: ['Maintain Simplified Chinese translations aligned with en/messages.json keys.'],
-    testing: 'Validate JSON formatting.',
-    patterns: 'Chrome i18n JSON dictionary.',
-    internalDeps: [],
-    externalDeps: [],
-  },
-
-  'app/chrome-extension/_locales/zh_TW': {
-    title: 'zh_TW',
-    purpose: 'Traditional Chinese language localization bundle for the Chrome extension.',
-    keyFiles: [
-      {
-        name: 'messages.json',
-        desc: 'Traditional Chinese localization key-value mapping for extension messages',
-      },
-    ],
-    instructions: ['Maintain Traditional Chinese translations aligned with en/messages.json keys.'],
-    testing: 'Validate JSON formatting.',
-    patterns: 'Chrome i18n JSON dictionary.',
-    internalDeps: [],
-    externalDeps: [],
-  },
-
   'app/chrome-extension/common': {
     title: 'common',
     purpose:
@@ -567,7 +461,7 @@ const METADATA = {
     keyFiles: [
       {
         name: 'accessibility-tree-helper.js',
-        desc: 'Extracts accessibility roles, names, and computed states',
+        desc: 'Registers the accessibility tree, element reference, and overlay message handlers',
       },
       { name: 'keyboard-helper.js', desc: 'Simulates keydown, keypress, and keyup event streams' },
       { name: 'network-helper.js', desc: 'In-page XHR and fetch hook helper' },
@@ -577,8 +471,8 @@ const METADATA = {
       'These scripts run in the page context. They must remain zero-dependency vanilla JS.',
       'Avoid global namespace pollution; wrap in IIFEs or isolated scopes.',
     ],
-    testing: 'Tested via inpage-agent-helpers.test.ts.',
-    patterns: 'Self-contained vanilla JS injection scripts.',
+    testing: 'Run the accessibility helper tests and the packaged extension smoke test.',
+    patterns: 'Self-contained classic scripts. WXT bundles accessibility modules into the existing helper path.',
     internalDeps: [],
     externalDeps: [],
   },

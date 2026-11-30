@@ -25,6 +25,7 @@
   },
   "files": [
     "LICENSE",
+    "dist/v5/NOTICE",
     "dist/v5/cli.cjs",
     "dist/v5/host.cjs",
     "dist/v5/cli-files.cjs",

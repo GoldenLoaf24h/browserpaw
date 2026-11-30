@@ -212,6 +212,7 @@ export class NativeMessagingHost {
             payload: {
               isRunning: this.associatedServer?.isRunning ?? false,
               port: this.associatedServer?.port ?? getBrowserPawPort(),
+              instanceId: this.associatedServer?.instanceId,
               token: getBridgeToken(),
             },
           });
@@ -389,24 +390,17 @@ export class NativeMessagingHost {
    * Start Fastify server (now accepts Server instance)
    */
   private async startServer(port: number): Promise<void> {
-    if (!this.associatedServer) {
+    const server = this.associatedServer;
+    if (!server) {
       this.sendError('Internal error: server instance not set');
       return;
     }
     try {
-      if (this.associatedServer.isRunning) {
-        this.sendMessage({
-          type: NativeMessageType.SERVER_STARTED,
-          payload: { port: this.associatedServer.port, token: getBridgeToken() },
-        });
-        return;
-      }
-
-      await this.associatedServer.start(port, this);
+      await server.start(port, this);
 
       this.sendMessage({
         type: NativeMessageType.SERVER_STARTED,
-        payload: { port: this.associatedServer.port, token: getBridgeToken() },
+        payload: { port: server.port, instanceId: server.instanceId, token: getBridgeToken() },
       });
     } catch (error: any) {
       this.sendError(`Failed to start server: ${error.message}`);
@@ -578,7 +572,6 @@ export class NativeMessagingHost {
     this.incomingChunks.forEach((record) => clearTimeout(record.timer));
     this.incomingChunks.clear();
 
-    // 1000ms unref'd watchdog exit timer to prevent orphaned processes from holding port 12306 on Windows
     setTimeout(() => process.exit(0), 1000).unref();
 
     if (this.associatedServer && this.associatedServer.isRunning) {

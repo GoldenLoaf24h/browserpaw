@@ -2,7 +2,7 @@ import { createErrorResponse, ToolResult } from '../../../../common/tool-handler
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager, type CdpEventObserver } from '../../../../utils/cdp-session-manager';
-import { DIAGNOSTIC_REFRESH_GUIDANCE } from './dom-indexer';
+import { DIAGNOSTIC_REFRESH_GUIDANCE } from './dom-indexer/inpage-diagnostics';
 import { executeInPage } from './in-page-engine';
 import { sendFileOperationToNative, cancelFileOperation } from '../../native-host';
 import { interactIndexTool } from './interact-index';

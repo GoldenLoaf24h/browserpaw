@@ -77,7 +77,9 @@ describe('Screenshot capture validity', () => {
     devicePixelRatio: 2,
   };
 
-  let currentState = { ...baseState };
+  let currentState: typeof baseState & Pick<ScreenshotPageState, 'scrollContainers'> = {
+    ...baseState,
+  };
   let probeQueue: Array<typeof baseState> = [];
   let dispatchedEvents: Array<{ method: string; params: any }> = [];
   let baseSendCommand: any;
@@ -139,6 +141,9 @@ describe('Screenshot capture validity', () => {
                 dpr: state.devicePixelRatio,
                 scrollX: state.scrollX,
                 scrollY: state.scrollY,
+                ...('scrollContainers' in state
+                  ? { scrollContainers: state.scrollContainers }
+                  : {}),
               },
             },
           ];
@@ -236,6 +241,66 @@ describe('Screenshot capture validity', () => {
     probeQueue = [{ ...baseState }, { ...baseState }];
     return screenshotTool.execute({ tabId, format: 'png' });
   }
+
+  it.each([false, true])(
+    'checks full-page stability after restoration (layout drift: %s)',
+    async (drift) => {
+      const container = {
+        key: 'feed',
+        scrollTop: 8,
+        scrollLeft: 0,
+        rect: { x: 10, y: 20, width: 400, height: 200 },
+      };
+      currentState.scrollContainers = [container];
+      vi.spyOn(screenshotTool as any, 'injectScreenshotHelper').mockResolvedValue(undefined);
+      vi.spyOn(screenshotTool as any, 'sendToHelperWithRetry').mockImplementation(
+        async (_id, message: any) => {
+          if (message.action === 'getPageDetails') {
+            return {
+              totalWidth: 1000,
+              totalHeight: 2000,
+              viewportWidth: 1000,
+              viewportHeight: 800,
+              devicePixelRatio: 2,
+              currentScrollX: 12,
+              currentScrollY: 34,
+            };
+          }
+          if (message.action === 'resetPageAfterCapture') {
+            currentState.scrollY = baseState.scrollY;
+            currentState.scrollContainers = [
+              { ...container, rect: { ...container.rect, y: drift ? 80 : 20 } },
+            ];
+          }
+          return { success: true };
+        },
+      );
+      vi.spyOn(screenshotTool, '_captureFullPage').mockImplementation(async () => {
+        currentState.scrollY = 900;
+        currentState.scrollContainers = [{ ...container, rect: { ...container.rect, y: -846 } }];
+        return {
+          dataUrl: VALID_PNG,
+          widthCss: 1000,
+          heightCss: 2000,
+          originalCaptureWidth: 1000,
+          originalCaptureHeight: 2000,
+          coverage: {
+            capturedWidth: 1000,
+            capturedHeight: 2000,
+            totalWidth: 1000,
+            totalHeight: 2000,
+            truncated: false,
+            truncationReasons: [],
+          },
+        };
+      });
+
+      const result = await screenshotTool.execute({ tabId, fullPage: true, format: 'png' });
+      expect(chrome.scripting.executeScript).toHaveBeenCalledTimes(2);
+      expect(result.isError).toBe(drift);
+      if (drift) expect(result.content[0].text).toMatch(/scroll container.*moved or resized/i);
+    },
+  );
 
   it('keeps viewport helper fallback free of scrollbar preparation mutations', async () => {
     vi.mocked(cdpSessionManager.sendCommand).mockImplementation(async (id, method, params) => {

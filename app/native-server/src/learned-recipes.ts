@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseCommand } from 'chrome-mcp-shared';
+import { BUNDLED_RECIPE_ROUTES } from './bundled-recipe-routes';
 import { assertBatchStep } from './command-utils';
 import {
   DOM_EXTRACTION_PROGRAM_ALIAS,
   PUBLISHED_READ_ONLY_PROGRAMS,
   programHash,
 } from './skill-read-program';
-import { syncInstalledSkillRouting, type LearnedRoutingEntry } from './skill-install';
+import { syncInstalledSkillRouting } from './skill-install';
 
 export type RecipeInputType = 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -39,6 +40,8 @@ export interface WorkflowRoute {
   host: string;
   pathname: string;
   queryKeys: string[];
+  queryValues?: Record<string, string>;
+  excludedFirstSegments?: readonly string[];
 }
 
 export interface LearnedWorkflowSummary {
@@ -135,27 +138,27 @@ const TARGET_ARGUMENTS = new Map<string, readonly number[]>([
 ]);
 
 const QUERY_ALIASES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
-  [/推特|推文|twitter/i, ['twitter', 'x', 'x.com', 'twitter.com']],
-  [/搜索|查找|搜一下|搜一搜|检索/i, ['search', 'find', 'query']],
-  [/帖子|动态|话题|讨论|串|thread/i, ['posts', 'thread', 'status', 'topic']],
+  [/推特|推文/i, ['twitter', 'x']],
+  [/搜索|查找|搜一下|搜一搜|检索|热搜/i, ['search', 'find', 'query']],
+  [/帖子|动态|话题|讨论串?|串/i, ['post', 'posts', 'thread', 'discussion', 'topic']],
   [/版本|发布|发行版|更新日志/i, ['releases', 'release', 'version']],
-  [/文档|手册|参考/i, ['docs', 'documentation', 'reference', 'mdn']],
+  [/文档|手册|参考/i, ['docs', 'documentation', 'reference']],
   [/对比|比较/i, ['compare', 'comparison']],
-  [/包|依赖|npm/i, ['npm', 'package']],
+  [/依赖|软件包/i, ['package', 'dependencies']],
   [/下载/i, ['download']],
-  [/仓库|代码库|开源|项目/i, ['github', 'repo', 'repository', 'repositories']],
-  [/readme|项目说明|简介/i, ['readme', 'overview', 'repo']],
-  [
-    /议题|工单|\b(?:issue|issues|pr|prs|pull\s*requests?)\b/i,
-    ['issue', 'issues', 'pr', 'comments'],
-  ],
-  [/v2ex|v站/i, ['v2ex', 'www.v2ex.com', 'topics']],
-  [/b站|哔哩哔哩|bilibili|bv号/i, ['bilibili', 'www.bilibili.com', 'video', 'bvid']],
-  [/油管|youtube|ytb/i, ['youtube', 'www.youtube.com', 'video']],
+  [/仓库|代码库|开源/i, ['repo', 'repository', 'repositories']],
+  [/项目说明|简介/i, ['readme', 'overview']],
+  [/议题|工单|\b(?:pr|prs|pull\s*requests?)\b/i, ['issue', 'issues', 'pr', 'comments']],
+  [/v站/i, ['v2ex']],
+  [/b站|哔哩哔哩/i, ['bilibili']],
+  [/bv号/i, ['bvid']],
+  [/油管|\bytb\b/i, ['youtube']],
   [/字幕|台词|文稿/i, ['subtitles', 'captions', 'transcript', 'subtitle']],
   [/视频/i, ['video', 'videos']],
-  [/热门|热榜|趋势|流行/i, ['popular', 'hot', 'trending']],
-  [/红迪|reddit|板块/i, ['reddit', 'www.reddit.com', 'subreddit']],
+  [/详情/i, ['detail', 'details']],
+  [/热门|热榜|热帖|趋势|流行/i, ['popular', 'hot', 'trending']],
+  [/红迪/i, ['reddit']],
+  [/板块/i, ['subreddit']],
   [/评论|回复/i, ['comments', 'replies']],
   [/主页|资料|用户/i, ['profile', 'user', 'tweets']],
   [/节点/i, ['node', 'topics']],
@@ -503,16 +506,27 @@ function normalizeRoutePath(pathname: string): string {
   return pathname.replace(/\/+$/, '') || '/';
 }
 
-function routeFromUrlTemplate(value: string): WorkflowRoute | undefined {
+function routeFromUrlTemplate(value: string, declared = false): WorkflowRoute | undefined {
   if (!/^https?:\/\//i.test(value)) return undefined;
   try {
-    const url = new URL(value.replace(PLACEHOLDER_PATTERN, 'placeholder'));
+    const url = new URL(value);
     const host = url.hostname.toLowerCase().replace(/\.$/, '');
     if (!host || !DOMAIN_PATTERN.test(host)) return undefined;
+    const queryValues = declared
+      ? Object.fromEntries(
+          [...url.searchParams].filter(
+            ([, parameter]) => !/\{\{[a-zA-Z0-9_-]+\}\}/.test(parameter),
+          ),
+        )
+      : undefined;
     return {
       host,
-      pathname: normalizeRoutePath(url.pathname),
+      pathname: normalizeRoutePath(url.pathname).replace(
+        /%7B%7B([a-zA-Z0-9_-]+)%7D%7D/gi,
+        '{{$1}}',
+      ),
       queryKeys: [...new Set(url.searchParams.keys())],
+      ...(queryValues && Object.keys(queryValues).length ? { queryValues } : {}),
     };
   } catch {
     return undefined;
@@ -524,7 +538,13 @@ function uniqueRoutes(routes: Array<WorkflowRoute | undefined>): WorkflowRoute[]
   const out: WorkflowRoute[] = [];
   for (const route of routes) {
     if (!route) continue;
-    const key = `${route.host}|${route.pathname}|${route.queryKeys.slice().sort().join(',')}`;
+    const key = JSON.stringify([
+      route.host,
+      route.pathname,
+      route.queryKeys,
+      route.queryValues,
+      route.excludedFirstSegments,
+    ]);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(route);
@@ -549,53 +569,93 @@ function inferRoutesFromSteps(steps: string[][]): WorkflowRoute[] {
 function recipeRoutes(recipe: SavedRecipe): WorkflowRoute[] {
   const fromSteps = inferRoutesFromSteps(recipe.steps);
   if (fromSteps.length) return fromSteps;
-  return uniqueRoutes((recipe.sourceUrls ?? []).map(routeFromUrlTemplate));
+  return uniqueRoutes((recipe.sourceUrls ?? []).map((source) => routeFromUrlTemplate(source)));
 }
 
-function routePathMatches(expected: string, actual: string): boolean {
-  const normalizedExpected = normalizeRoutePath(expected);
-  const normalizedActual = normalizeRoutePath(actual);
-  if (normalizedExpected === '/') return true;
-  if (normalizedExpected.includes('*')) {
-    const pattern = normalizedExpected.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${pattern}$`).test(normalizedActual);
+function skillRoutes(definition: {
+  id?: string;
+  startUrl?: string;
+  source?: { type?: string; urls?: string[] };
+}): WorkflowRoute[] {
+  const declared = definition.id ? BUNDLED_RECIPE_ROUTES[definition.id] : undefined;
+  if (declared && isTrustedBundledReadOnlySkill(definition)) {
+    return uniqueRoutes(
+      declared.flatMap(({ hosts, paths, excludedFirstSegments }) =>
+        hosts.flatMap((host) =>
+          paths.map((pathname) => {
+            const route = routeFromUrlTemplate(`https://${host}${pathname}`, true);
+            return (
+              route && { ...route, ...(excludedFirstSegments ? { excludedFirstSegments } : {}) }
+            );
+          }),
+        ),
+      ),
+    );
   }
-  return (
-    normalizedActual === normalizedExpected || normalizedActual.startsWith(normalizedExpected + '/')
-  );
+  return uniqueRoutes([
+    ...(typeof definition.startUrl === 'string' ? [routeFromUrlTemplate(definition.startUrl)] : []),
+    ...(Array.isArray(definition.source?.urls)
+      ? definition.source.urls
+          .filter((source) => typeof source === 'string')
+          .map((source) => routeFromUrlTemplate(source))
+      : []),
+  ]);
 }
 
-function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL) {
-  let best = {
-    score: 10,
-    specificity: 'host' as 'host' | 'path' | 'query',
-    matchedQueryKeys: [] as string[],
-    confidence: 0.25,
-  };
-  for (const route of entry.routes ?? []) {
-    if (!domainMatchesHost(actual.hostname, route.host)) continue;
-    const pathMatched = routePathMatches(route.pathname, actual.pathname);
-    const exactPath =
-      route.pathname !== '/' &&
-      normalizeRoutePath(route.pathname) === normalizeRoutePath(actual.pathname);
-    const matchedQueryKeys = route.queryKeys.filter((key) => actual.searchParams.has(key));
-    let score = 20;
-    if (pathMatched && route.pathname !== '/') score += 40;
-    if (exactPath) score += 10;
-    score += matchedQueryKeys.length * 15;
-    const specificity = matchedQueryKeys.length
-      ? 'query'
-      : pathMatched && route.pathname !== '/'
-        ? 'path'
-        : 'host';
-    const confidence = specificity === 'query' ? 0.9 : specificity === 'path' ? 0.65 : 0.35;
-    const rank = (value: 'host' | 'path' | 'query') =>
-      value === 'query' ? 2 : value === 'path' ? 1 : 0;
+function routePathSpecificity(route: WorkflowRoute, pathname: string): number | undefined {
+  const target = normalizeRoutePath(pathname).slice(1).split('/');
+  const template = route.pathname.slice(1).split('/');
+  const hasTail = template[template.length - 1] === '**';
+  if (hasTail) template.pop();
+  if (target.length < template.length || (!hasTail && target.length !== template.length)) {
+    return undefined;
+  }
+  if (route.excludedFirstSegments?.includes(target[0].toLowerCase())) return undefined;
+  let literalSegments = 0;
+  for (const [index, segment] of template.entries()) {
+    const parts = segment.split(/\{\{[a-zA-Z0-9_-]+\}\}/);
+    if (parts.length === 2) {
+      const [prefix, suffix] = parts;
+      if (
+        !target[index].startsWith(prefix) ||
+        !target[index].endsWith(suffix) ||
+        target[index].length <= prefix.length + suffix.length
+      ) {
+        return undefined;
+      }
+    } else {
+      if (target[index] !== segment) return undefined;
+      literalSegments++;
+    }
+  }
+  return literalSegments * 4 + template.length + (hasTail ? 0 : 1);
+}
+
+type RankedRoute = Pick<MatchedWorkflow, 'score' | 'urlMatch' | 'confidence'>;
+
+function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL): RankedRoute | undefined {
+  let best: RankedRoute | undefined;
+  const targetHost = actual.hostname.toLowerCase().replace(/\.$/, '');
+  for (const route of entry.routes) {
+    if (route.host !== targetHost) continue;
+    const pathScore = routePathSpecificity(route, actual.pathname);
+    if (pathScore === undefined) continue;
+    if (route.queryKeys.some((key) => !actual.searchParams.get(key))) continue;
     if (
-      score > best.score ||
-      (score === best.score && rank(specificity) > rank(best.specificity))
+      Object.entries(route.queryValues ?? {}).some(
+        ([key, value]) => actual.searchParams.get(key) !== value,
+      )
     ) {
-      best = { score, specificity, matchedQueryKeys, confidence };
+      continue;
+    }
+    const hasQuery = route.queryKeys.length > 0;
+    const score = 60 + pathScore + route.queryKeys.length * 4;
+    if (!best || score > best.score) {
+      best = {
+        score,
+        urlMatch: { specificity: hasQuery ? 'query' : 'path', matchedQueryKeys: route.queryKeys },
+        confidence: hasQuery ? 0.9 : 0.75,
+      };
     }
   }
   return best;
@@ -723,10 +783,7 @@ export function loadLearnedWorkflows(
         description: def.description || '',
         domains: Array.isArray(def.domains) ? def.domains : [],
         keywords: Array.isArray(def.keywords) ? def.keywords : [],
-        routes: uniqueRoutes([
-          ...(typeof def.startUrl === 'string' ? [routeFromUrlTemplate(def.startUrl)] : []),
-          ...(Array.isArray(def.source?.urls) ? def.source.urls.map(routeFromUrlTemplate) : []),
-        ]),
+        routes: skillRoutes(def),
         inputs,
         command: formatRunCommand(record.id, inputs),
         sourcePath: fullPath,
@@ -768,10 +825,7 @@ export function loadLearnedWorkflows(
           description: def.description || '',
           domains: Array.isArray(def.domains) ? def.domains : [],
           keywords: Array.isArray(def.keywords) ? def.keywords : [],
-          routes: uniqueRoutes([
-            ...(typeof def.startUrl === 'string' ? [routeFromUrlTemplate(def.startUrl)] : []),
-            ...(Array.isArray(def.source?.urls) ? def.source.urls.map(routeFromUrlTemplate) : []),
-          ]),
+          routes: skillRoutes(def),
           inputs,
           command: formatRunCommand(def.id, inputs),
           sourcePath: fullPath,
@@ -788,6 +842,15 @@ export function loadLearnedWorkflows(
   });
 }
 
+const RECIPE_CJK_RUNS =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+
+function recipeTermPattern(term: string): RegExp {
+  const literal = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (term.search(RECIPE_CJK_RUNS) !== -1) return new RegExp(literal, 'u');
+  return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${literal}(?![\\p{L}\\p{M}\\p{N}])`, 'u');
+}
+
 function extractQuerySignals(query: string): { tokens: string[]; domains: string[]; raw: string } {
   const raw = query.trim().toLowerCase();
   const tokens = new Set<string>();
@@ -799,7 +862,10 @@ function extractQuerySignals(query: string): { tokens: string[]; domains: string
   for (const match of raw.matchAll(/\b([a-z0-9-]+(?:\.[a-z0-9-]+)+)\b/gi)) {
     domains.add(match[1].toLowerCase());
   }
-  for (const part of raw.split(/[\s,，。、/|;:()（）【】[\]]+/).filter(Boolean)) {
+  const words = raw
+    .replace(RECIPE_CJK_RUNS, ' $& ')
+    .match(/[\p{L}\p{M}\p{N}]+(?:-[\p{L}\p{M}\p{N}]+)*/gu);
+  for (const part of words ?? []) {
     tokens.add(part);
   }
   for (const [pattern, expansions] of QUERY_ALIASES) {
@@ -822,8 +888,10 @@ export function matchLearnedWorkflows(
   if (filter.url) {
     actualUrl = new URL(filter.url);
     const hostname = actualUrl.hostname.toLowerCase();
-    pool = pool.filter((entry) =>
-      entry.domains.some((domain) => domainMatchesHost(hostname, domain)),
+    pool = pool.filter(
+      (entry) =>
+        entry.routes.some((route) => route.host === hostname) ||
+        entry.domains.some((domain) => domainMatchesHost(hostname, domain)),
     );
   }
 
@@ -832,14 +900,18 @@ export function matchLearnedWorkflows(
     return pool
       .map((entry) => {
         if (!actualUrl) return { ...entry, score: 1 };
-        const route = scoreUrlRoute(entry, actualUrl);
-        return {
-          ...entry,
-          score: route.score,
-          urlMatch: { specificity: route.specificity, matchedQueryKeys: route.matchedQueryKeys },
-          confidence: route.confidence,
-        };
+        const route =
+          scoreUrlRoute(entry, actualUrl) ??
+          (entry.status === 'active' && entry.routes.length === 0
+            ? {
+                score: 1,
+                urlMatch: { specificity: 'host' as const, matchedQueryKeys: [] },
+                confidence: 0.25,
+              }
+            : undefined);
+        return route ? { ...entry, ...route } : undefined;
       })
+      .filter((entry): entry is MatchedWorkflow => entry !== undefined)
       .sort((left, right) => {
         if (left.status !== right.status) return left.status === 'active' ? -1 : 1;
         if (right.score !== left.score) return right.score - left.score;
@@ -848,6 +920,11 @@ export function matchLearnedWorkflows(
   }
 
   const signals = extractQuerySignals(query);
+  const phrasePattern = recipeTermPattern(signals.raw);
+  const tokenPatterns = signals.tokens.map((token) => ({
+    token,
+    pattern: recipeTermPattern(token),
+  }));
   const scored: MatchedWorkflow[] = [];
   for (const entry of pool) {
     const route = actualUrl ? scoreUrlRoute(entry, actualUrl) : undefined;
@@ -862,12 +939,14 @@ export function matchLearnedWorkflows(
     else if (nameLower === signals.raw || keywordsLower.includes(signals.raw)) score += 60;
     else if (
       signals.raw.length >= 2 &&
-      (idLower.includes(signals.raw) ||
-        nameLower.includes(signals.raw) ||
+      (phrasePattern.test(idLower) ||
+        phrasePattern.test(nameLower) ||
         keywordsLower.some(
-          (kw) => kw.includes(signals.raw) || (kw.length >= 3 && signals.raw.includes(kw)),
-        ) ||
-        descLower.includes(signals.raw))
+          (keyword) =>
+            phrasePattern.test(keyword) ||
+            (keyword.search(RECIPE_CJK_RUNS) !== -1 &&
+              recipeTermPattern(keyword).test(signals.raw)),
+        ))
     ) {
       score += 24;
     }
@@ -878,34 +957,27 @@ export function matchLearnedWorkflows(
       }
     }
 
-    for (const token of signals.tokens) {
+    let descriptionScore = 0;
+    for (const { token, pattern } of tokenPatterns) {
       if (idLower === token || keywordsLower.includes(token)) score += 16;
       else if (domainsLower.some((candidate) => domainMatchesHost(token, candidate))) score += 20;
       else if (
         token.length >= 2 &&
-        (idLower.includes(token) ||
-          nameLower.includes(token) ||
-          keywordsLower.some((kw) => kw.includes(token)))
+        (pattern.test(idLower) ||
+          pattern.test(nameLower) ||
+          keywordsLower.some((keyword) => pattern.test(keyword)))
       ) {
         score += 10;
-      } else if (token.length >= 2 && descLower.includes(token)) {
-        score += 5;
+      } else if (token.length >= 2 && pattern.test(descLower)) {
+        descriptionScore += 5;
       }
     }
 
     if (score > 0) {
       scored.push({
         ...entry,
-        score,
-        ...(route
-          ? {
-              urlMatch: {
-                specificity: route.specificity,
-                matchedQueryKeys: route.matchedQueryKeys,
-              },
-              confidence: route.confidence,
-            }
-          : {}),
+        ...route,
+        score: score + descriptionScore,
       });
     }
   }
@@ -1185,19 +1257,10 @@ export function syncLearnedRouting(
     }
   }
 
-  const routingEntries: LearnedRoutingEntry[] = activeWorkflows.map((item) => ({
-    id: item.id,
-    kind: item.kind,
-    name: item.name,
-    description: item.description,
-    domains: item.domains,
-    command: item.command,
-  }));
-
   const syncedSkillPaths: string[] = [];
   for (const skillDir of candidates) {
     try {
-      if (syncInstalledSkillRouting(skillDir, routingEntries)) {
+      if (syncInstalledSkillRouting(skillDir, activeWorkflows.length)) {
         syncedSkillPaths.push(skillDir);
       }
     } catch (error) {

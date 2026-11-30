@@ -319,9 +319,13 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     expect(interactSrc).toContain('await animateAgentCursorClick(tabId, x, y, actNote);');
     expect(interactSrc).not.toMatch(/void animateAgentCursorClick\(/);
     // Drag launches concurrent virtual cursor glide and strictly awaits arrival before mouseReleased
-    expect(interactSrc).toContain('animateAgentCursor(tabId, endPoint.x, endPoint.y,');
-    expect(interactSrc).toContain('waitForArrival: true,');
-    expect(interactSrc).toContain('await dragCursorArrivalPromise;');
+    const dragSrc = fs.readFileSync(
+      path.resolve(__dirname, '../entrypoints/background/tools/browser/interact-drag.ts'),
+      'utf-8',
+    );
+    expect(dragSrc).toContain('animateAgentCursor(tabId, endPoint.x, endPoint.y,');
+    expect(dragSrc).toContain('waitForArrival: true,');
+    expect(dragSrc).toContain('await dragCursorArrivalPromise;');
 
     // 2. fill-core.ts
     const fillCorePath = path.resolve(

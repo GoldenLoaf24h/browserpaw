@@ -6,6 +6,7 @@ import { clickTool } from '../entrypoints/background/tools/browser/interaction';
 import { interactIndexTool } from '../entrypoints/background/tools/browser/interact-index';
 import * as unifiedLocator from '../entrypoints/background/tools/browser/unified-locator';
 import * as agentCursor from '../entrypoints/background/tools/browser/agent-cursor';
+import * as inPageEngine from '../entrypoints/background/tools/browser/in-page-engine';
 
 describe('captureDeltaIfRequested Helper', () => {
   it('returns undefined when includeDelta is false or omitted', async () => {
@@ -41,6 +42,21 @@ describe('A-02: press/release compensation on a real click path', () => {
     );
     vi.spyOn(agentCursor, 'animateAgentCursor').mockResolvedValue(undefined as any);
     vi.spyOn(agentCursor, 'animateAgentCursorClick').mockResolvedValue(undefined as any);
+    vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(
+      async (_target: any, fnName: string) => {
+        if (fnName === 'inPageGetScrollState') {
+          return [
+            {
+              result: { scrollX: 0, scrollY: 0, viewportWidth: 1280, viewportHeight: 800 },
+            },
+          ] as any;
+        }
+        if (fnName === 'inPageCheckOcclusion') {
+          return [{ result: { x: 30, y: 40 } }] as any;
+        }
+        return [{ result: true }] as any;
+      },
+    );
     vi.spyOn(unifiedLocator, 'resolveTargetLocation').mockResolvedValue({
       success: true,
       x: 30,

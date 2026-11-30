@@ -33,19 +33,24 @@ test('compareSemver uses SemVer ASCII code-point order for prerelease identifier
   assert.equal(compareSemver('5.0.2', '5.0.2-rc.1'), 1);
 });
 
-test('checkVersionUpdate paginates until a release carries the exact extension asset', async () => {
-  const pageOne = Array.from({ length: 30 }, (_, index) => release(`v5.1.${30 - index}`));
-  const pageTwo = [
+test('checkVersionUpdate follows the release links beyond five pages', async () => {
+  const latestAssetPage = [
     release('v5.0.9', ['browserpaw-skill.zip']),
     release('v5.0.5', [EXTENSION_RELEASE_ASSET, 'browserpaw-skill.zip']),
   ];
   const requested = [];
   const fetchFn = async (url) => {
     requested.push(String(url));
+    const page = requested.length;
     return {
       status: 200,
-      headers: { get: () => '"etag-page"' },
-      json: async () => (requested.length === 1 ? pageOne : pageTwo),
+      headers: {
+        get: (key) =>
+          key === 'link' && page < 6
+            ? `<${GITHUB_API_RELEASES_URL}&page=${page + 1}>; rel="next"`
+            : null,
+      },
+      json: async () => (page === 6 ? latestAssetPage : [release(`v5.1.${6 - page}`)]),
     };
   };
 
@@ -56,11 +61,43 @@ test('checkVersionUpdate paginates until a release carries the exact extension a
     storage: { get: () => null, set: () => undefined },
   });
 
-  assert.equal(requested.length, 2);
+  assert.equal(requested.length, 6);
   assert.equal(requested[0], GITHUB_API_RELEASES_URL);
   assert.match(requested[1], /[?&]page=2(?:&|$)/);
   assert.equal(result.hasUpdate, true);
   assert.equal(result.latestVersion, 'v5.0.5');
+});
+
+test('asset discovery does not revalidate older pages with a first-page ETag', async () => {
+  const requested = [];
+  const result = await checkVersionUpdate({
+    currentVersion: '5.0.1',
+    requiredAssetName: EXTENSION_RELEASE_ASSET,
+    forceRefresh: true,
+    storage: {
+      get: () => ({
+        latestVersion: 'v5.0.1',
+        requiredAssetName: EXTENSION_RELEASE_ASSET,
+        etag: '"page-one"',
+      }),
+      set: () => undefined,
+    },
+    fetchFn: async (url, { headers }) => {
+      requested.push(headers['If-None-Match']);
+      const pageTwo = String(url).endsWith('&page=2');
+      return {
+        status: 200,
+        headers: {
+          get: (key) =>
+            !pageTwo && key === 'link' ? `<${GITHUB_API_RELEASES_URL}&page=2>; rel="next"` : null,
+        },
+        json: async () => [release('v5.0.2', pageTwo ? [EXTENSION_RELEASE_ASSET] : [])],
+      };
+    },
+  });
+
+  assert.deepEqual(requested, [undefined, undefined]);
+  assert.equal(result.hasUpdate, true);
 });
 
 test('checkVersionUpdate stops at the first published release carrying the asset', async () => {

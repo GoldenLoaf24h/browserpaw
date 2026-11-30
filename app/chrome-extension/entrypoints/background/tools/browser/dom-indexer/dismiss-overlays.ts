@@ -1,4 +1,5 @@
-import { deepElementFromPoint, describeHitTarget, getDeepActiveElement } from '../dom-indexer';
+import { getDeepActiveElement } from './composed-focus';
+import { deepElementFromPoint, describeHitTarget } from './pointer-reachability';
 import { composedContains, composedParent } from './composed-dom';
 
 export interface DismissedOverlayInfo {

@@ -75,6 +75,8 @@ interface SkillRecord {
   versions: SkillVersion[];
 }
 
+class InvalidSkillRecordError extends Error {}
+
 function isUserDisabledVersion(version: SkillVersion): boolean {
   if (version.userDisabled === true) return true;
   if (version.status !== 'disabled') return false;
@@ -495,21 +497,37 @@ export class BrowserSkillStore {
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(id)) throw new Error('Invalid skill id');
     const filename = path.join(this.root, `${id}.json`);
     if (fs.existsSync(filename) && fs.lstatSync(filename).isSymbolicLink()) {
-      throw new Error('Skill record cannot be a symbolic link');
+      throw new InvalidSkillRecordError('Skill record cannot be a symbolic link');
     }
     return filename;
   }
 
   private read(id: string): SkillRecord {
     const filename = this.filename(id);
-    if (fs.statSync(filename).size > SKILL_RECORD_MAX_BYTES)
-      throw new Error('Skill record too large');
-    const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as SkillRecord;
-    if (record.id !== id || !Array.isArray(record.versions))
-      throw new Error('Invalid skill record');
+    const stat = fs.lstatSync(filename);
+    if (!stat.isFile()) throw new InvalidSkillRecordError('Skill record must be a regular file');
+    if (stat.size > SKILL_RECORD_MAX_BYTES)
+      throw new InvalidSkillRecordError('Skill record too large');
+    const text = fs.readFileSync(filename, 'utf8');
+    let record: SkillRecord;
+    try {
+      record = JSON.parse(text) as SkillRecord;
+    } catch {
+      throw new InvalidSkillRecordError('Invalid skill record JSON');
+    }
+    if (!record || record.id !== id || !Array.isArray(record.versions))
+      throw new InvalidSkillRecordError('Invalid skill record');
     for (const version of record.versions) {
+      if (
+        !version?.definition ||
+        typeof version.definition !== 'object' ||
+        !version.definition.source
+      )
+        throw new InvalidSkillRecordError('Invalid skill record version');
       if (version.hash !== hash(version.definition))
-        throw new Error('Skill content changed; propose and verify a new version');
+        throw new InvalidSkillRecordError(
+          'Skill content changed; propose and verify a new version',
+        );
     }
     return record;
   }
@@ -554,14 +572,14 @@ export class BrowserSkillStore {
   list() {
     return fs
       .readdirSync(this.root)
-      .filter((name) => /^[a-z][a-z0-9-]*\.json$/.test(name))
+      .filter((name) => /^[a-z][a-z0-9-]{0,63}\.json$/.test(name))
       .flatMap((name) => {
-        const record = this.read(name.slice(0, -5));
-        const version = record.versions.find(
-          (item) => item.version === record.activeVersion && item.status === 'active',
-        );
-        if (!version) return [];
         try {
+          const record = this.read(name.slice(0, -5));
+          const version = record.versions.find(
+            (item) => item.version === record.activeVersion && item.status === 'active',
+          );
+          if (!version) return [];
           this.assertSupportedDefinition(
             version.definition,
             this.approvedProgramsFor(version.definition, true),
@@ -828,7 +846,11 @@ export class BrowserSkillStore {
       if (definition.source?.type === 'builtin') {
         nextBundledHashes.set(definition.id, hash(definition));
       }
-      await this.materializeBundledDefinition(definition);
+      try {
+        await this.materializeBundledDefinition(definition);
+      } catch (error) {
+        if (!(error instanceof InvalidSkillRecordError)) throw error;
+      }
     }
     this.bundledDefinitionHashes.clear();
     for (const [id, digest] of nextBundledHashes) {

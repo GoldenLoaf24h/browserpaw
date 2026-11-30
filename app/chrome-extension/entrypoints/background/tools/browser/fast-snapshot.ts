@@ -1,27 +1,39 @@
 import type { IndexedElement, ScrollInfo } from 'chrome-mcp-shared';
 import { observationPriority } from '@/utils/observation-priority';
+import { resolveAriaRole } from './dom-indexer/aria-roles';
 import {
-  buildTableObservation,
-  buildScopedScrollInfo,
+  composedClosest,
   composedContains,
   composedParent,
-  computeInteractionScope,
-  createTableObservationCache,
-  findIndexedElement,
-  getDeepActiveElement,
-  getSameRootReference,
   getShadowRoot,
-  getTableObservationRole,
-  hasDirectTableAction,
-  indexElement,
-  isPresentationalNativeTable,
+} from './dom-indexer/composed-dom';
+import { getDeepActiveElement } from './dom-indexer/composed-focus';
+import { querySelectorAllDeep } from './dom-indexer/deep-query';
+import { getSameRootReference } from './dom-indexer/element-references';
+import {
   observationFocusScope,
-  pruneDetachedIndices,
-  querySelectorAllDeep,
   readFormObservationMetadata,
   withinObservationFocusScope,
-} from './dom-indexer';
-import { resolveAriaRole } from './dom-indexer/aria-roles';
+} from './dom-indexer/form-observation';
+import {
+  findIndexedElement,
+  indexElement,
+  pruneDetachedIndices,
+  safeClickPointWeakMap,
+} from './dom-indexer/index-state';
+import { buildScopedScrollInfo, computeInteractionScope } from './dom-indexer/modal-scope';
+import {
+  deepElementFromPoint,
+  probeElementPointerReachability,
+  probeTargetPoint,
+} from './dom-indexer/pointer-reachability';
+import {
+  buildTableObservation,
+  createTableObservationCache,
+  getTableObservationRole,
+  hasDirectTableAction,
+  isPresentationalNativeTable,
+} from './dom-indexer/table-observation';
 
 /**
  * BrowserPaw Ultrafast Atomic DOM Snapshot & Perception Engine
@@ -183,22 +195,6 @@ export function getNativeValueSetter(
   let proto = Object.getPrototypeOf(element);
   while (proto) {
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc?.set) {
-      return desc.set;
-    }
-    proto = Object.getPrototypeOf(proto);
-  }
-  return null;
-}
-
-/**
- * Get native checked setter by climbing the element's prototype chain.
- */
-export function getNativeCheckedSetter(element: HTMLInputElement): ((v: boolean) => void) | null {
-  if (!element || typeof element !== 'object') return null;
-  let proto = Object.getPrototypeOf(element);
-  while (proto) {
-    const desc = Object.getOwnPropertyDescriptor(proto, 'checked');
     if (desc?.set) {
       return desc.set;
     }
@@ -395,29 +391,44 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     ];
   };
 
-  cache.guard = (e: any) => {
-    if (!e?.isConnected || !visible(e) || !safe(e)) return null;
-    const scope =
-      e.closest?.('form,dialog,[role="dialog"],article,li,tr,[role="row"]') || e.parentElement;
+  const guardScope = (element: Element) =>
+    composedClosest(element, 'form,dialog,[role="dialog"],article,li,tr,[role="row"]') ||
+    element.parentElement;
+  const scopeText = (scope: Element | null) =>
+    scope && scope !== document.body && scope !== document.documentElement
+      ? ((scope as HTMLElement).innerText?.slice(0, 100) ?? '')
+      : '';
+  const buildGuard = (
+    element: Element,
+    role: string | null,
+    label: string,
+    contextText: string,
+  ) => {
+    const control = element as HTMLInputElement & HTMLSelectElement;
     return [
-      identity(e),
-      getRole(e),
-      name(e),
-      e.value ?? null,
-      e.checked ?? null,
-      e.selectedIndex ?? null,
-      e.readOnly ?? null,
-      typeof e.matches === 'function' ? e.matches(':disabled') : false,
-      e.getAttribute?.('aria-disabled'),
-      e.getAttribute?.('aria-expanded'),
-      e.getAttribute?.('aria-checked'),
-      e.getAttribute?.('aria-selected'),
-      e.getAttribute?.('href'),
-      scope?.innerText ? String(scope.innerText).slice(0, 100) : '',
+      identity(element),
+      role,
+      label,
+      control.value ?? null,
+      control.checked ?? null,
+      control.selectedIndex ?? null,
+      control.readOnly ?? null,
+      element.matches(':disabled'),
+      element.getAttribute('aria-disabled'),
+      element.getAttribute('aria-expanded'),
+      element.getAttribute('aria-checked'),
+      element.getAttribute('aria-selected'),
+      element.getAttribute('href'),
+      contextText,
     ];
   };
+  cache.guard = (element) =>
+    element?.isConnected && visible(element) && safe(element)
+      ? buildGuard(element, getRole(element), name(element), scopeText(guardScope(element)))
+      : null;
 
   let actions: FastAction[] = [];
+  const actionNames = new WeakMap<Element, { role: string; label: string }>();
   const maxElementTextLen =
     typeof options?.maxTextLength === 'number' && options.maxTextLength > 0
       ? options.maxTextLength
@@ -593,6 +604,8 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       if (rname && !blockedTable && !blockedGrid) {
         const id = ensureId();
         const formMeta = readFormObservationMetadata(e);
+        const accessibleName = name(e);
+        actionNames.set(e, { role: rname, label: accessibleName });
         remember(
           id,
           observationPriority({
@@ -614,7 +627,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
           role: rname,
           withinFocusScope: inScope || undefined,
           label: (() => {
-            const fullLabel = name(e) || rname;
+            const fullLabel = accessibleName || rname;
             if (fullLabel.length > maxElementTextLen) {
               hasTextTruncated = true;
               omittedTextChars += fullLabel.length - maxElementTextLen;
@@ -874,11 +887,20 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
   });
   const page_key = cache.pageKey();
   const guards: Record<string | number, any> = {};
+  const scopeSummaries = new WeakMap<Element, string>();
 
-  for (const a of actions) {
-    if (typeof a.node === 'number' && !(a.node in guards)) {
-      guards[a.node] = cache.guard ? cache.guard(findIndexedElement(a.node)) : null;
+  for (const action of actions) {
+    if (typeof action.node !== 'number' || action.node in guards) continue;
+    const element = findIndexedElement(action.node);
+    const semantics = element ? actionNames.get(element) : undefined;
+    if (!element || !semantics) continue;
+    const scope = guardScope(element);
+    let contextText = '';
+    if (scope) {
+      contextText = scopeSummaries.get(scope) ?? scopeText(scope);
+      scopeSummaries.set(scope, contextText);
     }
+    guards[action.node] = buildGuard(element, semantics.role, semantics.label, contextText);
   }
 
   const semantics = actions.map(({ rect, ...rest }) => rest);
@@ -955,154 +977,209 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
   };
 }
 
-/**
- * Pre-CDP 1ms instantaneous occlusion check with pointer-events: none piercing.
- * Returns valid target coordinates { x, y } or null if occluded, detached, or out of viewport.
- */
-export function inPageCheckOcclusion(action: {
-  node: number | string;
+interface PointerTargetOptions {
+  node?: number | string;
   kind?: string;
-}): { x: number; y: number } | null {
-  if (typeof document === 'undefined') return null;
+  point?: { x: number; y: number };
+  pointToken?: string;
+}
 
-  const e = findIndexedElement(action.node);
-  if (!e) return null;
-  const interactionScope = computeInteractionScope(window);
+type PointerTargetPoint = { x: number; y: number; pointToken?: string; tagName?: string };
+type PointerTargetFailure = {
+  reason:
+    | 'detached'
+    | 'disabled'
+    | 'read_only'
+    | 'hidden'
+    | 'out_of_scope'
+    | 'out_of_viewport'
+    | 'occluded'
+    | 'unverified'
+    | 'no_dom_target';
+  occludedBy?: string;
+  detail?: string;
+};
+
+const coordinatePointReservations = new Map<string, Element>();
+let coordinatePointSequence = 0;
+
+function describePointerNode(node: Element): string {
+  const tag = node.tagName?.toLowerCase() || 'element';
+  const id = node.id ? `#${node.id}` : '';
+  return `${tag}${id}`;
+}
+
+function reserveCoordinatePoint(x: number, y: number): PointerTargetPoint | PointerTargetFailure {
+  if (typeof document === 'undefined') return { reason: 'unverified' };
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return { reason: 'unverified' };
+  if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+    return { reason: 'out_of_viewport' };
+  }
+  const hit = deepElementFromPoint(x, y);
+  if (!hit) {
+    return {
+      reason: 'no_dom_target',
+      detail: 'hit testing returned no DOM element at the exact coordinate',
+    };
+  }
+  if (hit.matches(':disabled') || composedClosest(hit, '[aria-disabled="true"],[inert]')) {
+    return { reason: 'disabled' };
+  }
+  const view = hit.ownerDocument.defaultView || window;
+  const interactionScope = computeInteractionScope(view);
   if (
     interactionScope.focusTrapped &&
-    !interactionScope.roots.some((root) => root === e || composedContains(root, e))
+    !interactionScope.roots.some((root) => composedContains(root, hit))
   ) {
-    return null;
+    return { reason: 'out_of_scope' };
   }
-  if (typeof (e as any).matches === 'function' && (e as any).matches(':disabled')) return null;
-  if (typeof e.closest === 'function' && e.closest('[aria-disabled="true"],[inert]')) return null;
+  if (coordinatePointReservations.size > 256) {
+    for (const [token, element] of coordinatePointReservations) {
+      if (!element.isConnected) coordinatePointReservations.delete(token);
+    }
+  }
+  const pointToken = `paw-point-${Date.now().toString(36)}-${++coordinatePointSequence}`;
+  coordinatePointReservations.set(pointToken, hit);
+  return {
+    x,
+    y,
+    pointToken,
+    tagName: hit.tagName?.toLowerCase(),
+  };
+}
 
+function verifyReservedCoordinatePoint(
+  pointToken: string,
+  point: { x: number; y: number },
+): PointerTargetPoint | PointerTargetFailure {
+  if (typeof document === 'undefined') return { reason: 'unverified' };
+  const target = coordinatePointReservations.get(pointToken);
+  if (!target || !target.isConnected || target.ownerDocument !== document) {
+    return { reason: 'detached' };
+  }
+  if (
+    !Number.isFinite(point.x) ||
+    !Number.isFinite(point.y) ||
+    point.x < 0 ||
+    point.y < 0 ||
+    point.x >= window.innerWidth ||
+    point.y >= window.innerHeight
+  ) {
+    return { reason: 'out_of_viewport' };
+  }
+  const view = target.ownerDocument.defaultView || window;
+  const probe = probeTargetPoint(target, point.x, point.y, view);
+  if (probe.status === 'reachable') {
+    return { x: point.x, y: point.y, pointToken, tagName: target.tagName?.toLowerCase() };
+  }
+  if (probe.status === 'blocked') {
+    const blocker = probe.blockers[0] || probe.top;
+    return {
+      reason: 'occluded',
+      ...(blocker ? { occludedBy: describePointerNode(blocker) } : {}),
+    };
+  }
+  return {
+    reason: 'unverified',
+    detail: 'hit testing could not prove the reserved coordinate still reaches its DOM target',
+  };
+}
+
+function resolvePointerTarget(
+  action: PointerTargetOptions,
+): PointerTargetPoint | PointerTargetFailure {
+  if (typeof document === 'undefined') return { reason: 'unverified' };
+  if (action.pointToken) {
+    if (!action.point) {
+      return { reason: 'unverified', detail: 'pointToken requires the exact point to verify' };
+    }
+    return verifyReservedCoordinatePoint(action.pointToken, action.point);
+  }
+  if (action.node === undefined) {
+    if (!action.point) {
+      return { reason: 'unverified', detail: 'coordinate target requires an exact point' };
+    }
+    return reserveCoordinatePoint(action.point.x, action.point.y);
+  }
+  const target = findIndexedElement(action.node);
+  if (!target?.isConnected) return { reason: 'detached' };
+  const view = target.ownerDocument.defaultView || window;
+  const interactionScope = computeInteractionScope(view);
+  if (
+    interactionScope.focusTrapped &&
+    !interactionScope.roots.some((root) => composedContains(root, target))
+  ) {
+    return { reason: 'out_of_scope' };
+  }
+  if (target.matches(':disabled') || composedClosest(target, '[aria-disabled="true"],[inert]')) {
+    return { reason: 'disabled' };
+  }
   if (
     action.kind === 'fill' &&
-    ((e as any).readOnly || e.getAttribute?.('aria-readonly') === 'true')
+    ((target as HTMLInputElement).readOnly || target.getAttribute('aria-readonly') === 'true')
   ) {
-    return null;
+    return { reason: 'read_only' };
   }
-
-  // Use checkVisibility if available
   if (
-    typeof (e as any).checkVisibility === 'function' &&
-    !(e as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    typeof target.checkVisibility === 'function' &&
+    !target.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
   ) {
-    return null;
+    return { reason: 'hidden' };
   }
 
-  const r = e.getBoundingClientRect();
-  const x = r.x + r.width / 2;
-  const y = r.y + r.height / 2;
+  const rect = target.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return { reason: 'hidden' };
   if (
-    !r.width ||
-    !r.height ||
-    x < 0 ||
-    y < 0 ||
-    x >= window.innerWidth ||
-    y >= window.innerHeight
+    rect.right <= 0 ||
+    rect.bottom <= 0 ||
+    rect.left >= view.innerWidth ||
+    rect.top >= view.innerHeight
   ) {
-    return null;
+    return { reason: 'out_of_viewport' };
   }
 
-  // Helper: Deep shadow-piercing elementFromPoint
-  const deepElementFromPoint = (
-    root: Document | ShadowRoot,
-    px: number,
-    py: number,
-  ): Element | null => {
-    let el =
-      typeof (root as any).elementFromPoint === 'function'
-        ? (root as any).elementFromPoint(px, py)
-        : null;
-    let sDepth = 0;
-    while (el && sDepth < 20) {
-      const sr = getShadowRoot(el);
-      if (!sr || typeof sr.elementFromPoint !== 'function') break;
-      const inner = sr.elementFromPoint(px, py);
-      if (!inner || inner === el) break;
-      el = inner;
-      sDepth++;
-    }
-    return el;
-  };
-
-  // Helper: Composed hierarchy containment check (traverses parentNode and shadow host)
-  const deepContains = (parent: Element, child: Element): boolean => {
-    if (parent === child) return true;
-    if (typeof parent.contains === 'function' && parent.contains(child)) return true;
-    let curr: Node | null = child;
-    while (curr) {
-      if (curr === parent) return true;
-      if ((curr as any).host) {
-        curr = (curr as any).host;
-      } else {
-        curr = curr.parentNode;
-      }
-    }
-    return false;
-  };
-
-  // Piercing patch: penetrate shadow roots and pierce pointer-events: none layers
-  let hit = deepElementFromPoint(document, x, y);
-  let depth = 0;
-  while (hit && depth < 5) {
-    const pe =
-      typeof window.getComputedStyle === 'function'
-        ? window.getComputedStyle(hit).pointerEvents
-        : '';
-    if (pe === 'none') {
-      hit = hit.parentElement || ((hit.parentNode as any)?.host as Element) || null;
-      depth++;
-    } else {
-      break;
-    }
-  }
-  if (!hit) return null;
-
-  // Click target must contain the hit element (the target itself, host, or child element like text/icon)
-  let isHit = deepContains(e, hit) || hit === e;
-
-  // Check if hit element is a label targeting e
-  if (!isHit && hit.tagName === 'LABEL') {
-    if ((hit as HTMLLabelElement).control === e || (hit as HTMLLabelElement).htmlFor === e.id) {
-      isHit = true;
-    }
+  const inViewport = ({ x, y }: PointerTargetPoint) =>
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    x >= 0 &&
+    y >= 0 &&
+    x < view.innerWidth &&
+    y < view.innerHeight;
+  if (action.point) {
+    if (!inViewport(action.point)) return { reason: 'out_of_viewport' };
+    const probe = probeTargetPoint(target, action.point.x, action.point.y, view);
+    if (probe.status === 'reachable') return action.point;
+    if (probe.status === 'blocked') return { reason: 'occluded' };
+    return { reason: 'unverified' };
   }
 
-  // Backdrop / transparent mask piercing tolerance:
-  // If hit is an overlay/backdrop and not e, check if temporarily ignoring it hits e
-  if (!isHit && hit instanceof HTMLElement) {
-    const cls = (
-      hit.className && typeof hit.className === 'string' ? hit.className : ''
-    ).toLowerCase();
-    const role = (hit.getAttribute?.('role') || '').toLowerCase();
-    const isOverlayOrBackdrop =
-      cls.includes('backdrop') ||
-      cls.includes('overlay') ||
-      cls.includes('mask') ||
-      cls.includes('scrim') ||
-      cls.includes('dimmer') ||
-      role === 'presentation';
-
-    if (isOverlayOrBackdrop && hit !== document.body && hit !== document.documentElement) {
-      const prevPE = hit.style.pointerEvents;
-      try {
-        hit.style.pointerEvents = 'none';
-        const nextHit = deepElementFromPoint(document, x, y);
-        if (nextHit && (deepContains(e, nextHit) || nextHit === e)) {
-          isHit = true;
-        }
-      } finally {
-        hit.style.pointerEvents = prevPE;
-      }
+  const hint = safeClickPointWeakMap.get(target);
+  if (hint) {
+    const point = { x: rect.left + hint.offsetX, y: rect.top + hint.offsetY };
+    if (
+      inViewport(point) &&
+      probeTargetPoint(target, point.x, point.y, view).status === 'reachable'
+    ) {
+      return point;
     }
   }
-
-  if (!isHit) {
-    return null;
+  const probe = probeElementPointerReachability(target, rect, view);
+  if (probe.status === 'reachable' && probe.point) {
+    return { x: probe.point.x, y: probe.point.y };
   }
+  if (probe.status === 'blocked') {
+    return { reason: 'occluded', occludedBy: probe.occludedBy };
+  }
+  return { reason: 'unverified' };
+}
 
-  return { x, y };
+export function inPageCheckOcclusion(
+  action: PointerTargetOptions & { detailed: true },
+): PointerTargetPoint | PointerTargetFailure;
+export function inPageCheckOcclusion(action: PointerTargetOptions): PointerTargetPoint | null;
+export function inPageCheckOcclusion(
+  action: PointerTargetOptions & { detailed?: true },
+): PointerTargetPoint | PointerTargetFailure | null {
+  const result = resolvePointerTarget(action);
+  return 'reason' in result && !action.detailed ? null : result;
 }

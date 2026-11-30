@@ -541,8 +541,9 @@ describe('A-14 smart-scroll wheel: uncertain dispatch must not be re-issued in-p
     (smartScrollTool as any).resolveAffinityTab = vi.fn().mockResolvedValue({ id: tabId });
     installActiveTabChrome(tabId);
     passthroughSession();
+    let scrollTop = 0;
     vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(
-      async (_target: any, fnName: string) => {
+      async (_target: any, fnName: string, args) => {
         if (fnName === 'inPageFindSmartScrollTarget') {
           return [
             {
@@ -555,7 +556,7 @@ describe('A-14 smart-scroll wheel: uncertain dispatch must not be re-issued in-p
                 width: 800,
                 height: 600,
                 scrollLeft: 0,
-                scrollTop: 0,
+                scrollTop,
                 scrollWidth: 800,
                 scrollHeight: 1200,
                 clientWidth: 800,
@@ -568,7 +569,11 @@ describe('A-14 smart-scroll wheel: uncertain dispatch must not be re-issued in-p
             },
           ] as any;
         }
-        return [{ result: { success: true } }] as any;
+        if (fnName === 'inPagePerformSmartScroll') {
+          scrollTop += Number(args?.[3] ?? 0);
+          return [{ result: { success: true, newScrollTop: scrollTop } }] as any;
+        }
+        return [];
       },
     );
   });
@@ -607,5 +612,9 @@ describe('A-14 smart-scroll wheel: uncertain dispatch must not be re-issued in-p
 
     expect(inPageScrollCalls()).toHaveLength(1);
     expect(res.isError).toBe(false);
+    expect(JSON.parse(res.content[0].text as string)).toMatchObject({
+      scrolledPixels: 500,
+      interaction: { verification: { status: 'verified' } },
+    });
   });
 });

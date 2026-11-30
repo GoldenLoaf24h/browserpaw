@@ -126,7 +126,6 @@ export function dispatchDebug(
         levels: levelList(options.level),
         pattern: options.grep,
         limit: optionalInteger(options.limit, 'Console limit', 0, 2000),
-        waitMs: optionalInteger(options.wait, 'Console wait', 1, 300000),
       });
     }
     case 'network start': {
@@ -210,7 +209,6 @@ export function dispatchDebug(
       return run('chrome_debug', { action: 'emulate_reset' });
     case 'emulate': {
       argumentCount(command, 0);
-      if (options.reset === true) return run('chrome_debug', { action: 'emulate_reset' });
       const size = viewport(options.viewport);
       const mobile = options.mobile === true;
       if (mobile && !size) throw new CommandError('--mobile requires --viewport WIDTHxHEIGHT.');

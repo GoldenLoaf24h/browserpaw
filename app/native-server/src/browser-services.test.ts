@@ -20,6 +20,25 @@ describe('Native task and skill entry points', () => {
   const data = (value: { content: Array<{ type: string; text?: string }> }) =>
     JSON.parse(value.content[0].text!);
 
+  it.each(['run', 'validate'])(
+    'rejects existing tab selection for a skill %s before opening a page',
+    async (action) => {
+      const call = jest.fn();
+      const service = createBrowserServices(call, root);
+      const result = await service.execute('chrome_skill', {
+        action,
+        id: 'example-read',
+        tabId: 9,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        code: 'unsupported_skill_context',
+        requestDispatched: false,
+      });
+      expect(call).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(['open-with-id', 'open-without-id', 'step'])(
     'keeps unknown delivery and non-text content through skill validation (%s)',
     async (phase) => {

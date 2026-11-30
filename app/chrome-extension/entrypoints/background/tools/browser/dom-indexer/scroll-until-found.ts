@@ -1,33 +1,21 @@
 import type { ScrollUntilFoundOptions, ScrollUntilFoundResult } from 'chrome-mcp-shared';
+import { resolveAriaRole } from './aria-roles';
 import { composedParent, extractComposedVisibleText } from './composed-dom';
 import { querySelectorAllDeep, querySelectorDeep } from './deep-query';
 import { createDomQueryCache } from './dom-cache';
-import { findExistingElementIndex, indexElement } from './index-state';
+import {
+  derefElement,
+  findExistingElementIndex,
+  getIsolatedIndexMap,
+  indexElement,
+} from './index-state';
 import { collapseNestedLocatorMatches, isLocatorCandidateVisible } from './locators';
 import { inPageFindSmartScrollTarget } from './smart-scroll';
 
-const TEXTBOX_INPUT_TYPES = new Set(['text', 'email', 'tel', 'url', 'number', '']);
 const MAX_STEPS = 1000;
 const MAX_STEP_PX = 100_000;
 
-type ScrollStopReason =
-  | 'found'
-  | 'not_found'
-  | 'at_edge'
-  | 'max_steps'
-  | 'timeout'
-  | 'stalled'
-  | 'container_not_found'
-  | 'ambiguous';
-
-type ScrollUntilFoundOutcome = ScrollUntilFoundResult & {
-  reason?: ScrollStopReason;
-  atEdge?: boolean;
-  budgetExhausted?: boolean;
-  ambiguous?: boolean;
-};
-
-function panicMessage(message: string): ScrollUntilFoundOutcome {
+function panicMessage(message: string): ScrollUntilFoundResult {
   return {
     found: false,
     stepsTaken: 0,
@@ -45,7 +33,7 @@ function panicMessage(message: string): ScrollUntilFoundOutcome {
  */
 export async function inPageScrollUntilFound(
   options: ScrollUntilFoundOptions,
-): Promise<ScrollUntilFoundOutcome> {
+): Promise<ScrollUntilFoundResult> {
   const query = options?.query?.trim();
   const selector = options?.selector?.trim();
   if (!query && !selector) {
@@ -53,7 +41,8 @@ export async function inPageScrollUntilFound(
   }
 
   const maxSteps = Math.min(Math.max(1, options?.maxSteps ?? 10), MAX_STEPS);
-  const direction = options?.direction === 'up' ? 'up' : 'down';
+  const edge = options?.edge;
+  const direction = edge ? (edge === 'top' ? 'up' : 'down') : (options?.direction ?? 'down');
   const settleMs = Math.min(Math.max(50, options?.settleMs ?? 150), 1000);
   const timeoutMs = Math.min(Math.max(1000, options?.timeoutMs ?? 15000), 60000);
   const startTime = Date.now();
@@ -70,7 +59,18 @@ export async function inPageScrollUntilFound(
   }
 
   let container: HTMLElement | undefined;
-  if (options?.containerSelector) {
+  if (options?.containerRef !== undefined) {
+    const match = derefElement(getIsolatedIndexMap().get(options.containerRef));
+    if (!(match instanceof HTMLElement) || !match.isConnected || match.ownerDocument !== document) {
+      return {
+        ...panicMessage(
+          `Container ref [${options.containerRef}] is no longer in this document; observe again before scrolling`,
+        ),
+        reason: 'container_not_found',
+      };
+    }
+    container = match;
+  } else if (options?.containerSelector) {
     let matches: Element[] = [];
     try {
       matches = querySelectorAllDeep(options.containerSelector, document);
@@ -132,46 +132,6 @@ export async function inPageScrollUntilFound(
       : Math.min(Math.max(1, options.stepPx), MAX_STEP_PX);
 
   const expectedRole = options?.role?.trim().toLowerCase();
-  function inferElementRole(el: Element): string | null {
-    const explicitRole = el.getAttribute('role')?.trim().toLowerCase();
-    if (explicitRole) return explicitRole;
-    const tag = el.tagName.toLowerCase();
-    if (tag === 'button') return 'button';
-    if (tag === 'a' && el.hasAttribute('href')) return 'link';
-    if (tag === 'input') {
-      const type = (el.getAttribute('type') || 'text').trim().toLowerCase();
-      if (type === 'button' || type === 'submit' || type === 'reset') return 'button';
-      if (type === 'checkbox') return 'checkbox';
-      if (type === 'radio') return 'radio';
-      if (type === 'search') return 'searchbox';
-      if (TEXTBOX_INPUT_TYPES.has(type)) return 'textbox';
-      return null;
-    }
-    if (tag === 'textarea') return 'textbox';
-    if (tag === 'select') return 'combobox';
-    if (tag === 'article') return 'article';
-    if (tag === 'nav') return 'navigation';
-    if (tag === 'main') return 'main';
-    if (tag === 'header') return 'banner';
-    if (tag === 'footer') return 'contentinfo';
-    if (tag === 'aside') return 'complementary';
-    if (tag === 'form') return 'form';
-    if (tag === 'dialog') return 'dialog';
-    if (tag === 'img') return 'img';
-    if (/^h[1-6]$/.test(tag)) return 'heading';
-    if (tag === 'ul' || tag === 'ol') return 'list';
-    if (tag === 'li') return 'listitem';
-    if (tag === 'table') return 'table';
-    if (tag === 'tr') return 'row';
-    if (tag === 'td') return 'cell';
-    if (tag === 'th') return 'columnheader';
-    return null;
-  }
-
-  function roleMatches(el: Element): boolean {
-    if (!expectedRole) return true;
-    return inferElementRole(el) === expectedRole;
-  }
 
   function probeTarget(): { element: Element; text: string; ambiguous: boolean } | null {
     if (typeof document === 'undefined') return null;
@@ -193,7 +153,8 @@ export async function inPageScrollUntilFound(
 
     const matches = new Map<Element, string>();
     for (const element of candidates) {
-      if (!roleMatches(element) || !isLocatorCandidateVisible(element, stepCache)) continue;
+      if (expectedRole && resolveAriaRole(element) !== expectedRole) continue;
+      if (!isLocatorCandidateVisible(element, stepCache)) continue;
       const label = element.getAttribute('aria-label')?.trim() ?? '';
       const visibleText = extractComposedVisibleText(
         element,
@@ -229,6 +190,12 @@ export async function inPageScrollUntilFound(
     return container.scrollTop;
   }
 
+  function getScrollHeight(): number {
+    return container
+      ? container.scrollHeight
+      : Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0);
+  }
+
   function doScroll(delta: number): void {
     if (!container) {
       window.scrollBy({ top: delta, left: 0, behavior: 'instant' as any });
@@ -238,40 +205,19 @@ export async function inPageScrollUntilFound(
   }
 
   function atScrollEdge(): boolean {
-    if (!container) {
-      const scrollY = window.scrollY || document.documentElement?.scrollTop || 0;
-      const clientHeight = window.innerHeight || 600;
-      const documentScrollHeight = Math.max(
-        document.documentElement?.scrollHeight || 0,
-        document.body?.scrollHeight || 0,
-      );
-      if (documentScrollHeight <= 0) return false;
-      const scrollHeight = Math.max(documentScrollHeight, clientHeight);
-      return direction === 'down' ? scrollY + clientHeight >= scrollHeight - 0.5 : scrollY <= 0.5;
-    }
-    const scrollHeight = container.scrollHeight || 0;
-    const clientHeight = container.clientHeight || 0;
+    const scrollHeight = getScrollHeight();
+    const clientHeight = container?.clientHeight ?? window.innerHeight;
     if (scrollHeight <= 0 || clientHeight <= 0) return false;
-    return direction === 'down'
-      ? container.scrollTop + clientHeight >= scrollHeight - 0.5
-      : container.scrollTop <= 0.5;
+    const position = getScrollPos();
+    return direction === 'down' ? position + clientHeight >= scrollHeight - 0.5 : position <= 0.5;
   }
 
-  function contentSnapshot(): { height: number; width: number; nodes: number } {
-    if (container) {
-      return {
-        height: container.scrollHeight || 0,
-        width: container.scrollWidth || 0,
-        nodes: container.querySelectorAll('*').length,
-      };
-    }
+  function contentSnapshot(): { height: number; width: number } {
     return {
-      height: Math.max(
-        document.documentElement?.scrollHeight || 0,
-        document.body?.scrollHeight || 0,
-      ),
-      width: Math.max(document.documentElement?.scrollWidth || 0, document.body?.scrollWidth || 0),
-      nodes: document.body?.querySelectorAll('*').length ?? 0,
+      height: getScrollHeight(),
+      width:
+        container?.scrollWidth ??
+        Math.max(document.documentElement?.scrollWidth || 0, document.body?.scrollWidth || 0),
     };
   }
 
@@ -284,6 +230,7 @@ export async function inPageScrollUntilFound(
   let timedOut = false;
   let budgetExhausted = false;
   let sawEdge = false;
+  let stopAfterProbe = false;
   let ambiguous = false;
   let mutationCount = 0;
 
@@ -311,15 +258,33 @@ export async function inPageScrollUntilFound(
         break;
       }
 
+      if (container && !container.isConnected) {
+        return {
+          ...panicMessage('The selected scroll container was detached; observe the page again'),
+          reason: 'container_not_found',
+          stepsTaken,
+          scrolledPx: totalScrolledPx,
+        };
+      }
       const target = probeTarget();
       if (target) {
         ambiguous = target.ambiguous;
         const hit = target.element;
-        if (options?.actionOnFound === 'focus') {
+        if (!ambiguous && options?.actionOnFound === 'focus') {
           try {
             (hit as HTMLElement).focus?.({ preventScroll: true });
           } catch {}
-        } else if (options?.actionOnFound !== 'none') {
+        } else if (!ambiguous && options?.actionOnFound !== 'none' && container) {
+          const rect = hit.getBoundingClientRect();
+          const port = container.getBoundingClientRect();
+          const top = port.top + container.clientTop;
+          const bottom = top + container.clientHeight;
+          if (hit !== container && (rect.top < top || rect.bottom > bottom)) {
+            const before = getScrollPos();
+            doScroll((rect.top + rect.bottom - top - bottom) / 2);
+            totalScrolledPx += Math.abs(getScrollPos() - before);
+          }
+        } else if (!ambiguous && options?.actionOnFound !== 'none') {
           const windowTop = window.scrollY;
           const ancestorTops = new Map<Element, number>();
           for (let ancestor = composedParent(hit); ancestor; ancestor = composedParent(ancestor)) {
@@ -363,6 +328,7 @@ export async function inPageScrollUntilFound(
         };
       }
 
+      if (stopAfterProbe) break;
       if (step === maxSteps) {
         budgetExhausted = true;
         break;
@@ -370,7 +336,16 @@ export async function inPageScrollUntilFound(
 
       const beforeSnapshot = contentSnapshot();
       const beforeMutationCount = mutationCount;
-      const delta = direction === 'up' ? -stepPx : stepPx;
+      const position = getScrollPos();
+      const delta =
+        edge === 'top'
+          ? -position
+          : edge === 'bottom'
+            ? Math.max(0, getScrollHeight() - (container?.clientHeight ?? window.innerHeight)) -
+              position
+            : direction === 'up'
+              ? -stepPx
+              : stepPx;
       doScroll(delta);
       stepsTaken++;
 
@@ -385,7 +360,6 @@ export async function inPageScrollUntilFound(
       const contentChanged =
         afterSnapshot.height !== lastSnapshot.height ||
         afterSnapshot.width !== lastSnapshot.width ||
-        afterSnapshot.nodes !== lastSnapshot.nodes ||
         afterSnapshot.height !== beforeSnapshot.height ||
         afterSnapshot.width !== beforeSnapshot.width;
       const domChanged =
@@ -395,7 +369,7 @@ export async function inPageScrollUntilFound(
 
       if (atScrollEdge()) {
         sawEdge = true;
-        if (!contentChanged && !domChanged) break;
+        stopAfterProbe = !contentChanged && !domChanged;
       }
 
       if (moved > 0.5) {
@@ -405,7 +379,7 @@ export async function inPageScrollUntilFound(
         // pinned. Treat that as progress rather than a stall.
         stallCount = 0;
       } else {
-        if (stallCount === 0 && !container && !options?.containerSelector) {
+        if (!stopAfterProbe && stallCount === 0 && !container && !edge) {
           try {
             const smart = inPageFindSmartScrollTarget({ direction });
             if (smart.found && !smart.isWindow && smart.selector) {
@@ -434,7 +408,7 @@ export async function inPageScrollUntilFound(
   }
 
   if (atScrollEdge()) sawEdge = true;
-  const reason: ScrollStopReason = sawEdge
+  const reason = sawEdge
     ? 'at_edge'
     : budgetExhausted
       ? 'max_steps'

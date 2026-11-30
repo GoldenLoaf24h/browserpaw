@@ -1,0 +1,100 @@
+import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
+import { tryParseCallResult } from './browser-tasks';
+import type { CommandContext } from './command-context';
+import { commandFailed } from './command-result';
+import { argumentCount, CommandError, integer } from './command-utils';
+import { browserPawHome, loadLearnedWorkflows, matchLearnedWorkflows } from './learned-recipes';
+
+export function dispatchNavigation(
+  command: ParsedCommand,
+  context: CommandContext,
+): Promise<CallToolResult> | undefined {
+  const { name } = command;
+  const [first] = command.operands;
+  const { run, taskId } = context;
+  switch (name) {
+    case 'open':
+      return openPage(command, context);
+    case 'nav':
+      return navigatePage(command, context);
+    case 'tab focus':
+      argumentCount(command, 1);
+      return run('chrome_switch_tab', { tabId: integer(first, 'Tab ID'), background: false });
+    case 'tab close':
+      argumentCount(command, 1, Infinity);
+      if (taskId) throw new CommandError('Use task finish to close task-owned pages.');
+      return run(
+        'chrome_close_tabs',
+        { tabIds: command.operands.map((id) => integer(id, 'Tab ID')) },
+        false,
+      );
+    default:
+      return undefined;
+  }
+}
+
+async function openPage(command: ParsedCommand, { run, task, taskId, tabId }: CommandContext) {
+  const { options } = command;
+  const [first] = command.operands;
+  argumentCount(command, 1);
+  if (taskId && options.foreground)
+    throw new CommandError('Open the task page in the background, then use tab focus.');
+  const opened = await (tabId !== undefined
+    ? run('chrome_navigate', {
+        url: first,
+        ...(options.foreground ? { background: false } : {}),
+      })
+    : taskId
+      ? task('open', { url: first })
+      : run(
+          'chrome_navigate',
+          { url: first, newTab: true, background: !options.foreground },
+          false,
+        ));
+  const data = taskId && tabId === undefined ? tryParseCallResult(opened) : undefined;
+  return attachMatchedRecipes(
+    data?.ok === true && typeof data.tabId === 'number'
+      ? { ...opened, content: [], structuredContent: { ...data, created: true } }
+      : opened,
+    first,
+  );
+}
+
+async function navigatePage(command: ParsedCommand, { run }: CommandContext) {
+  const [first] = command.operands;
+  argumentCount(command, 1);
+  const navigated = await run(
+    'chrome_navigate',
+    first === 'reload' ? { refresh: true } : { url: first },
+  );
+  return attachMatchedRecipes(navigated, first);
+}
+
+function attachMatchedRecipes(result: CallToolResult, url: string): CallToolResult {
+  if (commandFailed(result) || !/^https?:\/\//i.test(url)) return result;
+  try {
+    const active = loadLearnedWorkflows(browserPawHome(), { includeCandidates: false });
+    const matches = matchLearnedWorkflows(active, { url })
+      .filter(
+        ({ urlMatch }) => urlMatch?.specificity === 'path' || urlMatch?.specificity === 'query',
+      )
+      .slice(0, 3);
+    if (!matches.length) return result;
+    const data = tryParseCallResult(result) ?? {};
+    return {
+      ...result,
+      structuredContent: {
+        ...data,
+        matchedRecipes: matches.map((item) => ({
+          id: item.id,
+          name: item.name,
+          command: item.command,
+          ...(item.urlMatch ? { specificity: item.urlMatch.specificity } : {}),
+          ...(item.confidence === undefined ? {} : { confidence: item.confidence }),
+        })),
+      },
+    };
+  } catch {
+    return result;
+  }
+}

@@ -177,7 +177,7 @@ describe('G3 Iframe Interaction Regression & Real Dynamic Probe Tests', () => {
   });
 
   describe('batch click interception subframe routing and local coordinates', () => {
-    it('dispatches inPageCheckInterception to target frameId with local coordinates', async () => {
+    it('revalidates the exact point in the target frame coordinate space', async () => {
       const tabId = 1;
       const { batchActionsTool } =
         await import('../entrypoints/background/tools/browser/batch-actions');
@@ -212,9 +212,9 @@ describe('G3 Iframe Interaction Regression & Real Dynamic Probe Tests', () => {
 
       vi.spyOn(engine, 'executeInPage').mockImplementation(
         async (target: any, fnName: string, args?: any[]) => {
-          if (fnName === 'inPageCheckInterception') {
+          if (fnName === 'inPageCheckOcclusion') {
             interceptionCall = { target, args: args || [] };
-            return [{ result: { intercepted: false } }] as any;
+            return [{ result: { x: 20, y: 30 } }] as any;
           }
           if (fnName === 'inPageWaitForActionable') {
             return [{ result: { success: true } }] as any;
@@ -235,9 +235,11 @@ describe('G3 Iframe Interaction Regression & Real Dynamic Probe Tests', () => {
 
       expect(interceptionCall).toBeDefined();
       expect(interceptionCall?.target).toEqual({ tabId, frameIds: [4] });
-      expect(interceptionCall?.args[0]).toBe(402);
-      expect(interceptionCall?.args[1]).toBe(20);
-      expect(interceptionCall?.args[2]).toBe(30);
+      expect(interceptionCall?.args[0]).toMatchObject({
+        node: 402,
+        detailed: true,
+        point: { x: 20, y: 30 },
+      });
     });
   });
 });

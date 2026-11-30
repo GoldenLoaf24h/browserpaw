@@ -460,19 +460,22 @@ describe('Phase 2: Extension security hardening & MV3 SW resilience', () => {
       await cdpSessionManager.attach(tabId, 'owner-a');
       await cdpSessionManager.enableDomain(tabId, 'CSS');
       await cdpSessionManager.detach(tabId, 'owner-a');
-      await (cdpSessionManager as any).storageWriteQueue;
 
       expect(alarmCreate).toHaveBeenCalledWith(
         `browserpaw-cdp-idle-detach:${tabId}`,
         expect.objectContaining({ when: expect.any(Number) }),
       );
-      expect(mem.store.browserpaw_cdp_sessions_v1?.[String(tabId)]?.domains).toContain('CSS');
+      const persisted = () => mem.store.browserpaw_cdp_sessions_v1?.[String(tabId)];
+      await vi.waitFor(() => {
+        expect(persisted()?.domains).toContain('CSS');
+        expect(persisted()?.idleDetachAt).toEqual(expect.any(Number));
+      });
 
       // Simulate SW restart: wipe in-memory manager maps while preserving storage.session + attached target
       const savedSessionMap = structuredClone(mem.store.browserpaw_cdp_sessions_v1);
       savedSessionMap[String(tabId)].idleDetachAt = Date.now() - 1000;
       await cdpSessionManager.detachDebugger(tabId);
-      await (cdpSessionManager as any).storageWriteQueue;
+      await vi.waitFor(() => expect(persisted()).toBeUndefined());
       detachMock.mockClear();
       sendCommandMock.mockClear();
       mem.store.browserpaw_cdp_sessions_v1 = savedSessionMap;
@@ -486,7 +489,7 @@ describe('Phase 2: Extension security hardening & MV3 SW resilience', () => {
 
       // Now simulate another cold wake where the idle alarm fires after deadline
       await cdpSessionManager.detachDebugger(tabId);
-      await (cdpSessionManager as any).storageWriteQueue;
+      await vi.waitFor(() => expect(persisted()).toBeUndefined());
       detachMock.mockClear();
       mem.store.browserpaw_cdp_sessions_v1 = {
         [String(tabId)]: {
@@ -498,9 +501,8 @@ describe('Phase 2: Extension security hardening & MV3 SW resilience', () => {
       };
 
       await cdpSessionManager.handleIdleDetachAlarm(tabId);
-      await (cdpSessionManager as any).storageWriteQueue;
       expect(detachMock).toHaveBeenCalledWith({ tabId });
-      expect(mem.store.browserpaw_cdp_sessions_v1?.[String(tabId)]).toBeUndefined();
+      await vi.waitFor(() => expect(persisted()).toBeUndefined());
     });
   });
 });

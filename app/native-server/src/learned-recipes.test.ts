@@ -233,43 +233,24 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     ).rejects.toThrow(/already used by a built-in or active Skill.*distinct ID/);
   });
 
-  it('forwards --tab routing to chrome_skill for verified skills', async () => {
-    writeActiveSkill(homeDir, 'tabbed-skill', {
-      id: 'tabbed-skill',
-      name: 'Tabbed skill',
-      domains: ['example.com'],
-      inputSchema: { type: 'object', properties: {} },
-    });
-    mockedBrowserCall
-      .mockResolvedValueOnce(
-        result({
-          id: 'tabbed-skill',
-          status: 'active',
-          definition: { inputSchema: { type: 'object', properties: {} } },
-        }),
-      )
-      .mockResolvedValueOnce(result({ success: true }));
-
-    await dispatchCommand(
-      parseCommand(['recipe', 'run', 'tabbed-skill', '--tab', '7']),
-      new AbortController().signal,
-    );
-
-    expect(mockedBrowserCall).toHaveBeenNthCalledWith(
-      1,
-      'chrome_skill',
-      expect.objectContaining({ action: 'get', id: 'tabbed-skill', tabId: 7 }),
-      'cli-tab:7',
-      expect.any(AbortSignal),
-    );
-    expect(mockedBrowserCall).toHaveBeenNthCalledWith(
-      2,
-      'chrome_skill',
-      expect.objectContaining({ action: 'run', id: 'tabbed-skill', tabId: 7 }),
-      'cli-tab:7',
-      expect.any(AbortSignal),
-    );
-  });
+  it.each(['run', 'validate'])(
+    'rejects --tab before dispatching verified skill %s',
+    async (action) => {
+      writeActiveSkill(homeDir, 'tabbed-skill', {
+        id: 'tabbed-skill',
+        name: 'Tabbed skill',
+        domains: ['example.com'],
+        inputSchema: { type: 'object', properties: {} },
+      });
+      await expect(
+        dispatchCommand(
+          parseCommand(['recipe', action, 'tabbed-skill', '--tab', '7']),
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow(/omit .*--tab/i);
+      expect(mockedBrowserCall).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps caller context authoritative over legacy recipe step options', async () => {
     writeSavedRecipe(homeDir, 'legacy-context', [['click', 'css:#go', '--tab', '99']]);
@@ -364,7 +345,7 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
         expect(content).not.toContain('x-hot (x.com)');
       }
 
-      // Opening x.com returns matchedRecipes hint automatically
+      // A home page without a matching route gets no workflow hint.
       mockedBrowserCall.mockResolvedValueOnce({
         content: [{ type: 'text', text: JSON.stringify({ success: true, tabId: 42 }) }],
         isError: false,
@@ -376,10 +357,7 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
       const matchedIds = (
         (opened.structuredContent?.matchedRecipes as Array<{ id: string }> | undefined) ?? []
       ).map((item) => item.id);
-      expect(matchedIds).not.toContain('x-hot');
-      expect(matchedIds).toEqual(
-        expect.arrayContaining(['x-search-thread', 'x-profile-posts', 'x-visible-thread']),
-      );
+      expect(matchedIds).toEqual([]);
 
       // Candidate recipes remain explicitly runnable without entering automatic routing.
       mockedBrowserCall.mockClear();
@@ -843,18 +821,54 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
       command: `browserpaw recipe run ${id}`,
       sourcePath: `/tmp/${id}.json`,
     });
-    const ranked = matchLearnedWorkflows(
-      [
-        summary('github-issue-thread', ['issue', 'issues', 'pr', 'comments']),
-        summary('x-profile-posts', ['profile', 'user', 'posts']),
-      ],
-      { query: 'profile' },
-    );
+    const entries = [
+      {
+        ...summary('github-issue-thread', ['issue', 'issues', 'pr', 'comments']),
+        description: 'Read discussion responses.',
+      },
+      summary('x-profile-posts', ['profile', 'user', 'posts']),
+    ];
+    const ranked = matchLearnedWorkflows(entries, { query: 'profile' });
     expect(ranked[0]?.id).toBe('x-profile-posts');
     expect(ranked.find((entry) => entry.id === 'github-issue-thread')).toBeUndefined();
+    expect(matchLearnedWorkflows(entries, { query: 'paper tissues' })).toEqual([]);
+    expect(matchLearnedWorkflows(entries, { query: 'unavailable-issue-recipe' })).toEqual([]);
+    expect(matchLearnedWorkflows(entries, { query: 'discussion' })).toEqual([]);
+    expect(matchLearnedWorkflows(entries, { query: 'Read issues.' })[0]?.id).toBe(
+      'github-issue-thread',
+    );
+    expect(matchLearnedWorkflows(entries, { query: '查profile资料' })[0]?.id).toBe(
+      'x-profile-posts',
+    );
   });
 
-  it('scores structured URL paths and query keys above host-only matches', () => {
+  it('requires URL route evidence before attaching an automatic hint', async () => {
+    const domain = 'example.net';
+    for (const [id, startUrl] of [
+      ['host-only-hint', undefined],
+      ['matching-route-hint', `https://${domain}/catalog`],
+    ] as const) {
+      writeActiveSkill(homeDir, id, { id, name: id, domains: [domain], startUrl });
+    }
+    const runOpen = async (pathname: string) => {
+      mockedBrowserCall.mockResolvedValueOnce({
+        content: [],
+        structuredContent: { success: true, tabId: 42 },
+      });
+      return dispatchCommand(
+        parseCommand(['open', `https://${domain}${pathname}`]),
+        new AbortController().signal,
+      );
+    };
+    const unmatched = await runOpen('/unrelated');
+    expect(unmatched.structuredContent?.matchedRecipes).toBeUndefined();
+    const matched = await runOpen('/catalog');
+    expect(matched.structuredContent?.matchedRecipes).toEqual([
+      expect.objectContaining({ id: 'matching-route-hint' }),
+    ]);
+  });
+
+  it('matches structured URL paths and query keys without suggesting unrelated bundled workflows', () => {
     const summary = (
       id: string,
       routes: LearnedWorkflowSummary['routes'],
@@ -884,14 +898,8 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     const watch = matchLearnedWorkflows(entries, {
       url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     });
-    expect(watch.map((entry) => entry.id)).toEqual([
-      'youtube-video-read',
-      'youtube-search-videos',
-      'youtube-host-only',
-    ]);
+    expect(watch.map((entry) => entry.id)).toEqual(['youtube-video-read']);
     expect(watch[0].urlMatch).toEqual({ specificity: 'query', matchedQueryKeys: ['v'] });
-    expect(watch[1].urlMatch?.specificity).toBe('host');
-    expect(watch[1].confidence).toBeLessThan(watch[0].confidence ?? 0);
 
     const results = matchLearnedWorkflows(entries, {
       url: 'https://www.youtube.com/results?search_query=typescript',

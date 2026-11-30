@@ -404,7 +404,9 @@ describe('M3 table observation semantics', () => {
 
     try {
       const standard = await readStandard();
-      expect(standard.totalElements).toBe(751);
+      expect(standard.totalElements).toBe(500);
+      expect(standard.totalCandidates).toBe(751);
+      expect(standard.omittedCandidates).toBe(251);
       expect(spanQueries).toBeLessThanOrEqual(1);
       expect(rowScans).toBeLessThanOrEqual(1);
 

@@ -1,0 +1,228 @@
+import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
+import { tryParseCallResult } from './browser-tasks';
+import type { CommandContext, Fields } from './command-context';
+import { argumentCount, CommandError, integer, parseTarget } from './command-utils';
+
+export function truncateTextResult(
+  result: CallToolResult,
+  maxChars: number,
+  extractedTarget: boolean,
+): CallToolResult {
+  if (result.isError) return result;
+  const data = extractedTarget ? tryParseCallResult(result) : result.structuredContent;
+  const extracted =
+    data?.extractedData &&
+    typeof data.extractedData === 'object' &&
+    !Array.isArray(data.extractedData)
+      ? (data.extractedData as Fields)
+      : undefined;
+  const resultEntry = Array.isArray(data?.results)
+    ? data.results.find(
+        (entry): entry is Fields =>
+          Boolean(entry) &&
+          typeof entry === 'object' &&
+          !Array.isArray(entry) &&
+          (entry as Fields).variableName === 'text',
+      )
+    : undefined;
+  let contentIndex: number | undefined = result.content?.findIndex(
+    (block) => block.type === 'text' && typeof block.text === 'string',
+  );
+  if (contentIndex !== undefined && contentIndex < 0) contentIndex = undefined;
+  const contentBlock = contentIndex === undefined ? undefined : result.content?.[contentIndex];
+  const original =
+    (typeof extracted?.text === 'string' ? extracted.text : undefined) ??
+    (typeof resultEntry?.value === 'string' ? resultEntry.value : undefined) ??
+    (contentBlock?.type === 'text' ? contentBlock.text : undefined);
+  if (original === undefined) return result;
+
+  const text = original.slice(0, maxChars);
+  const truncated = text.length !== original.length;
+  const updatedData = data ? { ...data } : undefined;
+  if (updatedData && extracted && typeof extracted.text === 'string')
+    updatedData.extractedData = { ...extracted, text };
+  if (updatedData && resultEntry) {
+    updatedData.results = (updatedData.results as Fields[]).map((entry) =>
+      entry === resultEntry || entry.variableName === 'text' ? { ...entry, value: text } : entry,
+    );
+  }
+  const content = result.content?.map((block, index) => {
+    if (extractedTarget && updatedData && index === 0 && block.type === 'text')
+      return { ...block, text: JSON.stringify(updatedData) };
+    if ((!extractedTarget || !updatedData) && index === contentIndex) return { ...block, text };
+    return block;
+  });
+  return {
+    ...result,
+    ...(content ? { content } : {}),
+    structuredContent: {
+      ...(updatedData ?? {}),
+      truncated,
+      originalChars: original.length,
+    },
+  };
+}
+
+export function dispatchActions(
+  command: ParsedCommand,
+  context: CommandContext,
+  input: unknown,
+): Promise<CallToolResult> | undefined {
+  const { name, options } = command;
+  const [first, second] = command.operands;
+  const { run, frameId, target, selector, indexOrSelector, batchAction } = context;
+  const interact = (action: string) => {
+    const fields = target(first);
+    if (fields.coordinate) {
+      if (typeof options.capture !== 'string')
+        throw new CommandError('Coordinates require --capture ID.');
+      return run('chrome_interact_index', {
+        ...fields,
+        action,
+        captureId: options.capture,
+        coordinateSpace: 'screenshot',
+        autoSnap: false,
+      });
+    }
+    if (fields.index) return run('chrome_interact_index', { ...fields, action });
+    return batchAction({ type: action, ...fields });
+  };
+  switch (name) {
+    case 'observe':
+      argumentCount(command, 0);
+      return run('chrome_read_dom', {
+        ...(options.scope ? { selector: String(options.scope).replace(/^css:/, '') } : {}),
+        ...(options.max ? { limit: integer(options.max, 'Limit') } : {}),
+        ...(options.delta ? { deltaOnly: true } : {}),
+      });
+    case 'text': {
+      argumentCount(command, 0, 1);
+      const maxChars =
+        options['max-chars'] === undefined
+          ? undefined
+          : integer(options['max-chars'], 'Character limit');
+      const result = first
+        ? batchAction({ type: 'extract', ...target(first), property: 'text', variableName: 'text' })
+        : run('chrome_get_markdown', options.content ? { fit: true } : {});
+      return maxChars === undefined
+        ? result
+        : result.then((value) => truncateTextResult(value, maxChars, first !== undefined));
+    }
+    case 'find':
+      argumentCount(command, 1);
+      return run('chrome_grep', {
+        query: first,
+        isRegex: !!options.regex,
+        autoScroll: !!options.scroll,
+      });
+    case 'screenshot':
+      argumentCount(command, 0, 1);
+      return run('chrome_screenshot', {
+        ...(first
+          ? /^\d+$/.test(first)
+            ? { targetIndex: integer(first, 'Ref') }
+            : { selector: selector(first) }
+          : {}),
+        fullPage: !!options.full,
+        savePng: false,
+        saveToDisk: false,
+        format: typeof options.out === 'string' && /\.jpe?g$/i.test(options.out) ? 'jpeg' : 'png',
+      });
+    case 'click':
+      argumentCount(command, 1);
+      if (options.double && options.right)
+        throw new CommandError('Select either --double or --right.');
+      return interact(options.double ? 'double_click' : options.right ? 'right_click' : 'click');
+    case 'hover':
+      argumentCount(command, 1);
+      return interact('hover');
+    case 'fill': {
+      argumentCount(command, options.input ? 1 : 2);
+      const text = options.input ? input : second;
+      if (typeof text !== 'string') throw new CommandError('Fill input must be text.');
+      const fields = target(first);
+      if (fields.coordinate) throw new CommandError('Fill requires a ref or strict locator.');
+      const fill = { ...fields, text, clear: !options.append };
+      return fields.index ? run('chrome_fill_index', fill) : batchAction({ type: 'fill', ...fill });
+    }
+    case 'select': {
+      argumentCount(command, 1, Infinity);
+      if (second === undefined) return run('chrome_get_dropdown_options', indexOrSelector(first));
+      const fields = target(first);
+      if (fields.coordinate) throw new CommandError('Select requires a ref or strict locator.');
+      const selectValues = command.operands.slice(1);
+      return fields.index
+        ? run('chrome_fill_index', {
+            ...fields,
+            text: second,
+            selectValues,
+          })
+        : selectValues.length === 1
+          ? batchAction({ type: 'fill', ...fields, text: second, selectValues })
+          : Promise.reject(new CommandError('Use an observed ref to select multiple values.'));
+    }
+    case 'press': {
+      argumentCount(command, 1, 2);
+      const fields = second ? target(second) : frameId === undefined ? {} : { frameId };
+      if ('coordinate' in fields) throw new CommandError('Press requires a ref or strict locator.');
+      const { targetText, ...locator } = fields as Fields;
+      return run('chrome_keyboard', {
+        keys: first,
+        ...locator,
+        ...(targetText ? { text: targetText } : {}),
+      });
+    }
+    case 'scroll': {
+      argumentCount(command, 0, 1);
+      const directions = ['up', 'down', 'top', 'bottom'].filter((key) => options[key]);
+      if (directions.length > 1) throw new CommandError('Select a single scroll direction.');
+      const edge = options.top || options.bottom;
+      if (edge && options.by)
+        throw new CommandError('Use --by with a direction or select a page edge.');
+      return run('chrome_smart_scroll', {
+        ...(first ? indexOrSelector(first) : {}),
+        direction: options.top ? 'top' : options.bottom ? 'bottom' : (directions[0] ?? 'down'),
+        ...(edge
+          ? { toEdge: true }
+          : options.by
+            ? { amount: integer(options.by, 'Scroll distance') }
+            : {}),
+      });
+    }
+    case 'drag': {
+      argumentCount(command, 2);
+      const start = target(first);
+      const end = parseTarget(second);
+      if ((!start.index && !start.coordinate) || (!end.index && !end.coordinate))
+        throw new CommandError('Drag requires refs or capture coordinates.');
+      if ((start.coordinate || end.coordinate) && !options.capture)
+        throw new CommandError('Coordinates require --capture ID.');
+      return run('chrome_interact_index', {
+        ...start,
+        end,
+        action: 'drag',
+        ...(options.capture ? { captureId: options.capture, coordinateSpace: 'screenshot' } : {}),
+      });
+    }
+    case 'upload': {
+      argumentCount(command, 2, Infinity);
+      const fields = indexOrSelector(first);
+      return run('chrome_upload_file', {
+        ...fields,
+        filePaths: command.operands.slice(1),
+        multiple: command.operands.length > 2,
+      });
+    }
+    case 'dialog':
+      argumentCount(command, 1);
+      if (first !== 'accept' && first !== 'dismiss')
+        throw new CommandError('Use dialog accept or dismiss.');
+      return run('chrome_handle_dialog', {
+        action: first,
+        dialogId: options.id,
+        promptText: options.text,
+      });
+    default:
+      return undefined;
+  }
+}

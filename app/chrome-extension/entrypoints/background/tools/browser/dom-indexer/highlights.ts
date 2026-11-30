@@ -1,11 +1,7 @@
 import type { IndexedElement } from 'chrome-mcp-shared';
-import { derefElement, getIsolatedIndexMap } from './index-state';
-import {
-  extractCleanElementText,
-  findIndexedElement,
-  inPageRemoveHighlights,
-  probeElementPointerReachability,
-} from '../dom-indexer';
+import { derefElement, findIndexedElement, getIsolatedIndexMap } from './index-state';
+import { extractCleanElementText } from './element-text';
+import { probeElementPointerReachability } from './pointer-reachability';
 import { planScrollToReveal } from './occlusion-scroll';
 import { createDomQueryCache } from './dom-cache';
 
@@ -200,4 +196,16 @@ export function inPageRenderHighlights(indexedElements: IndexedElement[]): void 
   }
 
   (document.body || document.documentElement).appendChild(overlay);
+}
+
+/**
+ * Remove Set-of-Mark visual badges overlay if present.
+ */
+export function inPageRemoveHighlights(): boolean {
+  const overlay = document.getElementById('__mcp_som_overlay_container__');
+  if (overlay) {
+    overlay.remove();
+    return true;
+  }
+  return false;
 }

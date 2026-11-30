@@ -48,6 +48,9 @@ if (typeof globalThis.chrome === 'undefined') {
       onCreated: { addListener: vi.fn(), removeListener: vi.fn() },
       onUpdated: { addListener: vi.fn(), removeListener: vi.fn() },
     },
+    scripting: {
+      executeScript: vi.fn().mockResolvedValue([]),
+    },
     webRequest: {
       onBeforeRequest: { addListener: vi.fn(), removeListener: vi.fn() },
       onCompleted: { addListener: vi.fn(), removeListener: vi.fn() },

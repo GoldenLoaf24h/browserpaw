@@ -28,6 +28,10 @@ const dispatch = jest.mocked(dispatchCommand);
 describe('CLI host transport', () => {
   const server = new Server();
   const host = { isConnected: true } as NativeMessagingHost;
+  const extensionCall = jest.fn(async (..._args: unknown[]): Promise<unknown> => undefined);
+  (
+    host as unknown as { sendRequestToExtensionAndWait: typeof extensionCall }
+  ).sendRequestToExtensionAndWait = extensionCall;
   const post = (argv: string[], requestId = randomUUID()) =>
     fetch(`http://127.0.0.1:${server.port}/v1/run`, {
       method: 'POST',
@@ -40,6 +44,7 @@ describe('CLI host transport', () => {
     await server.stop();
     rmSync(directory, { recursive: true, force: true });
   });
+  afterEach(() => extensionCall.mockReset());
 
   it('requires the local token and exposes no MCP transport', async () => {
     const base = `http://127.0.0.1:${server.port}`;
@@ -167,6 +172,172 @@ describe('CLI host transport', () => {
       release();
     }
     expect((await first).status).toBe(200);
+  });
+
+  function writeActiveTask(taskId: string, tabId: number, browserInstanceId = 'browser-1'): void {
+    mkdirSync(join(directory, '.browserpaw'), { recursive: true });
+    writeFileSync(
+      join(directory, '.browserpaw', 'tasks.json'),
+      JSON.stringify({
+        version: 1,
+        tasks: {
+          [taskId]: {
+            id: taskId,
+            name: 'Leased task',
+            status: 'active',
+            maxPages: 8,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            pages: [
+              {
+                tabId,
+                url: 'https://locked.example/',
+                documentId: `doc-${tabId}`,
+                browserInstanceId,
+                ownership: 'owned',
+                state: 'active',
+                openedAt: Date.now(),
+                lastVerifiedAt: Date.now(),
+              },
+            ],
+            pendingCreations: [],
+          },
+        },
+      }),
+    );
+  }
+
+  function extensionPayload(payload: unknown) {
+    return {
+      status: 'success',
+      data: {
+        isError: false,
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+      },
+    };
+  }
+
+  it('refuses to close a window containing an active task page', async () => {
+    writeActiveTask(randomUUID(), 9);
+    extensionCall.mockResolvedValueOnce(
+      extensionPayload({
+        browserInstanceId: 'browser-1',
+        windows: [{ windowId: 5, tabs: [{ tabId: 8 }, { tabId: 9 }] }],
+      }),
+    );
+    dispatch.mockClear();
+    const response = await post(['window', 'close', '5']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'active_task_tab' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('refuses to close a group containing an active task page', async () => {
+    writeActiveTask(randomUUID(), 9);
+    extensionCall
+      .mockResolvedValueOnce(extensionPayload({ browserInstanceId: 'browser-1', windows: [] }))
+      .mockResolvedValueOnce(extensionPayload({ success: true, groups: [{ id: 7, tabIds: [9] }] }));
+    dispatch.mockClear();
+    const response = await post(['group', 'close', '7']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'active_task_tab' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('refuses to ungroup an active task page from explicit tab operands', async () => {
+    writeActiveTask(randomUUID(), 9);
+    extensionCall.mockResolvedValueOnce(
+      extensionPayload({ browserInstanceId: 'browser-1', windows: [] }),
+    );
+    dispatch.mockClear();
+    const response = await post(['group', 'ungroup', '9', '10']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'active_task_tab' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('serializes window close with a concurrent command on a member tab', async () => {
+    writeActiveTask(randomUUID(), 99);
+    extensionCall.mockResolvedValueOnce(
+      extensionPayload({
+        browserInstanceId: 'browser-1',
+        windows: [{ windowId: 5, tabs: [{ tabId: 9 }] }],
+      }),
+    );
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockClear();
+    dispatch.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [] };
+    });
+    const first = post(['click', '4', '--tab', '9']);
+    try {
+      await started;
+      expect((await post(['window', 'close', '5'])).status).toBe(409);
+    } finally {
+      release();
+    }
+    expect((await first).status).toBe(200);
+  });
+
+  it('allows a group close that contains no busy or active-task tabs', async () => {
+    writeActiveTask(randomUUID(), 9);
+    extensionCall
+      .mockResolvedValueOnce(extensionPayload({ browserInstanceId: 'browser-1', windows: [] }))
+      .mockResolvedValueOnce(
+        extensionPayload({ success: true, groups: [{ id: 7, tabIds: [20] }] }),
+      );
+    dispatch.mockClear();
+    dispatch.mockResolvedValueOnce({
+      content: [],
+      structuredContent: { success: true },
+    });
+    const response = await post(['group', 'close', '7']);
+    expect(response.status).toBe(200);
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'group close', operands: ['7'] }),
+      expect.any(AbortSignal),
+      undefined,
+      undefined,
+    );
+  });
+
+  it('allows a window close whose tabId belongs to an active task in another browser instance', async () => {
+    writeActiveTask(randomUUID(), 9, 'browser-1');
+    extensionCall.mockResolvedValueOnce(
+      extensionPayload({
+        browserInstanceId: 'browser-2',
+        windows: [{ windowId: 5, tabs: [{ tabId: 9 }] }],
+      }),
+    );
+    dispatch.mockClear();
+    dispatch.mockResolvedValueOnce({
+      content: [],
+      structuredContent: { success: true },
+    });
+    const response = await post(['window', 'close', '5']);
+    expect(response.status).toBe(200);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed when a group/window member list cannot be resolved', async () => {
+    extensionCall.mockResolvedValueOnce({
+      status: 'error',
+      error: 'extension unavailable',
+    });
+    dispatch.mockClear();
+    const response = await post(['window', 'close', '5']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'tab_scope_unresolved' });
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it('dispatches task cancellation without releasing the running task lock', async () => {

@@ -1,0 +1,424 @@
+import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
+import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { snapshotCacheManager, snapshotObservationKey } from '@/utils/snapshot-cache-manager';
+import { scrubUrl } from '@/utils/url-sanitizer';
+import { describeFrameCoverage } from '@/utils/frame-coverage';
+import { observationPriority } from '@/utils/observation-priority';
+import { formatErrorForAgent } from 'chrome-mcp-shared';
+import { executeInPage } from './in-page-engine';
+import { renderCompactElementLine } from './dom-indexer/compact-renderer';
+import { STANDARD_OBSERVATION_ELEMENT_LIMIT } from './dom-indexer/standard-observation';
+import {
+  rebuildTreeAfterAxFusion,
+  roundRobinUniqueByFrame,
+  mergeStandardFrames,
+} from './dom-indexer/frame-merge';
+import { fuseAccessibilityTreeIntoElements } from './read-dom-ax';
+import type { ReadDOMParams } from './read-dom';
+
+/**
+ * Group every indexed line with the `~` omission/continuation lines that
+ * immediately follow it. Select option budgets emit these lines after their
+ * `[ref]`, so they must page together with the element they describe.
+ */
+function isContinuationLine(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.startsWith('~') || /^<!--\s*\[/.test(trimmed);
+}
+
+function buildElementBlocks(lines: string[]): Map<number, string[]> {
+  const blocks = new Map<number, string[]>();
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(/^\[(\d+)\]/);
+    if (!match) continue;
+    const block = [lines[i]];
+    let next = i + 1;
+    while (next < lines.length && !/^\[\d+\]/.test(lines[next])) {
+      if (!isContinuationLine(lines[next])) break;
+      block.push(lines[next]);
+      next++;
+    }
+    blocks.set(Number(match[1]), block);
+  }
+  return blocks;
+}
+
+export async function readStandardDOM(
+  tab: chrome.tabs.Tab & { id: number },
+  args: ReadDOMParams,
+): Promise<ToolResult> {
+  const effectiveSelector = args.scope || args.selector;
+  const prunerOpts = {
+    viewportThreshold: args.viewportThreshold ?? 1000,
+    maxElements: STANDARD_OBSERVATION_ELEMENT_LIMIT,
+    highlight: args.highlight ?? false,
+    maxTextLength: args.maxTextLength,
+    format: (args.format === 'fast' || !args.format ? 'compact' : args.format) as
+      'compact' | 'html',
+    viewportOnly: args.viewportOnly,
+    activeViewportOnly: args.activeViewportOnly,
+    selector: effectiveSelector,
+    scope: args.scope,
+    exclude: args.exclude,
+    isolateModal: args.isolateModal,
+    virtualizeViewport: args.virtualizeViewport,
+    flattenCards: args.flattenCards,
+  };
+  const standardObservationKey = snapshotObservationKey(prunerOpts);
+
+  // allFrames is the coverage contract: a failed broadcast must not silently
+  // degrade into a main-frame-only snapshot.
+  const results = await executeInPage({ tabId: tab.id, allFrames: true }, 'inPageDOMPruner', [
+    prunerOpts,
+  ]);
+
+  if (!results || results.length === 0) {
+    return createErrorResponse('Failed to execute DOM pruning and indexing');
+  }
+
+  // Handle Chrome native error page (chrome-error://chromewebdata/) gracefully
+  const errorPageResult = results.find((r) => r.frameId === 0 && (r?.result as any)?.isErrorPage);
+  if (errorPageResult) {
+    const errPayload = errorPageResult.result as any;
+    const pageUrl = scrubUrl(tab.url || '');
+    return {
+      content: [
+        {
+          type: 'text',
+          text: [
+            `## ⚠️ Browser Navigation / Network Error`,
+            ``,
+            `The page at **${pageUrl || 'unknown URL'}** failed to load and is displaying Chrome's native error page (\`chrome-error://chromewebdata/\`).`,
+            ``,
+            `- **Reason**: ${errPayload?.error || 'Frame is showing error page'}`,
+            `- **Status**: Network unreachable, DNS failure, or page crashed.`,
+            ``,
+            `*Tip: Please check the URL, network connection, or try navigating to a valid address using \`browserpaw nav\`.*`,
+          ].join('\n'),
+        },
+      ],
+      isError: false,
+    };
+  }
+
+  // Merge multi-frame results
+  const mainFrame = results.find((r) => r.frameId === 0);
+  const mainData = mainFrame?.result;
+  if (!mainData) {
+    return createErrorResponse(
+      formatErrorForAgent(mainFrame?.error ?? 'Main frame result unavailable', {
+        context: 'Failed to execute DOM pruning on main frame',
+      }),
+    );
+  }
+
+  const { mergedData, subframeLines, assetRoutes, standardFrameBuckets } = mergeStandardFrames(
+    results,
+    mainFrame,
+    args.format,
+    renderCompactElementLine,
+  );
+  const standardCoverage = await describeFrameCoverage(tab.id, results);
+  let totalCandidates = 0;
+  let omittedCandidates = 0;
+  let occlusionBudgetExhausted = false;
+  for (const frame of results) {
+    if (frame.error || !frame.result || frame.result.isErrorPage) continue;
+    totalCandidates += frame.result.totalCandidates ?? frame.result.elementCount;
+    omittedCandidates += frame.result.omittedCandidates ?? 0;
+    occlusionBudgetExhausted ||= frame.result.occlusionBudgetExhausted === true;
+  }
+
+  // Dual-track CDP Accessibility Tree alignment & fusion (Task B5)
+  if (tab.id && !omittedCandidates && !occlusionBudgetExhausted) {
+    try {
+      const axRes: any = await cdpSessionManager.sendCommand(
+        tab.id,
+        'Accessibility.getFullAXTree',
+        {},
+      );
+      if (axRes && Array.isArray(axRes.nodes)) {
+        const treeChanged = fuseAccessibilityTreeIntoElements(mergedData, axRes.nodes);
+        if (treeChanged && args.format !== 'html') {
+          subframeLines.splice(
+            0,
+            subframeLines.length,
+            ...rebuildTreeAfterAxFusion(mergedData, results, mainFrame, renderCompactElementLine),
+          );
+        }
+      }
+    } catch {
+      // Graceful fallback when CDP is unavailable or not attached
+    }
+  }
+
+  const fairStandardElements = roundRobinUniqueByFrame(
+    standardFrameBuckets,
+    (element) => element.index,
+    observationPriority,
+  );
+
+  // Count the interactive subset, not every indexed element: informational
+  // nodes (headings, role=alert) are indexed with isInteractive:false, and
+  // reusing the total length here collapsed interactiveCount back onto
+  // elementCount for the whole chrome_read_dom response.
+  mergedData.interactiveCount = (mergedData.indexedElements || []).filter(
+    (el) => el.isInteractive,
+  ).length;
+  if (subframeLines.length > 0) {
+    mergedData.treeString += '\n' + subframeLines.join('\n');
+  }
+  if (mergedData.assets && mergedData.assets.length > 0) {
+    const assetLines = mergedData.assets
+      .map(
+        (a) =>
+          `[asset ${a.index}] ${a.kind} ${a.rect.width}x${a.rect.height} @(${a.rect.x},${a.rect.y})${a.src ? ' ' + a.src.slice(0, 120) : ''}${a.alt ? ' alt=' + JSON.stringify(a.alt.slice(0, 60)) : ''}`,
+      )
+      .join('\n');
+    mergedData.treeString += `\n[Visual Assets: ${mergedData.assets.length} found. Pass assetIndex to browserpaw screenshot to view one.]\n${assetLines}`;
+  }
+
+  let deltaRequiresFullBaseline = false;
+
+  // Delta DOM support: return only changed/added/removed diffs
+  if (args.deltaOnly && tab.id && standardCoverage.status === 'complete') {
+    const diff = snapshotCacheManager.diffWithPrevious(tab.id, mergedData.indexedElements || [], {
+      representation: 'standard',
+      observationKey: standardObservationKey,
+    });
+    deltaRequiresFullBaseline = !diff.isDelta;
+    snapshotCacheManager.setSnapshot(tab.id, {
+      url: scrubUrl(tab.url || ''),
+      elementCount: mergedData.elementCount,
+      elements: mergedData.indexedElements,
+      representation: 'standard',
+      observationKey: standardObservationKey,
+      assetRoutes,
+      coverage: standardCoverage,
+    });
+
+    if (diff.isDelta && diff.unchanged) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                success: true,
+                unchanged: true,
+                revision: diff.revision,
+                totalElements: diff.totalCurrent,
+                coverage: standardCoverage,
+                message:
+                  'Page DOM unchanged since last snapshot. No new or modified interactive elements.',
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    if (diff.isDelta) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                success: true,
+                isDelta: true,
+                revision: diff.revision,
+                addedCount: diff.added.length,
+                modifiedCount: diff.modified.length,
+                removedIndices: diff.removed,
+                added: diff.added,
+                modified: diff.modified,
+                coverage: standardCoverage,
+                ...(diff.truncated
+                  ? {
+                      truncated: true,
+                      totalAdded: diff.totalAdded,
+                      totalModified: diff.totalModified,
+                      totalRemoved: diff.totalRemoved,
+                      summary: diff.summary,
+                    }
+                  : {}),
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+  }
+
+  // Record snapshot in cache manager (P1-6)
+  const snapshot = snapshotCacheManager.setSnapshot(tab.id, {
+    url: scrubUrl(tab.url || ''),
+    elementCount: mergedData.elementCount,
+    elements: mergedData.indexedElements,
+    representation: 'standard',
+    observationKey: standardObservationKey,
+    assetRoutes,
+    coverage: standardCoverage,
+  });
+
+  // Pagination cursor support (P1-6)
+  // Decouple pagination from non-element banner and asset lines
+  const totalElements = (mergedData.indexedElements || []).length || mergedData.elementCount || 0;
+  const cursor = typeof args.cursor === 'number' ? Math.max(0, args.cursor) : 0;
+  const limit = typeof args.limit === 'number' && args.limit > 0 ? args.limit : 250;
+
+  let treeString = mergedData.treeString;
+  let returnElements = mergedData.indexedElements || [];
+  let hasMore = false;
+  let nextCursor: number | undefined = undefined;
+
+  const end = Math.min(cursor + limit, totalElements);
+  returnElements = fairStandardElements.slice(cursor, end);
+  hasMore = end < totalElements;
+  nextCursor = hasMore ? end : undefined;
+
+  const allTreeLines = mergedData.treeString ? mergedData.treeString.split('\n') : [];
+  const hasIndexedLines = allTreeLines.some((l) => /^\[\d+\]/.test(l));
+  if (hasIndexedLines) {
+    const elementBlocks = buildElementBlocks(allTreeLines);
+    const firstElementLine = allTreeLines.findIndex((line) => /^\[\d+\]/.test(line));
+    const lastElementLine = allTreeLines.findLastIndex((line) => /^\[\d+\]/.test(line));
+    const leadingLines = cursor === 0 ? allTreeLines.slice(0, firstElementLine) : [];
+    let elementRegionEnd = lastElementLine;
+    while (
+      elementRegionEnd + 1 < allTreeLines.length &&
+      !/^\[\d+\]/.test(allTreeLines[elementRegionEnd + 1]) &&
+      isContinuationLine(allTreeLines[elementRegionEnd + 1])
+    ) {
+      elementRegionEnd++;
+    }
+    const trailingLines = !hasMore ? allTreeLines.slice(elementRegionEnd + 1) : [];
+    const pageElementLines = returnElements.flatMap((element) => {
+      const block = elementBlocks.get(element.index);
+      if (block) return block;
+      const frameId = mergedData.indexMap[element.index]?.frameId;
+      return [
+        args.format === 'html'
+          ? `[${element.index}]${element.inShadowDom ? ' [shadow]' : ''} <${element.tagName}${Object.entries(
+              element.attributes || {},
+            )
+              .map(([key, value]) => ` ${key}="${value}"`)
+              .join(
+                '',
+              )}${frameId && frameId !== '0' ? ` frame="${frameId}"` : ''}>${element.text ? ` "${element.text}"` : ''}</${element.tagName}>`
+          : renderCompactElementLine(
+              element,
+              frameId && frameId !== '0' ? Number(frameId) : undefined,
+            ),
+      ];
+    });
+    treeString = [...leadingLines, ...pageElementLines, ...trailingLines].join('\n');
+  } else {
+    treeString = allTreeLines.slice(cursor, end).join('\n');
+  }
+  if (omittedCandidates || occlusionBudgetExhausted) {
+    const detail = [
+      omittedCandidates ? `${omittedCandidates} of ${totalCandidates} candidates omitted` : '',
+      occlusionBudgetExhausted ? 'pointer checks reached the work limit' : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    treeString = `[Partial observation: ${detail}. Narrow the scope or scroll and observe again.]\n${treeString}`;
+  }
+
+  const resultPayload: Record<string, any> = {
+    ...mergedData,
+    ...(args.includeDetails
+      ? {
+          observations: results.map((frame) => ({
+            frameId: frame.frameId,
+            documentId: frame.documentId,
+            reused: frame.result?.observationReused ?? null,
+          })),
+        }
+      : {}),
+    coverage: standardCoverage,
+    totalCandidates,
+    ...(omittedCandidates > 0 ? { omittedCandidates } : {}),
+    ...(occlusionBudgetExhausted ? { occlusionBudgetExhausted: true } : {}),
+    ...(args.deltaOnly && (deltaRequiresFullBaseline || standardCoverage.status !== 'complete')
+      ? {
+          isDelta: false,
+          ...(standardCoverage.status !== 'complete'
+            ? {
+                deltaError:
+                  omittedCandidates || occlusionBudgetExhausted
+                    ? 'Observation work limit reached. Complete baseline retained. No removals inferred.'
+                    : 'Incomplete frame observation; complete baseline retained, no removals inferred',
+              }
+            : {}),
+        }
+      : {}),
+    treeString,
+    indexedElements: returnElements,
+    snapshotId: snapshot.snapshotId,
+    tabUrl: scrubUrl(tab.url || ''),
+    tabTitle: tab.title,
+    cursor,
+    limit,
+    totalElements,
+    omitted_elements: Math.max(0, totalElements - returnElements.length - cursor),
+    hasMore,
+    nextCursor,
+    ...(effectiveSelector !== undefined
+      ? {
+          selector: effectiveSelector,
+          ...(args.scope ? { scope: args.scope } : {}),
+          selectorMatched: Boolean(mergedData.selectorMatched),
+          ...(!mergedData.selectorMatched ||
+          (mergedData.elementCount === 0 && effectiveSelector.trim().toLowerCase() === 'form')
+            ? {
+                message:
+                  effectiveSelector.trim().toLowerCase() === 'form'
+                    ? 'No elements matching selector "form" found on page. Modern div-based SPAs often do not use native <form> tags; consider targeting \'[role="form"]\' or omitting selector to scan the full container.'
+                    : `No elements matching selector "${effectiveSelector}" found on page.`,
+                ...(effectiveSelector.trim().toLowerCase() === 'form'
+                  ? {
+                      suggestion:
+                        'Modern div-based SPAs often do not use native <form> tags. Try targeting \'[role="form"]\' or omitting selector to scan the full container.',
+                      diagnostic:
+                        'Selector "form" matched 0 elements. Modern SPAs often wrap inputs in <div> structures rather than <form>. Consider targeting \'[role="form"]\' or omitting selector.',
+                    }
+                  : {}),
+              }
+            : {}),
+        }
+      : {}),
+    ...(args.exclude !== undefined ? { exclude: args.exclude } : {}),
+    ...(mergedData.modalIsolated ? { modalIsolated: true } : {}),
+    ...(mergedData.isConfirmationTrap ? { isConfirmationTrap: true } : {}),
+  };
+
+  // Default response is the pruned tree plus counters only. The detail
+  // blocks (indexedElements / indexMap) have no in-extension consumer —
+  // element resolution goes through the page-side isolated index map — and
+  // they tripled the payload by restating what treeString already says.
+  if (!args.includeDetails) {
+    delete resultPayload.indexedElements;
+    delete resultPayload.indexMap;
+  }
+
+  return {
+    content: [
+      {
+        type: 'text',
+        // Compact JSON: the 2-space indent alone cost ~37% of the response
+        // and no consumer parses it as text.
+        text: JSON.stringify(resultPayload),
+      },
+    ],
+    isError: false,
+  };
+}

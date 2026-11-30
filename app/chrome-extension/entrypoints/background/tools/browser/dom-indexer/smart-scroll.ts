@@ -1,10 +1,9 @@
-import {
-  composedContains,
-  findIndexedElement,
-  deepElementFromPoint,
-  computeInteractionScope,
-  querySelectorAllDeep,
-} from '../dom-indexer';
+import { composedContains } from './composed-dom';
+import { querySelectorAllDeep } from './deep-query';
+import { findIndexedElement } from './index-state';
+import { computeInteractionScope } from './modal-scope';
+import { deepElementFromPoint } from './pointer-reachability';
+import { indexElement } from './index-state';
 
 export type SmartScrollDirection = 'down' | 'up' | 'left' | 'right' | 'top' | 'bottom';
 
@@ -15,6 +14,7 @@ export interface SmartScrollTargetInfo {
   isWindow: boolean;
   tagName: string;
   selector?: string;
+  ref?: number;
   x: number;
   y: number;
   width: number;
@@ -47,6 +47,22 @@ function isOverflowScrollable(el: Element, axis: 'x' | 'y'): boolean {
   return /^(auto|scroll|overlay)$/i.test(readOverflow(el, axis).trim());
 }
 
+function horizontalScrollBounds(el: Element | null, scrollWidth: number, clientWidth: number) {
+  const range = Math.max(0, scrollWidth - clientWidth);
+  const rtl = range > 0 && el && window.getComputedStyle?.(el)?.direction === 'rtl';
+  return { left: rtl ? -range : 0, right: rtl ? 0 : range };
+}
+
+function horizontalScrollRemaining(
+  el: Element | null,
+  scrollLeft: number,
+  scrollWidth: number,
+  clientWidth: number,
+) {
+  const bounds = horizontalScrollBounds(el, scrollWidth, clientWidth);
+  return { left: scrollLeft - bounds.left, right: bounds.right - scrollLeft };
+}
+
 function elementCanScrollDirection(el: Element, direction: SmartScrollDirection): boolean {
   const scrollTop = (el as HTMLElement).scrollTop || 0;
   const scrollLeft = (el as HTMLElement).scrollLeft || 0;
@@ -61,11 +77,11 @@ function elementCanScrollDirection(el: Element, direction: SmartScrollDirection)
   if (direction === 'up' || direction === 'top') {
     return isOverflowScrollable(el, 'y') && scrollTop > 0.5;
   }
-  if (direction === 'right') {
-    return isOverflowScrollable(el, 'x') && scrollLeft + clientWidth < scrollWidth - 0.5;
-  }
-  if (direction === 'left') {
-    return isOverflowScrollable(el, 'x') && scrollLeft > 0.5;
+  if (direction === 'right' || direction === 'left') {
+    return (
+      isOverflowScrollable(el, 'x') &&
+      horizontalScrollRemaining(el, scrollLeft, scrollWidth, clientWidth)[direction] > 0.5
+    );
   }
   return (
     (isOverflowScrollable(el, 'y') &&
@@ -82,16 +98,21 @@ function elementAtEdge(el: Element, direction: SmartScrollDirection): boolean {
     return scrollTop + (el.clientHeight || 0) >= (el.scrollHeight || 0) - 0.5;
   }
   if (direction === 'up' || direction === 'top') return scrollTop <= 0.5;
-  if (direction === 'right') {
-    return scrollLeft + (el.clientWidth || 0) >= (el.scrollWidth || 0) - 0.5;
+  if (direction === 'right' || direction === 'left') {
+    return (
+      horizontalScrollRemaining(el, scrollLeft, el.scrollWidth || 0, el.clientWidth || 0)[
+        direction
+      ] <= 0.5
+    );
   }
-  if (direction === 'left') return scrollLeft <= 0.5;
   return false;
 }
 
 function windowMetrics() {
   const doc = (
-    typeof document !== 'undefined' ? document.documentElement || document.body : null
+    typeof document !== 'undefined'
+      ? document.scrollingElement || document.documentElement || document.body
+      : null
   ) as HTMLElement | null;
   const win = typeof window !== 'undefined' ? window : (globalThis as any).window;
   const scrollY = win?.scrollY || win?.pageYOffset || doc?.scrollTop || 0;
@@ -112,14 +133,15 @@ function windowMetrics() {
 }
 
 function windowCanScrollDirection(direction: SmartScrollDirection): boolean {
-  const { scrollX, scrollY, clientWidth, clientHeight, scrollWidth, scrollHeight } =
+  const { doc, scrollX, scrollY, clientWidth, clientHeight, scrollWidth, scrollHeight } =
     windowMetrics();
   if (direction === 'down' || direction === 'bottom') {
     return scrollY + clientHeight < scrollHeight - 0.5;
   }
   if (direction === 'up' || direction === 'top') return scrollY > 0.5;
-  if (direction === 'right') return scrollX + clientWidth < scrollWidth - 0.5;
-  if (direction === 'left') return scrollX > 0.5;
+  if (direction === 'right' || direction === 'left') {
+    return horizontalScrollRemaining(doc, scrollX, scrollWidth, clientWidth)[direction] > 0.5;
+  }
   return scrollY > 0.5 || scrollY + clientHeight < scrollHeight - 0.5;
 }
 
@@ -271,6 +293,8 @@ export function inPageFindSmartScrollTarget(options?: {
   coordinate?: { x: number; y: number };
   direction?: SmartScrollDirection;
   isWindow?: boolean;
+  measureOnly?: boolean;
+  allowAtEdge?: boolean;
 }): SmartScrollTargetInfo {
   const unavailable = (reason: string, ambiguous = false): SmartScrollTargetInfo => ({
     found: false,
@@ -304,22 +328,21 @@ export function inPageFindSmartScrollTarget(options?: {
     !interactionScope.focusTrapped ||
     interactionScope.roots.some((root) => root === el || composedContains(root, el));
 
-  const buildContainerInfo = (el: HTMLElement): SmartScrollTargetInfo | null => {
+  const buildContainerInfo = (el: Element): SmartScrollTargetInfo | null => {
     const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
     if (!rect) return null;
     const clipped = visibleViewportRect(el, winW, winH);
-    if (!clipped) return null;
-    const point = selectDispatchPoint(el, clipped, winW, winH);
-    if (!point) return null;
+    const point = clipped && selectDispatchPoint(el, clipped, winW, winH);
+    if (!point && !options?.measureOnly) return null;
 
-    let selector: string;
+    let selector: string | undefined;
     if (el.id) {
       const safeId =
         typeof CSS !== 'undefined' && CSS.escape
           ? CSS.escape(el.id)
           : el.id.replace(/([ #;?%&,.+*~':"!^$[\]()=>|/@])/g, '\\$1');
       selector = `#${safeId}`;
-    } else {
+    } else if (!options?.measureOnly) {
       try {
         for (const stale of querySelectorAllDeep(
           '[data-browserpaw-scroll-target="true"]',
@@ -340,13 +363,15 @@ export function inPageFindSmartScrollTarget(options?: {
     const scrollWidth = el.scrollWidth || 0;
     const clientHeight = el.clientHeight || 0;
     const clientWidth = el.clientWidth || 0;
+    const horizontal = horizontalScrollRemaining(el, scrollLeft, scrollWidth, clientWidth);
     return {
       found: true,
       isWindow: false,
       tagName: el.tagName.toLowerCase(),
       selector,
-      x: point.x,
-      y: point.y,
+      ref: indexElement(el),
+      x: point ? point.x : 0,
+      y: point ? point.y : 0,
       width: Math.round(rect.width),
       height: Math.round(rect.height),
       scrollLeft,
@@ -357,19 +382,19 @@ export function inPageFindSmartScrollTarget(options?: {
       clientHeight,
       canScrollDown: scrollTop + clientHeight < scrollHeight - 0.5,
       canScrollUp: scrollTop > 0.5,
-      canScrollRight: scrollLeft + clientWidth < scrollWidth - 0.5,
-      canScrollLeft: scrollLeft > 0.5,
+      canScrollRight: horizontal.right > 0.5,
+      canScrollLeft: horizontal.left > 0.5,
       atEdge: elementAtEdge(el, direction),
       direction,
     };
   };
 
-  if (options?.isWindow) {
-    if (!windowCanScrollDirection(direction)) {
-      return unavailable('window_cannot_scroll_in_direction', false);
-    }
-    const { scrollX, scrollY, clientWidth, clientHeight, scrollWidth, scrollHeight } =
+  const buildWindowInfo = (): SmartScrollTargetInfo => {
+    const { doc, scrollX, scrollY, clientWidth, clientHeight, scrollWidth, scrollHeight } =
       windowMetrics();
+    const horizontal = horizontalScrollRemaining(doc, scrollX, scrollWidth, clientWidth);
+    const canScrollDown = scrollY + clientHeight < scrollHeight - 0.5;
+    const canScrollUp = scrollY > 0.5;
     return {
       found: true,
       isWindow: true,
@@ -384,18 +409,23 @@ export function inPageFindSmartScrollTarget(options?: {
       scrollHeight,
       clientWidth,
       clientHeight,
-      canScrollDown: scrollY + clientHeight < scrollHeight - 0.5,
-      canScrollUp: scrollY > 0.5,
-      canScrollRight: scrollX + clientWidth < scrollWidth - 0.5,
-      canScrollLeft: scrollX > 0.5,
+      canScrollDown,
+      canScrollUp,
+      canScrollRight: horizontal.right > 0.5,
+      canScrollLeft: horizontal.left > 0.5,
       atEdge:
         direction === 'down' || direction === 'bottom'
-          ? scrollY + clientHeight >= scrollHeight - 0.5
+          ? !canScrollDown
           : direction === 'up' || direction === 'top'
-            ? scrollY <= 0.5
-            : false,
+            ? !canScrollUp
+            : horizontal[direction] <= 0.5,
       direction,
     };
+  };
+  if (options?.isWindow) {
+    return options.measureOnly || options.allowAtEdge || windowCanScrollDirection(direction)
+      ? buildWindowInfo()
+      : unavailable('window_cannot_scroll_in_direction');
   }
 
   const hasExplicitTarget = Boolean(
@@ -407,6 +437,9 @@ export function inPageFindSmartScrollTarget(options?: {
       return unavailable(`explicit_scroll_target_not_found: ${resolved.error || 'unknown'}`);
     }
     const targetEl = resolved.element;
+    if (options?.measureOnly) {
+      return buildContainerInfo(targetEl) ?? unavailable('scroll_target_missing');
+    }
     if (!inInteractionScope(targetEl)) {
       return unavailable('target_outside_interaction_scope');
     }
@@ -414,7 +447,8 @@ export function inPageFindSmartScrollTarget(options?: {
     const targetIsScrollContainer =
       isOverflowScrollable(targetEl, 'y') || isOverflowScrollable(targetEl, 'x');
     const scrollEl = targetIsScrollContainer
-      ? elementCanScrollDirection(targetEl, direction)
+      ? elementCanScrollDirection(targetEl, direction) ||
+        (options?.allowAtEdge && elementAtEdge(targetEl, direction))
         ? (targetEl as HTMLElement)
         : null
       : scrollableAncestor(targetEl, direction);
@@ -484,30 +518,11 @@ export function inPageFindSmartScrollTarget(options?: {
     if (info) return info;
   }
 
-  if (windowCanScrollDirection(direction)) {
-    const { scrollX, scrollY, clientWidth, clientHeight, scrollWidth, scrollHeight } =
-      windowMetrics();
-    return {
-      found: true,
-      isWindow: true,
-      tagName: 'window',
-      x: Math.round(clientWidth / 2),
-      y: Math.round(clientHeight / 2),
-      width: clientWidth,
-      height: clientHeight,
-      scrollLeft: scrollX,
-      scrollTop: scrollY,
-      scrollWidth,
-      scrollHeight,
-      clientWidth,
-      clientHeight,
-      canScrollDown: scrollY + clientHeight < scrollHeight - 0.5,
-      canScrollUp: scrollY > 0.5,
-      canScrollRight: scrollX + clientWidth < scrollWidth - 0.5,
-      canScrollLeft: scrollX > 0.5,
-      atEdge: false,
-      direction,
-    };
+  if (
+    !interactionScope.focusTrapped &&
+    (options?.allowAtEdge || windowCanScrollDirection(direction))
+  ) {
+    return buildWindowInfo();
   }
 
   return unavailable('no_scroll_container_in_direction');
@@ -519,6 +534,8 @@ export function inPagePerformSmartScroll(
   deltaX: number,
   deltaY: number,
   smooth = true,
+  ref?: number,
+  toEdge = false,
 ): {
   success: boolean;
   error?: string;
@@ -531,19 +548,19 @@ export function inPagePerformSmartScroll(
   canScrollUp: boolean;
   atEdge: boolean;
 } {
-  const behavior = smooth ? ('smooth' as ScrollBehavior) : ('auto' as ScrollBehavior);
+  const behavior: ScrollBehavior = smooth && !toEdge ? 'smooth' : 'instant';
 
   if (isWindow) {
     const win = typeof window !== 'undefined' ? window : (globalThis as any).window;
     const before = windowMetrics();
     if (typeof win?.scrollBy === 'function') {
-      if (Math.abs(deltaY) >= 1_000_000_000) {
+      if (toEdge && deltaY !== 0) {
         const maxY = Math.max(0, before.scrollHeight - before.clientHeight);
         const targetY = deltaY > 0 ? maxY : 0;
         win.scrollBy({ left: 0, top: targetY - before.scrollY, behavior });
-      } else if (Math.abs(deltaX) >= 1_000_000_000) {
-        const maxX = Math.max(0, before.scrollWidth - before.clientWidth);
-        const targetX = deltaX > 0 ? maxX : 0;
+      } else if (toEdge && deltaX !== 0) {
+        const bounds = horizontalScrollBounds(before.doc, before.scrollWidth, before.clientWidth);
+        const targetX = deltaX > 0 ? bounds.right : bounds.left;
         win.scrollBy({ left: targetX - before.scrollX, top: 0, behavior });
       } else {
         win.scrollBy({ left: deltaX, top: deltaY, behavior });
@@ -552,10 +569,16 @@ export function inPagePerformSmartScroll(
     const after = windowMetrics();
     const scrollDeltaY = after.scrollY - before.scrollY;
     const scrollDeltaX = after.scrollX - before.scrollX;
+    const horizontal = horizontalScrollRemaining(
+      after.doc,
+      after.scrollX,
+      after.scrollWidth,
+      after.clientWidth,
+    );
     return {
       success: true,
-      newScrollTop: Math.round(after.scrollY),
-      newScrollLeft: Math.round(after.scrollX),
+      newScrollTop: after.scrollY,
+      newScrollLeft: after.scrollX,
       scrollDeltaX,
       scrollDeltaY,
       scrolledPixels: Math.round(Math.abs(deltaY !== 0 ? scrollDeltaY : scrollDeltaX)),
@@ -564,11 +587,13 @@ export function inPagePerformSmartScroll(
       atEdge:
         deltaY > 0
           ? after.scrollY + after.clientHeight >= after.scrollHeight - 0.5
-          : after.scrollY <= 0.5,
+          : deltaY < 0
+            ? after.scrollY <= 0.5
+            : (deltaX > 0 ? horizontal.right : horizontal.left) <= 0.5,
     };
   }
 
-  if (!selector) {
+  if (ref === undefined && !selector) {
     return {
       success: false,
       error: 'A container selector is required when isWindow is false',
@@ -583,14 +608,11 @@ export function inPagePerformSmartScroll(
     };
   }
 
-  let el: Element | null = null;
-  try {
-    el = querySelectorAllDeep(selector, document)[0] || document.querySelector(selector);
-  } catch {}
+  const el = resolveExplicitElement({ ref, selector }).element;
   if (!el) {
     return {
       success: false,
-      error: `Scroll target selector "${selector}" was not found; refusing to scroll window`,
+      error: `Scroll target ${ref === undefined ? `selector "${selector}"` : `ref [${ref}]`} was not found; refusing to scroll window`,
       newScrollTop: 0,
       newScrollLeft: 0,
       scrollDeltaX: 0,
@@ -605,12 +627,12 @@ export function inPagePerformSmartScroll(
   const htmlEl = el as HTMLElement;
   const beforeTop = htmlEl.scrollTop || 0;
   const beforeLeft = htmlEl.scrollLeft || 0;
-  if (Math.abs(deltaY) >= 1_000_000_000) {
+  if (toEdge && deltaY !== 0) {
     const maxTop = Math.max(0, (htmlEl.scrollHeight || 0) - (htmlEl.clientHeight || 0));
     htmlEl.scrollTop = deltaY > 0 ? maxTop : 0;
-  } else if (Math.abs(deltaX) >= 1_000_000_000) {
-    const maxLeft = Math.max(0, (htmlEl.scrollWidth || 0) - (htmlEl.clientWidth || 0));
-    htmlEl.scrollLeft = deltaX > 0 ? maxLeft : 0;
+  } else if (toEdge && deltaX !== 0) {
+    const bounds = horizontalScrollBounds(htmlEl, htmlEl.scrollWidth || 0, htmlEl.clientWidth || 0);
+    htmlEl.scrollLeft = deltaX > 0 ? bounds.right : bounds.left;
   } else if (typeof htmlEl.scrollBy === 'function') {
     htmlEl.scrollBy({ left: deltaX, top: deltaY, behavior });
   } else {
@@ -627,14 +649,17 @@ export function inPagePerformSmartScroll(
 
   return {
     success: true,
-    newScrollTop: Math.round(afterTop),
-    newScrollLeft: Math.round(afterLeft),
+    newScrollTop: afterTop,
+    newScrollLeft: afterLeft,
     scrollDeltaX,
     scrollDeltaY,
     scrolledPixels: Math.round(Math.abs(deltaY !== 0 ? scrollDeltaY : scrollDeltaX)),
     canScrollDown,
     canScrollUp,
-    atEdge: deltaY > 0 ? !canScrollDown : !canScrollUp,
+    atEdge: elementAtEdge(
+      htmlEl,
+      deltaY > 0 ? 'down' : deltaY < 0 ? 'up' : deltaX > 0 ? 'right' : 'left',
+    ),
   };
 }
 

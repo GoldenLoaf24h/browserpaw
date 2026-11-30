@@ -1,10 +1,13 @@
-import {
-  derefElement,
-  getIsolatedIndexMap,
-  indexElement,
-  querySelectorAllDeep,
-} from '../dom-indexer';
+import { querySelectorAllDeep } from './deep-query';
+import { derefElement, getIsolatedIndexMap, indexElement } from './index-state';
 import { getInputValuePreview, type InputValuePreview } from './input-value-preview';
+import { extractComposedVisibleText, isElementHiddenInComposedTree } from './composed-dom';
+import {
+  createDomQueryCache,
+  getCachedBoundingClientRect,
+  getCachedComputedStyle,
+} from './dom-cache';
+import { parseExplicitRole } from './aria-roles';
 
 export interface PerceptiveSignature {
   question?: string;
@@ -28,7 +31,7 @@ export interface PerceptiveSignature {
 
 /**
  * Extracts key semantic perception signature from the active viewport:
- * - Active question heading, preferring form/legend/ARIA associations over bare headings
+ * - Active question heading associated with visible form controls
  * - Step progress indicator, preferring native <progress> / [role="progressbar"] semantics
  * - Currently visible active inputs/controls
  * - Active validation alerts and error banners
@@ -38,37 +41,27 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
   const doc = document;
   const vh = win.innerHeight || 800;
   const vw = win.innerWidth || 1280;
+  const cache = createDomQueryCache();
 
   function isVisibleInViewport(el: Element): boolean {
     if (!el || !(el instanceof Element)) return false;
-    let style: CSSStyleDeclaration | null = null;
-    try {
-      style = win.getComputedStyle(el);
-    } catch {}
-    if (
-      style?.display === 'none' ||
-      style?.visibility === 'hidden' ||
-      parseFloat(style?.opacity || '1') <= 0 ||
-      style?.pointerEvents === 'none' ||
-      el.hasAttribute('inert') ||
-      (el as any).inert === true ||
-      el.getAttribute('aria-hidden') === 'true' ||
-      (typeof el.closest === 'function' && el.closest('[aria-hidden="true"], [inert]') !== null)
-    ) {
+    if (isElementHiddenInComposedTree(el, win, { cache })) {
       return false;
     }
-    const rect = el.getBoundingClientRect();
+    const rect = getCachedBoundingClientRect(el, cache);
     if (rect.width <= 0 || rect.height <= 0) return false;
     return rect.top < vh && rect.bottom > 0 && rect.left < vw && rect.right > 0;
   }
 
   const FORM_CONTROL_SELECTOR =
     'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="textbox"]';
-  const HEADING_SELECTOR = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
+  const FORM_REGION_SELECTOR =
+    'fieldset, form, [role~="form"], [role~="group"], [role~="radiogroup"]';
+  const HEADING_SELECTOR = 'h1, h2, h3, h4, h5, h6, [role~="heading"]';
   const EXCLUDED_LANDMARK_SELECTOR =
-    'header, nav, aside, footer, [role="banner"], [role="navigation"], [role="contentinfo"], [role="complementary"]';
-  const PROGRESS_WORD = /\b(?:step|question|progress|page|part|wizard|pagination)\b/i;
-  const PROGRESS_ZH = /[第题步共进度页]/;
+    'nav, aside, footer, [role~="banner"], [role~="navigation"], [role~="contentinfo"], [role~="complementary"]';
+  const PROGRESS_LABEL =
+    /^(?:(?:step|question|task|form)\s+)?progress$|^pagination$|^(?:(?:答题|步骤|任务))?进度$/i;
   const MAX_QUESTION_LENGTH = 500;
   const MAX_PROGRESS_TEXT_LENGTH = 80;
   const MAX_ALERT_DISPLAY_LENGTH = 1000;
@@ -81,23 +74,25 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
     return text.length >= 2 && text.length <= MAX_QUESTION_LENGTH;
   }
 
-  function byTopmost(a: Element, b: Element): number {
-    return a.getBoundingClientRect().top - b.getBoundingClientRect().top;
+  function visibleText(el: Element, maxLength: number): string {
+    return extractComposedVisibleText(el, { maxLen: maxLength + 1, cache });
   }
 
-  function firstVisibleText(
-    elements: ArrayLike<Element>,
-    skipLandmarks: boolean,
-  ): string | undefined {
-    const candidates = Array.from(elements)
-      .filter(isVisibleInViewport)
-      .filter((el) => !skipLandmarks || el.closest(EXCLUDED_LANDMARK_SELECTOR) === null);
-    candidates.sort(byTopmost);
-    for (const el of candidates) {
-      const text = normalizeText(el);
-      if (isPlausibleQuestion(text)) return text;
+  function formHeading(region: Element): string | undefined {
+    let nearest: { top: number; text: string } | undefined;
+    for (const heading of region.querySelectorAll(HEADING_SELECTOR)) {
+      if (
+        heading.closest(FORM_REGION_SELECTOR) !== region ||
+        heading.closest(EXCLUDED_LANDMARK_SELECTOR) ||
+        !isVisibleInViewport(heading)
+      )
+        continue;
+      const top = getCachedBoundingClientRect(heading, cache).top;
+      if (nearest && top >= nearest.top) continue;
+      const text = visibleText(heading, MAX_QUESTION_LENGTH);
+      if (isPlausibleQuestion(text)) nearest = { top, text };
     }
-    return undefined;
+    return nearest?.text;
   }
 
   function resolveReferencedText(value: string | null): string {
@@ -107,100 +102,68 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
       if (!id) continue;
       const ref = doc.getElementById(id);
       if (!ref || !isVisibleInViewport(ref)) continue;
-      const text = normalizeText(ref);
+      const text = visibleText(ref, MAX_QUESTION_LENGTH);
       if (text) parts.push(text);
     }
     return parts.join(' ').trim();
   }
 
   const visibleControls = Array.from(doc.querySelectorAll(FORM_CONTROL_SELECTOR)).filter(
-    isVisibleInViewport,
+    (control) =>
+      isVisibleInViewport(control) &&
+      getCachedComputedStyle(control, win, cache)?.pointerEvents !== 'none',
   );
+  const active = doc.activeElement;
+  const controlsToProbe =
+    active && visibleControls.includes(active)
+      ? [active, ...visibleControls.filter((control) => control !== active)]
+      : visibleControls;
 
   // 1. Detect the current question, preferring structural form semantics over bare headings.
   let question: string | undefined;
 
   // Tier 1: a fieldset legend associated with a visible form control.
   const seenFieldsets = new Set<Element>();
-  for (const control of visibleControls) {
+  for (const control of controlsToProbe) {
     const fieldset = control.closest('fieldset');
     if (!fieldset || seenFieldsets.has(fieldset)) continue;
     seenFieldsets.add(fieldset);
     const legend = Array.from(fieldset.children).find((child) => child.tagName === 'LEGEND');
-    if (!legend) continue;
-    const text = normalizeText(legend);
+    if (!legend || !isVisibleInViewport(legend)) continue;
+    const text = visibleText(legend, MAX_QUESTION_LENGTH);
     if (isPlausibleQuestion(text)) {
       question = text;
       break;
     }
   }
 
-  // Tier 2: aria-labelledby / aria-describedby of the focused or first visible control.
+  // Tier 2: label text explicitly associated with a visible control.
   if (!question) {
-    const active = doc.activeElement;
-    const focusedControl =
-      active instanceof Element &&
-      active.matches(FORM_CONTROL_SELECTOR) &&
-      isVisibleInViewport(active)
-        ? active
-        : undefined;
-    const controlsToProbe = focusedControl
-      ? [focusedControl, ...visibleControls.filter((control) => control !== focusedControl)]
-      : visibleControls;
     for (const control of controlsToProbe) {
-      for (const attr of ['aria-labelledby', 'aria-describedby'] as const) {
-        const text = resolveReferencedText(control.getAttribute(attr));
-        if (isPlausibleQuestion(text)) {
-          question = text;
-          break;
-        }
-      }
-      if (question) break;
-    }
-  }
-
-  // Tier 3: a heading inside the nearest form / [role="form"] / fieldset of a visible control.
-  if (!question) {
-    const seenRegions = new Set<Element>();
-    for (const control of visibleControls) {
-      let region: Element | null = control.closest('fieldset, form, [role="form"]');
-      while (region && !seenRegions.has(region)) {
-        seenRegions.add(region);
-        const text = firstVisibleText(region.querySelectorAll(HEADING_SELECTOR), false);
-        if (text) {
-          question = text;
-          break;
-        }
-        region = region.parentElement?.closest('fieldset, form, [role="form"]') ?? null;
-      }
-      if (question) break;
-    }
-  }
-
-  // Tier 4: a heading inside the main content region.
-  if (!question) {
-    for (const main of Array.from(doc.querySelectorAll('main, [role="main"]'))) {
-      const text = firstVisibleText(main.querySelectorAll(HEADING_SELECTOR), true);
-      if (text) {
+      const text = resolveReferencedText(control.getAttribute('aria-labelledby'));
+      if (isPlausibleQuestion(text)) {
         question = text;
         break;
       }
     }
   }
 
-  // Tier 5: explicitly marked question text (still avoiding page chrome landmarks).
+  // Tier 3: a heading inside the nearest form / [role="form"] / fieldset of a visible control.
   if (!question) {
-    question = firstVisibleText(
-      doc.querySelectorAll(
-        '.question-text, [data-qa*="question" i], [data-qa*="prompt" i], [class*="question" i]',
-      ),
-      true,
-    );
-  }
-
-  // Tier 6: generic headings, never page chrome such as a brand h1 in the header.
-  if (!question) {
-    question = firstVisibleText(doc.querySelectorAll('h1, h2, h3, h4, [role="heading"]'), true);
+    const seenRegions = new Set<Element>();
+    for (const control of controlsToProbe) {
+      let region: Element | null = control.closest(FORM_REGION_SELECTOR);
+      while (region && !seenRegions.has(region)) {
+        seenRegions.add(region);
+        const text = formHeading(region);
+        if (text) {
+          question = text;
+          break;
+        }
+        region = region.parentElement?.closest(FORM_REGION_SELECTOR) ?? null;
+      }
+      if (question) break;
+    }
   }
 
   // 2. Detect progress indicators from native/ARIA semantics first, then contextual text.
@@ -209,49 +172,10 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
   let stepTotal: number | undefined;
 
   function parseNumericAttribute(el: Element, name: string): number | undefined {
-    const raw = el.getAttribute(name);
-    if (raw === null) return undefined;
-    const value = Number(raw.trim());
+    const raw = el.getAttribute(name)?.trim();
+    if (!raw) return undefined;
+    const value = Number(raw);
     return Number.isFinite(value) ? value : undefined;
-  }
-
-  function isDateLikeText(text: string): boolean {
-    return (
-      /(?:^|\D)(?:19|20)\d{2}(?:\D|$)/.test(text) ||
-      /(?:^|\D)\d{1,4}\s*[./／-]\s*\d{1,2}\s*[./／-]\s*\d{1,4}(?:\D|$)/.test(text)
-    );
-  }
-
-  function isDateContext(el: Element): boolean {
-    if (el.tagName === 'TIME' || el.hasAttribute('datetime')) return true;
-    return (
-      el.closest(
-        '[class*="date" i], [id*="date" i], [class*="calendar" i], [id*="calendar" i], [class*="datetime" i]',
-      ) !== null
-    );
-  }
-
-  function hasProgressKeyword(text: string): boolean {
-    return PROGRESS_WORD.test(text) || PROGRESS_ZH.test(text);
-  }
-
-  function hasProgressContext(el: Element): boolean {
-    let node: Element | null = el;
-    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
-      if (node === doc.body || node === doc.documentElement) break;
-      const haystack = [
-        node.getAttribute('class') || '',
-        node.id || '',
-        node.getAttribute('role') || '',
-        node.getAttribute('aria-label') || '',
-      ].join(' ');
-      if (PROGRESS_WORD.test(haystack) || PROGRESS_ZH.test(haystack)) return true;
-    }
-    return false;
-  }
-
-  function isBareOfRatio(text: string): boolean {
-    return /^[^\w\d]{0,12}\d{1,4}\s+of\s+\d{1,4}[^\w\d]{0,12}$/i.test(text);
   }
 
   function parseProgressText(
@@ -260,45 +184,24 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
   ): { current: number; total?: number; label: string } | undefined {
     const text = rawText.replace(/\s+/g, ' ').trim();
     if (!text || text.length > MAX_PROGRESS_TEXT_LENGTH) return undefined;
-    if (isDateLikeText(text)) return undefined;
-
-    const keyword = hasProgressKeyword(text);
-    const ratio = /(\d{1,4})\s*(?:of|\/|／)\s*(\d{1,4})/i.exec(text);
-    if (ratio) {
-      const current = Number(ratio[1]);
-      const total = Number(ratio[2]);
-      if (
-        Number.isFinite(current) &&
-        Number.isFinite(total) &&
-        current >= 1 &&
-        total >= 1 &&
-        current <= total &&
-        (contextKnown || keyword || isBareOfRatio(text))
-      ) {
-        return { current, total, label: text };
-      }
-      return undefined;
-    }
-
-    const step = /\bstep\s*(\d{1,4})\b/i.exec(text);
-    if (step && (contextKnown || keyword)) {
-      return { current: Number(step[1]), label: text };
-    }
-
-    const zhStep = /第\s*(\d{1,4})\s*(?:题|步|页|部分)/.exec(text);
-    if (zhStep) {
-      return { current: Number(zhStep[1]), label: text };
-    }
-
-    return undefined;
+    const match =
+      /^(?:step|question|page|part|progress)\b[\s:]+(\d+)(?:\s*(?:\bof\b|[/／])\s*(\d+))?$/i.exec(
+        text,
+      ) ??
+      /^(?:第|进度)\s*(\d+)(?:\s*[/／]\s*(\d+))?\s*(?:题|步|页|部分)$/.exec(text) ??
+      (contextKnown ? /^(\d+)\s*(?:\bof\b|[/／])\s*(\d+)$/i.exec(text) : null);
+    if (!match) return;
+    const current = Number(match[1]);
+    const total = match[2] === undefined ? undefined : Number(match[2]);
+    if (!Number.isSafeInteger(current) || current < 1) return;
+    if (total !== undefined && (!Number.isSafeInteger(total) || current > total)) return;
+    return { current, total, label: text };
   }
 
   // Tier 1: native <progress>. A missing value attribute means indeterminate; never invent a step.
-  for (const bar of Array.from(doc.querySelectorAll('progress')).filter(isVisibleInViewport)) {
-    const current = parseNumericAttribute(bar, 'value');
-    const total = parseNumericAttribute(bar, 'max');
-    if (current === undefined) continue;
-    if (total === undefined || total <= 0 || current < 0 || current > total) continue;
+  for (const bar of doc.querySelectorAll('progress')) {
+    if (bar.position < 0 || !isVisibleInViewport(bar)) continue;
+    const { value: current, max: total } = bar;
     stepCurrent = current;
     stepTotal = total;
     progress = `${current} / ${total}`;
@@ -307,18 +210,17 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
 
   // Tier 2: ARIA progressbar attributes, then its accessible text.
   if (!progress) {
-    for (const bar of Array.from(doc.querySelectorAll('[role="progressbar"]')).filter(
-      isVisibleInViewport,
-    )) {
-      const current = parseNumericAttribute(bar, 'aria-valuenow');
-      const total = parseNumericAttribute(bar, 'aria-valuemax');
+    for (const bar of doc.querySelectorAll('[role~="progressbar"]')) {
       if (
-        current !== undefined &&
-        total !== undefined &&
-        total > 0 &&
-        current >= 0 &&
-        current <= total
+        parseExplicitRole(bar.getAttribute('role')) !== 'progressbar' ||
+        !isVisibleInViewport(bar)
       ) {
+        continue;
+      }
+      const current = parseNumericAttribute(bar, 'aria-valuenow');
+      const minimum = parseNumericAttribute(bar, 'aria-valuemin') ?? 0;
+      const total = parseNumericAttribute(bar, 'aria-valuemax') ?? 100;
+      if (current !== undefined && total > minimum && current >= minimum && current <= total) {
         stepCurrent = current;
         stepTotal = total;
         progress = `${current} / ${total}`;
@@ -335,51 +237,41 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
     }
   }
 
-  // Tier 3: text progress only with explicit progress context.
-  interface TextProgressCandidate {
-    text: string;
-    hasContext: boolean;
-    isDateContext: boolean;
-  }
-  let textProgressCandidates: TextProgressCandidate[] | undefined;
-
-  function getTextProgressCandidates(): TextProgressCandidate[] {
-    if (textProgressCandidates) return textProgressCandidates;
-    const selector =
-      'span, div, p, li, dt, dd, strong, b, small, label, td, th, h1, h2, h3, h4, h5, h6, [role="heading"]';
-    const candidates: TextProgressCandidate[] = [];
-    for (const candidate of Array.from(doc.querySelectorAll(selector)).filter(
-      isVisibleInViewport,
-    )) {
-      if (candidate.children.length > 3) continue;
-      const text = normalizeText(candidate);
-      if (!text || text.length > MAX_PROGRESS_TEXT_LENGTH) continue;
-      candidates.push({
-        text,
-        hasContext: hasProgressContext(candidate),
-        isDateContext: isDateContext(candidate),
-      });
-    }
-    textProgressCandidates = candidates;
-    return candidates;
-  }
-
-  function findTextProgress(requireContext: boolean): ReturnType<typeof parseProgressText> {
-    for (const candidate of getTextProgressCandidates()) {
-      if (requireContext && !candidate.hasContext) continue;
-      if (candidate.isDateContext && !hasProgressKeyword(candidate.text)) continue;
-      const parsed = parseProgressText(candidate.text, candidate.hasContext);
-      if (parsed) return parsed;
-    }
-    return undefined;
-  }
-
   if (!progress) {
-    const parsed = findTextProgress(true) ?? findTextProgress(false);
-    if (parsed) {
+    const textNodes = doc.createTreeWalker(doc.body || doc, NodeFilter.SHOW_TEXT);
+    const checked = new Set<Element>();
+    for (let node = textNodes.nextNode(); node; node = textNodes.nextNode()) {
+      const parent = node.parentElement;
+      const text = node.textContent?.trim();
+      if (
+        !parent ||
+        !text ||
+        text.length > MAX_PROGRESS_TEXT_LENGTH ||
+        parent.closest('time, [datetime], progress, [role~="progressbar"], script, style, template')
+      )
+        continue;
+      const labelOwner = parent.closest(
+        '[aria-label], [aria-current="step"], [aria-current="page"]',
+      );
+      const contextual = Boolean(
+        labelOwner &&
+        (PROGRESS_LABEL.test(labelOwner.getAttribute('aria-label')?.trim() || '') ||
+          /^(step|page)$/.test(labelOwner.getAttribute('aria-current') || '')),
+      );
+      if (
+        !/^(?:step|question|page|part|progress)\b|^(?:第|进度)/i.test(text) &&
+        !(contextual && /^\d/.test(text))
+      )
+        continue;
+      if (checked.has(parent)) continue;
+      checked.add(parent);
+      if (!isVisibleInViewport(parent)) continue;
+      const parsed = parseProgressText(visibleText(parent, MAX_PROGRESS_TEXT_LENGTH), contextual);
+      if (!parsed) continue;
       stepCurrent = parsed.current;
       stepTotal = parsed.total;
       progress = parsed.total === undefined ? parsed.label : `${parsed.current} / ${parsed.total}`;
+      break;
     }
   }
 
@@ -633,29 +525,13 @@ export function computePerceptiveDelta(
   const p1 = pre!;
   const p2 = post!;
 
-  const questionChanged = Boolean(
-    (p1.question && p2.question && p1.question !== p2.question) ||
-    (!p1.question && p2.question) ||
-    (p1.question && !p2.question),
-  );
-  const progressChanged = Boolean(
-    (p1.progress && p2.progress && p1.progress !== p2.progress) ||
-    (!p1.progress && p2.progress) ||
-    (p1.progress && !p2.progress),
-  );
-  const inputsDisappeared = Boolean(
-    p1.activeInputs &&
-    p1.activeInputs.length > 0 &&
-    (!p2.activeInputs || p2.activeInputs.length === 0),
-  );
+  const questionChanged = p1.question !== p2.question;
+  const progressChanged = p1.progress !== p2.progress;
   const stepAdvanced =
-    (typeof p2.stepCurrent === 'number' &&
-      typeof p1.stepCurrent === 'number' &&
-      p2.stepCurrent > p1.stepCurrent) ||
-    (typeof p2.stepCurrent === 'number' && p1.stepCurrent === undefined) ||
-    progressChanged ||
-    questionChanged ||
-    inputsDisappeared;
+    typeof p2.stepCurrent === 'number' &&
+    typeof p1.stepCurrent === 'number' &&
+    p1.stepTotal === p2.stepTotal &&
+    p2.stepCurrent > p1.stepCurrent;
   const urlChanged = Boolean(p1.url && p2.url && p1.url !== p2.url);
   const advanced = Boolean(stepAdvanced || urlChanged);
 

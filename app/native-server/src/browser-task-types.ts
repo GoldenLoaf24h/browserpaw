@@ -183,6 +183,7 @@ export interface BrowserTaskResult {
   ledgerPersisted?: boolean;
   budgetExceeded?: BrowserTaskBudgetDiagnostic;
   status?: string;
+  code?: string;
   outcome?: string;
   retry?: boolean;
   receipt?: unknown;
@@ -190,6 +191,7 @@ export interface BrowserTaskResult {
   warning?: string;
   handedOverUnknown?: BrowserTaskPendingCreation[];
   navigationPending?: boolean;
+  committed?: boolean;
 }
 
 export interface BrowserTaskBudgetDiagnostic {
@@ -202,4 +204,5 @@ export interface BrowserTaskBudgetDiagnostic {
 export interface BrowserTaskManagerOptions {
   call: BrowserCall;
   storageDir?: string;
+  reserveTab?: (tabId: number) => boolean;
 }

@@ -21,6 +21,7 @@ import {
   makeInteractionOutcome,
 } from '@/utils/interaction-outcome';
 import { logUnexpectedToolError } from '@/utils/restricted-url';
+import { ACCESSIBILITY_HELPER_FILE } from '@/common/accessibility-helper';
 
 function createUnknownOutcomeResponse(error: unknown, acknowledgedEvents?: number): ToolResult {
   return {
@@ -592,7 +593,7 @@ class KeyboardTool extends BaseBrowserToolExecutor {
         // Ensure accessibility-tree-helper is loaded for selector/XPath resolution and focus
         await this.injectContentScript(
           tab.id,
-          ['inject-scripts/accessibility-tree-helper.js'],
+          [ACCESSIBILITY_HELPER_FILE],
           false,
           'ISOLATED',
           false,

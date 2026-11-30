@@ -48,8 +48,7 @@ describe('debug slice network regressions', () => {
     });
     vi.spyOn(networkDebuggerStartTool, 'execute').mockImplementation(async () => {
       networkDebuggerStartTool.terminalResults.set(target.id!, {
-        expiresAt: Date.now() + 30_000,
-        result: { requests: [{ requestId: 'old', responseBody: 'fixture private body' }] },
+        requests: [{ requestId: 'old', responseBody: 'fixture private body' }],
       });
       return { content: [] };
     });

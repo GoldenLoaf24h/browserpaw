@@ -3,14 +3,32 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { commandLockKeys, parseCommand, CURRENT_VERSION } from 'chrome-mcp-shared';
+import {
+  commandLockKeys,
+  NativeMessageType,
+  parseCommand,
+  CURRENT_VERSION,
+  type ParsedCommand,
+} from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
-import { CommandError, dispatchCommand } from '../command-dispatch';
+import { batchCommands, CommandError, dispatchCommand } from '../command-dispatch';
+import { commandTabReservation } from '../command-tab-reservation';
 import { tryParseCallResult } from '../browser-tasks';
 import { readTaskLedger, taskLedgerFile } from '../browser-task-ledger';
 import { initializeBridgeToken, isValidBridgeToken, TOKEN_DIR } from './token';
 
 export { getBridgeToken, isValidBridgeToken } from './token';
+
+class CommandLockError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'CommandLockError';
+  }
+}
 
 function send(reply: ServerResponse, code: number, payload: unknown) {
   if (reply.destroyed || reply.writableEnded) return;
@@ -39,7 +57,7 @@ async function body(request: IncomingMessage) {
 }
 
 export class Server {
-  private readonly instanceId = randomUUID();
+  readonly instanceId = randomUUID();
   private host: NativeMessagingHost | null = null;
   private starting?: Promise<void>;
   private buildFingerprint?: string;
@@ -49,7 +67,9 @@ export class Server {
   private readonly server = createServer((request, reply) => {
     void this.dispatch(request, reply).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      if (error instanceof CommandError) send(reply, 400, { code: error.code, message });
+      if (error instanceof CommandLockError)
+        send(reply, error.status, { code: error.code, message });
+      else if (error instanceof CommandError) send(reply, 400, { code: error.code, message });
       else send(reply, 500, { code: 'command_failed', message });
     });
   });
@@ -230,46 +250,236 @@ export class Server {
     } catch (error) {
       throw new CommandError(error instanceof Error ? error.message : String(error));
     }
-    const keys = command.name === 'task cancel' ? [] : await this.resolveCommandLocks(command);
-    if (this.requests.has(requestId) || keys.some((key) => this.context.has(key)))
+    const batch = command.name === 'batch' ? batchCommands(input, command.options) : undefined;
+    const keys = await this.resolveCommandLocks(batch ? [command, ...batch] : [command]);
+    if (this.requests.has(requestId) || [...keys].some((key) => this.context.has(key)))
       return send(reply, 409, {
         code: 'busy',
         message: 'A command is already running for this page, task, or profile command group.',
       });
     const controller = new AbortController();
     const abort = () => controller.abort();
+    let active = true;
+    const reserveTab = (tabId: number) => {
+      if (!active) return false;
+      const key = `tab:${tabId}`;
+      if (keys.has(key)) return true;
+      if (this.context.has(key)) return false;
+      this.context.add(key);
+      keys.add(key);
+      return true;
+    };
     this.requests.set(requestId, controller);
     for (const key of keys) this.context.add(key);
     reply.once('close', abort);
     try {
-      const result = await dispatchCommand(command, controller.signal, input);
+      const result = await commandTabReservation.run(reserveTab, () =>
+        dispatchCommand(command, controller.signal, input, batch),
+      );
       send(reply, 200, { result });
     } finally {
+      active = false;
       reply.removeListener('close', abort);
       this.requests.delete(requestId);
       for (const key of keys) this.context.delete(key);
     }
   }
 
-  private async resolveCommandLocks(command: ReturnType<typeof parseCommand>): Promise<string[]> {
-    const keys = new Set(commandLockKeys(command.options, command.name, command.operands));
-    if (typeof command.options.task !== 'string') return [...keys];
-    try {
-      const { ledger } = await readTaskLedger(taskLedgerFile());
-      const task = ledger.tasks[command.options.task];
-      if (!task) return [...keys];
-      for (const page of task.pages) {
-        if (page.state === 'active' && Number.isSafeInteger(page.tabId) && page.tabId > 0)
-          keys.add(`tab:${page.tabId}`);
-      }
-      for (const pending of task.pendingCreations) {
-        if (Number.isSafeInteger(pending.tabId) && (pending.tabId as number) > 0)
-          keys.add(`tab:${pending.tabId}`);
-      }
-    } catch {
-      // A missing or unreadable ledger still keeps the task-level lock.
+  private async resolveCommandLocks(commands: ParsedCommand[]): Promise<Set<string>> {
+    const keys = new Set<string>();
+    const taskIds = new Set<string>();
+    for (const { name, operands, options } of commands) {
+      if (name === 'task cancel') continue;
+      for (const key of commandLockKeys(options, name, operands)) keys.add(key);
+      if (typeof options.task === 'string') taskIds.add(options.task);
     }
-    return [...keys];
+    let ledger: Awaited<ReturnType<typeof readTaskLedger>>['ledger'] | undefined;
+    if (taskIds.size > 0) {
+      try {
+        ledger = (await readTaskLedger(taskLedgerFile())).ledger;
+      } catch {
+        // A missing or unreadable ledger still keeps the task-level lock.
+      }
+    }
+    if (ledger) {
+      for (const taskId of taskIds) {
+        const task = ledger.tasks[taskId];
+        if (!task) continue;
+        for (const page of task.pages) {
+          if (page.state === 'active' && Number.isSafeInteger(page.tabId) && page.tabId > 0)
+            keys.add(`tab:${page.tabId}`);
+        }
+        for (const pending of task.pendingCreations) {
+          const tabId = pending.tabId;
+          if (typeof tabId === 'number' && Number.isSafeInteger(tabId) && tabId > 0)
+            keys.add(`tab:${tabId}`);
+        }
+      }
+    }
+
+    const mutation = await this.resolveCommandMutationTabs(commands);
+    if (mutation.tabIds.size > 0) {
+      try {
+        ledger ??= (await readTaskLedger(taskLedgerFile())).ledger;
+      } catch (error) {
+        throw new CommandLockError(
+          409,
+          'task_ledger_unavailable',
+          `Cannot verify active task pages before ${mutation.command}; refusing to mutate their tabs: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      const conflicts = [...mutation.tabIds].flatMap((tabId) => {
+        const owners = Object.values(ledger!.tasks).filter(
+          (task) =>
+            task.status === 'active' &&
+            task.pages.some(
+              (page) =>
+                page.state === 'active' &&
+                page.tabId === tabId &&
+                page.browserInstanceId === mutation.browserInstanceId,
+            ),
+        );
+        return owners.length > 0
+          ? [`tab ${tabId} is held by active task ${owners.map((task) => task.id).join(', ')}`]
+          : [];
+      });
+      if (conflicts.length > 0) {
+        throw new CommandLockError(
+          409,
+          'active_task_tab',
+          `Refusing ${mutation.command} while ${conflicts.join('; ')}.`,
+        );
+      }
+      for (const tabId of mutation.tabIds) keys.add(`tab:${tabId}`);
+    }
+    return keys;
+  }
+
+  private async resolveCommandMutationTabs(
+    commands: ParsedCommand[],
+  ): Promise<{ command: string; tabIds: Set<number>; browserInstanceId?: string }> {
+    const tabIds = new Set<number>();
+    const windowIds = new Set<number>();
+    const groupIds = new Set<number>();
+    const names = new Set<string>();
+    let explicitGroupTabs = false;
+    for (const command of commands) {
+      const name = String(command.name);
+      if (name === 'group create' || name === 'group ungroup') {
+        names.add(name);
+        explicitGroupTabs = true;
+        for (const operand of command.operands) {
+          if (/^\d+$/.test(operand)) {
+            const tabId = Number(operand);
+            if (Number.isSafeInteger(tabId) && tabId > 0) tabIds.add(tabId);
+          }
+        }
+      } else if (name === 'group close' || name === 'window close') {
+        names.add(name);
+        const operand = command.operands[0];
+        if (!operand || !/^\d+$/.test(operand)) continue;
+        const id = Number(operand);
+        if (!Number.isSafeInteger(id) || id <= 0) continue;
+        if (name === 'group close') groupIds.add(id);
+        else windowIds.add(id);
+      }
+    }
+    if (names.size === 0) return { command: 'tab mutation', tabIds };
+
+    const commandLabel = [...names].join('/');
+    let browserInstanceId: string | undefined;
+    if (windowIds.size > 0 || groupIds.size > 0 || (explicitGroupTabs && tabIds.size > 0)) {
+      const inventory = await this.extensionCommandData('get_windows_and_tabs', {});
+      browserInstanceId =
+        typeof inventory.browserInstanceId === 'string' && inventory.browserInstanceId
+          ? inventory.browserInstanceId
+          : undefined;
+      if (!browserInstanceId) {
+        throw new CommandLockError(
+          409,
+          'tab_scope_unresolved',
+          `Cannot identify the current browser instance; refusing ${commandLabel}.`,
+        );
+      }
+      if (windowIds.size > 0) {
+        const windows = Array.isArray(inventory.windows) ? inventory.windows : [];
+        for (const windowId of windowIds) {
+          const window = windows.find(
+            (candidate) =>
+              candidate &&
+              typeof candidate === 'object' &&
+              (candidate as { windowId?: unknown }).windowId === windowId,
+          ) as { tabs?: Array<{ tabId?: unknown }> } | undefined;
+          if (!window || !Array.isArray(window.tabs)) {
+            throw new CommandLockError(
+              409,
+              'tab_scope_unresolved',
+              `Cannot resolve tabs for window ${windowId}; refusing ${commandLabel}.`,
+            );
+          }
+          for (const tab of window.tabs) {
+            if (typeof tab?.tabId === 'number' && Number.isSafeInteger(tab.tabId) && tab.tabId > 0)
+              tabIds.add(tab.tabId);
+          }
+        }
+      }
+    }
+    if (groupIds.size > 0) {
+      const listing = await this.extensionCommandData('chrome_tab_group_list', {});
+      const groups = Array.isArray(listing.groups) ? listing.groups : [];
+      for (const groupId of groupIds) {
+        const group = groups.find(
+          (candidate) =>
+            candidate &&
+            typeof candidate === 'object' &&
+            ((candidate as { id?: unknown }).id === groupId ||
+              (candidate as { groupId?: unknown }).groupId === groupId),
+        ) as { tabIds?: unknown } | undefined;
+        if (!group || !Array.isArray(group.tabIds)) {
+          throw new CommandLockError(
+            409,
+            'tab_scope_unresolved',
+            `Cannot resolve tabs for group ${groupId}; refusing ${commandLabel}.`,
+          );
+        }
+        for (const tabId of group.tabIds) {
+          if (typeof tabId === 'number' && Number.isSafeInteger(tabId) && tabId > 0)
+            tabIds.add(tabId);
+        }
+      }
+    }
+    return { command: commandLabel, tabIds, browserInstanceId };
+  }
+
+  private async extensionCommandData(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (!this.host?.isConnected)
+      throw new CommandLockError(
+        409,
+        'tab_scope_unresolved',
+        `Chrome extension is disconnected; refusing to ${name} without resolvable tab locks.`,
+      );
+    try {
+      const response = await this.host.sendRequestToExtensionAndWait(
+        { name, args },
+        NativeMessageType.CALL_TOOL,
+        15000,
+      );
+      if (response?.status !== 'success' || !response.data)
+        throw new Error(response?.error || 'extension request failed');
+      if (response.data.isError === true) throw new Error('extension tool returned an error');
+      const data = tryParseCallResult(response.data);
+      if (!data) throw new Error('extension tool returned no JSON payload');
+      return data;
+    } catch (error) {
+      throw new CommandLockError(
+        409,
+        'tab_scope_unresolved',
+        `Cannot resolve tab locks for ${name}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 }
 

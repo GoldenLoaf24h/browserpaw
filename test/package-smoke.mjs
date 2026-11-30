@@ -4,7 +4,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -12,6 +11,10 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import inventory from '../app/native-server/scripts/bundled-recipes.cjs';
+import { packNativeSmokeTarball } from '../scripts/pack-native.mjs';
+import { sha256File } from '../scripts/extension-artifacts.mjs';
 
 const root = resolve('app/native-server');
 const repoRoot = resolve(root, '..', '..');
@@ -20,47 +23,28 @@ assert.equal(manifest.name, 'browserpaw');
 assert.deepEqual(Object.keys(manifest.bin), ['browserpaw']);
 assert.deepEqual(manifest.dependencies ?? {}, {});
 assert.equal(manifest.scripts.postinstall, undefined);
-const recipeMetaFileNames = new Set(['AGENTS.md', 'README.md', 'template.md']);
-const recipeFiles = readdirSync(join(repoRoot, 'skills/browserpaw/assets/recipes'), {
-  withFileTypes: true,
-})
-  .filter(
-    (entry) =>
-      entry.isFile() &&
-      !entry.name.startsWith('.') &&
-      !recipeMetaFileNames.has(entry.name) &&
-      (entry.name.endsWith('.md') || entry.name.endsWith('.json')),
-  )
-  .map((entry) => entry.name)
-  .sort();
+const recipeFiles = inventory.listBundledRecipeFiles(
+  join(repoRoot, 'skills/browserpaw/assets/recipes'),
+);
 assert.ok(recipeFiles.length > 0, 'Canonical bundled recipe inventory must not be empty');
-execFileSync(process.execPath, [join(root, 'scripts/pack-assets.cjs')]);
 const sandbox = mkdtempSync(join(tmpdir(), 'browserpaw-package-'));
 try {
   const packDir = join(sandbox, 'pack');
   mkdirSync(packDir);
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const packed = spawnSync(npm, ['pack', '--json', '--pack-destination', packDir], {
-    cwd: root,
-    encoding: 'utf8',
-    env: { ...process.env, BROWSERPAW_EXTENSION_SYNC_DIR: '' },
-    shell: process.platform === 'win32',
-    timeout: 120000,
+  // The gate must smoke-package the candidate before its receipt is written.
+  // This test-only helper intentionally skips receipt validation; release
+  // packaging uses packVerifiedNative instead.
+  const {
+    candidate,
+    tarball,
+    packInfo,
+    entries: packedEntries,
+  } = await packNativeSmokeTarball({
+    repoRoot,
+    packDestination: packDir,
   });
-  assert.equal(packed.status, 0, `npm pack failed:\n${packed.stdout}\n${packed.stderr}`);
-  const packJson = JSON.parse(packed.stdout);
-  const packInfo = Array.isArray(packJson) ? packJson[0] : packJson;
-  const tarball = join(packDir, packInfo.filename);
+  const entries = new Set(packedEntries);
   assert.ok(existsSync(tarball), `npm pack did not create ${tarball}`);
-
-  const tarList = spawnSync('tar', ['-tzf', tarball], { encoding: 'utf8', timeout: 30000 });
-  assert.equal(tarList.status, 0, `tar listing failed:\n${tarList.stdout}\n${tarList.stderr}`);
-  const entries = new Set(
-    tarList.stdout
-      .split(/\r?\n/)
-      .filter((entry) => entry && !entry.endsWith('/'))
-      .map((entry) => entry.replace(/^package\//, '')),
-  );
   const packedRecipes = [...entries]
     .filter((entry) => entry.startsWith('dist/v5/recipes/'))
     .map((entry) => entry.slice('dist/v5/recipes/'.length))
@@ -72,12 +56,15 @@ try {
   );
   for (const file of [
     'LICENSE',
+    'dist/v5/NOTICE',
     'dist/v5/cli.cjs',
     'dist/v5/host.cjs',
     'dist/v5/cli-files.cjs',
     'dist/v5/run_host.sh',
     'dist/v5/run_host.bat',
     'dist/v5/extension/manifest.json',
+    'dist/v5/extension/LICENSE',
+    'dist/v5/extension/NOTICE',
     'dist/v5/skill/browserpaw/SKILL.md',
     'dist/v5/skill/browserpaw/references/commands.md',
     ...recipeFiles.map((name) => `dist/v5/recipes/${name}`),
@@ -99,7 +86,16 @@ try {
     0,
     `tar extraction failed:\n${extracted.stdout}\n${extracted.stderr}`,
   );
-  const dist = join(extractDir, 'package', 'dist', 'v5');
+  const extractedPackage = join(extractDir, 'package');
+  assert.deepEqual([...entries].sort(), Object.keys(candidate.files).sort());
+  for (const [file, expectedHash] of Object.entries(candidate.files)) {
+    assert.equal(
+      sha256File(join(extractedPackage, file)),
+      expectedHash,
+      `Packed asset drift: ${file}`,
+    );
+  }
+  const dist = join(extractedPackage, 'dist', 'v5');
   const cli = join(dist, 'cli.cjs');
   const work = join(sandbox, 'work');
   mkdirSync(work);
@@ -160,6 +156,33 @@ try {
   assert.equal(shown.data.command, 'browserpaw recipe run x-search-thread query=<query>');
   const extension = JSON.parse(readFileSync(join(dist, 'extension', 'manifest.json'), 'utf8'));
   assert.equal(extension.version, manifest.version);
+  const helper = 'inject-scripts/accessibility-tree-helper.js';
+  const helperWindow = { addEventListener() {} };
+  const messageHandlers = [];
+  runInNewContext(
+    readFileSync(join(dist, 'extension', helper), 'utf8'),
+    {
+      window: helperWindow,
+      chrome: {
+        runtime: { onMessage: { addListener: (listener) => messageHandlers.push(listener) } },
+      },
+      console: { log() {} },
+    },
+    { filename: helper, timeout: 1000 },
+  );
+  assert.equal(typeof helperWindow.__generateAccessibilityTree, 'function');
+  assert.equal(messageHandlers.length, 1);
+  const pingResults = [];
+  const pingReturn = messageHandlers[0]({ action: 'chrome_read_page_ping' }, {}, (result) => {
+    pingResults.push(result.status);
+  });
+  assert.equal(pingReturn, false);
+  assert.deepEqual(pingResults, ['pong']);
+  assert.ok(
+    readFileSync(join(dist, 'extension', 'inpage-engine.js'), 'utf8').includes(
+      `inpage-${candidate.provenance.identityHash.slice(0, 16)}`,
+    ),
+  );
   assert.match(readFileSync(join(dist, 'skill/browserpaw/SKILL.md'), 'utf8'), /browserpaw status/);
   for (const file of ['host.cjs', 'run_host.bat', 'run_host.sh', 'recipes/mdn-search.json'])
     assert.ok(readFileSync(join(dist, file)).length > 0);
@@ -226,6 +249,7 @@ try {
     assert.equal(JSON.parse(notice.stdout).ok, true);
     assert.equal(notice.stderr.includes(`BrowserPaw ${latest} is available`), expected);
   }
+  console.log(JSON.stringify(candidate.evidence));
 } finally {
   rmSync(sandbox, { recursive: true, force: true });
 }

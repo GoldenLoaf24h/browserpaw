@@ -3,7 +3,7 @@ import { throwIfAborted } from '@/utils/action-abort';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES, formatErrorForAgent } from 'chrome-mcp-shared';
 import { executeInPage } from './in-page-engine';
-import { computePerceptiveDelta } from './dom-indexer';
+import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
 import { waitForPageSettle } from '@/utils/action-watchdog';
 import {
   raceCdp,

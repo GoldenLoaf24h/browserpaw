@@ -6,13 +6,39 @@ import { performance } from 'node:perf_hooks';
 const WARMUPS = 3;
 const SAMPLES = 30;
 const FIELD_COUNT = 160;
-const fieldIds = Array.from({ length: FIELD_COUNT }, (_, index) => `bench-field-${index + 1}`);
+const DENSE_FIELD_COUNT = 2_560;
+const denseFieldIds = Array.from(
+  { length: DENSE_FIELD_COUNT },
+  (_, index) => `bench-field-${index + 1}`,
+);
+const fieldIds = denseFieldIds.slice(0, FIELD_COUNT);
 const updatedField = fieldIds[Math.floor(fieldIds.length / 2)];
 
 export function serveBenchmarkForm(request, response) {
   const path = request.url.split('?')[0];
-  if (path !== '/benchmark/form' && path !== '/benchmark/large-form') return false;
-  const ids = path === '/benchmark/form' ? fieldIds.slice(0, 2) : fieldIds;
+  if (path === '/benchmark/edge-target') {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><meta charset="utf-8"><title>BrowserPaw click target fixture</title>
+      <style>
+        #edge-button { position: fixed; left: 60px; top: 50px; width: 180px; height: 40px; }
+        #edge-cover { position: fixed; left: 86px; top: 45px; width: 160px; height: 50px; background: white; }
+      </style>
+      <button id="edge-button">Partially visible target</button><div id="edge-cover"></div>
+      <script>
+        globalThis.fixtureClickTargets = [];
+        document.addEventListener('click', event => fixtureClickTargets.push(event.target.id));
+      </script>`);
+    return true;
+  }
+  const ids =
+    path === '/benchmark/form'
+      ? fieldIds.slice(0, 2)
+      : path === '/benchmark/large-form'
+        ? fieldIds
+        : path === '/benchmark/dense-form'
+          ? denseFieldIds
+          : undefined;
+  if (!ids) return false;
   response.setHeader('content-type', 'text/html; charset=utf-8');
   response.setHeader('cache-control', 'no-store');
   response.end(`<!doctype html><meta charset="utf-8"><title>BrowserPaw performance form</title>
@@ -57,6 +83,7 @@ export async function runChromeBenchmark(url, invoke, report, cliOutputDir) {
     warmupsPerScenario: WARMUPS,
     samplesPerScenario: SAMPLES,
     fieldsInLargeForm: FIELD_COUNT,
+    fieldsInDenseForm: DENSE_FIELD_COUNT,
     scenarios: {},
   });
   const request = async (args) => {
@@ -144,6 +171,25 @@ export async function runChromeBenchmark(url, invoke, report, cliOutputDir) {
         assert.match(treeString, /^\[\d+\][^\n]*Public name[^\n]*#name\b/m);
       });
     }
+
+    await navigate('/benchmark/dense-form');
+    for (let round = -WARMUPS; round < SAMPLES; round++) {
+      await measure('dense-form-budget', round, observe, (data) => {
+        assert.match(data.treeString, /^\s*\[\d+\][^\n]*#bench-field-1\b/m);
+        assert.ok(data.omittedCandidates > 0, 'A budget-limited result must disclose omissions.');
+        assert.ok(data.totalCandidates >= data.omittedCandidates + 1);
+        assert.deepEqual(data.coverage.budgetLimitedFrameIds, [0]);
+      });
+    }
+
+    await navigate('/benchmark/edge-target');
+    const { data: edgeObservation } = await page(observe);
+    const edgeRef = /^\s*\[(\d+)\][^\n]*#edge-button\b/m.exec(edgeObservation.treeString)?.[1];
+    assert.ok(edgeRef, 'The visible part of the target must be observed.');
+    await page(['click', edgeRef]);
+    const { data: edgeClicks } = await page(['eval', 'globalThis.fixtureClickTargets']);
+    assert.deepEqual(edgeClicks.resultValue ?? JSON.parse(edgeClicks.result), ['edge-button']);
+    benchmark.edgeClickTargetVerified = true;
 
     await navigate('/slow-destination');
     for (let round = -WARMUPS; round < SAMPLES; round++) {

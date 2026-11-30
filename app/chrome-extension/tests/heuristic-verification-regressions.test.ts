@@ -839,4 +839,62 @@ describe('SmartScrollTool outer edge jump and observed delta receipts', () => {
     expect(res.isError).toBe(true);
     expect((res.content[0] as any).text).toContain('refusing to scroll window');
   });
+
+  it.each([
+    { direction: 'down', observed: true, success: false, status: 'failed', verification: 'failed' },
+    {
+      direction: 'down',
+      observed: false,
+      success: false,
+      status: 'unknown',
+      verification: 'not_requested',
+    },
+    {
+      direction: 'bottom',
+      observed: true,
+      success: true,
+      status: undefined,
+      verification: 'verified',
+    },
+  ] as const)(
+    'reports the actual scroll outcome: %j',
+    async ({ direction, observed, success, status, verification }) => {
+      vi.spyOn(raceCdpModule, 'raceCdp').mockResolvedValue({});
+      const position = {
+        found: true,
+        isWindow: true,
+        width: 400,
+        height: 400,
+        scrollTop: 800,
+        scrollLeft: 0,
+        scrollHeight: 1200,
+        clientHeight: 400,
+        atEdge: true,
+      };
+      vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(async (_target, name, args) => {
+        if (name === 'inPageFindSmartScrollTarget') {
+          return [
+            { result: args?.[0]?.measureOnly && !observed ? { found: false } : position },
+          ] as any;
+        }
+        return [];
+      });
+
+      const result = await smartScrollTool.execute({
+        tabId,
+        direction,
+        smooth: false,
+        waitForSettle: false,
+      });
+      expect(result.isError).toBe(!success);
+      expect(JSON.parse(result.content[0].text as string)).toMatchObject({
+        success,
+        ...(status ? { status } : {}),
+        ...(status === 'unknown' ? { retry: false } : {}),
+        requestDispatched: true,
+        scrolledPixels: 0,
+        interaction: { verification: { status: verification } },
+      });
+    },
+  );
 });

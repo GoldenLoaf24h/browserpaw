@@ -45,10 +45,25 @@ describe('atomic download source compatibility', () => {
     expect(JSON.stringify(result)).toContain('user.txt');
   });
 
-  it('keeps explicitly browser-wide legacy callers compatible', async () => {
+  it('requires an exact browser-wide download ID before dispatch', async () => {
+    await expect(
+      callToolInternal('chrome_handle_download', { filenameContains: 'legacy' }),
+    ).rejects.toMatchObject({ requestDispatched: false });
+    expect(send).not.toHaveBeenCalled();
+
     send.mockResolvedValue(response({ success: true, download: { id: 4 } }));
-    const result = await callToolInternal('chrome_handle_download', { filenameContains: 'legacy' });
+    const result = await callToolInternal('chrome_handle_download', { downloadId: 4 });
     expect(result.isError).not.toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not return another file when an older extension ignores downloadId', async () => {
+    send.mockResolvedValue(
+      response({ success: true, download: { id: 99, filename: 'unrelated.pdf' } }),
+    );
+    const result = await callToolInternal('chrome_handle_download', { downloadId: 4 });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ status: 'unknown', retry: false });
+    expect(JSON.stringify(result)).not.toContain('unrelated.pdf');
   });
 });

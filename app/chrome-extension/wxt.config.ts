@@ -3,8 +3,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 import { config } from 'dotenv';
 import { resolve } from 'path';
-import { readFileSync, readdirSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { copyFileSync, readFileSync } from 'node:fs';
 import Icons from 'unplugin-icons/vite';
 import Components from 'unplugin-vue-components/vite';
 import IconsResolver from 'unplugin-icons/resolver';
@@ -18,69 +17,38 @@ const CHROME_EXTENSION_KEY =
   'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjeRNSo9KPde+/H7G9RyKcjZsPTRC3sBfdTRHndgSIFJaeM5WDZRF5xgEmkeW66x6oEr4IeOcWNMbIL8Z33c4kX3PzObV6GyhiaISwSJLfBL3awnFJ1+sQj4lPcAiwpC3ppTTXX7teuDGp0tmxGQlZVS/zHDJqa4xW9AUd02JkCgQ3NLVAzlAwFaqEkNteG1A7SKNExfrVmdm6BAy0HSNFgmgvM76CRP/kUWl9vYOsQHKslCBC56WnUTKAsGaNE7RCKmLIH12LfCMwE7fXkK81Jar7iltUGm8AXUwRL0XJay1+6XqMwgqb4NPF1P4aAKoeNb4kWb1QkDhf1UG/wNaawIDAQAB';
 const repoRoot = resolve(__dirname, '../..');
 
-/**
- * Deterministic identity for the injected in-page engine. Hashing the engine
- * sources means an edit to any entrypoint invalidates the namespace cached in
- * an already-open tab on the next injection; no manual version bump is needed.
- */
-function computeInPageEngineVersion(): string {
-  const extensionRoot = __dirname;
-  const files = new Set([
-    'entrypoints/inpage-engine.ts',
-    'entrypoints/background/tools/browser/dom-indexer.ts',
-    'entrypoints/background/tools/browser/fast-snapshot.ts',
-    'utils/action-watchdog.ts',
-    'utils/document-observation-cache.ts',
-  ]);
-  const domIndexerDir = resolve(extensionRoot, 'entrypoints/background/tools/browser/dom-indexer');
-  for (const name of readdirSync(domIndexerDir).sort()) {
-    if (name.endsWith('.ts')) {
-      files.add(`entrypoints/background/tools/browser/dom-indexer/${name}`);
-    }
-  }
-  const hash = createHash('sha256');
-  for (const relativePath of [...files].sort()) {
-    hash.update(relativePath);
-    hash.update('\0');
-    hash.update(readFileSync(resolve(extensionRoot, relativePath)));
-    hash.update('\0');
-  }
-  return `inpage-${hash.digest('hex').slice(0, 16)}`;
+function buildDefines(mode: string) {
+  const { buildId, identityHash } = createBuildInfo({
+    repoRoot,
+    extensionKey: CHROME_EXTENSION_KEY,
+    buildMode: mode === 'production' ? 'production' : 'development',
+  });
+  return {
+    __BROWSERPAW_BUILD_ID__: JSON.stringify(buildId),
+    __BROWSERPAW_INPAGE_ENGINE_VERSION__: JSON.stringify(`inpage-${identityHash.slice(0, 16)}`),
+  };
 }
-
-function resolveInPageEngineVersion(): string {
-  try {
-    return computeInPageEngineVersion();
-  } catch {
-    // Keep builds usable when a source file is temporarily unavailable (for
-    // example a partial checkout); the define still changes with the build id.
-    return `inpage-${
-      createBuildInfo({
-        repoRoot,
-        extensionKey: CHROME_EXTENSION_KEY,
-        buildMode: process.env.NODE_ENV === 'production' ? 'production' : 'development',
-      }).buildId
-    }`;
-  }
-}
-
-const inPageEngineVersion = resolveInPageEngineVersion();
 
 // See https://wxt.dev/api/config.html
 export default defineConfig({
   modules: ['@wxt-dev/module-vue'],
   hooks: {
+    'entrypoints:resolved': (wxt, entrypoints) => {
+      const helper = entrypoints.find((entry) => entry.name === 'accessibility-tree-helper');
+      if (helper) helper.outputDir = resolve(wxt.config.outDir, 'inject-scripts');
+    },
     'build:publicAssets': (_wxt, files) => {
       for (let index = files.length - 1; index >= 0; index--) {
         if (/\.md$/i.test(files[index].relativeDest)) files.splice(index, 1);
       }
     },
-    'build:done': async (wxt) => {
-      const manifest = JSON.parse(
-        readFileSync(resolve(wxt.config.outDir, 'manifest.json'), 'utf8'),
-      );
+    'build:done': (wxt) => {
+      const { outDir } = wxt.config;
+      copyFileSync(resolve(__dirname, 'LICENSE'), resolve(outDir, 'LICENSE'));
+      copyFileSync(resolve(repoRoot, 'NOTICE'), resolve(outDir, 'NOTICE'));
+      const manifest = JSON.parse(readFileSync(resolve(outDir, 'manifest.json'), 'utf8'));
       writeBuildProvenance(
-        wxt.config.outDir,
+        outDir,
         createBuildInfo({
           repoRoot,
           extensionKey: manifest.key,
@@ -149,16 +117,7 @@ export default defineConfig({
     },
   },
   vite: (env) => ({
-    define: {
-      __BROWSERPAW_BUILD_ID__: JSON.stringify(
-        createBuildInfo({
-          repoRoot,
-          extensionKey: CHROME_EXTENSION_KEY,
-          buildMode: env.mode === 'production' ? 'production' : 'development',
-        }).buildId,
-      ),
-      __BROWSERPAW_INPAGE_ENGINE_VERSION__: JSON.stringify(inPageEngineVersion),
-    },
+    define: buildDefines(env.mode),
     plugins: [
       // TailwindCSS v4 Vite plugin – no PostCSS config required
       tailwindcss(),
@@ -173,7 +132,7 @@ export default defineConfig({
       viteStaticCopy({
         targets: [
           {
-            src: 'inject-scripts/*.js',
+            src: ['inject-scripts/*.js', '!inject-scripts/accessibility-tree-helper.js'],
             dest: 'inject-scripts',
           },
         ],

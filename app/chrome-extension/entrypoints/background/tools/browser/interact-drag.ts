@@ -1,0 +1,234 @@
+import { throwIfAborted, waitWithAbort } from '@/utils/action-abort';
+import { cdpSessionManager, type CdpEventObserver } from '@/utils/cdp-session-manager';
+import { createMousePressGuard, isCdpOutcomeUncertainError, raceCdp } from '@/utils/race-cdp';
+import { animateAgentCursor } from './agent-cursor';
+import { executeInPage } from './in-page-engine';
+import type { InteractIndexParams } from './interact-index';
+import { dispatchMouseMovement, recordMousePosition } from './interact-mouse';
+
+export interface IndexedDragOutcome {
+  dragIntercepted: boolean;
+  dndDispatched: boolean;
+  dragSteps?: number;
+  pointerMove?: unknown;
+}
+
+interface IndexedDragOptions {
+  tabId: number;
+  start: { x: number; y: number };
+  dragPoints: Array<{ x: number; y: number }>;
+  hasPath: boolean;
+  options: Pick<InteractIndexParams, 'dnd' | 'steps' | 'holdMs' | 'humanize'> & {
+    prePressDelayMs?: number;
+  };
+  assertCaptureBinding: () => Promise<void>;
+  modifierMask: number;
+  actNote: string;
+  signal?: AbortSignal;
+}
+
+export async function dispatchIndexedDrag({
+  tabId,
+  start: { x, y },
+  dragPoints,
+  hasPath,
+  options: args,
+  assertCaptureBinding,
+  modifierMask,
+  actNote,
+  signal,
+}: IndexedDragOptions): Promise<IndexedDragOutcome> {
+  const dragOutcome: IndexedDragOutcome = { dragIntercepted: false, dndDispatched: false };
+  const endPoint = dragPoints[dragPoints.length - 1];
+  await cdpSessionManager.withSession(tabId, 'interact-index-drag', async () => {
+    await assertCaptureBinding();
+    const enableDnd = args.dnd !== false;
+    const dragSteps = Math.max(2, Math.min(120, args.steps ?? 48));
+    const holdMs = Math.max(0, Math.min(1000, args.holdMs ?? 80));
+    if (enableDnd) {
+      await cdpSessionManager.sendCommand(tabId, 'Input.setInterceptDrags', {
+        enabled: true,
+      });
+    }
+    let dragData: any = null;
+    const observer: CdpEventObserver = (tid, method, params) => {
+      if (tid === tabId && method === 'Input.dragIntercepted') {
+        dragData = (params as any)?.data ?? null;
+      }
+    };
+    cdpSessionManager.addCdpEventObserver(observer);
+    // A failed drag must never leave the left button down on the page.
+    const dragMouseGuard = createMousePressGuard(
+      (params) => raceCdp(tabId, 'Input.dispatchMouseEvent', params),
+      {
+        type: 'mouseReleased',
+        x: endPoint.x,
+        y: endPoint.y,
+        button: 'left',
+        buttons: 0,
+        clickCount: 1,
+        modifiers: modifierMask,
+      },
+    );
+    try {
+      const startX = x;
+      const startY = y;
+
+      await dispatchMouseMovement(tabId, startX, startY, modifierMask, false);
+      const dragPrePress = Math.max(
+        0,
+        Math.min(300, args.prePressDelayMs ?? (args.humanize === true ? 80 : 0)),
+      );
+      if (dragPrePress > 0) {
+        await new Promise((r) => setTimeout(r, dragPrePress));
+      }
+
+      throwIfAborted(signal, 'before drag mousePressed');
+      await dragMouseGuard.press({
+        type: 'mousePressed',
+        x: startX,
+        y: startY,
+        button: 'left',
+        buttons: 1,
+        clickCount: 1,
+        modifiers: modifierMask,
+      });
+      if (holdMs > 0) {
+        await waitWithAbort(holdMs, signal, 'during drag hold');
+      }
+
+      // Concurrently animate virtual cursor to drag destination during physical drag
+      const dragCursorArrivalPromise = animateAgentCursor(tabId, endPoint.x, endPoint.y, {
+        immediate: false,
+        waitForArrival: true,
+        timeoutMs: 350,
+        actionNote: actNote,
+      });
+
+      if (hasPath) {
+        for (let pi = 1; pi < dragPoints.length && !dragData; pi++) {
+          throwIfAborted(signal, 'during drag step');
+          const pt = dragPoints[pi];
+          await raceCdp(tabId, 'Input.dispatchMouseEvent', {
+            type: 'mouseMoved',
+            x: Math.round(pt.x),
+            y: Math.round(pt.y),
+            button: 'left',
+            buttons: 1,
+            modifiers: modifierMask,
+          }).catch((err) => {
+            if (dragData && isCdpOutcomeUncertainError(err)) return;
+            throw err;
+          });
+          await new Promise((r) => setTimeout(r, 16));
+        }
+      } else {
+        // D2 fix (TESTING-NOTES #43): after dragIntercepted fires, Chrome
+        // stops acking Input.dispatchMouseEvent entirely - the old loop
+        // kept blind-sending mouseMoved and hung 30s+. Bail out of the
+        // move loop the moment interception is observed; dispatchDragEvent
+        // below completes the HTML5 drag without any further input acks.
+        let dragIntercepted = false;
+        for (let i = 1; i <= dragSteps && !dragIntercepted; i++) {
+          throwIfAborted(signal, 'during drag step');
+          const curX = Math.round(startX + (endPoint.x - startX) * (i / dragSteps));
+          const curY = Math.round(startY + (endPoint.y - startY) * (i / dragSteps));
+          await raceCdp(tabId, 'Input.dispatchMouseEvent', {
+            type: 'mouseMoved',
+            x: curX,
+            y: curY,
+            button: 'left',
+            buttons: 1,
+            modifiers: modifierMask,
+          }).catch((err) => {
+            if (isCdpOutcomeUncertainError(err)) {
+              dragIntercepted = true;
+              return undefined;
+            }
+            throw err;
+          });
+          if (!dragIntercepted) {
+            dragIntercepted = Boolean(dragData);
+          }
+          await new Promise((r) => setTimeout(r, 12));
+        }
+      }
+      if (enableDnd) {
+        const deadline = Date.now() + 300;
+        while (!dragData && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      if (dragData) {
+        await cdpSessionManager.sendCommand(tabId, 'Input.dispatchDragEvent', {
+          type: 'dragEnter',
+          x: endPoint.x,
+          y: endPoint.y,
+          data: dragData,
+          modifiers: modifierMask,
+        });
+        await cdpSessionManager.sendCommand(tabId, 'Input.dispatchDragEvent', {
+          type: 'dragOver',
+          x: endPoint.x,
+          y: endPoint.y,
+          data: dragData,
+          modifiers: modifierMask,
+        });
+        await cdpSessionManager.sendCommand(tabId, 'Input.dispatchDragEvent', {
+          type: 'drop',
+          x: endPoint.x,
+          y: endPoint.y,
+          data: dragData,
+          modifiers: modifierMask,
+        });
+        dragOutcome.dndDispatched = true;
+      }
+      // Wait for concurrent visual cursor drag arrival before releasing
+      await dragCursorArrivalPromise;
+      dragOutcome.dragIntercepted = Boolean(dragData);
+      dragOutcome.dragSteps = hasPath ? dragPoints.length - 1 : dragSteps;
+      // CDP-synthetic pointer drags: deliver one final pointermove to
+      // the element under the press point, because hit-tested moves
+      // stop reaching narrow targets (resize handles, sliders) once
+      // the cursor outruns them. HTML5 drags skip this: they consume
+      // dragIntercepted data instead of pointermove.
+      if (!dragData && !hasPath) {
+        try {
+          const pmResult = (
+            await executeInPage({ tabId }, 'inPagePointerDragMove', [x, y, endPoint.x, endPoint.y])
+          )?.[0]?.result;
+          dragOutcome.pointerMove = pmResult ?? null;
+        } catch (pmErr) {
+          dragOutcome.pointerMove = {
+            error: String(pmErr instanceof Error ? pmErr.message : pmErr),
+          };
+        }
+      }
+      await dragMouseGuard.release({
+        type: 'mouseReleased',
+        x: endPoint.x,
+        y: endPoint.y,
+        button: 'left',
+        buttons: 0,
+        clickCount: 1,
+        modifiers: modifierMask,
+      });
+      await animateAgentCursor(tabId, endPoint.x, endPoint.y, {
+        immediate: true,
+        waitForArrival: false,
+      });
+      recordMousePosition(tabId, { x: endPoint.x, y: endPoint.y });
+    } finally {
+      cdpSessionManager.removeCdpEventObserver(observer);
+      await dragMouseGuard.compensate();
+      if (enableDnd) {
+        try {
+          await cdpSessionManager.sendCommand(tabId, 'Input.setInterceptDrags', {
+            enabled: false,
+          });
+        } catch {}
+      }
+    }
+  });
+  return dragOutcome;
+}

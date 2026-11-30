@@ -5,11 +5,10 @@ import {
   getCachedComputedStyle,
   type DomQueryCache,
 } from './dom-cache';
-import { deepElementFromPoint, getDeepActiveElement, getHitStackAt } from '../dom-indexer';
-import { isClippedOutOfView } from './inpage-interactions';
-
-export const OVERLAY_OCCLUDER_SELECTOR =
-  'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover], .modal, .modal-backdrop, [class*="backdrop"], [class*="mask"], [class*="overlay"]';
+import { getDeepActiveElement } from './composed-focus';
+import { deepElementFromPoint, getHitStackAt } from './pointer-reachability';
+import { isClippedOutOfView } from './viewport-clipping';
+import { createPointerProbeBudget, type PointerProbeBudget } from './pointer-probe-budget';
 
 const EDITABLE_CONTROL_SELECTOR =
   'input:not([type="hidden" i], [type="file" i], [type="button" i], [type="submit" i], [type="reset" i], [type="image" i]), textarea, select, [contenteditable="true" i], [contenteditable=""], [contenteditable="plaintext-only" i]';
@@ -17,6 +16,7 @@ const VERTICAL_SCROLL = /^(auto|scroll|overlay)$/;
 const SCROLL_BOUNDARY = /^(auto|scroll|overlay|hidden)$/;
 const CLIP_OVERFLOW = /^(hidden|clip|auto|scroll|overlay)$/;
 const MAX_PROBE_HOPS = 24;
+const SINGLE_REVEAL_PROBE_LIMIT = 256;
 
 export interface ScrollRevealPlan {
   direction: 'up' | 'down';
@@ -54,6 +54,7 @@ export function scrollToRevealOccludedControl(
   target: DOMRect,
   occluders: ReadonlySet<Element>,
   cache: DomQueryCache,
+  budget?: PointerProbeBudget,
 ): IndexedElement['scrollToReveal'] {
   if (
     !el.matches(EDITABLE_CONTROL_SELECTOR) ||
@@ -63,7 +64,7 @@ export function scrollToRevealOccludedControl(
     return;
   }
 
-  return planScrollToReveal(el, target, occluders, cache)?.direction;
+  return planScrollToReveal(el, target, occluders, cache, undefined, budget)?.direction;
 }
 
 /**
@@ -77,6 +78,7 @@ export function planScrollToReveal(
   occluders: ReadonlySet<Element>,
   cache: DomQueryCache,
   hitTestOverride?: (x: number, y: number) => Element | null,
+  sharedBudget?: PointerProbeBudget,
 ): ScrollRevealPlan | undefined {
   const doc = el.ownerDocument;
   const win = doc.defaultView;
@@ -106,21 +108,17 @@ export function planScrollToReveal(
   }
   if (blockingOccluders.length === 0) return;
 
-  const hitTest =
-    hitTestOverride ??
-    ((x: number, y: number): Element | null => {
-      try {
-        const deep = deepElementFromPoint(x, y, doc);
-        if (deep) return deep;
-        if (typeof doc.elementFromPoint === 'function') {
-          return doc.elementFromPoint(x, y);
-        }
-      } catch {}
-      return null;
-    });
+  const probes =
+    sharedBudget ??
+    createPointerProbeBudget(
+      SINGLE_REVEAL_PROBE_LIMIT,
+      hitTestOverride ?? ((x, y) => deepElementFromPoint(x, y, doc)),
+      (x, y) => getHitStackAt(x, y, doc),
+    );
 
   const containers = collectScrollableAncestors(el, root, doc, styleOf);
   for (const container of containers) {
+    if (probes.exhausted) break;
     const moveCache = new WeakMap<Element, boolean>();
     const movesWithContainer = (node: Element): boolean => {
       const cached = moveCache.get(node);
@@ -169,7 +167,8 @@ export function planScrollToReveal(
     const sampleOffset = Math.min(effHeight * 0.35, visHeight * 0.25);
 
     let best: { chosen: DirectionalCandidate; span: number; absDelta: number } | undefined;
-    for (const px of candidateColumns(target, blockingOccluders, innerWidth)) {
+    for (const px of candidateColumns(target, blockingOccluders, innerWidth, cache)) {
+      if (probes.exhausted) break;
       if (px <= clip.left || px >= clip.right) continue;
 
       // Reject a co-moving blocker only in this exact column, because other
@@ -181,7 +180,7 @@ export function planScrollToReveal(
           Math.max(0, Math.min(innerHeight - 1, elVisTop + (elVisBottom - elVisTop) / 2)),
           doc,
           styleOf,
-          hitTest,
+          probes,
           movesWithContainer,
         )
       ) {
@@ -189,7 +188,18 @@ export function planScrollToReveal(
       }
 
       const probe = (y: number): ProbeResult =>
-        probePoint(px, y, el, container, root, doc, cache, styleOf, hitTest, movesWithContainer);
+        probePoint(
+          px,
+          y,
+          el,
+          container,
+          root,
+          doc,
+          cache,
+          styleOf,
+          probes.hitAt,
+          movesWithContainer,
+        );
 
       const downCandidate =
         roomDown > 0
@@ -205,6 +215,7 @@ export function planScrollToReveal(
               effHeight,
               sampleOffset,
               probe,
+              probes,
             )
           : null;
       const upCandidate =
@@ -221,6 +232,7 @@ export function planScrollToReveal(
               effHeight,
               sampleOffset,
               probe,
+              probes,
             )
           : null;
 
@@ -257,6 +269,7 @@ function searchDirection(
   effHeight: number,
   sampleOffset: number,
   probe: (y: number) => ProbeResult,
+  budget: PointerProbeBudget,
 ): DirectionalCandidate | null {
   const isDown = direction === 'down';
   const startY = isDown ? Math.min(visBottom - 1, trueCenterY) : Math.max(visTop + 1, trueCenterY);
@@ -300,7 +313,11 @@ function searchDirection(
   let cursorY = startY;
   let hops = 0;
 
-  while ((isDown ? cursorY >= yMin : cursorY <= yMax) && hops++ < MAX_PROBE_HOPS) {
+  while (
+    !budget.exhausted &&
+    (isDown ? cursorY >= yMin : cursorY <= yMax) &&
+    hops++ < MAX_PROBE_HOPS
+  ) {
     const current = probe(cursorY);
     if (current.blocked) {
       cursorY = advancePast(cursorY, current);
@@ -514,12 +531,12 @@ function probePoint(
   doc: Document,
   cache: DomQueryCache,
   styleOf: (node: Element) => CSSStyleDeclaration | null,
-  hitTest: (x: number, y: number) => Element | null,
+  hitTest: PointerProbeBudget['hitAt'],
   movesWithContainer: (node: Element) => boolean,
 ): ProbeResult {
   const hit = hitTest(px, y);
+  if (!hit) return { blocked: true, top: y, bottom: y, rectCoversY: false };
   if (
-    !hit ||
     hit === doc.documentElement ||
     hit === doc.body ||
     hit === targetEl ||
@@ -609,37 +626,27 @@ function hasCoMovingCenterOccluder(
   py: number,
   doc: Document,
   styleOf: (node: Element) => CSSStyleDeclaration | null,
-  hitTest: (x: number, y: number) => Element | null,
+  probes: PointerProbeBudget,
   movesWithContainer: (node: Element) => boolean,
 ): boolean {
-  if (typeof doc.elementsFromPoint === 'function') {
-    try {
-      const stack = doc.elementsFromPoint(px, py);
-      if (Array.isArray(stack) && stack.length > 0) {
-        for (const layer of stack) {
-          // Paint order stops resolving blockers once the target is reached:
-          // everything after it is painted behind the target.
-          if (layer === targetEl || composedContains(layer, targetEl)) break;
-          if (
-            !layer ||
-            layer === doc.body ||
-            layer === doc.documentElement ||
-            layer === targetEl ||
-            composedContains(layer, targetEl)
-          ) {
-            continue;
-          }
-          if (composedContains(targetEl, layer)) continue;
-          if (isLabelForElement(layer, targetEl)) continue;
-          if (!isBlockingLayer(layer, styleOf(layer))) continue;
-          if (movesWithContainer(layer)) return true;
-        }
-        return false;
-      }
-    } catch {}
+  const stack = probes.stackAt(px, py);
+  if (stack === undefined) return true;
+  if (stack?.length) {
+    for (const layer of stack) {
+      // Paint order stops resolving blockers once the target is reached:
+      // everything after it is painted behind the target.
+      if (layer === targetEl || composedContains(layer, targetEl)) break;
+      if (layer === doc.body || layer === doc.documentElement) continue;
+      if (composedContains(targetEl, layer)) continue;
+      if (isLabelForElement(layer, targetEl)) continue;
+      if (!isBlockingLayer(layer, styleOf(layer))) continue;
+      if (movesWithContainer(layer)) return true;
+    }
+    return false;
   }
 
-  const top = hitTest(px, py);
+  const top = probes.hitAt(px, py);
+  if (top === undefined) return true;
   if (
     !top ||
     top === targetEl ||
@@ -880,6 +887,7 @@ function candidateColumns(
   target: DOMRect,
   blockers: ReadonlyArray<Element>,
   vpWidth: number,
+  cache: DomQueryCache,
 ): number[] {
   const left = Math.max(0, target.left);
   const right = Math.min(vpWidth, target.right);
@@ -889,7 +897,7 @@ function candidateColumns(
   const values: number[] = [left + width / 2, left + inset, right - inset];
   for (const blocker of blockers) {
     try {
-      const rect = blocker.getBoundingClientRect();
+      const rect = getCachedBoundingClientRect(blocker, cache);
       if (rect.width <= 0 || rect.bottom <= target.top || rect.top >= target.bottom) continue;
       values.push(rect.left - 2, rect.right + 2);
     } catch {}

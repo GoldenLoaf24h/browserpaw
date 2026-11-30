@@ -1,4 +1,4 @@
-import { findIndexedElement } from '../dom-indexer';
+import { findIndexedElement } from './index-state';
 import { composedParent } from './composed-dom';
 import { querySelectorAllDeep } from './deep-query';
 

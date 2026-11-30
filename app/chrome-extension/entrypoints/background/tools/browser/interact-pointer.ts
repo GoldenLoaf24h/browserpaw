@@ -1,0 +1,126 @@
+import { projectFramePoint } from '@/utils/frame-coordinates';
+import { executeInPage } from './in-page-engine';
+import type { InteractIndexParams } from './interact-index';
+
+export class PointerTargetError extends Error {
+  constructor(
+    readonly reason: string,
+    message: string,
+    readonly occludedBy?: string,
+  ) {
+    super(message);
+  }
+}
+
+export function createPointerTargetVerifier(
+  targetScope: chrome.scripting.InjectionTarget,
+  action: NonNullable<InteractIndexParams['action']>,
+  index?: number,
+) {
+  let targetDocumentId: string | undefined;
+  return async (point?: { x: number; y: number }, pointToken?: string) => {
+    const targetLabel =
+      typeof index === 'number'
+        ? `Element [${index}]`
+        : `Coordinate (${point?.x ?? '?'}, ${point?.y ?? '?'})`;
+    const check: Record<string, unknown> = {
+      kind: action,
+      detailed: true,
+      ...(typeof index === 'number' ? { node: index } : {}),
+      ...(pointToken ? { pointToken } : {}),
+      ...(point ? { point } : {}),
+    };
+    let result;
+    try {
+      const results = await executeInPage(targetScope, 'inPageCheckOcclusion', [check]);
+      if (results.length === 1 && !results[0].error) result = results[0];
+    } catch {
+      throw new PointerTargetError(
+        'target_unverified',
+        `${targetLabel} reachability check failed. Observe the page before retrying.`,
+      );
+    }
+    if (targetDocumentId && result?.documentId !== targetDocumentId) {
+      throw new PointerTargetError(
+        'target_detached',
+        `${targetLabel} belongs to a previous document. Observe the page again.`,
+      );
+    }
+    const hit = result?.result;
+    if (hit === true && point) {
+      targetDocumentId ??= result?.documentId;
+      return { ...point, pointToken };
+    }
+    if (
+      hit &&
+      Number.isFinite(hit.x) &&
+      Number.isFinite(hit.y) &&
+      (!point || (point.x === hit.x && point.y === hit.y))
+    ) {
+      targetDocumentId ??= result?.documentId;
+      return {
+        x: hit.x as number,
+        y: hit.y as number,
+        pointToken: typeof hit.pointToken === 'string' ? hit.pointToken : pointToken,
+      };
+    }
+
+    const reason = hit === null ? 'occluded' : (hit?.reason ?? 'unverified');
+    const occludedBy = typeof hit?.occludedBy === 'string' ? hit.occludedBy : undefined;
+    const detail = occludedBy ? ` by ${occludedBy}` : '';
+    const explanation = typeof hit?.detail === 'string' && hit.detail ? ` (${hit.detail})` : '';
+    throw new PointerTargetError(
+      `target_${reason}`,
+      `${targetLabel} is ${String(reason).replaceAll('_', ' ')}${detail}${explanation}. Observe the page before retrying.`,
+      occludedBy,
+    );
+  };
+}
+
+/**
+ * Resolve an indexed drag endpoint in the current top-level viewport.
+ */
+export async function resolveDragEndPoint(
+  tabId: number,
+  end: InteractIndexParams['end'],
+  frameId?: number,
+): Promise<{ x: number; y: number } | null> {
+  if (!end) return null;
+  if (typeof end.index === 'number' && end.index > 0) {
+    const lookupTarget = frameId === undefined ? { tabId } : { tabId, frameIds: [frameId] };
+    let coordResult: any = (
+      await executeInPage(lookupTarget, 'inPageGetElementCoordinates', [end.index])
+    )?.[0]?.result;
+    let endFrameId: number | undefined = frameId;
+    if (!coordResult?.success && frameId === undefined) {
+      const frameResults = await executeInPage(
+        { tabId, allFrames: true },
+        'inPageGetElementCoordinates',
+        [end.index],
+      );
+      const match = frameResults.find((r) => r.result?.success);
+      if (match?.result) {
+        coordResult = match.result;
+        endFrameId = match.frameId;
+      }
+    }
+    if (
+      coordResult?.success &&
+      typeof coordResult.x === 'number' &&
+      typeof coordResult.y === 'number'
+    ) {
+      let endX = coordResult.x;
+      let endY = coordResult.y;
+      if (endFrameId && endFrameId !== 0 && !coordResult.isFrameCompensated) {
+        ({ x: endX, y: endY } = await projectFramePoint(tabId, endFrameId, {
+          x: endX - (coordResult.frameOffsetX || 0),
+          y: endY - (coordResult.frameOffsetY || 0),
+        }));
+      }
+      return { x: endX, y: endY };
+    }
+    return null;
+  }
+
+  return null;
+}

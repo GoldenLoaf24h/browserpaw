@@ -22,20 +22,10 @@ export interface SkillInstallResult {
   scope: InstalledSkillScope;
 }
 
-export interface LearnedRoutingEntry {
-  id: string;
-  kind: 'skill' | 'recipe';
-  name: string;
-  description: string;
-  domains: string[];
-  command: string;
-}
-
 const markerName = '.browserpaw-skill.json';
 const skillName = 'browserpaw';
 const learnedStartMarker = '<!-- browserpaw:learned:start -->';
 const learnedEndMarker = '<!-- browserpaw:learned:end -->';
-const learnedDescriptionPrefix = ' Learned workflows ready: ';
 
 function assertNoLinks(target: string): void {
   let current = path.resolve(target);
@@ -100,80 +90,6 @@ function extractFrontmatterDescription(markdown: string): string {
     return raw.slice(1, -1).replace(/\\"/g, '"').trim();
   }
   return raw;
-}
-
-function cleanInlineText(value: string): string {
-  return value
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function escapeMarkdownCell(value: string): string {
-  return cleanInlineText(value).replace(/\|/g, '\\|');
-}
-
-function truncateWords(value: string, max: number): string {
-  const text = cleanInlineText(value);
-  if (text.length <= max) return text;
-  const cut = text.slice(0, Math.max(1, max - 3));
-  const boundary = cut.lastIndexOf(' ');
-  const prefix = boundary > max / 2 ? cut.slice(0, boundary) : cut;
-  return `${prefix.replace(/[,\s;:]+$/, '')}...`;
-}
-
-function formatFrontmatterDescription(
-  base: string,
-  entries: readonly LearnedRoutingEntry[],
-): string {
-  const normalizedBase = cleanInlineText(base).split(learnedDescriptionPrefix)[0].trim();
-  if (!entries.length) return normalizedBase;
-  const maxTotalChars = 480;
-  const parts: string[] = [];
-  let length = normalizedBase.length + learnedDescriptionPrefix.length;
-  for (const entry of entries.slice(0, 8)) {
-    const sites = entry.domains.slice(0, 2).join('/');
-    const token = sites ? `${entry.id} (${sites})` : entry.id;
-    const nextLength = length + (parts.length ? 2 : 0) + token.length;
-    if (parts.length > 0 && nextLength > maxTotalChars) break;
-    parts.push(token);
-    length = nextLength;
-  }
-  if (!parts.length) return normalizedBase;
-  const suffix = entries.length > parts.length ? `, and ${entries.length - parts.length} more` : '';
-  return `${normalizedBase}${learnedDescriptionPrefix}${parts.join(', ')}${suffix}.`;
-}
-
-function renderLearnedSection(entries: readonly LearnedRoutingEntry[]): string {
-  if (!entries.length) return '';
-  const visible = entries.slice(0, 30);
-  const rows = visible.map((entry) => {
-    const sites = entry.domains.length
-      ? entry.domains
-          .slice(0, 3)
-          .map((d) => `\`${d}\``)
-          .join(', ')
-      : '-';
-    const summary = truncateWords(escapeMarkdownCell(entry.description || entry.name), 110);
-    const cmd = escapeMarkdownCell(entry.command);
-    return `| \`${entry.id}\` | ${entry.kind} | ${sites} | ${summary} | \`${cmd}\` |`;
-  });
-  const overflow =
-    entries.length > visible.length
-      ? `\n\nRun \`browserpaw recipe find <query>\` to search all ${entries.length} learned workflows in \`~/.browserpaw\`.`
-      : '';
-  return [
-    learnedStartMarker,
-    '## Learned Workflows (`~/.browserpaw`)',
-    '',
-    'Auto-synced from `~/.browserpaw`. Match and call these directly with `browserpaw recipe run` before manually browsing:',
-    '',
-    '| ID | Type | Sites | Summary | CLI Command |',
-    '| --- | --- | --- | --- | --- |',
-    ...rows,
-    ...(overflow ? [overflow] : []),
-    learnedEndMarker,
-  ].join('\n');
 }
 
 function packageVersion(): string {
@@ -328,7 +244,7 @@ export function upgradeInstalledSkill(
 
 export function syncInstalledSkillRouting(
   installedSkillDir: string,
-  entries: readonly LearnedRoutingEntry[],
+  workflowCount: number,
 ): boolean {
   const targetDir = path.resolve(installedSkillDir);
   if (!fs.existsSync(targetDir)) return false;
@@ -343,12 +259,16 @@ export function syncInstalledSkillRouting(
   const frontmatterMatch = current.match(/^(---\r?\n)([\s\S]*?)(\r?\n---)/);
   if (!frontmatterMatch) return false;
 
-  const baseDescription = marker.baseDescription?.trim() || extractFrontmatterDescription(current);
-  const nextDescription = formatFrontmatterDescription(baseDescription, entries);
-  const yamlDescription = `description: ${JSON.stringify(nextDescription)}`;
-  const updatedFrontmatter = /^description:\s*.*$/m.test(frontmatterMatch[2])
-    ? frontmatterMatch[2].replace(/^description:\s*.*$/m, yamlDescription)
-    : `${frontmatterMatch[2]}\n${yamlDescription}`;
+  const updatedFrontmatter = frontmatterMatch[2].replace(
+    /^description:[ \t]*"(.*?) Learned workflows ready: .*"$/m,
+    (_line, base: string) => {
+      const description =
+        typeof marker.baseDescription === 'string' && marker.baseDescription.trim()
+          ? JSON.stringify(marker.baseDescription)
+          : `"${base}"`;
+      return `description: ${description}`;
+    },
+  );
 
   let updated = `${frontmatterMatch[1]}${updatedFrontmatter}${frontmatterMatch[3]}${current.slice(
     frontmatterMatch[0].length,
@@ -374,13 +294,20 @@ export function syncInstalledSkillRouting(
     `\\r?\\n?${learnedStartMarker}[\\s\\S]*?${learnedEndMarker}`,
     'm',
   );
-  const section = renderLearnedSection(entries);
+  const newline = frontmatterMatch[1].endsWith('\r\n') ? '\r\n' : '\n';
+  const section =
+    workflowCount > 0
+      ? [
+          learnedStartMarker,
+          `Run \`browserpaw recipe find <query> --url <url>\` to discover learned workflows (${workflowCount} indexed).`,
+          learnedEndMarker,
+        ].join(newline)
+      : '';
   if (blockPattern.test(updated)) {
-    updated = updated.replace(blockPattern, section ? `\n${section}` : '');
+    updated = updated.replace(blockPattern, section ? `${newline}${section}` : '');
   } else if (section) {
-    updated = `${updated.trimEnd()}\n\n${section}\n`;
+    updated = `${updated.trimEnd()}${newline}${newline}${section}${newline}`;
   }
-  if (!updated.endsWith('\n')) updated += '\n';
   if (updated === current) return true;
 
   const temporary = path.join(targetDir, `.SKILL.md.${randomUUID()}.tmp`);

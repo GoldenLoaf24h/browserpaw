@@ -1,4 +1,5 @@
 import type { IndexedElement } from 'chrome-mcp-shared';
+import { computeScopeHash } from '@/utils/scope-hash';
 
 export interface ElementFingerprint {
   tagName: string;
@@ -9,16 +10,6 @@ export interface ElementFingerprint {
   scopeHash?: string;
   attributes?: Record<string, string>;
   scrollToReveal?: IndexedElement['scrollToReveal'];
-}
-
-export function computeScopeHash(text: string): string {
-  if (!text) return '';
-  let hash = 5381;
-  for (let i = 0; i < text.length; i++) {
-    hash = (hash << 5) + hash + text.charCodeAt(i);
-    hash = hash & hash;
-  }
-  return (hash >>> 0).toString(16);
 }
 
 export type SnapshotRepresentation = 'standard' | 'fast';

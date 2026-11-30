@@ -258,7 +258,8 @@ export const COMMANDS = {
   },
   'recipe run': {
     usage: 'recipe run ID [KEY=VALUE...]',
-    summary: 'Run a learned skill or saved workflow with typed inputs.',
+    summary:
+      'Run a learned skill or saved workflow with typed inputs. --tab applies to saved workflows.',
     ...metadata({ task: true, tab: true }, {}),
   },
   'recipe save': {
@@ -273,7 +274,7 @@ export const COMMANDS = {
   },
   'recipe validate': {
     usage: 'recipe validate ID [KEY=VALUE...]',
-    summary: 'Validate a candidate and activate only a verified read-only workflow.',
+    summary: 'Validate and activate a read-only candidate. Skills validate in fresh tasks.',
     ...metadata({ task: true, tab: true }, {}),
   },
   'recipe rm': {
@@ -498,6 +499,7 @@ function explicitTabOperands(
 ): readonly string[] {
   if (name === 'tab close' || name === 'tab focus') return operands;
   if (name === 'tab move' && operands[0]) return [operands[0]];
+  if (name === 'group create' || name === 'group ungroup') return operands;
   return [];
 }
 
@@ -807,11 +809,12 @@ function tokenMatch(token: SearchToken, index: ReturnType<typeof indexWords>): n
 }
 
 export function searchCommands(query: string) {
-  const terms = [...new Set(latinWords(query))].map((text) => ({ text, weight: 1 }));
+  const words = latinWords(query);
+  const terms = [...new Set(words)].map((text) => ({ text, weight: 1 }));
   const cjk = cjkGroups(query);
   const conceptCount = terms.length + cjk.length;
   if (!conceptCount) return [];
-  const phrase = [latinWords(query).join(' '), cjk[0]?.phrase].filter(Boolean).join(' ');
+  const phrase = [words.join(' '), cjk[0]?.phrase].filter(Boolean).join(' ');
   return (Object.keys(COMMANDS) as CommandName[])
     .flatMap((name) => {
       const spec = commandSpec(name);
@@ -826,15 +829,19 @@ export function searchCommands(query: string) {
       ];
       let score = 0;
       let matchedTokens = 0;
+      let matchedTerms = 0;
       let totalTokens = terms.length;
       for (const term of terms) {
         const best = Math.max(
           ...fields.map(({ index, weight }) => tokenMatch(term, index) * weight),
         );
-        if (best <= 0) return [];
-        matchedTokens++;
-        score += best;
+        if (best > 0) {
+          matchedTerms++;
+          matchedTokens++;
+          score += best;
+        }
       }
+      if (matchedTerms < Math.ceil((terms.length * 2) / 3)) return [];
       for (const group of cjk) {
         totalTokens += group.tokens.length;
         let groupMatched = false;
@@ -850,7 +857,7 @@ export function searchCommands(query: string) {
         }
         if (!groupMatched) return [];
       }
-      score *= 1 + matchedTokens / Math.max(1, totalTokens);
+      score *= matchedTokens / totalTokens;
       if (fields[0].index.joined.trim() === phrase.trim()) score += 1000;
       else if (fields[1].index.words.has(phrase.trim())) score += 500;
       return [

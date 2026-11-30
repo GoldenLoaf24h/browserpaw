@@ -49,37 +49,71 @@ function normalizeInstanceId(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+type ServerIdentityFailure =
+  | 'missing-expected-instance'
+  | 'non-ok-response'
+  | 'invalid-response'
+  | 'identity-mismatch'
+  | 'network-error';
+
+interface ServerIdentityProbe {
+  ok: boolean;
+  failure?: ServerIdentityFailure;
+  actualInstanceId?: string;
+}
+
+async function probeServerIdentity(
+  port: number,
+  expectedInstanceId: string,
+): Promise<ServerIdentityProbe> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/ping`, {
+      signal: controller.signal,
+      redirect: 'error',
+    });
+    if (!res.ok) return { ok: false, failure: 'non-ok-response' };
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      return { ok: false, failure: 'invalid-response' };
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, failure: 'invalid-response' };
+    }
+    const payload = data as Record<string, unknown>;
+    if (payload.status !== 'ok' || payload.service !== 'browserpaw-native-host') {
+      return { ok: false, failure: 'invalid-response' };
+    }
+    const actualInstanceId = normalizeInstanceId(payload.instanceId);
+    if (actualInstanceId !== expectedInstanceId) {
+      return { ok: false, failure: 'identity-mismatch', actualInstanceId };
+    }
+    return { ok: true, actualInstanceId };
+  } catch {
+    return { ok: false, failure: 'network-error' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Probe /ping and require the BrowserPaw Native Host identity.
  *
  * A healthy HTTP service on the port is not enough: another local process may
  * occupy it (or a non-JSON reply may look like a 200). The handshake only
  * becomes confirmed for a JSON reply that names both the service and a matching
- * instance id when one was already learned from SERVER_STARTED.
+ * instance id provided over the Native Messaging connection.
  */
 export async function verifyServerViaHttp(
   port: number,
   expectedInstanceId?: string,
 ): Promise<boolean> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1200);
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/ping`, { signal: controller.signal });
-    clearTimeout(timer);
-    if (!res.ok) return false;
-    const data = await res.json().catch(() => null);
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
-    if ((data as any).status !== 'ok') return false;
-    if ((data as any).service !== 'browserpaw-native-host') return false;
-    const expected = expectedInstanceId ?? verifiedServerInstanceIds.get(port);
-    const actual = normalizeInstanceId((data as any).instanceId);
-    if (expected && actual !== expected) return false;
-    if (actual) verifiedServerInstanceIds.set(port, actual);
-    return true;
-  } catch {
-    clearTimeout(timer);
-  }
-  return false;
+  const expected = expectedInstanceId ?? verifiedServerInstanceIds.get(port);
+  if (!expected) return false;
+  return (await probeServerIdentity(port, expected)).ok;
 }
 
 /**
@@ -444,7 +478,144 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
     const connectedPort = nativePort;
     const chunkReassembler = new ChunkReassembler();
     let handshakeConfirmed = false;
+    let handshakeProbeInFlight = false;
+    let handshakeRetryCount = 0;
+    let handshakeInfoRequestId: string | null = null;
+    let probeRound = 0;
+    const probedCandidates = new Set<string>();
     const isCurrentPort = () => nativePort === connectedPort;
+
+    const requestServerInfoOnce = () => {
+      if (!isCurrentPort() || handshakeInfoRequestId) return;
+      const requestId = `handshake-info-${Date.now()}-${probeRound}`;
+      handshakeInfoRequestId = requestId;
+      if (
+        !safePostMessage(connectedPort, {
+          type: 'get_server_info',
+          requestId,
+          payload: {},
+        })
+      ) {
+        handshakeInfoRequestId = null;
+      }
+    };
+
+    const publishVerifiedServerStatus = async (targetPort: number, token?: string) => {
+      const nextStatus = {
+        isRunning: true,
+        port: targetPort,
+        token: token || currentServerStatus.token,
+        lastUpdated: Date.now(),
+      };
+      await saveServerStatus(nextStatus);
+      if (!isCurrentPort()) return;
+      currentServerStatus = nextStatus;
+      broadcastServerStatusChange(currentServerStatus);
+      resetReconnectState();
+    };
+
+    const confirmHandshake = async (
+      targetPort: number,
+      instanceId: string,
+      token: string | undefined,
+      source: string,
+    ) => {
+      if (handshakeConfirmed || !isCurrentPort()) return;
+      handshakeConfirmed = true;
+      handshakeInfoRequestId = null;
+      clearHandshakeTimer();
+      verifiedServerInstanceIds.set(targetPort, instanceId);
+      await publishVerifiedServerStatus(targetPort, token);
+      if (!isCurrentPort()) return;
+      void import('./tools/browser/file-upload')
+        .then(({ fileBackingLeaseManager }) => fileBackingLeaseManager.reconcile())
+        .catch((error) =>
+          console.warn('Upload lease reconciliation after reconnect failed:', error),
+        );
+      console.log(
+        `${SUCCESS_MESSAGES.SERVER_STARTED} on port ${targetPort} (verified via /ping from ${source})`,
+      );
+    };
+
+    const rejectHandshake = async (reason: string, permanent: boolean) => {
+      if (handshakeConfirmed || !isCurrentPort()) return;
+      clearHandshakeTimer();
+
+      if (!permanent && handshakeRetryCount < HANDSHAKE_MAX_RETRIES) {
+        handshakeRetryCount += 1;
+        probeRound += 1;
+        probedCandidates.clear();
+        console.warn(
+          `${LOG_PREFIX} Handshake verification failed (${reason}); retrying ${handshakeRetryCount}/${HANDSHAKE_MAX_RETRIES}...`,
+        );
+        // A failed probe invalidates any in-flight server_info lookup; ask
+        // again with a fresh request id for this bounded retry.
+        handshakeInfoRequestId = null;
+        requestServerInfoOnce();
+        safePostMessage(connectedPort, { type: NativeMessageType.START, payload: { port } });
+        scheduleHandshakeWatchdog();
+        return;
+      }
+
+      const failure = permanent ? 'handshake_identity_mismatch' : 'handshake_timeout';
+      console.error(`${LOG_PREFIX} Handshake rejected (${reason}); replacing native port`);
+      nativePort = null;
+      try {
+        connectedPort.disconnect();
+      } catch {}
+      await markServerStopped(failure);
+      if (!manualDisconnect && autoConnectEnabled) {
+        scheduleReconnect(failure);
+      }
+    };
+
+    const verifyHandshakeCandidate = async (
+      targetPort: number,
+      instanceId: string,
+      source: string,
+      token?: string,
+    ) => {
+      if (handshakeConfirmed || !isCurrentPort() || handshakeProbeInFlight) return;
+      const candidateKey = `${probeRound}:${targetPort}:${instanceId}`;
+      if (probedCandidates.has(candidateKey)) return;
+      probedCandidates.add(candidateKey);
+      handshakeProbeInFlight = true;
+      try {
+        const result = await probeServerIdentity(targetPort, instanceId);
+        if (handshakeConfirmed || !isCurrentPort()) return;
+        if (result.ok) {
+          await confirmHandshake(targetPort, instanceId, token, source);
+          return;
+        }
+        const detail = result.actualInstanceId
+          ? `${result.failure} (expected ${instanceId}, got ${result.actualInstanceId})`
+          : result.failure;
+        console.warn(
+          `${LOG_PREFIX} /ping verification failed for ${source} on port ${targetPort}: ${detail}`,
+        );
+        await rejectHandshake(detail || 'probe-failed', result.failure === 'identity-mismatch');
+      } finally {
+        handshakeProbeInFlight = false;
+      }
+    };
+
+    const handleHandshakeTimeout = async () => {
+      handshakeTimeoutTimer = null;
+      if (handshakeConfirmed || !isCurrentPort()) return;
+      if (handshakeProbeInFlight) {
+        scheduleHandshakeWatchdog();
+        return;
+      }
+      await rejectHandshake('timeout waiting for SERVER_STARTED or server_info_response', false);
+    };
+
+    const scheduleHandshakeWatchdog = () => {
+      clearHandshakeTimer();
+      handshakeTimeoutTimer = setTimeout(
+        () => void handleHandshakeTimeout(),
+        HANDSHAKE_PROBE_TIMEOUT_MS,
+      );
+    };
 
     connectedPort.onMessage.addListener(async (rawMessage) => {
       if (!isCurrentPort()) return;
@@ -568,40 +739,61 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
             if (isCurrentPort()) chrome.runtime.reload();
           }, 100);
         } else if (message.type === NativeMessageType.SERVER_STARTED) {
-          handshakeConfirmed = true;
-          clearHandshakeTimer();
-          const port = message.payload?.port;
-          const token = message.payload?.token;
-          const reportedPort = normalizePort(port);
+          const reportedPort = normalizePort(message.payload?.port);
           const reportedInstanceId = normalizeInstanceId(message.payload?.instanceId);
+          const token = message.payload?.token;
           if (reportedPort && reportedInstanceId) {
-            verifiedServerInstanceIds.set(reportedPort, reportedInstanceId);
-          }
-          const nextStatus = {
-            isRunning: true,
-            port: port,
-            token: token || currentServerStatus.token,
-            lastUpdated: Date.now(),
-          };
-          await saveServerStatus(nextStatus);
-          if (!isCurrentPort()) return;
-          currentServerStatus = nextStatus;
-          broadcastServerStatusChange(currentServerStatus);
-          // Server is confirmed running - now we can reset reconnect state
-          resetReconnectState();
-          void import('./tools/browser/file-upload')
-            .then(({ fileBackingLeaseManager }) => fileBackingLeaseManager.reconcile())
-            .catch((error) =>
-              console.warn('Upload lease reconciliation after reconnect failed:', error),
+            const confirmedInstanceId = verifiedServerInstanceIds.get(reportedPort);
+            if (handshakeConfirmed && confirmedInstanceId === reportedInstanceId) {
+              await publishVerifiedServerStatus(reportedPort, token);
+              return;
+            }
+            if (handshakeConfirmed) {
+              handshakeConfirmed = false;
+              probeRound += 1;
+              probedCandidates.clear();
+            }
+            await verifyHandshakeCandidate(
+              reportedPort,
+              reportedInstanceId,
+              'SERVER_STARTED',
+              token,
             );
-          console.log(`${SUCCESS_MESSAGES.SERVER_STARTED} on port ${port}`);
+          } else {
+            console.warn(
+              `${LOG_PREFIX} SERVER_STARTED did not include a usable instanceId; requesting server_info`,
+            );
+            requestServerInfoOnce();
+            if (!handshakeTimeoutTimer) scheduleHandshakeWatchdog();
+          }
         } else if (message.type === 'server_info_response') {
           if (message.payload) {
             const infoPort = normalizePort(message.payload.port);
             const infoInstanceId = normalizeInstanceId(message.payload.instanceId);
-            if (infoPort && infoInstanceId) {
-              verifiedServerInstanceIds.set(infoPort, infoInstanceId);
+            const isRunning = message.payload.isRunning === true;
+            if (message.responseToRequestId === handshakeInfoRequestId) {
+              handshakeInfoRequestId = null;
             }
+            if (isRunning && infoPort && infoInstanceId) {
+              const confirmedInstanceId = verifiedServerInstanceIds.get(infoPort);
+              if (!handshakeConfirmed || confirmedInstanceId !== infoInstanceId) {
+                if (handshakeConfirmed) {
+                  handshakeConfirmed = false;
+                  probeRound += 1;
+                  probedCandidates.clear();
+                }
+                await verifyHandshakeCandidate(
+                  infoPort,
+                  infoInstanceId,
+                  'server_info_response',
+                  message.payload.token,
+                );
+                return;
+              }
+              await publishVerifiedServerStatus(infoPort, message.payload.token);
+              return;
+            }
+            if (!handshakeConfirmed) return;
             const nextStatus = {
               isRunning: message.payload.isRunning ?? currentServerStatus.isRunning,
               port: message.payload.port ?? currentServerStatus.port,
@@ -641,30 +833,24 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
           // If error indicates already running or port occupied, self-heal via HTTP /ping probe immediately
           if (isBenign) {
             const targetPort = port || currentServerStatus.port || NATIVE_HOST.DEFAULT_PORT;
-            try {
-              const isAlive = await verifyServerViaHttp(targetPort);
-              if (isAlive && isCurrentPort()) {
-                handshakeConfirmed = true;
-                clearHandshakeTimer();
-                const nextStatus = {
-                  isRunning: true,
-                  port: targetPort,
-                  lastUpdated: Date.now(),
-                };
-                await saveServerStatus(nextStatus);
-                if (!isCurrentPort()) return;
-                currentServerStatus = nextStatus;
-                broadcastServerStatusChange(currentServerStatus);
-                resetReconnectState();
-                console.log(
-                  `${LOG_PREFIX} Self-healed existing running server via HTTP /ping on port ${targetPort}`,
+            if (!handshakeConfirmed) {
+              requestServerInfoOnce();
+              if (!handshakeTimeoutTimer) scheduleHandshakeWatchdog();
+            } else {
+              try {
+                const isAlive = await verifyServerViaHttp(targetPort);
+                if (isAlive && isCurrentPort()) {
+                  await publishVerifiedServerStatus(targetPort);
+                  console.log(
+                    `${LOG_PREFIX} Self-healed existing running server via HTTP /ping on port ${targetPort}`,
+                  );
+                }
+              } catch (err) {
+                console.error(
+                  `${LOG_PREFIX} Failed HTTP /ping self-heal probe on port ${targetPort}:`,
+                  err,
                 );
               }
-            } catch (err) {
-              console.error(
-                `${LOG_PREFIX} Failed HTTP /ping self-heal probe on port ${targetPort}:`,
-                err,
-              );
             }
           }
         } else if (message.type === 'file_operation_response') {
@@ -741,57 +927,10 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
     clearHandshakeTimer();
     safePostMessage(connectedPort, { type: NativeMessageType.START, payload: { port } });
 
-    const probeHandshake = async (retry: number) => {
-      handshakeTimeoutTimer = null;
-      if (handshakeConfirmed || !isCurrentPort()) return;
-
-      console.warn(
-        `${LOG_PREFIX} Handshake timeout waiting for SERVER_STARTED on port ${port}, probing /ping (retry=${retry})...`,
-      );
-      const isAlive = await verifyServerViaHttp(port);
-      if (handshakeConfirmed || !isCurrentPort()) return;
-      if (isAlive) {
-        handshakeConfirmed = true;
-        const nextStatus = {
-          isRunning: true,
-          port,
-          lastUpdated: Date.now(),
-        };
-        await saveServerStatus(nextStatus);
-        if (!isCurrentPort()) return;
-        currentServerStatus = nextStatus;
-        broadcastServerStatusChange(currentServerStatus);
-        resetReconnectState();
-        console.log(
-          `${LOG_PREFIX} Successfully self-healed connection status via HTTP /ping on port ${port}`,
-        );
-        return;
-      }
-
-      if (retry < HANDSHAKE_MAX_RETRIES) {
-        safePostMessage(connectedPort, { type: NativeMessageType.START, payload: { port } });
-        handshakeTimeoutTimer = setTimeout(
-          () => void probeHandshake(retry + 1),
-          HANDSHAKE_PROBE_TIMEOUT_MS,
-        );
-        return;
-      }
-
-      if (!isCurrentPort()) return;
-      nativePort = null;
-      clearHandshakeTimer();
-      try {
-        connectedPort.disconnect();
-      } catch {}
-      await markServerStopped('handshake_timeout');
-      if (!manualDisconnect && autoConnectEnabled) {
-        scheduleReconnect('handshake_timeout');
-      }
-    };
-
-    // A native port that never completes its handshake is unusable. Retry once,
-    // then replace it so ensure/reconnect logic cannot remain permanently wedged.
-    handshakeTimeoutTimer = setTimeout(() => void probeHandshake(0), HANDSHAKE_PROBE_TIMEOUT_MS);
+    // A native port that never delivers a verifiable server identity is
+    // unusable. One bounded retry asks for server_info/START, then the port is
+    // replaced so ensure/reconnect logic cannot remain permanently wedged.
+    scheduleHandshakeWatchdog();
     // Note: Don't reset reconnect state here. Wait for SERVER_STARTED confirmation.
     // Chrome may return a Port but disconnect immediately if native host is missing.
     return true;

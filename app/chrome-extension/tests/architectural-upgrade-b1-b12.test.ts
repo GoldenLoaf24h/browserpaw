@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { scrubUrl } from '../utils/url-sanitizer';
-import { snapshotCacheManager, computeScopeHash } from '../utils/snapshot-cache-manager';
+import { computeScopeHash } from '../utils/scope-hash';
+import { snapshotCacheManager } from '../utils/snapshot-cache-manager';
 import {
   safePostMessage,
   ChunkReassembler,

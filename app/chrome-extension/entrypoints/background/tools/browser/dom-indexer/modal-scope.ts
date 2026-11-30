@@ -7,7 +7,8 @@ import {
 } from './composed-dom';
 import { querySelectorAllDeep, querySelectorDeep } from './deep-query';
 import { indexElement } from './index-state';
-import { getDeepActiveElement, getSameRootReference } from '../dom-indexer';
+import { getDeepActiveElement } from './composed-focus';
+import { getSameRootReference } from './element-references';
 import { describeConfirmationTrap } from './confirmation-trap';
 export interface ActiveModalBlockerInfo {
   el: HTMLElement;
@@ -20,6 +21,7 @@ export interface ActiveModalBlockerInfo {
 
 export interface InteractionScopeInfo {
   activeModal?: string;
+  modalAmbiguous?: true;
   focusTrapped: boolean;
   modalIsolated: boolean;
   isConfirmationTrap: boolean;
@@ -29,11 +31,15 @@ export interface InteractionScopeInfo {
   scrollContainers: HTMLElement[];
 }
 
-/**
- * Detect active modal blocker using stacking score competition algorithm.
- * Evaluates Top-Layer, dialog role, aria-modal, z-index, and DOM order so
- * secondary confirmation traps are not obscured by large parent modals.
- */
+interface ModalCandidate {
+  el: HTMLElement;
+  rect: DOMRect;
+  coverage: number;
+  kind: 'modal' | 'mask';
+  tier: 1 | 2 | 3;
+  desc: string;
+}
+
 const MODAL_SURFACE_CONTROL_SELECTOR =
   'input, textarea, select, button, a[href], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [tabindex]:not([tabindex="-1"]), dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
 
@@ -104,10 +110,10 @@ function maskHasVisibleModalSurface(
   return false;
 }
 
-export function detectActiveModalBlocker(win: Window = window): ActiveModalBlockerInfo | null {
+function findFrontModalCandidates(win: Window): ModalCandidate[] {
   try {
     const doc = win.document;
-    if (!doc || typeof doc.querySelectorAll !== 'function') return null;
+    if (!doc || typeof doc.querySelectorAll !== 'function') return [];
     const vpWidth = win.innerWidth || doc.documentElement?.clientWidth || 1280;
     const vpHeight = win.innerHeight || doc.documentElement?.clientHeight || 800;
     const vpArea = vpWidth * vpHeight;
@@ -135,23 +141,16 @@ export function detectActiveModalBlocker(win: Window = window): ActiveModalBlock
       }
     } catch {}
 
-    interface ModalCandidate {
-      el: HTMLElement;
-      coverage: number;
-      kind: 'modal' | 'mask';
-      tier: 1 | 2 | 3;
-      desc: string;
-      domOrder: number;
-    }
     const candidates: ModalCandidate[] = [];
+    const styles = new WeakMap<Element, CSSStyleDeclaration>();
     const canHitTest = hasUsableHitTest(doc, vpWidth, vpHeight);
 
-    for (let i = 0; i < positionedCandidates.length; i++) {
-      const d = positionedCandidates[i];
+    for (const d of positionedCandidates) {
       if (!d || isElementHiddenInComposedTree(d, win)) continue;
       let style: CSSStyleDeclaration;
       try {
         style = win.getComputedStyle(d);
+        styles.set(d, style);
       } catch {
         continue;
       }
@@ -255,25 +254,35 @@ export function detectActiveModalBlocker(win: Window = window): ActiveModalBlock
       const desc = name
         ? `${tag}${id} "${name}"`
         : `${tag}${id || (kind === 'mask' ? '.mask' : '.modal')}`;
-      candidates.push({ el: d, coverage: cov, kind, tier, desc, domOrder: i });
+      candidates.push({ el: d, rect, coverage: cov, kind, tier, desc });
     }
 
-    if (candidates.length === 0) return null;
-    candidates.sort((a, b) => compareModalCandidates(a, b, win));
-    const winner = candidates[candidates.length - 1];
-    const trap = describeConfirmationTrap(winner.el, win);
-    const name = trap.detected ? `${winner.desc} [CONFIRMATION_TRAP]` : winner.desc;
-    return {
-      el: winner.el,
-      coverage: winner.coverage,
-      stackingScore: winner.tier * 500_000,
-      kind: winner.kind,
-      name,
-      isTrap: trap.detected,
-    };
+    if (candidates.length <= 1) return candidates;
+    const compare = createModalComparator(win, styles, vpWidth, vpHeight);
+    const winner = candidates.reduce((front, candidate) =>
+      compare(candidate, front) === 1 ? candidate : front,
+    );
+    return candidates.filter((candidate) => compare(winner, candidate) !== 1);
   } catch {
-    return null;
+    return [];
   }
+}
+
+function describeModalCandidate(candidate: ModalCandidate, win: Window): ActiveModalBlockerInfo {
+  const trap = describeConfirmationTrap(candidate.el, win);
+  return {
+    el: candidate.el,
+    coverage: candidate.coverage,
+    stackingScore: candidate.tier * 500_000,
+    kind: candidate.kind,
+    name: trap.detected ? `${candidate.desc} [CONFIRMATION_TRAP]` : candidate.desc,
+    isTrap: trap.detected,
+  };
+}
+
+export function detectActiveModalBlocker(win: Window = window): ActiveModalBlockerInfo | null {
+  const candidates = findFrontModalCandidates(win);
+  return candidates.length === 1 ? describeModalCandidate(candidates[0], win) : null;
 }
 
 function isBlockingForModal(node: Element, style: CSSStyleDeclaration): boolean {
@@ -417,78 +426,183 @@ function isBackdropElement(el: Element, win: Window, vpWidth: number, vpHeight: 
   }
 }
 
-function overlayStackingIsolation(el: Element, win: Window): Element | null {
-  for (let cur: Element | null = composedParent(el); cur; cur = composedParent(cur)) {
-    if (cur === win.document.body || cur === win.document.documentElement) return null;
-    try {
-      const style = win.getComputedStyle(cur);
-      if (
-        style.zIndex !== 'auto' ||
-        style.isolation === 'isolate' ||
-        (style.transform && style.transform !== 'none') ||
-        (style.filter && style.filter !== 'none') ||
-        (style.opacity && Number.parseFloat(style.opacity) < 1) ||
-        (style.contain && /\b(paint|layout|strict|content)\b/.test(style.contain))
-      ) {
-        return cur;
-      }
-    } catch {}
-  }
-  return null;
+const STACKING_EFFECTS = [
+  'transform',
+  'translate',
+  'rotate',
+  'scale',
+  'perspective',
+  'filter',
+  'backdrop-filter',
+  'clip-path',
+  'mask-image',
+  'mask-border-source',
+] as const;
+
+interface StackingLevel {
+  element: Element;
+  z: number;
+  positioned: boolean;
 }
 
-function compareModalCandidates(
-  a: { el: HTMLElement; tier: number; domOrder: number },
-  b: { el: HTMLElement; tier: number; domOrder: number },
+function createModalComparator(
   win: Window,
-): number {
-  if (a.tier !== b.tier) return a.tier - b.tier;
+  styles: WeakMap<Element, CSSStyleDeclaration>,
+  width: number,
+  height: number,
+): (left: ModalCandidate, right: ModalCandidate) => -1 | 0 | 1 | undefined {
+  const paths = new WeakMap<Element, StackingLevel[] | null>();
+  const stacks = new WeakMap<Document | ShadowRoot, Map<string, Element[]>>();
+  const getStyle = (el: Element): CSSStyleDeclaration => {
+    const cached = styles.get(el);
+    if (cached) return cached;
+    const style = win.getComputedStyle(el);
+    styles.set(el, style);
+    return style;
+  };
+  const isFlexOrGrid = (el: Element | null): boolean =>
+    !!el && /\b(flex|grid)\b/.test(getStyle(el).display);
 
-  // Mixed candidate order can be resolved by paint order at an overlapping point.
-  const ao = a.el.getBoundingClientRect();
-  const bo = b.el.getBoundingClientRect();
-  const ix = Math.max(ao.left, bo.left);
-  const iy = Math.max(ao.top, bo.top);
-  const ir = Math.min(ao.right, bo.right);
-  const ib = Math.min(ao.bottom, bo.bottom);
-  if (ir > ix && ib > iy) {
-    const x = (ix + ir) / 2;
-    const y = (iy + ib) / 2;
+  function stackingPath(element: HTMLElement): StackingLevel[] | null {
+    const cached = paths.get(element);
+    if (cached !== undefined) return cached;
+
+    const path: StackingLevel[] = [];
     try {
-      const stack = (win.document as any).elementsFromPoint?.(x, y) as Element[] | undefined;
-      if (Array.isArray(stack) && stack.length > 0) {
-        const aDepth = stack.findIndex((layer) => layer === a.el || composedContains(layer, a.el));
-        const bDepth = stack.findIndex((layer) => layer === b.el || composedContains(layer, b.el));
-        if (aDepth !== -1 && bDepth !== -1 && aDepth !== bDepth) {
-          // Lower depth is painted on top.
-          return bDepth - aDepth;
+      let node: Element | null = element;
+      while (node && node !== win.document.documentElement) {
+        const style = getStyle(node);
+        const parent = composedParent(node);
+        if (style.transformStyle === 'preserve-3d') break;
+
+        if (style.display !== 'contents') {
+          const positioned = /^(fixed|sticky|absolute|relative)$/.test(style.position);
+          let boxParent = parent;
+          while (boxParent && getStyle(boxParent).display === 'contents') {
+            boxParent = composedParent(boxParent);
+          }
+          const zApplies = positioned || isFlexOrGrid(boxParent);
+          const level = zApplies ? Number.parseInt(style.zIndex, 10) : NaN;
+          const blend = style.mixBlendMode;
+          const willChange = (style.willChange || '').split(',').map((value) => value.trim());
+          const createsContext =
+            Number.isFinite(level) ||
+            style.position === 'fixed' ||
+            style.position === 'sticky' ||
+            style.isolation === 'isolate' ||
+            (blend && blend !== 'normal') ||
+            Number.parseFloat(style.opacity) < 1 ||
+            /\b(paint|layout|strict|content)\b/.test(style.contain) ||
+            /^(auto|hidden)$/.test(style.contentVisibility) ||
+            STACKING_EFFECTS.some((property) => {
+              const value = style.getPropertyValue?.(property);
+              return (value && value !== 'none') || willChange.includes(property);
+            }) ||
+            willChange.some((value) =>
+              ['opacity', 'isolation', 'mix-blend-mode', 'mask', 'mask-border', 'contain'].includes(
+                value,
+              ),
+            ) ||
+            (zApplies && willChange.includes('z-index'));
+          if (node === element || createsContext) {
+            path.push({ element: node, z: Number.isFinite(level) ? level : 0, positioned });
+          }
         }
+        node = parent;
+      }
+      if (node === win.document.documentElement) {
+        const result = path.reverse();
+        paths.set(element, result);
+        return result;
       }
     } catch {}
+    paths.set(element, null);
+    return null;
   }
 
-  // A descendant modal is painted above its containing modal.
-  if (composedContains(a.el, b.el)) return -1;
-  if (composedContains(b.el, a.el)) return 1;
-
-  // Local z-index is only comparable inside the same stacking context.
-  const aContext = overlayStackingIsolation(a.el, win);
-  const bContext = overlayStackingIsolation(b.el, win);
-  if (aContext === bContext) {
-    const z = (el: Element) => {
-      try {
-        const parsed = Number.parseInt(win.getComputedStyle(el).zIndex || '0', 10);
-        return Number.isFinite(parsed) ? parsed : 0;
-      } catch {
-        return 0;
-      }
-    };
-    const az = z(a.el);
-    const bz = z(b.el);
-    if (az !== bz) return az - bz;
+  function hitStack(root: Document | ShadowRoot, x: number, y: number): Element[] {
+    let samples = stacks.get(root);
+    if (!samples) {
+      samples = new Map();
+      stacks.set(root, samples);
+    }
+    const key = `${x},${y}`;
+    const cached = samples.get(key);
+    if (cached) return cached;
+    let stack: Element[] = [];
+    try {
+      stack = root.elementsFromPoint?.(x, y) || [];
+    } catch {}
+    samples.set(key, stack);
+    return stack;
   }
 
-  return a.domOrder - b.domOrder;
+  function compareHits(left: ModalCandidate, right: ModalCandidate): -1 | 0 | 1 | undefined {
+    const startX = Math.max(0, left.rect.left, right.rect.left);
+    const startY = Math.max(0, left.rect.top, right.rect.top);
+    const endX = Math.min(width, left.rect.right, right.rect.right);
+    const endY = Math.min(height, left.rect.bottom, right.rect.bottom);
+    if (endX <= startX || endY <= startY) return;
+    const leftRoot = left.el.getRootNode() as Document | ShadowRoot;
+    const root = leftRoot === right.el.getRootNode() ? leftRoot : win.document;
+    let order: -1 | 1 | undefined;
+    for (const fraction of [0.5, 0.25, 0.75]) {
+      const x = startX + (endX - startX) * fraction;
+      const y = startY + (endY - startY) * fraction;
+      const stack = hitStack(root, x, y);
+      const depth = (modal: Element, other: Element) =>
+        stack.findIndex(
+          (hit) => hit === modal || (composedContains(modal, hit) && !composedContains(other, hit)),
+        );
+      const leftDepth = depth(left.el, right.el);
+      const rightDepth = depth(right.el, left.el);
+      if (leftDepth < 0 || rightDepth < 0 || leftDepth === rightDepth) continue;
+      const current = leftDepth < rightDepth ? 1 : -1;
+      if (order !== undefined && order !== current) return 0;
+      order = current;
+    }
+    return order;
+  }
+
+  return (left, right) => {
+    if (left === right) return 0;
+    if (left.tier !== right.tier) return left.tier > right.tier ? 1 : -1;
+    const observed = compareHits(left, right);
+    if (observed !== undefined || left.tier === 3) return observed;
+
+    const leftPath = stackingPath(left.el);
+    const rightPath = stackingPath(right.el);
+    if (!leftPath || !rightPath) return;
+    let shared = 0;
+    const commonLength = Math.min(leftPath.length, rightPath.length);
+    while (shared < commonLength && leftPath[shared].element === rightPath[shared].element) {
+      shared++;
+    }
+    const leftLevel = leftPath[shared];
+    const rightLevel = rightPath[shared];
+    if (!leftLevel || !rightLevel) {
+      if (leftLevel && leftLevel.z >= 0) return 1;
+      if (rightLevel && rightLevel.z >= 0) return -1;
+      return;
+    }
+    if (leftLevel.z !== rightLevel.z) return leftLevel.z > rightLevel.z ? 1 : -1;
+
+    const parent = leftLevel.element.parentNode;
+    if (
+      leftLevel.positioned &&
+      rightLevel.positioned &&
+      parent &&
+      parent === rightLevel.element.parentNode &&
+      !leftLevel.element.assignedSlot &&
+      !rightLevel.element.assignedSlot &&
+      !isFlexOrGrid(composedParent(leftLevel.element))
+    ) {
+      const order = leftLevel.element.compareDocumentPosition(rightLevel.element);
+      if (order & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+      if (order & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+    }
+    return;
+  };
 }
 
 function elementIsVisibleForScope(el: Element, win: Window): boolean {
@@ -920,9 +1034,11 @@ export function computeInteractionScope(
   win: Window = window,
   options?: { explicitScope?: boolean; includeScrollContainers?: boolean },
 ): InteractionScopeInfo {
-  const blocker = detectActiveModalBlocker(win);
-  const focusTrapped = Boolean(blocker);
-  const modalIsolated = Boolean(blocker && !options?.explicitScope);
+  const candidates = findFrontModalCandidates(win);
+  const blocker = candidates.length === 1 ? describeModalCandidate(candidates[0], win) : null;
+  const modalAmbiguous = candidates.length > 1;
+  const focusTrapped = candidates.length > 0;
+  const modalIsolated = focusTrapped && !options?.explicitScope;
   let roots: Element[] = [];
   let modalElement: HTMLElement | undefined;
 
@@ -939,12 +1055,20 @@ export function computeInteractionScope(
       ],
       win,
     );
+  } else if (modalAmbiguous) {
+    roots = outerMostRoots(
+      candidates.map((candidate) => candidate.el),
+      win,
+    );
   } else if (win.document.body) {
     roots = [win.document.body];
   }
 
   return {
-    activeModal: blocker?.name,
+    activeModal: modalAmbiguous
+      ? 'Multiple modal layers (stacking order ambiguous)'
+      : blocker?.name,
+    ...(modalAmbiguous ? { modalAmbiguous: true } : {}),
     focusTrapped,
     modalIsolated,
     isConfirmationTrap: blocker?.isTrap === true,

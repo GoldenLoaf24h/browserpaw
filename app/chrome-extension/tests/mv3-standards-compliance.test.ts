@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { HumanInterventionTool } from '../entrypoints/background/tools/browser/human-intervention';
+import { installAccessibilityTreeHelper } from '../inject-scripts/accessibility-tree-helper.js';
 
 describe('MV3 Extension Standards Compliance', () => {
   afterEach(() => {
@@ -160,10 +161,7 @@ describe('MV3 Extension Standards Compliance', () => {
         },
       };
 
-      const helperPath = path.resolve(__dirname, '../inject-scripts/accessibility-tree-helper.js');
-      const helperSource = fs.readFileSync(helperPath, 'utf8');
-      const runner = new Function('chrome', helperSource);
-      runner((globalThis as any).chrome);
+      installAccessibilityTreeHelper();
       expect(typeof messageListener).toBe('function');
     });
 

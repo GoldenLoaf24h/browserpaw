@@ -73,8 +73,8 @@ export async function waitForDownload(opts: WaitForDownloadOptions): Promise<Dow
       cleanup();
 
       try {
-        const [found] = await chrome.downloads.search({ id: item.id });
-        const out = found || item;
+        const recent = await chrome.downloads.search({ id: item.id });
+        const out = recent.find((candidate) => candidate.id === item.id) ?? item;
         resolve({
           id: out.id,
           filename: out.filename,
@@ -135,11 +135,11 @@ export async function waitForDownload(opts: WaitForDownloadOptions): Promise<Dow
 
     chrome.downloads.onCreated.addListener(onCreated);
     chrome.downloads.onChanged.addListener(onChanged);
+    timer = setTimeout(() => onError(new Error('Download wait timed out')), timeoutMs);
     if (opts.signal) {
       opts.signal.addEventListener('abort', onAbort);
       if (opts.signal.aborted) onAbort();
     }
-    timer = setTimeout(() => onError(new Error('Download wait timed out')), timeoutMs);
 
     // Initial check: search for already-running (in_progress) or recently completed matching downloads
     // Lookback window: 30s when filename specified, 5s when unspecified to prevent capturing stale downloads
@@ -152,6 +152,7 @@ export async function waitForDownload(opts: WaitForDownloadOptions): Promise<Dow
         if (isSettled) return;
         const matching = (arr || []).filter((d) => {
           if (!matches(d)) return false;
+          if (opts.id !== undefined) return true;
           const itemStartTime = d.startTime ? new Date(d.startTime).getTime() : 0;
           const itemEndTime = (d as any).endTime ? new Date((d as any).endTime).getTime() : 0;
           const latestActivityTime = Math.max(itemStartTime, itemEndTime);

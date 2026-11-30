@@ -1,5 +1,6 @@
 import { executeInPage } from './in-page-engine';
-import type { inPageFillIndex, inPageVerifyInputCommitment } from './dom-indexer';
+import type { inPageFillIndex } from './dom-indexer/inpage-interactions';
+import type { inPageVerifyInputCommitment } from './dom-indexer/input-commitment';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import {
   raceCdp,
@@ -25,7 +26,7 @@ import { throwIfAborted, TaskCancelledError } from '@/utils/action-abort';
 import { assertObservedTarget } from '@/utils/observed-target-guard';
 import { inferFillInteraction } from '@/utils/interaction-outcome';
 import type { InteractionOutcome } from 'chrome-mcp-shared';
-export { getNativeValueSetter, getNativeCheckedSetter } from './fast-snapshot';
+export { getNativeValueSetter } from './fast-snapshot';
 
 export class FocusVerificationError extends Error {
   constructor(message: string) {
@@ -314,7 +315,7 @@ async function runPhysicalFill(
   handoverTracker: ReturnType<typeof sessionTabAffinity.startHandoverTracking> | null,
 ): Promise<PhysicalFillResult> {
   const { tabId, target, preferComposer } = options;
-  const textToFill = String(options.text ?? '');
+  const textToFill = String(options.selectValues?.[0] ?? options.text ?? '');
   const clear = options.clear;
   const pressEnter = options.pressEnter === true;
   const submit = options.submit === true;
@@ -641,20 +642,26 @@ async function runPhysicalFill(
 
   // 2. Special widget handling (select, custom combobox/listbox, color, date, range, time, checkbox, radio, file)
   await assertObservedTarget(tabId, numericIndex, targetFrameId, options.expectedGuard);
-  const isInput = coords?.tagName?.toLowerCase() === 'input';
-  const isNativeSelect = coords?.tagName === 'select';
+  const tagName = coords?.tagName?.toLowerCase();
+  const isNativeSelect = tagName === 'select';
   const inputType = coords?.inputType || coords?.attributes?.type;
-  const isSearchInput =
-    isInput && (inputType === 'text' || inputType === 'search' || !inputType || coords?.isSearch);
+  const isEditable =
+    (tagName === 'input' &&
+      /^(text|search|email|url|tel|number|password)$/.test(inputType || 'text')) ||
+    tagName === 'textarea' ||
+    coords?.attributes?.contenteditable === 'true' ||
+    coords?.attributes?.contenteditable === '';
+  const selectValues = options.selectValues;
 
   const isCustomCombobox =
     !isNativeSelect &&
-    !isSearchInput &&
-    (coords?.role === 'combobox' ||
-      coords?.role === 'listbox' ||
-      coords?.attributes?.role === 'combobox' ||
-      coords?.attributes?.role === 'listbox' ||
-      coords?.attributes?.['aria-haspopup'] === 'listbox');
+    (selectValues !== undefined ||
+      (!isEditable &&
+        (coords?.role === 'combobox' ||
+          coords?.role === 'listbox' ||
+          coords?.attributes?.role === 'combobox' ||
+          coords?.attributes?.role === 'listbox' ||
+          coords?.attributes?.['aria-haspopup'] === 'listbox')));
 
   const isSpecialWidget =
     isNativeSelect ||
@@ -672,18 +679,20 @@ async function runPhysicalFill(
       'file',
     ].includes(inputType);
 
-  if (options.selectValues && !isNativeSelect) {
+  if (selectValues && (!selectValues.length || (selectValues.length > 1 && !isNativeSelect))) {
     return {
       success: false,
       committed: false,
-      error: 'Multiple values require an observed native select.',
+      error: selectValues.length
+        ? 'Multiple values require an observed native select.'
+        : 'Select requires at least one option value.',
       filledText: '',
       isTrusted: false,
       method: 'widget_native',
     };
   }
   if (isSpecialWidget) {
-    if (isCustomCombobox && !options.selectValues) {
+    if (isCustomCombobox) {
       throwIfAborted(signal, 'before custom combobox mutation');
       assertBudget(deadlineAt, 'before custom combobox mutation');
       let comboRes: any;
@@ -691,7 +700,7 @@ async function runPhysicalFill(
         const res = await executeWithBudget(
           targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
           'inPageSelectCustomCombobox',
-          [numericIndex, undefined, textToFill],
+          [numericIndex, undefined, textToFill, selectValues !== undefined],
         );
         comboRes = res?.[0]?.result;
       } catch (error) {
@@ -750,7 +759,7 @@ async function runPhysicalFill(
       numericIndex,
       targetFrameId,
       false,
-      options.selectValues,
+      selectValues && selectValues.length > 1 ? selectValues : undefined,
     );
     const resObj: PhysicalFillResult = {
       success: outcome.success && outcome.committed === true,

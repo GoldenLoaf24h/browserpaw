@@ -42,6 +42,10 @@ describe('sensitive upload paths', () => {
     '~/.browserpaw/token',
     '/home/alice/.browserpaw/token',
     'C:\\Users\\Alice\\.browserpaw\\token',
+    'C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Profile 3\\Network\\Cookies-wal',
+    'C:\\Users\\Alice\\AppData\\Local\\Microsoft\\Edge\\User Data\\Local State',
+    '/Users/alice/Library/Application Support/Google/Chrome/Default/Login Data',
+    '/home/alice/.config/chromium/Default/Network/Cookies',
   ])('blocks %s', (candidate) => {
     expect(() => assertNotSensitivePath(candidate)).toThrow(
       'Access to sensitive directories is prohibited',
@@ -53,6 +57,7 @@ describe('sensitive upload paths', () => {
     const filePath = join(directory, 'document.txt');
     writeFileSync(filePath, 'safe');
     expect(() => assertNotSensitivePath(filePath)).not.toThrow();
+    expect(() => assertNotSensitivePath(join(directory, 'Cookies'))).not.toThrow();
   });
 
   it('rejects sensitive filePath and filePaths before dispatching chrome_upload_file', async () => {

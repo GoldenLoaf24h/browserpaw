@@ -31,6 +31,12 @@ describe('structured command metadata', () => {
     });
   });
 
+  it('rejects retired dispatcher-only flags that are absent from command metadata', () => {
+    expect(() => parseCommand(['console', '--wait', '100'])).toThrow('Unknown option');
+    expect(() => parseCommand(['emulate', '--reset'])).toThrow('Unknown option');
+    expect(() => parseCommand(['scroll', '--pixels', '240'])).toThrow('Unknown option');
+  });
+
   it('shows accurate common options in command help', () => {
     const setup = commandHelp('setup');
     expect(setup).toContain('Common options: --json');
@@ -57,6 +63,20 @@ describe('structured command metadata', () => {
         parseCommand(['tab', 'close', '42', '43']).operands,
       ),
     ).toEqual(['tab:42', 'tab:43']);
+    expect(
+      commandLockKeys(
+        parseCommand(['group', 'create', '12', '13']).options,
+        'group create',
+        parseCommand(['group', 'create', '12', '13']).operands,
+      ),
+    ).toEqual(['profile:group', 'tab:12', 'tab:13']);
+    expect(
+      commandLockKeys(
+        parseCommand(['group', 'ungroup', '14', '15']).options,
+        'group ungroup',
+        parseCommand(['group', 'ungroup', '14', '15']).operands,
+      ),
+    ).toEqual(['profile:group', 'tab:14', 'tab:15']);
   });
 
   it('ranks screenshot first for English and Chinese intent queries', () => {

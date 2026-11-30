@@ -219,14 +219,18 @@ export const MAX_DOWNLOAD_SIZE = 50 * 1024 * 1024;
 
 const SENSITIVE_PATH_PATTERN =
   /([/\\])(\.ssh|\.aws|\.gnupg|\.config|\.chrome-mcp|\.browserpaw|\.env)(?:[/\\]|$|\.)/i;
+const BROWSER_PROFILE_ROOT =
+  /\/(?:appdata\/local\/(?:google\/chrome(?: beta| dev| sxs)?|chromium|microsoft\/edge(?: beta| dev| sxs)?|bravesoftware\/brave-browser(?:-beta|-nightly)?|vivaldi)\/user data|library\/application support\/(?:google\/chrome(?: beta| dev| canary)?|chromium|microsoft edge(?: beta| dev| canary)?|bravesoftware\/brave-browser(?:-beta|-nightly)?|vivaldi))\//i;
+const BROWSER_CREDENTIAL_FILE =
+  /\/(?:local state|login data(?: for account)?|cookies|web data)(?:-(?:journal|wal|shm))?$/i;
 
 export function isSensitivePath(candidatePath: string): boolean {
   if (!candidatePath) return false;
-  const normalized = path.normalize(candidatePath);
-  if (SENSITIVE_PATH_PATTERN.test(normalized)) {
-    return true;
-  }
-  return false;
+  const normalized = path.posix.normalize(candidatePath.replace(/\\/g, '/'));
+  return (
+    SENSITIVE_PATH_PATTERN.test(normalized) ||
+    (BROWSER_PROFILE_ROOT.test(normalized) && BROWSER_CREDENTIAL_FILE.test(normalized))
+  );
 }
 
 export function assertNotSensitivePath(candidatePath: string): void {

@@ -1,39 +1,73 @@
 import type { CallToolResult } from 'chrome-mcp-shared';
-import type { DownloadObservation } from 'chrome-mcp-shared';
 import * as crypto from 'node:crypto';
+import {
+  reserveCommandTab,
+  withCommandTabReservation,
+  type CommandTabReserver,
+} from './command-tab-reservation';
 import { compensateFailedOpenPage } from './browser-task-compensation';
 import {
-  emptyTaskLedger,
-  readTaskLedger,
-  taskLedgerFile,
-  writeTaskLedger,
-} from './browser-task-ledger';
+  assertSourceDownloadRequest,
+  markDownloadsHandedOff,
+  reconcileTaskDownloads,
+  verifySourceDownloadResult,
+} from './browser-task-downloads';
+import {
+  assertObservedPage,
+  pageIdentityVerified,
+  pageInventory,
+  pendingIdentityCanBeAdopted,
+  readBrowserInventory,
+  taskInventory,
+} from './browser-task-inventory';
+import { BrowserTaskLedger } from './browser-task-ledger';
+import {
+  isDelayedNavigationLoading,
+  isInitialOpenNavigationPending,
+  waitForDelayedNavigation,
+  waitForInitialOpenNavigation,
+} from './browser-task-navigation';
 import {
   activeOwnedPages,
+  findPageLeaseConflict,
   isUnknownPending,
   knownPendingTabId,
   lastActiveTabId,
-  pageIdentityVerified as basePageIdentityVerified,
-  pageInventory as basePageInventory,
-  pendingIdentityCanBeAdopted as basePendingIdentityCanBeAdopted,
-  taskInventory as baseTaskInventory,
   taskSummary,
+  type PageLeaseConflict,
 } from './browser-task-ownership';
+import { adoptOwnedPopups, popupReceiptOpeners } from './browser-task-popups';
+import {
+  blockedMutationResult,
+  cancelledCallResult,
+  errorMessage,
+  errorPayload,
+  isCallToolResult,
+  isRecord,
+  parseCallResult,
+  postActionUnknownResult,
+  requestNotSent,
+  requiredString,
+  resultText,
+  tryParseCallResult,
+  unknownActionResult,
+  withStructuredPayload,
+} from './browser-task-results';
 import type {
   BrowserCall,
   BrowserInventory,
-  BrowserTabSnapshot,
   BrowserTask,
   BrowserTaskBudgetDiagnostic,
   BrowserTaskInventory,
   BrowserTaskManagerOptions,
-  BrowserTaskPageInventory,
   BrowserTaskPendingCreation,
   BrowserTaskResult,
   BrowserTaskViewport,
-  TaskLedger,
   TaskPage,
 } from './browser-task-types';
+
+export { assertSourceDownloadRequest, verifySourceDownloadResult } from './browser-task-downloads';
+export { tryParseCallResult, withStructuredPayload } from './browser-task-results';
 
 export type {
   BrowserCall,
@@ -59,8 +93,6 @@ const TASK_FORBIDDEN_TOOLS = new Set([
   'chrome_cdp_execute',
 ]);
 const CREATED_TAB_MESSAGE = 'Opened URL in new tab in existing window';
-const DELAYED_NAVIGATION_TIMEOUT_MS = 10_000;
-const DELAYED_NAVIGATION_POLL_MS = 100;
 const OBSERVATION_TOOL_NAMES = new Set([
   'get_windows_and_tabs',
   'chrome_screenshot',
@@ -74,430 +106,22 @@ const OBSERVATION_TOOL_NAMES = new Set([
   'chrome_doctor',
 ]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
+class TaskPageLeaseConflictError extends Error {
+  readonly code = 'tab_lease_conflict';
 
-function pageInventory(page: TaskPage): BrowserTaskPageInventory {
-  return {
-    ...basePageInventory(page),
-    ...(page.navigationPending ? { navigationPending: true } : {}),
-    ...(page.pendingUrl ? { pendingUrl: page.pendingUrl } : {}),
-  };
-}
-
-function taskInventory(task: BrowserTask): BrowserTaskInventory {
-  const inventory = baseTaskInventory(task);
-  return {
-    ...inventory,
-    pages: inventory.pages.map((page, index) => {
-      const source = task.pages[index];
-      return {
-        ...page,
-        ...(source?.navigationPending ? { navigationPending: true } : {}),
-        ...(source?.pendingUrl ? { pendingUrl: source.pendingUrl } : {}),
-      };
-    }),
-  };
-}
-
-function pageIdentityVerified(
-  task: BrowserTask,
-  page: TaskPage,
-  inventory: BrowserInventory,
-): boolean {
-  return !page.navigationPending && basePageIdentityVerified(task, page, inventory);
-}
-
-function pendingIdentityCanBeAdopted(
-  task: BrowserTask,
-  page: TaskPage,
-  inventory: BrowserInventory,
-): boolean {
-  if (!page.navigationPending) return basePendingIdentityCanBeAdopted(task, page, inventory);
-  const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
-  return Boolean(
-    task.browserInstanceId === inventory.browserInstanceId &&
-    page.browserInstanceId === inventory.browserInstanceId &&
-    observed?.browserInstanceId === inventory.browserInstanceId &&
-    observed.documentId &&
-    observed.documentId !== page.documentId &&
-    (page.ownership !== 'owned' || observed.isAgentManaged === true) &&
-    (!page.pendingUrl || observed.url === page.pendingUrl || observed.url !== 'about:blank'),
-  );
-}
-
-export function assertSourceDownloadRequest(
-  args: Record<string, unknown>,
-  supported: boolean,
-): void {
-  const fail = (message: string): never => {
-    throw Object.assign(new Error(message), { requestDispatched: false });
-  };
-  if (args.tabId === undefined) {
-    if (
-      args.guid !== undefined ||
-      args.clickTargetIndex !== undefined ||
-      args.frameId !== undefined
-    )
-      fail('Source download requires a verified tabId');
-    return;
-  }
-  if (!Number.isSafeInteger(args.tabId) || (args.tabId as number) <= 0)
-    fail('Invalid download tabId');
-  if ((args.guid !== undefined) === (args.clickTargetIndex !== undefined))
-    fail('Source download requires exactly one observed guid or clickTargetIndex');
-  if (
-    args.guid !== undefined &&
-    (typeof args.guid !== 'string' || !args.guid.trim() || args.guid.length > 128)
-  )
-    fail('Invalid download guid');
-  if (
-    args.clickTargetIndex !== undefined &&
-    (!Number.isSafeInteger(args.clickTargetIndex) || (args.clickTargetIndex as number) <= 0)
-  )
-    fail('Invalid download clickTargetIndex');
-  if (
-    args.frameId !== undefined &&
-    (args.clickTargetIndex === undefined ||
-      !Number.isSafeInteger(args.frameId) ||
-      (args.frameId as number) < 0)
-  )
-    fail('Download frameId requires a clickTargetIndex and must be a non-negative integer');
-  if (!supported)
-    fail(
-      'Extension does not support source-scoped downloads; reload a compatible BrowserPaw build',
-    );
-}
-
-function isDownloadObservation(value: unknown): value is DownloadObservation {
-  if (!isRecord(value)) return false;
-  return (
-    typeof value.guid === 'string' &&
-    value.guid.length > 0 &&
-    value.guid.length <= 128 &&
-    Number.isSafeInteger(value.tabId) &&
-    (value.tabId as number) > 0 &&
-    typeof value.frameId === 'string' &&
-    value.frameId.length > 0 &&
-    typeof value.url === 'string' &&
-    typeof value.suggestedFilename === 'string' &&
-    typeof value.epoch === 'string' &&
-    value.epoch.length > 0 &&
-    ['inProgress', 'completed', 'canceled', 'unknown'].includes(String(value.state)) &&
-    ['receivedBytes', 'totalBytes', 'startedAt', 'updatedAt', 'sequence'].every(
-      (key) =>
-        typeof value[key] === 'number' &&
-        Number.isFinite(value[key]) &&
-        (value[key] as number) >= 0,
-    )
-  );
-}
-
-export function verifySourceDownloadResult(
-  args: Record<string, unknown>,
-  result: CallToolResult,
-): CallToolResult {
-  if (args.tabId === undefined || result.isError) return result;
-  const payload = tryParseCallResult(result);
-  const download = payload?.download;
-  if (
-    payload?.success === true &&
-    isDownloadObservation(download) &&
-    download.tabId === args.tabId &&
-    (args.guid === undefined || download.guid === args.guid) &&
-    (download.state === 'completed' ||
-      (args.waitForComplete === false && download.state === 'inProgress'))
-  )
-    return result;
-  return unknownActionResult(
-    new Error(
-      'Download result has no matching authoritative page/GUID source or verified download state',
-    ),
-    result,
-  );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function parseCallResult(result: CallToolResult): Record<string, unknown> {
-  if (result.isError) {
-    throw Object.assign(new Error(resultText(result) || 'Browser tool call failed'), { result });
-  }
-  if (isRecord(result.structuredContent)) return result.structuredContent;
-  const text = resultText(result);
-  if (!text) throw new Error('Browser tool returned no JSON payload');
-  try {
-    const parsed = JSON.parse(text);
-    if (!isRecord(parsed)) throw new Error('Browser tool payload is not an object');
-    return parsed;
-  } catch (error) {
-    throw new Error(
-      `Browser tool returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  constructor(readonly conflict: PageLeaseConflict) {
+    super(leaseConflictMessage(conflict));
+    this.name = 'TaskPageLeaseConflictError';
   }
 }
 
-export function tryParseCallResult(result: CallToolResult): Record<string, unknown> | null {
-  if (isRecord(result.structuredContent)) return result.structuredContent;
-  const blocks = result.content || [];
-  const joined = blocks
-    .filter((item) => item.type === 'text')
-    .map((item) => item.text)
-    .join('\n');
-  if (joined) {
-    try {
-      const parsed = JSON.parse(joined);
-      if (isRecord(parsed)) return parsed;
-    } catch {
-      // Diagnostic text around a JSON block is not one JSON document.
-    }
-  }
-  for (let index = blocks.length - 1; index >= 0; index--) {
-    const item = blocks[index];
-    if (item.type !== 'text' || !item.text) continue;
-    try {
-      const parsed = JSON.parse(item.text);
-      if (isRecord(parsed)) return parsed;
-    } catch {
-      // Keep scanning earlier text blocks.
-    }
-  }
-  return null;
-}
-
-function isCallToolResult(value: unknown): value is CallToolResult {
-  return isRecord(value) && Array.isArray(value.content);
-}
-
-function errorPayload(error: unknown): Record<string, unknown> {
-  const source = isRecord(error) ? error : {};
-  return {
-    success: false,
-    ...(typeof source.status === 'string' ? { status: source.status } : {}),
-    ...(typeof source.outcome === 'string' ? { outcome: source.outcome } : {}),
-    ...(typeof source.retry === 'boolean' ? { retry: source.retry } : {}),
-    ...(typeof source.dispatched === 'boolean' ? { dispatched: source.dispatched } : {}),
-    ...(source.receipt !== undefined ? { receipt: source.receipt } : {}),
-    error: typeof source.error === 'string' ? source.error : errorMessage(error),
-  };
-}
-
-function requestNotSent(error: unknown): boolean {
-  return isRecord(error) && error.requestDispatched === false;
-}
-
-export function withStructuredPayload(
-  attached: CallToolResult | undefined,
-  payload: Record<string, unknown>,
-): CallToolResult {
-  const content = [...(attached?.content || [])];
-  let replaced = false;
-  for (let index = content.length - 1; index >= 0; index--) {
-    const item = content[index];
-    if (item.type !== 'text') continue;
-    try {
-      if (isRecord(JSON.parse(item.text))) {
-        content[index] = { ...item, text: JSON.stringify(payload) };
-        replaced = true;
-        break;
-      }
-    } catch {
-      // Keep non-JSON diagnostics intact.
-    }
-  }
-  if (!replaced) content.push({ type: 'text', text: JSON.stringify(payload) });
-  return {
-    ...(attached || {}),
-    content,
-    structuredContent: payload,
-    isError: true,
-  };
-}
-
-function blockedMutationResult(error: unknown, attached?: CallToolResult): CallToolResult {
-  const parsed = attached ? tryParseCallResult(attached) || {} : {};
-  return withStructuredPayload(attached, {
-    ...errorPayload(error),
-    ...parsed,
-    success: false,
-    status: 'blocked',
-    retry: false,
-    dispatched: false,
-  });
-}
-
-function unknownActionResult(error: unknown, attached?: CallToolResult): CallToolResult {
-  const parsed = attached ? tryParseCallResult(attached) || {} : {};
-  const explicitStatus =
-    parsed.status === 'blocked' || parsed.status === 'failed' || parsed.status === 'cancelled';
-  return withStructuredPayload(attached, {
-    ...errorPayload(error),
-    ...parsed,
-    success: false,
-    ...(explicitStatus ? {} : { status: 'unknown', outcome: 'unknown' }),
-    retry: false,
-  });
-}
-
-function cancelledCallResult(
-  result: CallToolResult | undefined,
-  options: {
-    taskId: string;
-    name: string;
-    reason: 'task' | 'signal';
-    requestDispatched: boolean;
-    error?: unknown;
-    postActionError?: unknown;
-  },
-): CallToolResult {
-  const failure = options.error === undefined ? {} : errorPayload(options.error);
-  const original = result ? tryParseCallResult(result) || {} : {};
-  const source = { ...failure, ...original };
-  const hasOutcome = typeof source.status === 'string' || typeof source.outcome === 'string';
-  const outcomeUnknown =
-    options.requestDispatched &&
-    !hasOutcome &&
-    (options.error !== undefined || result?.isError === true);
-  // Native can prove the request started, not that the browser dispatched the action.
-  // Keep any tool-reported dispatched value authoritative and expose the transport fact separately.
-  const cancellation = {
-    status: 'cancelled',
-    retry: false,
-    requestDispatched: options.requestDispatched,
-    reason: options.reason,
-    taskId: options.taskId,
-    tool: options.name,
-    message:
-      options.reason === 'task'
-        ? `Task ${options.taskId} was cancelled while ${options.name} was running; the recorded outcome is preserved and must not be replayed`
-        : `The external request signal was aborted while ${options.name} was running; the recorded outcome is preserved and must not be replayed`,
-    ...(options.postActionError !== undefined
-      ? { postActionError: errorMessage(options.postActionError) }
-      : {}),
-  };
-  const payload = {
-    ...source,
-    status:
-      typeof source.status === 'string' ? source.status : outcomeUnknown ? 'unknown' : 'cancelled',
-    ...(typeof source.outcome === 'string'
-      ? { outcome: source.outcome }
-      : outcomeUnknown
-        ? { outcome: 'unknown' }
-        : {}),
-    retry: false,
-    cancelled: true,
-    ...(options.reason === 'task' ? { taskStatus: 'cancelled' } : {}),
-    cancellation,
-  };
-  const content = [...(result?.content || [])];
-  let replaced = false;
-  for (let index = content.length - 1; index >= 0; index--) {
-    const item = content[index];
-    if (item.type !== 'text') continue;
-    try {
-      if (isRecord(JSON.parse(item.text))) {
-        content[index] = { ...item, text: JSON.stringify(payload) };
-        replaced = true;
-        break;
-      }
-    } catch {
-      // Keep non-JSON diagnostics intact and add the structured cancellation block.
-    }
-  }
-  if (!replaced) content.push({ type: 'text', text: JSON.stringify(payload) });
-
-  return {
-    ...(result || {}),
-    content,
-    structuredContent: payload,
-    isError: true,
-    _meta: {
-      ...(isRecord(result?._meta) ? result._meta : {}),
-      cancellation,
-    },
-  };
-}
-
-function postActionUnknownResult(
-  result: CallToolResult,
-  options: {
-    taskId: string;
-    name: string;
-    tabId: number;
-    reason:
-      | 'navigation_loading_timeout'
-      | 'navigation_identity_lost'
-      | 'document_identity_changed'
-      | 'post_action_verification_failed';
-    error?: unknown;
-  },
-): CallToolResult {
-  const postAction = {
-    status: 'unknown',
-    outcome: 'unknown',
-    retry: false,
-    reason: options.reason,
-    taskId: options.taskId,
-    tool: options.name,
-    message:
-      options.reason === 'navigation_loading_timeout'
-        ? `Tab ${options.tabId} remained loading after ${options.name}; inspect task status and the current receipt before any explicit retry`
-        : options.reason === 'navigation_identity_lost'
-          ? `Tab ${options.tabId} disappeared or changed browser identity after ${options.name}; inspect task status and the current receipt before any explicit recovery`
-          : options.reason === 'document_identity_changed'
-            ? `Tab ${options.tabId} changed its main document during ${options.name}; the receipt was preserved, but it cannot be attributed to the verified task document. Inspect the page and adopt the pending document before acting again`
-            : `Post-action verification failed after ${options.name} was dispatched (${errorMessage(options.error)}); the action result and receipt were preserved, but task identity was not verified. Inspect task status and fresh browser inventory before any explicit recovery; it must not be replayed`,
-    ...(options.error !== undefined ? { error: errorMessage(options.error) } : {}),
-  };
-  const payload = {
-    ...(tryParseCallResult(result) || {}),
-    status: 'unknown',
-    outcome: 'unknown',
-    retry: false,
-    postAction,
-  };
-  const content = [...(result.content || [])];
-  let replaced = false;
-  for (let index = content.length - 1; index >= 0; index--) {
-    const item = content[index];
-    if (item.type !== 'text') continue;
-    try {
-      if (isRecord(JSON.parse(item.text))) {
-        content[index] = { ...item, text: JSON.stringify(payload) };
-        replaced = true;
-        break;
-      }
-    } catch {
-      // Keep non-JSON diagnostics intact and add the structured post-action block.
-    }
-  }
-  if (!replaced) content.push({ type: 'text', text: JSON.stringify(payload) });
-
-  return {
-    ...result,
-    content,
-    structuredContent: payload,
-    isError: true,
-    _meta: {
-      ...(isRecord(result._meta) ? result._meta : {}),
-      postAction,
-    },
-  };
-}
-
-function resultText(result: CallToolResult): string {
-  return (result.content || [])
-    .filter((item) => item.type === 'text')
-    .map((item) => item.text)
-    .join('\n');
-}
-
-function requiredString(value: unknown, field: string): string {
-  if (typeof value !== 'string' || !value.trim()) throw new Error(`${field} is required`);
-  return value.trim();
+function leaseConflictMessage(conflict: PageLeaseConflict): string {
+  if (conflict.kind === 'other_task')
+    return `Tab ${conflict.tabId} is already leased by active task ${conflict.taskId}`;
+  const document = conflict.documentId ? ` (document ${conflict.documentId})` : '';
+  return conflict.kind === 'same_task_duplicate'
+    ? `Tab ${conflict.tabId} is already recorded for task ${conflict.taskId}${document} with a different document identity; refusing to create a duplicate page lease`
+    : `Tab ${conflict.tabId} is already recorded for task ${conflict.taskId}${document}; refusing to create a duplicate page lease`;
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -517,20 +141,28 @@ function optionalPositiveInt(value: unknown): number | undefined {
 
 export class BrowserTaskManager {
   private readonly call: BrowserCall;
-  private readonly ledgerFile: string;
-  private loaded = false;
-  private loading: Promise<void> | undefined;
-  private ledger: TaskLedger = emptyTaskLedger();
-  private ledgerQueue: Promise<unknown> = Promise.resolve();
+  private readonly ledgerStore: BrowserTaskLedger;
+  private readonly readInventory = (sessionId?: string, signal?: AbortSignal) =>
+    readBrowserInventory(this.call.bind(this), sessionId, signal);
   private readonly taskQueues = new Map<string, Promise<unknown>>();
   private readonly activeTaskCalls = new Map<string, Set<AbortController>>();
+  private readonly reserveTab: CommandTabReserver;
 
   constructor(options: BrowserTaskManagerOptions) {
     this.call = options.call;
-    this.ledgerFile = taskLedgerFile(options.storageDir);
+    this.ledgerStore = new BrowserTaskLedger(options.storageDir);
+    this.reserveTab = options.reserveTab ?? reserveCommandTab;
   }
 
   async execute(
+    args: Record<string, unknown> & { action?: string },
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserTaskResult> {
+    return withCommandTabReservation(() => this.executeLocked(args, sessionId, signal));
+  }
+
+  private async executeLocked(
     args: Record<string, unknown> & { action?: string },
     sessionId?: string,
     signal?: AbortSignal,
@@ -550,12 +182,12 @@ export class BrowserTaskManager {
         case 'start':
           return await this.start(args, sessionId);
         case 'list':
-          return await this.withLedgerLock(async () => {
-            await this.ensureLoaded();
+          return await this.ledgerStore.withLock(async () => {
+            await this.ledgerStore.ensureLoaded();
             return {
               ok: true,
               action,
-              tasks: Object.values(this.ledger.tasks)
+              tasks: Object.values(this.ledgerStore.current.tasks)
                 .filter(
                   (task) => !task.ownerSessionId || !sessionId || task.ownerSessionId === sessionId,
                 )
@@ -606,6 +238,18 @@ export class BrowserTaskManager {
     sessionId?: string,
     signal?: AbortSignal,
   ): Promise<CallToolResult> {
+    return withCommandTabReservation(() =>
+      this.callToolLocked(taskId, name, args, sessionId, signal),
+    );
+  }
+
+  private async callToolLocked(
+    taskId: string,
+    name: string,
+    args: Record<string, unknown> = {},
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<CallToolResult> {
     if (OWN_TASK_TOOL_NAMES.has(name) || /^(?:chrome|browser|browserpaw)_task(?:_|$)/.test(name)) {
       throw new Error(`Recursive task tool call is forbidden: ${name}`);
     }
@@ -614,7 +258,7 @@ export class BrowserTaskManager {
     }
 
     return this.withTaskLock(taskId, async () => {
-      await this.ensureLoaded();
+      await this.ledgerStore.ensureLoaded();
       const task = this.requireTask(taskId);
       this.assertTaskAccess(task, sessionId);
       if (task.status === 'cancelled') {
@@ -628,6 +272,16 @@ export class BrowserTaskManager {
       this.requireActiveTask(task);
 
       const target = this.resolveTargetPage(task, args);
+      if (!this.reserveTab(target.tabId)) {
+        return withStructuredPayload(undefined, {
+          success: false,
+          status: 'blocked',
+          code: 'busy',
+          requestDispatched: false,
+          retry: false,
+          error: `Another command is running on tab ${target.tabId}.`,
+        });
+      }
       const callArgs = { ...args };
       delete callArgs.taskId;
       if (name === 'chrome_keyboard' || name === 'chrome_batch_actions') {
@@ -705,7 +359,7 @@ export class BrowserTaskManager {
       const observingPendingDocument =
         name === 'chrome_read_dom' && pendingIdentityCanBeAdopted(task, target, before);
       try {
-        if (!observingPendingDocument) this.assertObservedPage(task, target, before);
+        if (!observingPendingDocument) assertObservedPage(task, target, before);
         if (taskNavigation && !before.exactTaskNavigation) {
           throw new Error('Update and reload the BrowserPaw extension to navigate within a task');
         }
@@ -795,11 +449,7 @@ export class BrowserTaskManager {
             ),
           );
         }
-        const popupSync = await this.syncOwnedPopups(
-          taskId,
-          after,
-          this.popupReceiptOpeners(result),
-        );
+        const popupSync = await this.syncOwnedPopups(taskId, after, popupReceiptOpeners(result));
         await this.refreshDownloads(taskId, after, result, target.tabId);
         if (popupSync.budgetExceeded) {
           (result as CallToolResult & { _meta?: Record<string, unknown> })._meta = {
@@ -836,12 +486,12 @@ export class BrowserTaskManager {
             ? payload.closedTabIds.filter((id): id is number => typeof id === 'number')
             : [];
           if (payload.success === true && closed.includes(target.tabId)) {
-            await this.withLedgerLock(async () => {
+            await this.ledgerStore.withLock(async () => {
               const current = this.requireTask(taskId);
               this.removePage(current, target.tabId);
               current.updatedAt = Date.now();
               try {
-                await this.persist();
+                await this.ledgerStore.persist();
               } catch (error) {
                 throw new Error(
                   `Page ${target.tabId} was closed, but task ledger persistence failed: ${errorMessage(error)}`,
@@ -859,13 +509,14 @@ export class BrowserTaskManager {
           name === 'chrome_interact_index' ? tryParseCallResult(result)?.navigation : undefined;
         const observedNavigation = isRecord(navigation) ? navigation : undefined;
         const pendingNavigation = observedNavigation?.status === 'pending';
-        if (pendingNavigation || this.isDelayedNavigationLoading(after, target)) {
+        if (pendingNavigation || isDelayedNavigationLoading(after, target)) {
           this.activeTaskCalls.set(taskId, activeCalls);
           activeCalls.add(controller);
           signal?.addEventListener('abort', forwardAbort, { once: true });
           if (signal?.aborted) controller.abort();
           try {
-            const delayed = await this.waitForDelayedNavigation(
+            const delayed = await waitForDelayedNavigation(
+              this.readInventory,
               target,
               after,
               sessionId,
@@ -914,8 +565,8 @@ export class BrowserTaskManager {
     args: Record<string, unknown>,
     sessionId?: string,
   ): Promise<BrowserTaskResult> {
-    return this.withLedgerLock(async () => {
-      await this.ensureLoaded();
+    return this.ledgerStore.withLock(async () => {
+      await this.ledgerStore.ensureLoaded();
       const name = requiredString(args.name, 'name');
       const now = Date.now();
       const id = crypto.randomUUID();
@@ -934,11 +585,11 @@ export class BrowserTaskManager {
         pages: [],
         pendingCreations: [],
       };
-      this.ledger.tasks[task.id] = task;
+      this.ledgerStore.current.tasks[task.id] = task;
       try {
-        await this.persist();
+        await this.ledgerStore.persist();
       } catch (error) {
-        delete this.ledger.tasks[task.id];
+        delete this.ledgerStore.current.tasks[task.id];
         throw new Error(
           `Task was not started because ledger persistence failed: ${errorMessage(error)}`,
         );
@@ -956,8 +607,8 @@ export class BrowserTaskManager {
     args: Record<string, unknown>,
     sessionId?: string,
   ): Promise<BrowserTaskResult> {
-    return this.withLedgerLock(async () => {
-      await this.ensureLoaded();
+    return this.ledgerStore.withLock(async () => {
+      await this.ledgerStore.ensureLoaded();
       const task = this.requireTask(args.taskId);
       this.assertTaskAccess(task, sessionId);
       return { ok: true, action: 'status', task: taskInventory(task) };
@@ -972,23 +623,39 @@ export class BrowserTaskManager {
     const taskId = requiredString(args.taskId, 'taskId');
     const adopt = args.adopt === true;
     return this.withTaskLock(taskId, async () => {
-      await this.ensureLoaded();
+      await this.ledgerStore.ensureLoaded();
       const task = this.requireTask(taskId);
       this.assertTaskAccess(task, sessionId);
       const cancelled = this.cancelledTaskResult('resume', task);
       if (cancelled) return cancelled;
       this.requireActiveTask(task);
+      const busyTabIds = task.pages
+        .filter((page) => page.state === 'active')
+        .map((page) => page.tabId)
+        .filter((tabId) => !this.reserveTab(tabId));
+      if (busyTabIds.length > 0) {
+        return {
+          ok: false,
+          action: 'resume',
+          status: 'blocked',
+          retry: false,
+          error: `Task resume is waiting for running commands on tabs ${busyTabIds.join(', ')}.`,
+          task: taskInventory(task),
+        };
+      }
       const inventory = await this.readInventory(sessionId);
-      await this.refreshDownloads(taskId, inventory);
       const popupSync = await this.syncOwnedPopups(
         taskId,
         inventory,
         new Map<number, number | undefined>(),
       );
+      await this.refreshDownloads(taskId, inventory);
       const verified = new Map<number, { exists: boolean; identityVerified: boolean }>();
       const restore: Array<Pick<TaskPage, 'tabId' | 'documentId' | 'browserInstanceId'>> = [];
       let unresolvedPendingCreations = 0;
-      const ok = await this.withLedgerLock(async () => {
+      const leaseConflicts: string[] = [];
+      const pendingBusyTabIds: number[] = [];
+      const ok = await this.ledgerStore.withLock(async () => {
         const task = this.requireTask(taskId);
         this.requireActiveTask(task);
         const observedById = new Map(inventory.tabs.map((tab) => [tab.tabId, tab]));
@@ -1015,14 +682,28 @@ export class BrowserTaskManager {
             stillManaged &&
             inventory.browserInstanceId === page.browserInstanceId &&
             pendingIdentityCanBeAdopted(task, page, inventory);
-          if (adoptPendingIdentity) {
+          const adoptLeaseConflict = adoptPendingIdentity
+            ? findPageLeaseConflict(
+                this.ledgerStore.current,
+                task.id,
+                page.tabId,
+                inventory.browserInstanceId,
+                observed!.documentId,
+                { ignorePage: page },
+              )
+            : undefined;
+          if (adoptLeaseConflict) {
+            leaseConflicts.push(leaseConflictMessage(adoptLeaseConflict));
+            ok = false;
+          } else if (adoptPendingIdentity) {
             page.documentId = observed!.documentId!;
             page.url = observed!.url || page.url;
             delete page.pendingDocumentId;
             delete page.pendingUrl;
             delete page.navigationPending;
           }
-          const identityVerified = sameStoredIdentity || adoptPendingIdentity;
+          const identityVerified =
+            sameStoredIdentity || (adoptPendingIdentity && !adoptLeaseConflict);
           if (identityVerified) {
             page.url = observed!.url || page.url;
             page.lastVerifiedAt = Date.now();
@@ -1038,7 +719,7 @@ export class BrowserTaskManager {
             if (exists && !stillManaged && page.ownership === 'owned') {
               page.ownership = 'user';
               page.state = 'handedOff';
-              this.markDownloadsHandedOff(task, page.tabId);
+              markDownloadsHandedOff(task, page.tabId);
               if (task.currentTabId === page.tabId) task.currentTabId = lastActiveTabId(task);
             }
           }
@@ -1051,12 +732,6 @@ export class BrowserTaskManager {
             unresolvedPendingCreations++;
             continue;
           }
-          if (task.pages.some((page) => page.tabId === tabId)) {
-            task.pendingCreations = task.pendingCreations.filter(
-              (candidate) => candidate !== pending,
-            );
-            continue;
-          }
           const observed = observedById.get(tabId);
           if (!observed) {
             // The browser no longer contains this tab, so there is no resource
@@ -1064,6 +739,31 @@ export class BrowserTaskManager {
             task.pendingCreations = task.pendingCreations.filter(
               (candidate) => candidate !== pending,
             );
+            continue;
+          }
+          const leaseConflict = findPageLeaseConflict(
+            this.ledgerStore.current,
+            task.id,
+            tabId,
+            inventory.browserInstanceId,
+            observed.documentId,
+          );
+          if (leaseConflict?.kind === 'same_task_existing') {
+            task.pendingCreations = task.pendingCreations.filter(
+              (candidate) => candidate !== pending,
+            );
+            continue;
+          }
+          if (leaseConflict) {
+            unresolvedPendingCreations++;
+            ok = false;
+            leaseConflicts.push(leaseConflictMessage(leaseConflict));
+            continue;
+          }
+          if (!this.reserveTab(tabId)) {
+            unresolvedPendingCreations++;
+            ok = false;
+            pendingBusyTabIds.push(tabId);
             continue;
           }
           const sameBrowser =
@@ -1112,7 +812,7 @@ export class BrowserTaskManager {
         }
 
         task.updatedAt = Date.now();
-        await this.persist();
+        await this.ledgerStore.persist();
         return ok;
       });
 
@@ -1121,7 +821,7 @@ export class BrowserTaskManager {
         viewports.set(page.tabId, await this.requestOwnedViewport(taskId, page, sessionId, signal));
       }
       if (viewports.size > 0) {
-        await this.withLedgerLock(async () => {
+        await this.ledgerStore.withLock(async () => {
           const current = this.requireTask(taskId);
           for (const page of current.pages) {
             const viewport = viewports.get(page.tabId);
@@ -1129,19 +829,34 @@ export class BrowserTaskManager {
             if (viewport && verifiedPage?.identityVerified) page.viewport = viewport;
           }
           current.updatedAt = Date.now();
-          await this.persist();
+          await this.ledgerStore.persist();
         });
       }
 
-      return this.withLedgerLock(async () => {
+      return this.ledgerStore.withLock(async () => {
         const task = this.requireTask(taskId);
         return {
           ok,
           action: 'resume',
+          ...(leaseConflicts.length > 0 || pendingBusyTabIds.length > 0
+            ? {
+                status: 'blocked',
+                retry: false,
+                code: leaseConflicts.length > 0 ? 'tab_lease_conflict' : 'busy',
+              }
+            : {}),
           ...(ok
             ? {}
             : {
                 error: [
+                  ...(leaseConflicts.length > 0
+                    ? [`Page lease conflict: ${leaseConflicts.join('; ')}`]
+                    : []),
+                  ...(pendingBusyTabIds.length > 0
+                    ? [
+                        `Task resume is waiting for running commands on tabs ${pendingBusyTabIds.join(', ')}.`,
+                      ]
+                    : []),
                   'One or more task pages no longer exist or failed identity verification; URL alone is never used to adopt a page',
                   unresolvedPendingCreations > 0
                     ? `${unresolvedPendingCreations} pending page creation(s) remain. After inspecting any recorded tabs, use browserpaw task resume --task ${taskId} --adopt to verify them if possible`
@@ -1174,8 +889,8 @@ export class BrowserTaskManager {
     if (args.confirm !== true) throw new Error('takeOver requires confirm: true');
     const taskId = requiredString(args.taskId, 'taskId');
     return this.withTaskLock(taskId, () =>
-      this.withLedgerLock(async () => {
-        await this.ensureLoaded();
+      this.ledgerStore.withLock(async () => {
+        await this.ledgerStore.ensureLoaded();
         const task = this.requireTask(taskId);
         const cancelled = this.cancelledTaskResult('takeOver', task);
         if (cancelled) return cancelled;
@@ -1184,7 +899,7 @@ export class BrowserTaskManager {
         task.ownerSessionId = sessionId;
         task.updatedAt = Date.now();
         try {
-          await this.persist();
+          await this.ledgerStore.persist();
         } catch (error) {
           task.ownerSessionId = previousOwnerSessionId;
           throw error;
@@ -1207,7 +922,7 @@ export class BrowserTaskManager {
     const taskId = requiredString(args.taskId, 'taskId');
     const url = requiredString(args.url, 'url');
     return this.withTaskLock(taskId, async () => {
-      await this.ensureLoaded();
+      await this.ledgerStore.ensureLoaded();
       const task = this.requireTask(taskId);
       this.assertTaskAccess(task, sessionId);
       const cancelled = this.cancelledTaskResult('open', task, signal);
@@ -1281,6 +996,7 @@ export class BrowserTaskManager {
         );
       }
 
+      const reserved = this.reserveTab(tabId);
       const pendingCreation: BrowserTaskPendingCreation = {
         tabId,
         ...(windowId !== undefined ? { windowId } : {}),
@@ -1300,6 +1016,19 @@ export class BrowserTaskManager {
           ledgerPersisted: false,
         };
       }
+      if (!reserved) {
+        return {
+          ok: false,
+          action: 'open',
+          status: 'blocked',
+          retry: false,
+          error: `Page ${tabId} was created while another command held its tab lock. Its creation is recorded for recovery.`,
+          task: pendingWrite.task,
+          dispatched: true,
+          pendingCreation,
+          ledgerPersisted: true,
+        };
+      }
 
       let committed: {
         page: TaskPage;
@@ -1312,8 +1041,9 @@ export class BrowserTaskManager {
       try {
         let inventory = await this.readInventory(sessionId);
         let observed = inventory.tabs.find((tab) => tab.tabId === tabId);
-        if (this.isInitialOpenNavigationPending(observed)) {
-          inventory = await this.waitForInitialOpenNavigation(
+        if (isInitialOpenNavigationPending(observed)) {
+          inventory = await waitForInitialOpenNavigation(
+            this.readInventory,
             tabId,
             inventory,
             sessionId,
@@ -1333,9 +1063,9 @@ export class BrowserTaskManager {
         if (observed.isAgentManaged !== true) {
           throw new Error(`Created tab ${tabId} was not confirmed as agent-managed`);
         }
-        const navigationPending = this.isInitialOpenNavigationPending(observed);
+        const navigationPending = isInitialOpenNavigationPending(observed);
 
-        committed = await this.withLedgerLock(async () => {
+        committed = await this.ledgerStore.withLock(async () => {
           const current = this.requireTask(taskId);
           if (
             current.browserInstanceId &&
@@ -1345,6 +1075,15 @@ export class BrowserTaskManager {
               'Browser instance changed; refusing to attach the task to another browser',
             );
           }
+          const leaseConflict = findPageLeaseConflict(
+            this.ledgerStore.current,
+            current.id,
+            tabId,
+            inventory.browserInstanceId,
+            observed.documentId,
+            { rejectSameTaskExisting: true },
+          );
+          if (leaseConflict) throw new TaskPageLeaseConflictError(leaseConflict);
 
           const page: TaskPage = {
             tabId,
@@ -1373,7 +1112,7 @@ export class BrowserTaskManager {
           const cancelled = current.status === 'cancelled';
           const budgetExceeded = this.budgetDiagnostic(current);
           try {
-            await this.persist();
+            await this.ledgerStore.persist();
           } catch (error) {
             current.pages = current.pages.filter((candidate) => candidate !== page);
             if (pendingIndex >= 0 && !current.pendingCreations.includes(pendingCreation)) {
@@ -1404,15 +1143,20 @@ export class BrowserTaskManager {
           };
         });
       } catch (error) {
-        return this.withLedgerLock(async () => ({
-          ok: false,
-          action: 'open',
-          error: errorMessage(error),
-          task: taskInventory(this.requireTask(taskId)),
-          dispatched: true,
-          pendingCreation,
-          ledgerPersisted: true,
-        }));
+        return this.ledgerStore.withLock(async () => {
+          const conflict = error instanceof TaskPageLeaseConflictError ? error.conflict : undefined;
+          return {
+            ok: false,
+            action: 'open',
+            ...(conflict ? { status: 'blocked', retry: false } : {}),
+            ...(conflict ? { code: 'tab_lease_conflict' } : {}),
+            error: errorMessage(error),
+            task: taskInventory(this.requireTask(taskId)),
+            dispatched: true,
+            pendingCreation,
+            ledgerPersisted: true,
+          };
+        });
       }
       if (!committed.persisted) {
         const compensated = await this.compensateFailedOpenPage(taskId, committed.page, {
@@ -1464,6 +1208,7 @@ export class BrowserTaskManager {
           action: 'open',
           status: 'navigation_pending',
           navigationPending: true,
+          committed: false,
           tabId,
           windowId,
           url: committed.page.url,
@@ -1488,7 +1233,7 @@ export class BrowserTaskManager {
         };
       }
       const viewport = await this.requestOwnedViewport(taskId, committed.page, sessionId, signal);
-      const viewportCommit = await this.withLedgerLock(async () => {
+      const viewportCommit = await this.ledgerStore.withLock(async () => {
         const current = this.requireTask(taskId);
         const page = current.pages.find(
           (candidate) =>
@@ -1500,7 +1245,7 @@ export class BrowserTaskManager {
           page.viewport = viewport;
           current.updatedAt = Date.now();
           try {
-            await this.persist();
+            await this.ledgerStore.persist();
           } catch (error) {
             return {
               persisted: false,
@@ -1554,6 +1299,7 @@ export class BrowserTaskManager {
       return {
         ok: true,
         action: 'open',
+        committed: true,
         tabId,
         windowId,
         url: committed.page.url,
@@ -1679,12 +1425,13 @@ export class BrowserTaskManager {
     const taskId = requiredString(args.taskId, 'taskId');
     const tabId = requiredNumber(args.tabId, 'tabId');
     return this.withTaskLock(taskId, async () => {
-      await this.ensureLoaded();
+      await this.ledgerStore.ensureLoaded();
       const task = this.requireTask(taskId);
       this.assertTaskAccess(task, sessionId);
       const cancelled = this.cancelledTaskResult('borrow', task);
       if (cancelled) return cancelled;
       this.requireActiveTask(task);
+      if (!this.reserveTab(tabId)) throw new Error(`Another command is running on tab ${tabId}.`);
       const inventory = await this.readInventory(sessionId);
       const observed = inventory.tabs.find((tab) => tab.tabId === tabId);
       if (!observed) throw new Error(`Tab ${tabId} does not exist`);
@@ -1693,15 +1440,9 @@ export class BrowserTaskManager {
         throw new Error(`Browser inventory did not provide documentId for tab ${tabId}`);
       }
 
-      return this.withLedgerLock(async () => {
+      return this.ledgerStore.withLock(async () => {
         const current = this.requireTask(taskId);
         this.requireActiveTask(current);
-        for (const other of Object.values(this.ledger.tasks)) {
-          if (other.id === current.id || other.status !== 'active') continue;
-          if (other.pages.some((page) => page.state === 'active' && page.tabId === tabId)) {
-            throw new Error(`Tab ${tabId} is already leased by task ${other.id}`);
-          }
-        }
         if (
           observed.browserInstanceId !== inventory.browserInstanceId ||
           (current.browserInstanceId && current.browserInstanceId !== inventory.browserInstanceId)
@@ -1710,10 +1451,31 @@ export class BrowserTaskManager {
         }
 
         const existing = current.pages.find(
-          (page) => page.tabId === tabId && page.state === 'active',
+          (page) =>
+            page.tabId === tabId &&
+            page.state === 'active' &&
+            page.browserInstanceId === inventory.browserInstanceId,
         );
+        const leaseConflict = findPageLeaseConflict(
+          this.ledgerStore.current,
+          current.id,
+          tabId,
+          inventory.browserInstanceId,
+          documentId,
+          { ignorePage: existing },
+        );
+        if (leaseConflict) throw new TaskPageLeaseConflictError(leaseConflict);
+        if (existing && existing.documentId !== documentId) {
+          throw new TaskPageLeaseConflictError({
+            kind: 'same_task_duplicate',
+            taskId: current.id,
+            tabId,
+            browserInstanceId: inventory.browserInstanceId,
+            documentId: existing.documentId,
+          });
+        }
         if (existing) {
-          this.assertObservedPage(current, existing, inventory);
+          assertObservedPage(current, existing, inventory);
         }
         if (observed.isAgentManaged === true && existing?.ownership !== 'owned') {
           throw new Error(`Tab ${tabId} is agent-managed and cannot be borrowed as a user page`);
@@ -1739,7 +1501,7 @@ export class BrowserTaskManager {
           current.currentTabId = tabId;
           current.updatedAt = Date.now();
           try {
-            await this.persist();
+            await this.ledgerStore.persist();
           } catch (error) {
             if (!existing) current.pages = current.pages.filter((candidate) => candidate !== page);
             current.currentTabId = previousCurrent;
@@ -1768,7 +1530,7 @@ export class BrowserTaskManager {
     const taskId = requiredString(args.taskId, 'taskId');
     const tabId = requiredNumber(args.tabId, 'tabId');
     return this.withTaskLock(taskId, async () => {
-      await this.ensureLoaded();
+      await this.ledgerStore.ensureLoaded();
       const task = this.requireTask(taskId);
       this.assertTaskAccess(task, sessionId);
       const cancelled = this.cancelledTaskResult('handOff', task, signal);
@@ -1778,6 +1540,7 @@ export class BrowserTaskManager {
       if (page.ownership === 'borrowed') {
         throw new Error(`Borrowed page ${tabId} is already user-owned`);
       }
+      if (!this.reserveTab(tabId)) throw new Error(`Another command is running on tab ${tabId}.`);
       let inventory: BrowserInventory;
       try {
         inventory = await this.readInventory(sessionId);
@@ -1797,7 +1560,7 @@ export class BrowserTaskManager {
         new Map<number, number | undefined>(),
       );
       try {
-        this.assertObservedPage(task, page, inventory);
+        assertObservedPage(task, page, inventory);
       } catch (error) {
         return {
           ok: false,
@@ -1812,18 +1575,18 @@ export class BrowserTaskManager {
       await this.refreshDownloads(taskId, inventory);
       await this.releaseOwnedPage(task, page, sessionId, signal);
 
-      return this.withLedgerLock(async () => {
+      return this.ledgerStore.withLock(async () => {
         const current = this.requireTask(taskId);
         const currentPage = this.resolvePage(current, tabId);
         currentPage.ownership = 'user';
         currentPage.state = 'handedOff';
-        this.markDownloadsHandedOff(current, tabId);
+        markDownloadsHandedOff(current, tabId);
         delete currentPage.recovery;
         if (current.currentTabId === tabId) {
           current.currentTabId = lastActiveTabId(current);
         }
         current.updatedAt = Date.now();
-        await this.persist();
+        await this.ledgerStore.persist();
         return {
           ok: true,
           action: 'handOff',
@@ -1843,7 +1606,7 @@ export class BrowserTaskManager {
     const taskId = requiredString(args.taskId, 'taskId');
     const keep = this.numberArray(args.keep, 'keep');
     return this.withTaskLock(taskId, async () => {
-      await this.ensureLoaded();
+      await this.ledgerStore.ensureLoaded();
       const task = this.requireTask(taskId);
       this.assertTaskAccess(task, sessionId);
       let completedActions = 0;
@@ -1908,33 +1671,6 @@ export class BrowserTaskManager {
           content: failure.content,
         };
       }
-      await this.refreshDownloads(taskId, inventory);
-      const pendingDownloads = (task.downloads || []).filter(
-        (download) =>
-          (download.state === 'inProgress' || download.state === 'unknown') &&
-          task.pages.some(
-            (page) =>
-              page.tabId === download.tabId &&
-              page.ownership === 'owned' &&
-              page.state === 'active' &&
-              inventory.tabs.some(
-                (tab) => tab.tabId === page.tabId && tab.isAgentManaged !== false,
-              ) &&
-              !keepSet.has(page.tabId),
-          ),
-      );
-      if (pendingDownloads.length > 0) {
-        return {
-          ok: false,
-          action: 'finish',
-          status: 'downloads_pending',
-          dispatched: false,
-          retry: false,
-          task: taskInventory(task),
-          error:
-            'Task pages have active or unverified downloads. Wait using their GUIDs, or explicitly retain/hand off the pages; no download was canceled or replayed.',
-        };
-      }
       const inventoryTabIds = new Set(inventory.tabs.map((page) => page.tabId));
       const presentPendingCreations = task.pendingCreations.filter((pending) => {
         const tabId = knownPendingTabId(pending);
@@ -1956,7 +1692,7 @@ export class BrowserTaskManager {
         };
       }
       if (task.pendingCreations.length > 0) {
-        await this.withLedgerLock(async () => {
+        await this.ledgerStore.withLock(async () => {
           const current = this.requireTask(taskId);
           current.pendingCreations = current.pendingCreations.filter((pending) => {
             if (isUnknownPending(pending)) return true;
@@ -1965,7 +1701,7 @@ export class BrowserTaskManager {
           });
           current.updatedAt = Date.now();
           try {
-            await this.persist();
+            await this.ledgerStore.persist();
           } catch (error) {
             throw new Error(
               `Pending creation receipts were cleared, but task ledger persistence failed: ${errorMessage(error)}`,
@@ -1994,8 +1730,55 @@ export class BrowserTaskManager {
       );
       const refreshed = this.requireTask(taskId);
       const activeOwned = activeOwnedPages(refreshed);
+      const inventoryById = new Map(inventory.tabs.map((tab) => [tab.tabId, tab]));
+      const busyTabIds = [
+        ...popupSync.busyTabIds,
+        ...activeOwned
+          .filter((page) => inventoryById.has(page.tabId) && !this.reserveTab(page.tabId))
+          .map((page) => page.tabId),
+      ];
+      if (busyTabIds.length > 0) {
+        return {
+          ok: false,
+          action: 'finish',
+          status: 'blocked',
+          dispatched: false,
+          retry: false,
+          task: taskInventory(refreshed),
+          error: `Task finish is waiting for running commands on tabs ${busyTabIds.join(', ')}.`,
+        };
+      }
+      await this.refreshDownloads(taskId, inventory);
+      const closingTabIds = new Set(
+        activeOwned
+          .map((page) => page.tabId)
+          .filter(
+            (tabId) =>
+              inventoryById.has(tabId) &&
+              inventoryById.get(tabId)?.isAgentManaged !== false &&
+              !keepSet.has(tabId),
+          ),
+      );
+      if (
+        refreshed.downloads?.some(
+          (download) =>
+            closingTabIds.has(download.tabId) &&
+            (download.state === 'inProgress' || download.state === 'unknown'),
+        )
+      ) {
+        return {
+          ok: false,
+          action: 'finish',
+          status: 'downloads_pending',
+          dispatched: false,
+          retry: false,
+          task: taskInventory(refreshed),
+          error:
+            'Task pages have active or unverified downloads. Recover them by GUID or explicitly keep the pages.',
+        };
+      }
       const verifiedOwned = activeOwned.filter((page) => {
-        const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
+        const observed = inventoryById.get(page.tabId);
         return Boolean(
           !page.navigationPending &&
           observed &&
@@ -2006,7 +1789,7 @@ export class BrowserTaskManager {
       });
       const unverified = activeOwned.filter((page) => !verifiedOwned.includes(page));
       const unreleased = unverified.filter((page) => {
-        const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
+        const observed = inventoryById.get(page.tabId);
         return observed !== undefined && observed.isAgentManaged !== false;
       });
       if (unreleased.length > 0) {
@@ -2032,16 +1815,16 @@ export class BrowserTaskManager {
         if (cancellation) return cancellation;
         await this.releaseOwnedPage(refreshed, page, sessionId, signal);
         completedActions++;
-        await this.withLedgerLock(async () => {
+        await this.ledgerStore.withLock(async () => {
           const current = this.requireTask(taskId);
           const released = this.resolvePage(current, page.tabId);
           released.ownership = 'user';
           released.state = 'handedOff';
-          this.markDownloadsHandedOff(current, released.tabId);
+          markDownloadsHandedOff(current, released.tabId);
           delete released.recovery;
           current.currentTabId = lastActiveTabId(current);
           current.updatedAt = Date.now();
-          await this.persist();
+          await this.ledgerStore.persist();
         });
       }
       const cancellation = requestCancellation();
@@ -2074,14 +1857,14 @@ export class BrowserTaskManager {
         }
       }
 
-      return this.withLedgerLock(async () => {
+      return this.ledgerStore.withLock(async () => {
         const current = this.requireTask(taskId);
         for (const page of unverified) {
           const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
           if (observed) {
             page.ownership = 'user';
             page.state = 'handedOff';
-            this.markDownloadsHandedOff(current, page.tabId);
+            markDownloadsHandedOff(current, page.tabId);
           } else {
             page.state = 'closed';
           }
@@ -2100,7 +1883,7 @@ export class BrowserTaskManager {
           current.status = 'finished';
           current.finishedAt = current.updatedAt;
         }
-        await this.persist();
+        await this.ledgerStore.persist();
         return {
           ok: true,
           action: 'finish',
@@ -2137,8 +1920,8 @@ export class BrowserTaskManager {
     sessionId?: string,
   ): Promise<BrowserTaskResult> {
     const taskId = requiredString(args.taskId, 'taskId');
-    return this.withLedgerLock(async () => {
-      await this.ensureLoaded();
+    return this.ledgerStore.withLock(async () => {
+      await this.ledgerStore.ensureLoaded();
       const task = this.requireTask(taskId);
       this.assertTaskAccess(task, sessionId);
       if (task.status === 'finished') throw new Error(`Task ${taskId} is finished`);
@@ -2156,7 +1939,7 @@ export class BrowserTaskManager {
       for (const controller of this.activeTaskCalls.get(taskId) || []) {
         controller.abort();
       }
-      await this.persist();
+      await this.ledgerStore.persist();
       return {
         ok: true,
         action: 'cancel',
@@ -2166,317 +1949,20 @@ export class BrowserTaskManager {
     });
   }
 
-  private isInitialOpenNavigationPending(
-    observed: BrowserInventory['tabs'][number] | undefined,
-  ): boolean {
-    if (!observed || observed.isAgentManaged !== true) return false;
-    const pendingUrl =
-      typeof observed.pendingUrl === 'string' && observed.pendingUrl.length > 0
-        ? observed.pendingUrl
-        : undefined;
-    const blank = !observed.url || observed.url === 'about:blank';
-    return Boolean(pendingUrl || blank);
-  }
-
-  private async waitForInitialOpenNavigation(
-    tabId: number,
-    initial: BrowserInventory,
-    sessionId: string | undefined,
-    isCancelled: () => boolean,
-    signal?: AbortSignal,
-  ): Promise<BrowserInventory> {
-    const controller = new AbortController();
-    const forwardAbort = () => controller.abort();
-    signal?.addEventListener('abort', forwardAbort, { once: true });
-    if (signal?.aborted) controller.abort();
-    const deadline = Date.now() + DELAYED_NAVIGATION_TIMEOUT_MS;
-    let inventory = initial;
-    let pollDelay = 50;
-    try {
-      while (!isCancelled() && !controller.signal.aborted) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) return inventory;
-        await this.waitForDelayedNavigationPoll(Math.min(pollDelay, remaining), controller.signal);
-        pollDelay = Math.min(pollDelay * 2, 400);
-        if (isCancelled() || controller.signal.aborted) return inventory;
-        const read = await this.readInventoryBeforeDeadline(sessionId, controller.signal, deadline);
-        if (read.kind === 'stopped') return inventory;
-        if (read.kind === 'error') throw read.error;
-        inventory = read.inventory;
-        const observed = inventory.tabs.find((candidate) => candidate.tabId === tabId);
-        if (
-          !observed ||
-          inventory.browserInstanceId !== initial.browserInstanceId ||
-          observed.browserInstanceId !== initial.browserInstanceId ||
-          !this.isInitialOpenNavigationPending(observed)
-        ) {
-          return inventory;
-        }
-      }
-      return inventory;
-    } finally {
-      signal?.removeEventListener('abort', forwardAbort);
-    }
-  }
-
-  private isDelayedNavigationLoading(inventory: BrowserInventory, page: TaskPage): boolean {
-    const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
-    return Boolean(
-      observed &&
-      inventory.browserInstanceId === page.browserInstanceId &&
-      observed.browserInstanceId === page.browserInstanceId &&
-      observed.documentId === page.documentId &&
-      observed.status?.toLowerCase() === 'loading' &&
-      // null means no uncommitted navigation; older inventories omit this field.
-      observed.pendingUrl !== null,
-    );
-  }
-
-  private async waitForDelayedNavigation(
-    page: TaskPage,
-    initial: BrowserInventory,
-    sessionId: string | undefined,
-    isCancelled: () => boolean,
-    signal: AbortSignal,
-  ): Promise<{
-    inventory: BrowserInventory;
-    stopReason?: 'timeout' | 'identityLost';
-  }> {
-    const deadline = Date.now() + DELAYED_NAVIGATION_TIMEOUT_MS;
-    let inventory = initial;
-    while (!isCancelled()) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return { inventory, stopReason: 'timeout' };
-      await this.waitForDelayedNavigationPoll(
-        Math.min(DELAYED_NAVIGATION_POLL_MS, remaining),
-        signal,
-      );
-      if (isCancelled()) return { inventory };
-      const read = await this.readInventoryBeforeDeadline(sessionId, signal, deadline);
-      if (read.kind === 'stopped') {
-        return { inventory, ...(read.reason === 'timeout' ? { stopReason: 'timeout' } : {}) };
-      }
-      if (read.kind === 'error') throw read.error;
-      inventory = read.inventory;
-      const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
-      if (
-        !observed ||
-        inventory.browserInstanceId !== page.browserInstanceId ||
-        observed.browserInstanceId !== page.browserInstanceId
-      ) {
-        return { inventory, stopReason: 'identityLost' };
-      }
-      if (!this.isDelayedNavigationLoading(inventory, page)) return { inventory };
-    }
-    return { inventory };
-  }
-
-  private async readInventoryBeforeDeadline(
-    sessionId: string | undefined,
-    signal: AbortSignal,
-    deadline: number,
-  ): Promise<
-    | { kind: 'inventory'; inventory: BrowserInventory }
-    | { kind: 'stopped'; reason: 'timeout' | 'cancelled' }
-    | { kind: 'error'; error: unknown }
-  > {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return { kind: 'stopped', reason: 'timeout' };
-    if (signal.aborted) return { kind: 'stopped', reason: 'cancelled' };
-
-    // Native abort waits for the dispatched result, so the deadline must race the read itself.
-    const readController = new AbortController();
-    const read = this.readInventory(sessionId, readController.signal).then(
-      (inventory): { kind: 'inventory'; inventory: BrowserInventory } => ({
-        kind: 'inventory',
-        inventory,
-      }),
-      (error): { kind: 'error'; error: unknown } => ({ kind: 'error', error }),
-    );
-    let cleanup = () => {};
-    const stopped = new Promise<{ kind: 'stopped'; reason: 'timeout' | 'cancelled' }>((resolve) => {
-      const timer = setTimeout(() => {
-        readController.abort();
-        resolve({ kind: 'stopped', reason: 'timeout' });
-      }, remaining);
-      const onAbort = () => {
-        readController.abort();
-        resolve({ kind: 'stopped', reason: 'cancelled' });
-      };
-      cleanup = () => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      if (signal.aborted) onAbort();
-    });
-    try {
-      return await Promise.race([read, stopped]);
-    } finally {
-      cleanup();
-    }
-  }
-
-  private waitForDelayedNavigationPoll(ms: number, signal: AbortSignal): Promise<void> {
-    return new Promise((resolve) => {
-      if (signal.aborted) return resolve();
-      const done = () => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', done);
-        resolve();
-      };
-      const timer = setTimeout(done, ms);
-      signal.addEventListener('abort', done, { once: true });
-    });
-  }
-
-  private async readInventory(sessionId?: string, signal?: AbortSignal): Promise<BrowserInventory> {
-    const payload = parseCallResult(
-      signal
-        ? await this.call('get_windows_and_tabs', {}, sessionId, signal)
-        : await this.call('get_windows_and_tabs', {}, sessionId),
-    );
-    const browserInstanceId = requiredString(
-      payload.browserInstanceId,
-      'browser inventory browserInstanceId',
-    );
-    if (!Array.isArray(payload.windows)) {
-      throw new Error('Browser inventory did not contain windows');
-    }
-    const tabs: BrowserTabSnapshot[] = [];
-    for (const window of payload.windows) {
-      if (!isRecord(window) || !Array.isArray(window.tabs)) continue;
-      for (const rawTab of window.tabs) {
-        if (!isRecord(rawTab)) continue;
-        const tabId = rawTab.tabId;
-        if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId <= 0) continue;
-        tabs.push({
-          tabId,
-          ...(typeof rawTab.windowId === 'number'
-            ? { windowId: rawTab.windowId }
-            : typeof window.windowId === 'number'
-              ? { windowId: window.windowId }
-              : {}),
-          ...(typeof rawTab.openerTabId === 'number' ? { openerTabId: rawTab.openerTabId } : {}),
-          url: typeof rawTab.url === 'string' ? rawTab.url : '',
-          ...(typeof rawTab.status === 'string' ? { status: rawTab.status } : {}),
-          ...(rawTab.pendingUrl === null || typeof rawTab.pendingUrl === 'string'
-            ? { pendingUrl: rawTab.pendingUrl }
-            : {}),
-          ...(typeof rawTab.documentId === 'string' ? { documentId: rawTab.documentId } : {}),
-          browserInstanceId:
-            typeof rawTab.browserInstanceId === 'string'
-              ? rawTab.browserInstanceId
-              : browserInstanceId,
-          ...(typeof rawTab.isAgentManaged === 'boolean'
-            ? { isAgentManaged: rawTab.isAgentManaged }
-            : {}),
-          downloads: Array.isArray(rawTab.downloads)
-            ? rawTab.downloads.filter(
-                (item): item is DownloadObservation =>
-                  isDownloadObservation(item) && item.tabId === tabId,
-              )
-            : [],
-        });
-      }
-    }
-    return {
-      browserInstanceId,
-      tabs,
-      exactTaskNavigation:
-        isRecord(payload.capabilities) && payload.capabilities.exactTaskNavigation === true,
-      sourceDownloads:
-        isRecord(payload.capabilities) && payload.capabilities.sourceDownloads === true,
-    };
-  }
-
-  private markDownloadsHandedOff(task: BrowserTask, tabId: number): void {
-    for (const download of task.downloads || []) {
-      if (download.tabId === tabId && download.state === 'inProgress') {
-        download.state = 'unknown';
-        download.reason =
-          'Source page was handed to the user; subsequent completion is not verified';
-        download.updatedAt = Date.now();
-      }
-    }
-  }
-
   private async refreshDownloads(
     taskId: string,
     inventory: BrowserInventory,
     result?: CallToolResult,
     sourceTabId?: number,
   ): Promise<void> {
-    await this.withLedgerLock(async () => {
+    await this.ledgerStore.withLock(async () => {
       const task = this.requireTask(taskId);
-      const known = new Map(
-        (task.downloads || []).map((download) => [download.guid, { ...download }]),
-      );
-      const payload = result ? tryParseCallResult(result) : null;
-      const receipt = payload && isRecord(payload.receipt) ? payload.receipt : null;
-      const evidence = [
-        payload?.download,
-        ...(Array.isArray(payload?.downloads) ? payload.downloads : []),
-        ...(Array.isArray(receipt?.downloads) ? receipt.downloads : []),
-      ].filter(isDownloadObservation);
-      const observed = new Set<string>();
-      for (const page of task.pages.filter(
-        (page) => page.state === 'active' && page.ownership !== 'user',
-      )) {
-        const tab = inventory.tabs.find((tab) => tab.tabId === page.tabId);
-        const fromAction =
-          page.tabId === sourceTabId
-            ? evidence.filter((download) => download.tabId === page.tabId)
-            : [];
-        const liveSource =
-          inventory.browserInstanceId === page.browserInstanceId &&
-          tab?.browserInstanceId === page.browserInstanceId;
-        if (!liveSource && fromAction.length === 0) continue;
-        const candidates = [
-          ...fromAction,
-          ...(liveSource && inventory.sourceDownloads ? tab?.downloads || [] : []),
-        ];
-        for (const download of candidates) {
-          const previous = known.get(download.guid);
-          // A borrowed page may contain the user's older downloads; only explicit action evidence joins a task.
-          if (
-            !previous &&
-            ((!inventory.sourceDownloads &&
-              !fromAction.some((item) => item.guid === download.guid)) ||
-              download.startedAt < task.createdAt ||
-              (page.ownership === 'borrowed' &&
-                !evidence.some((item) => item.guid === download.guid)))
-          )
-            continue;
-          if (
-            previous &&
-            (previous.tabId !== page.tabId || previous.browserInstanceId !== page.browserInstanceId)
-          )
-            continue;
-          observed.add(download.guid);
-          if (previous && (previous.state === 'completed' || previous.state === 'canceled'))
-            continue;
-          if (
-            previous?.epoch === download.epoch &&
-            (previous.state === 'unknown' || download.sequence < previous.sequence)
-          )
-            continue;
-          known.set(download.guid, { ...download, browserInstanceId: page.browserInstanceId });
-        }
-      }
-      for (const download of known.values()) {
-        if (download.state === 'inProgress' && !observed.has(download.guid)) {
-          download.state = 'unknown';
-          download.reason = 'Source download is no longer observable; completion is unverified';
-          download.updatedAt = Date.now();
-        }
-      }
-      const downloads = [...known.values()];
+      const downloads = reconcileTaskDownloads(task, inventory, result, sourceTabId);
       if (JSON.stringify(task.downloads || []) !== JSON.stringify(downloads)) {
         const previous = task.downloads;
         task.downloads = downloads;
         try {
-          await this.persist();
+          await this.ledgerStore.persist();
         } catch (error) {
           task.downloads = previous;
           throw error;
@@ -2490,7 +1976,7 @@ export class BrowserTaskManager {
   }
 
   private resolveTask(taskId: string): BrowserTask {
-    const task = this.ledger.tasks[taskId];
+    const task = this.ledgerStore.current.tasks[taskId];
     if (!task) throw new Error(`Unknown task: ${taskId}`);
     return task;
   }
@@ -2563,106 +2049,27 @@ export class BrowserTaskManager {
     };
   }
 
-  private popupReceiptOpeners(result: CallToolResult): Map<number, number | undefined> {
-    const payload = tryParseCallResult(result);
-    const receipt = payload && isRecord(payload.receipt) ? payload.receipt : null;
-    const popups = receipt && Array.isArray(receipt.popups) ? receipt.popups : [];
-    const openers = new Map<number, number | undefined>();
-    for (const popup of popups) {
-      if (!isRecord(popup) || typeof popup.tabId !== 'number') continue;
-      openers.set(
-        popup.tabId,
-        typeof popup.openerTabId === 'number' ? popup.openerTabId : undefined,
-      );
-    }
-    return openers;
-  }
-
   private async syncOwnedPopups(
     taskId: string,
     inventory: BrowserInventory,
     receiptOpeners: Map<number, number | undefined>,
-  ): Promise<{ added: number; budgetExceeded?: BrowserTaskBudgetDiagnostic }> {
-    return this.withLedgerLock(async () => {
+  ): Promise<{
+    added: number;
+    busyTabIds: number[];
+    budgetExceeded?: BrowserTaskBudgetDiagnostic;
+  }> {
+    return this.ledgerStore.withLock(async () => {
       const task = this.requireTask(taskId);
-      if (task.browserInstanceId && task.browserInstanceId !== inventory.browserInstanceId) {
-        return { added: 0 };
-      }
-
-      let added = 0;
-      let changed = true;
-      while (changed) {
-        changed = false;
-        const ownedIds = new Set(
-          task.pages
-            .filter((page) => page.ownership === 'owned' && page.state === 'active')
-            .map((page) => page.tabId),
-        );
-        for (const observed of inventory.tabs) {
-          if (task.pages.some((page) => page.tabId === observed.tabId)) continue;
-          if (
-            observed.isAgentManaged !== true ||
-            !observed.documentId ||
-            observed.browserInstanceId !== inventory.browserInstanceId
-          ) {
-            continue;
-          }
-          const receiptOpener = receiptOpeners.get(observed.tabId);
-          if (
-            receiptOpener !== undefined &&
-            observed.openerTabId !== undefined &&
-            receiptOpener !== observed.openerTabId
-          ) {
-            continue;
-          }
-          const openerTabId = receiptOpener ?? observed.openerTabId;
-          if (openerTabId === undefined || !ownedIds.has(openerTabId)) continue;
-          const leasedElsewhere = Object.values(this.ledger.tasks).some(
-            (other) =>
-              other.id !== task.id &&
-              other.status === 'active' &&
-              other.pages.some(
-                (page) =>
-                  page.state === 'active' &&
-                  page.tabId === observed.tabId &&
-                  page.browserInstanceId === inventory.browserInstanceId,
-              ),
-          );
-          if (leasedElsewhere) continue;
-
-          task.pages.push({
-            tabId: observed.tabId,
-            ...(observed.windowId !== undefined ? { windowId: observed.windowId } : {}),
-            openerTabId,
-            url: observed.url,
-            documentId: observed.documentId,
-            browserInstanceId: inventory.browserInstanceId,
-            ownership: 'owned',
-            state: 'active',
-            openedAt: Date.now(),
-            lastVerifiedAt: Date.now(),
-          });
-          task.browserInstanceId = inventory.browserInstanceId;
-          task.updatedAt = Date.now();
-          added++;
-          changed = true;
-        }
-      }
-      if (added > 0) await this.persist();
-      return { added, budgetExceeded: this.budgetDiagnostic(task) };
+      const { added, busyTabIds } = adoptOwnedPopups(
+        this.ledgerStore.current,
+        task,
+        inventory,
+        receiptOpeners,
+        (tabId) => this.reserveTab(tabId),
+      );
+      if (added > 0) await this.ledgerStore.persist();
+      return { added, busyTabIds, budgetExceeded: this.budgetDiagnostic(task) };
     });
-  }
-
-  private assertObservedPage(task: BrowserTask, page: TaskPage, inventory: BrowserInventory): void {
-    if (pageIdentityVerified(task, page, inventory)) return;
-
-    const canAdopt = pendingIdentityCanBeAdopted(task, page, inventory);
-    throw new Error(
-      `Tab ${page.tabId} failed browser/document identity verification; refusing to mutate it` +
-        (canAdopt
-          ? `. Inspect the pending page with browserpaw observe --tab ${page.tabId} --task ${task.id}, then run browserpaw task resume --task ${task.id} --adopt to confirm it.`
-          : ''),
-    );
   }
 
   private async persistObservedIdentity(
@@ -2672,7 +2079,7 @@ export class BrowserTaskManager {
     observedNavigation?: Record<string, unknown>,
     actionName = 'observation',
   ): Promise<{ sameDocument: boolean; documentId: string }> {
-    return this.withLedgerLock(async () => {
+    return this.ledgerStore.withLock(async () => {
       const current = this.requireTask(taskId);
       this.requireActiveTask(current);
       const page = this.resolvePage(current, target.tabId);
@@ -2698,7 +2105,7 @@ export class BrowserTaskManager {
         page.pendingUrl = observed.url || page.pendingUrl;
       }
       current.updatedAt = Date.now();
-      await this.persist();
+      await this.ledgerStore.persist();
       return {
         sameDocument: observed.documentId === page.documentId,
         documentId: observed.documentId,
@@ -2746,9 +2153,9 @@ export class BrowserTaskManager {
   ): ReturnType<typeof compensateFailedOpenPage> {
     return compensateFailedOpenPage(
       () => this.closeCreatedPage(page, options.sessionId),
-      this.withLedgerLock.bind(this),
+      this.ledgerStore.withLock.bind(this.ledgerStore),
       (taskIdToLoad) => this.requireTask(taskIdToLoad),
-      () => this.persist(),
+      () => this.ledgerStore.persist(),
       taskId,
       page,
       options,
@@ -2759,12 +2166,12 @@ export class BrowserTaskManager {
     taskId: string,
     pendingCreation: BrowserTaskPendingCreation,
   ): Promise<{ persisted: boolean; task: BrowserTaskInventory; error?: string }> {
-    return this.withLedgerLock(async () => {
+    return this.ledgerStore.withLock(async () => {
       const task = this.requireTask(taskId);
       task.pendingCreations.push(pendingCreation);
       task.updatedAt = Date.now();
       try {
-        await this.persist();
+        await this.ledgerStore.persist();
         return { persisted: true, task: taskInventory(task) };
       } catch (error) {
         return { persisted: false, task: taskInventory(task), error: errorMessage(error) };
@@ -2869,36 +2276,6 @@ export class BrowserTaskManager {
   private removePage(task: BrowserTask, tabId: number): void {
     task.pages = task.pages.filter((page) => page.tabId !== tabId);
     if (task.currentTabId === tabId) task.currentTabId = lastActiveTabId(task);
-  }
-
-  private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return;
-    if (!this.loading) {
-      this.loading = this.loadLedger().finally(() => {
-        this.loading = undefined;
-      });
-    }
-    await this.loading;
-  }
-
-  private async loadLedger(): Promise<void> {
-    const loaded = await readTaskLedger(this.ledgerFile);
-    this.ledger = loaded.ledger;
-    if (loaded.changed) await writeTaskLedger(this.ledgerFile, this.ledger);
-    this.loaded = true;
-  }
-
-  private async persist(): Promise<void> {
-    await writeTaskLedger(this.ledgerFile, this.ledger);
-  }
-
-  private async withLedgerLock<T>(operation: () => Promise<T>): Promise<T> {
-    const run = this.ledgerQueue.then(operation, operation);
-    this.ledgerQueue = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
   }
 
   private async withTaskLock<T>(taskId: string, operation: () => Promise<T>): Promise<T> {

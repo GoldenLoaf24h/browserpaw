@@ -123,9 +123,7 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
 
     {
       const recording = tools?.start.captureData.get(tab.id);
-      const retained = tools?.start.hasTerminalResult(tab.id)
-        ? tools.start.terminalResults.get(tab.id)?.result
-        : undefined;
+      const retained = tools?.start.getTerminalResult(tab.id);
       const requests = recording?.requests ?? retained?.requests ?? {};
       if (action === 'clear') {
         if (recording) {
@@ -268,7 +266,7 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
       if (
         !previous.busy &&
         !start.captureData.has(previousTab) &&
-        !start.hasTerminalResult(previousTab)
+        !start.getTerminalResult(previousTab)
       )
         tabCaptureSessions.delete(previousTab);
     }

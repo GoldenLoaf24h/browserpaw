@@ -1,4 +1,5 @@
-import { findIndexedElement, interceptingElementAtPoint, describeHitTarget } from '../dom-indexer';
+import { findIndexedElement } from './index-state';
+import { describeHitTarget, interceptingElementAtPoint } from './pointer-reachability';
 
 export async function inPageGetAssetImage(assetIndex: number): Promise<{
   success: boolean;

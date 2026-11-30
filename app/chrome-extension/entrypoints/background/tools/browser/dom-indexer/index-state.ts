@@ -144,3 +144,57 @@ function getSafeClickPointMap(): WeakMap<
 }
 
 export const safeClickPointWeakMap = getSafeClickPointMap();
+
+export interface ParsedIndex {
+  numericIndex: number;
+  isExplicitFast: boolean;
+  rawString?: string;
+}
+
+export function parseElementIndex(refOrIndex: unknown): ParsedIndex | null {
+  if (typeof refOrIndex === 'number') {
+    if (Number.isSafeInteger(refOrIndex) && refOrIndex > 0) {
+      return { numericIndex: refOrIndex, isExplicitFast: false };
+    }
+    return null;
+  }
+  if (typeof refOrIndex === 'string') {
+    const trimmed = refOrIndex.trim();
+    if (!trimmed) return null;
+    const fastMatch = trimmed.match(/^e(\d+)$/i);
+    if (fastMatch) {
+      const num = parseInt(fastMatch[1], 10);
+      if (Number.isSafeInteger(num) && num > 0) {
+        return { numericIndex: num, isExplicitFast: true, rawString: trimmed };
+      }
+      return null;
+    }
+    const refMatch = trimmed.match(/^ref_(\d+)$/i);
+    if (refMatch) {
+      const num = parseInt(refMatch[1], 10);
+      if (Number.isSafeInteger(num) && num > 0) {
+        return { numericIndex: num, isExplicitFast: false, rawString: trimmed };
+      }
+      return null;
+    }
+    const numMatch = trimmed.match(/^(\d+)$/);
+    if (numMatch) {
+      const num = parseInt(numMatch[1], 10);
+      if (Number.isSafeInteger(num) && num > 0) {
+        return { numericIndex: num, isExplicitFast: false, rawString: trimmed };
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+export function findIndexedElement(index: number | string): Element | null {
+  const parsed = parseElementIndex(index);
+  if (!parsed) return null;
+
+  const entry = getIsolatedIndexMap().get(parsed.numericIndex);
+  const el = derefElement(entry);
+  if (!el?.isConnected || el.ownerDocument !== document) return null;
+  return el;
+}

@@ -115,39 +115,41 @@ describe('actionability failures stop physical delivery', () => {
   it.each([
     { ref: 99, selector: '#replacement' },
     { index: 99, ref: 200 },
-  ])('checks the resolved node instead of the original batch target: %j', async (target) => {
-    vi.mocked(locator.resolveTargetLocation).mockResolvedValue({
-      ...coords,
-      index: 200,
-      frameId: 0,
-      resolutionPath: 'selector',
-    } as any);
-    page.mockImplementation(async (_scope, name, args) => {
-      if (name === 'inPageWaitForActionable') {
-        return [
-          {
-            frameId: 0,
-            result:
-              args[0] === 200
-                ? { ...coords, index: 200 }
-                : { success: false, error: 'Old ref not found' },
-          },
-        ] as any;
-      }
-      return [];
-    });
-    const result = await batchActionsTool.execute({
-      tabId: 42,
-      includeDelta: false,
-      actions: [{ type: 'click', ...target }],
-    });
-    expect(result.isError).toBe(false);
-    expect(JSON.parse((result.content[0] as any).text).completedActions).toBe(1);
-    expect(page).toHaveBeenCalledWith({ tabId: 42 }, 'inPageWaitForActionable', [200, 'click']);
-    expect(race.raceCdp).toHaveBeenCalled();
-  });
+  ])(
+    'stops before dispatch when an explicit ref resolves through a fallback: %j',
+    async (target) => {
+      vi.mocked(locator.resolveTargetLocation).mockResolvedValue({
+        ...coords,
+        index: 200,
+        frameId: 0,
+        resolutionPath: 'selector',
+      } as any);
+      page.mockImplementation(async (_scope, name, args) => {
+        if (name === 'inPageWaitForActionable') {
+          return [
+            {
+              frameId: 0,
+              result:
+                args[0] === 200
+                  ? { ...coords, index: 200 }
+                  : { success: false, error: 'Old ref not found' },
+            },
+          ] as any;
+        }
+        return [];
+      });
+      const result = await batchActionsTool.execute({
+        tabId: 42,
+        includeDelta: false,
+        actions: [{ type: 'click', ...target }],
+      });
+      expect(result.isError).toBe(true);
+      expect(JSON.parse((result.content[0] as any).text).completedActions).toBe(0);
+      expect(race.raceCdp).not.toHaveBeenCalled();
+    },
+  );
 
-  it('does not recheck an expired ref after coordinate fallback was validated', async () => {
+  it('does not click a supplied fallback coordinate when an explicit ref has expired', async () => {
     vi.mocked(locator.resolveTargetLocation).mockResolvedValue({
       success: true,
       x: 100,
@@ -160,9 +162,9 @@ describe('actionability failures stop physical delivery', () => {
       includeDelta: false,
       actions: [{ type: 'click', ref: 99, coordinate: { x: 100, y: 200 } }],
     });
-    expect(result.isError).toBe(false);
+    expect(result.isError).toBe(true);
     expect(page.mock.calls.some(([, name]) => name === 'inPageWaitForActionable')).toBe(false);
-    expect(race.raceCdp).toHaveBeenCalled();
+    expect(race.raceCdp).not.toHaveBeenCalled();
   });
 
   it('does not fill, submit or synthesize input on a readonly target', async () => {

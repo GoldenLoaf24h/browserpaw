@@ -821,8 +821,8 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   const foundRecipe = await run('recipe-find', ['recipe', 'find', 'reveal']);
   assert.equal(foundRecipe.matches[0].id, 'test-fixture');
   const syncedSkill = await readFile(join(setup.skillPath, 'SKILL.md'), 'utf8');
-  assert.match(syncedSkill, /test-fixture/);
-  assert.match(syncedSkill, /browserpaw recipe run test-fixture/);
+  assert.match(syncedSkill, /browserpaw recipe find <query>/);
+  assert.doesNotMatch(syncedSkill, /test-fixture/);
   await task('recipe-run', ['recipe', 'run', 'test-fixture']);
   await run('recipe-patch-stale', [
     'recipe',

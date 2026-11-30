@@ -184,10 +184,25 @@ describe('dom-indexer regressions', () => {
       if (method === 'Input.dispatchMouseEvent') dispatched.push(params || {});
       return {};
     }) as any);
+    vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(
+      async (_target: any, fnName: string) => {
+        if (fnName === 'inPageGetScrollState') {
+          return [
+            {
+              result: { scrollX: 0, scrollY: 0, viewportWidth: 1280, viewportHeight: 800 },
+            },
+          ] as any;
+        }
+        if (fnName === 'inPageCheckOcclusion') {
+          return [{ result: { x: 30, y: 40 } }] as any;
+        }
+        return [{ result: true }] as any;
+      },
+    );
 
     const res = await clickTool.execute({ tabId: 77, coordinate: { x: 30, y: 40 }, double: true });
 
-    expect(res.isError).toBe(false);
+    expect(res.isError, JSON.stringify(res.content)).toBe(false);
     const presses = dispatched.filter((e) => e.type === 'mousePressed');
     expect(presses.map((e) => e.clickCount)).toEqual([1, 2]);
     expect(dispatched.filter((e) => e.type === 'mouseReleased').map((e) => e.clickCount)).toEqual([

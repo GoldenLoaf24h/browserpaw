@@ -103,26 +103,31 @@ describe('frame-merge', () => {
     expect(render).not.toHaveBeenCalled();
   });
 
-  it('rebuilds main and child trees after AX fusion', () => {
+  it('keeps frame banners and select continuation lines before and after AX fusion', () => {
     const main = element(1);
-    const child = element(2);
-    const mergedData = {
-      ...result([main, child]),
-      indexMap: {
-        1: { frameId: '0' },
-        2: { frameId: '5' },
+    const child = element(2, 'select');
+    const mainFrame = {
+      frameId: 0,
+      result: { ...result([main]), treeString: '[Scroll Guidance]\n[1]' },
+    };
+    const childFrame = {
+      frameId: 5,
+      result: {
+        ...result([child]),
+        treeString: '[2]\n~ ... 3 more options',
+        indexMap: { 2: { backendNodeId: 42 } },
       },
     };
-    const mainFrame = { frameId: 0, result: result([main]) };
-    const lines = rebuildTreeAfterAxFusion(
-      mergedData,
-      [mainFrame, { frameId: 5, result: result([child]) }],
-      mainFrame,
-      (item, frameId) => `${frameId ?? 0}:${item.index}`,
-    );
+    const frames = [mainFrame, childFrame];
+    const render = (item: IndexedElement, frameId?: number) => `${frameId ?? 0}:${item.index}`;
+    const { mergedData, subframeLines } = mergeStandardFrames(frames, mainFrame, 'compact', render);
 
-    expect(mergedData.treeString).toBe('0:1');
-    expect(lines).toEqual(['\n<!-- Frame 5 -->', '5:2']);
+    expect(subframeLines).toEqual(['\n<!-- Frame 5 -->', '5:2', '~ ... 3 more options']);
+    expect(mergedData.indexMap[2]).toMatchObject({ frameId: '5', backendNodeId: 42 });
+    const lines = rebuildTreeAfterAxFusion(mergedData, frames, mainFrame, render);
+
+    expect(mergedData.treeString).toBe('[Scroll Guidance]\n0:1');
+    expect(lines).toEqual(subframeLines);
   });
 
   it('round-robins frames, deduplicates shared indexes and applies priority', () => {

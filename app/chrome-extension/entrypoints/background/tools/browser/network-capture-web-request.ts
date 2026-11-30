@@ -195,6 +195,10 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
     return this.terminalResults.has(tabId);
   }
 
+  public getTerminalResult(tabId: number) {
+    return this.hasTerminalResult(tabId) ? this.terminalResults.get(tabId)?.result : undefined;
+  }
+
   public takeTerminalResult(tabId: number): any | undefined {
     this.pruneTerminalResults();
     const entry = this.terminalResults.get(tabId);

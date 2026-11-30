@@ -8,10 +8,16 @@ export async function describeFrameCoverage(
     (frame) => frame.result && !frame.result.isErrorPage && !frame.error,
   );
   const failed = results.filter((frame) => frame.error || frame.result?.isErrorPage);
+  const budgetLimitedFrameIds = successful
+    .filter(
+      ({ result }) => result.omittedCandidates > 0 || result.occlusionBudgetExhausted === true,
+    )
+    .map(({ frameId }) => frameId);
   const base = {
     attemptedFrames: 'all' as const,
     reportedFrames: results.length,
     successfulFrames: successful.length,
+    ...(budgetLimitedFrameIds.length > 0 ? { budgetLimitedFrameIds } : {}),
     ...(failed.length
       ? {
           failedFrames: failed.map((frame) => ({
@@ -50,7 +56,7 @@ export async function describeFrameCoverage(
     return {
       ...base,
       expectedFrames: expected.length,
-      status: failedFrameCount ? 'incomplete' : 'complete',
+      status: failedFrameCount || budgetLimitedFrameIds.length > 0 ? 'incomplete' : 'complete',
       ...(failedFrameCount ? { failedFrameCount, missingFrameIds, changedFrameIds } : {}),
     };
   } catch {

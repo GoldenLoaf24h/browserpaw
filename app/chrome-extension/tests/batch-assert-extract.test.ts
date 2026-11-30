@@ -173,7 +173,7 @@ describe('batch-actions click delivery safety & honest isTrusted reporting', () 
     );
   });
 
-  it('batch click with maskPierced: does NOT dispatch synthetic click after CDP press/release, reports isTrusted=true and piercedOverlay', async () => {
+  it('does not replay a verified physical click or claim to have pierced an overlay', async () => {
     interceptionResult = {
       intercepted: true,
       canPierce: true,
@@ -196,8 +196,7 @@ describe('batch-actions click delivery safety & honest isTrusted reporting', () 
     expect(syntheticClicks).toBe(0);
     // CDP was physically used, so isTrusted must be true (not falsified to false)
     expect(step0.isTrusted).toBe(true);
-    expect(step0.piercedOverlay).toBeDefined();
-    expect(step0.piercedOverlay.description).toBe('promo-toast-banner');
+    expect(step0.piercedOverlay).toBeUndefined();
   });
 
   it('batch right_click: reports isTrusted=false honestly (synthetic delivery)', async () => {
@@ -243,6 +242,44 @@ describe('batch-actions click delivery safety & honest isTrusted reporting', () 
       300,
       expect.objectContaining({ actionNote: 'Clicking button "Batch Button"' }),
     );
+  });
+
+  it('batch click blocked by an overlay before dispatch reports blocked, not partial', async () => {
+    (inPageEngine.executeInPage as any).mockImplementation(async (_target: any, fnName: string) => {
+      if (fnName === 'inPageGetElementCoordinates') {
+        return [
+          { result: { success: true, x: 200, y: 300, tagName: 'button', text: 'Batch Button' } },
+        ];
+      }
+      if (fnName === 'inPageCheckOcclusion') {
+        return [{ result: { reason: 'target_occluded', occludedBy: 'div.modal-mask' } }];
+      }
+      return [{ result: { success: true } }];
+    });
+
+    const res = await batchActionsTool.execute({
+      tabId,
+      actions: [
+        { type: 'click', index: 1 },
+        { type: 'click', index: 2 },
+      ],
+    });
+
+    expect(res.isError).toBe(true);
+    const parsed = JSON.parse((res.content[0] as any).text);
+    expect(parsed.success).toBe(false);
+    expect(parsed.status).toBe('blocked');
+    expect(parsed.code).toBe('pointer_target');
+    expect(parsed.completedSteps).toBe(0);
+    expect(parsed.requestDispatched).toBe(false);
+    expect(parsed.occludedBy).toBe('div.modal-mask');
+    expect(parsed.results[0]).toMatchObject({
+      success: false,
+      requestDispatched: false,
+      occludedBy: 'div.modal-mask',
+    });
+    expect(dispatchedEvents).toHaveLength(0);
+    expect(syntheticClicks).toBe(0);
   });
 
   it('batch click with CDP uncertain outcome: fails closed, does NOT replay synthetic click', async () => {

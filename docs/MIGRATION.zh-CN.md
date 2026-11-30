@@ -1,18 +1,18 @@
-# BrowserPaw v5.0.0 迁移指南（面向用户与 AI Agent）
+# BrowserPaw v5.0.1 迁移指南（面向用户与 AI Agent）
 
 [English](MIGRATION.md)
 
-BrowserPaw v5.0.0 已彻底退役 v4.x 的 MCP 服务器、持久化 REPL、Jev 服务以及旧版 MCP 包装器，全面转向 **CLI 优先 + 标准 Agent Skill + 统一 v5 客户端插件（DeepSeek Harness / Hermes Agent / Claude Code / ChatGPT·Codex）+ 无 Jev 的 Chrome MV3 扩展 + `~/.browserpaw` 自学习工作流**架构（使用独立 Native Host `com.browserpaw.nativehost` 与默认本地端口 `12307`）。
+BrowserPaw v5.0.1 已彻底退役 v4.x 的 MCP 服务器、持久化 REPL、Jev 服务以及旧版 MCP 包装器，全面转向 **CLI 优先 + 标准 Agent Skill + 统一 v5 客户端插件（DeepSeek Harness / Hermes Agent / Claude Code / ChatGPT·Codex）+ 无 Jev 的 Chrome MV3 扩展 + `~/.browserpaw` 自学习工作流**架构（使用独立 Native Host `com.browserpaw.nativehost` 与默认本地端口 `12307`）。
 
 本文档同时面向**人类用户**与 **AI Agent**。你可以自己按步骤执行，也可以直接将以下指令发给你的 Agent 由它代为完成迁移：
 
 ```text
-请阅读 docs/MIGRATION.zh-CN.md（或 docs/MIGRATION.md），帮我将本地 BrowserPaw 从 v4 迁移配置到 v5.0.0。
+请阅读 docs/MIGRATION.zh-CN.md（或 docs/MIGRATION.md），帮我将本地 BrowserPaw 从 v4 迁移配置到 v5.0.1。
 ```
 
-## 1. v4.x 到 v5.0.0 的核心变化
+## 1. v4.x 到 v5.0.1 的核心变化
 
-| 维度                   | BrowserPaw v4.x（旧版）                                                               | BrowserPaw v5.0.0（当前版本）                                                                                                                      |
+| 维度                   | BrowserPaw v4.x（旧版）                                                               | BrowserPaw v5.0.1（当前版本）                                                                                                                      |
 | :--------------------- | :------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **核心入口**           | MCP HTTP（`http://127.0.0.1:12306/mcp`）、SSE、stdio 桥接或 `browserpaw session` REPL | Agent 或用户直接执行 `browserpaw` CLI 命令                                                                                                         |
 | **Agent 接入方式**     | 客户端注册 MCP 工具 Schema（`chrome_*` / `mcp__browserpaw__*`）及 MCP 包装器插件      | 首推全局 Agent Skill（`~/.agents/skills/browserpaw`）+ npm CLI；同步支持 DSH、Hermes、Claude Code、ChatGPT/Codex 四端 v5 插件                      |
@@ -30,25 +30,25 @@ BrowserPaw v5.0.0 已彻底退役 v4.x 的 MCP 服务器、持久化 REPL、Jev 
    - **Claude Code / Claude Desktop：** 编辑 `~/.claude.json` 或 `claude_desktop_config.json`，删除 `mcpServers` 下的 `browserpaw` / `chrome-mcp`。
    - **Cursor / Windsurf / 其他 MCP 客户端：** 在客户端 `mcp.json` 或设置中删除 `browserpaw` / `chrome-mcp` 服务条目。
    - **Hermes Agent：** 删除 `~/.hermes/config.yaml` 中的 `mcp_servers.browserpaw` 以及 `plugins.entries.browserpaw.mcp_allowlist`，升级为 v5 CLI 插件（`plugins/browserpaw-hermes`）或改用全局 Skill。
-   - **DeepSeek Harness（`dsh`）：** 将旧版 v4 `dsh-browserpaw`（MCP `browserpaw_session`）升级至 v5.0.0（直接捆绑 `browserpaw` npm CLI 与规范技能，不再依赖 `@deepseek-ai/dsh-mcp-client`），或改用全局 Skill。
+   - **DeepSeek Harness（`dsh`）：** 将旧版 v4 `dsh-browserpaw`（MCP `browserpaw_session`）升级至 v5.0.1（直接捆绑 `browserpaw` npm CLI 与规范技能，不再依赖 `@deepseek-ai/dsh-mcp-client`），或改用全局 Skill。
 2. **清理旧版自定义提示词或旧技能副本**：移除要求 Agent 调用 `mcp__browserpaw__*`、`chrome_read_dom`、`chrome_interact_index`、`chrome_tool_docs` 或 `browserpaw session ...` 的旧提示词与旧版技能文件。
 3. **结束残留的 v4 进程**：若本地仍有监听 `12306` 端口的旧版进程，将其终止。
-4. **卸载旧版全局 npm 包**（`npm uninstall -g mcp-chrome-bridge`），避免 `PATH` 上残留的旧版 `browserpaw` 包装命令遮挡 v5 CLI（完成第二步后执行 `browserpaw --version` 应输出 `5.0.0`）。
+4. **卸载旧版全局 npm 包**（`npm uninstall -g mcp-chrome-bridge`），避免 `PATH` 上残留的旧版 `browserpaw` 包装命令遮挡 v5 CLI（完成第二步后执行 `browserpaw --version` 应输出 `5.0.1`）。
 
-### 第二步：安装 BrowserPaw v5.0.0 CLI、Native Host 与 Agent Skill
+### 第二步：安装 BrowserPaw v5.0.1 CLI、Native Host 与 Agent Skill
 
 需要 Node.js 22.6 或更高版本。首推全局安装 npm CLI + 全局 Skill：
 
 ```sh
 # 方式 A（推荐 Quick Start）：全局安装 npm CLI + 全局 Agent Skill + 解压扩展
-npm install -g browserpaw@5.0.0
+npm install -g browserpaw@5.0.1
 browserpaw setup
 
 # 方式 B：通过 npx 直接完成安装与注册（免全局安装）
-npx browserpaw@5.0.0 setup
+npx browserpaw@5.0.1 setup
 
 # 方式 C：使用本地打包的候选 .tgz 安装
-npx --yes --package /path/to/browserpaw-5.0.0.tgz browserpaw setup
+npx --yes --package /path/to/browserpaw-5.0.1.tgz browserpaw setup
 ```
 
 **`setup` 的技能安装作用域选项：**
@@ -94,7 +94,7 @@ browserpaw status
 browserpaw doctor
 ```
 
-- `browserpaw status` 应返回 `"connected": true` 且扩展版本为 `5.0.0`。
+- `browserpaw status` 应返回 `"connected": true` 且扩展版本为 `5.0.1`。
 - 若宿主注册缺失或异常，运行 `browserpaw doctor --fix` 自动修复。
 - 查看并检索 `~/.browserpaw` 下的自学习站点技能与工作流配方：
 
@@ -109,7 +109,7 @@ browserpaw recipe find 搜索
 
 更新旧脚本、Agent 技能或操作习惯时，按以下对照表替换为 v5 CLI 命令：
 
-| v4.x MCP 工具或 REPL 命令                           | v5.0.0 CLI 对应命令                                                                    | 迁移说明                                                                        |
+| v4.x MCP 工具或 REPL 命令                           | v5.0.1 CLI 对应命令                                                                    | 迁移说明                                                                        |
 | :-------------------------------------------------- | :------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------ |
 | `chrome_task` / `browserpaw session create`         | `browserpaw task start NAME --json`                                                    | 返回 `taskId`；后续多步命令统一传入 `--task TASK_ID`                            |
 | `browserpaw session close`                          | `browserpaw task finish --task TASK_ID`                                                | 结束任务并清理该任务独占的临时状态                                              |

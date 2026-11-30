@@ -323,7 +323,9 @@ class ConsoleTool extends BaseBrowserToolExecutor {
           truncated:
             read.messageLimitReached ||
             read.droppedMessageCount > 0 ||
-            read.droppedExceptionCount > 0,
+            read.droppedExceptionCount > 0 ||
+            read.messages.some((entry) => entry.truncated) ||
+            read.exceptions.some((entry) => entry.truncated),
         };
 
         return {

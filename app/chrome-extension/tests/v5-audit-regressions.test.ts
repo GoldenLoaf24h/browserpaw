@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NativeMessageType } from 'chrome-mcp-shared';
+import { STORAGE_KEYS } from '../common/constants';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { consoleTool } from '../entrypoints/background/tools/browser/console';
 import {
@@ -58,7 +59,7 @@ function makeNativePort() {
 }
 
 function stubNativeChrome(connectNative: ReturnType<typeof vi.fn>) {
-  vi.stubGlobal('chrome', {
+  const chromeStub = {
     runtime: {
       id: 'test-extension-id',
       lastError: undefined,
@@ -85,7 +86,15 @@ function stubNativeChrome(connectNative: ReturnType<typeof vi.fn>) {
       onCreated: { addListener: vi.fn() },
       onUpdated: { addListener: vi.fn() },
     },
-  });
+  };
+  vi.stubGlobal('chrome', chromeStub);
+  return chromeStub;
+}
+
+function storedServerStatuses(chromeStub: ReturnType<typeof stubNativeChrome>) {
+  return chromeStub.storage.local.set.mock.calls
+    .map(([payload]) => payload?.[STORAGE_KEYS.SERVER_STATUS])
+    .filter((status): status is Record<string, any> => Boolean(status));
 }
 
 describe('native-host port ownership and handshake recovery', () => {
@@ -115,7 +124,7 @@ describe('native-host port ownership and handshake recovery', () => {
 
     const nativeHost = await import('../entrypoints/background/native-host');
     expect(nativeHost.connectNativeHost(9011)).toBe(true);
-    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(4000);
     expect(await nativeHost.ensureNativeConnected('test_replacement', 9011)).toBe(true);
     expect(oldPort.disconnect).toHaveBeenCalledTimes(1);
     expect(connectNative).toHaveBeenCalledTimes(2);
@@ -142,27 +151,152 @@ describe('native-host port ownership and handshake recovery', () => {
     await Promise.resolve();
   });
 
-  it('disconnects a port that never completes SERVER_STARTED when /ping also fails', async () => {
-    const wedgedPort = makeNativePort();
-    const replacementPort = makeNativePort();
-    const connectNative = vi
-      .fn()
-      .mockReturnValueOnce(wedgedPort)
-      .mockReturnValueOnce(replacementPort);
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 503, json: vi.fn() }));
-    stubNativeChrome(connectNative);
+  it('learns the instanceId from SERVER_STARTED and verifies it with /ping before reporting running', async () => {
+    const port = makeNativePort();
+    const connectNative = vi.fn().mockReturnValue(port);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({
+          status: 'ok',
+          service: 'browserpaw-native-host',
+          instanceId: 'server-a',
+        }),
+      }),
+    );
+    const chromeStub = stubNativeChrome(connectNative);
 
     const nativeHost = await import('../entrypoints/background/native-host');
     expect(nativeHost.connectNativeHost(9012)).toBe(true);
 
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(2000);
+    const handleMessage = port.messageListeners[0];
+    const serverStarted = {
+      type: NativeMessageType.SERVER_STARTED,
+      payload: { port: 9012, instanceId: 'server-a', token: 'token-a' },
+    };
+    await handleMessage(serverStarted);
 
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(wedgedPort.disconnect).toHaveBeenCalledTimes(1);
-    expect(nativeHost.connectNativeHost(9012)).toBe(true);
-    expect(connectNative).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:9012/ping',
+      expect.objectContaining({ redirect: 'error' }),
+    );
+    expect(storedServerStatuses(chromeStub).at(-1)).toMatchObject({
+      isRunning: true,
+      port: 9012,
+      token: 'token-a',
+    });
+
+    await handleMessage(serverStarted);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a SERVER_STARTED instanceId when /ping reports a different server', async () => {
+    const port = makeNativePort();
+    const connectNative = vi.fn().mockReturnValue(port);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({
+          status: 'ok',
+          service: 'browserpaw-native-host',
+          instanceId: 'server-b',
+        }),
+      }),
+    );
+    const chromeStub = stubNativeChrome(connectNative);
+
+    const nativeHost = await import('../entrypoints/background/native-host');
+    expect(nativeHost.connectNativeHost(9013)).toBe(true);
+
+    await port.messageListeners[0]({
+      type: NativeMessageType.SERVER_STARTED,
+      payload: { port: 9013, instanceId: 'server-a', token: 'token-a' },
+    });
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(port.disconnect).toHaveBeenCalledTimes(1);
+    expect(storedServerStatuses(chromeStub).some((status) => status.isRunning === true)).toBe(
+      false,
+    );
+  });
+
+  it('recovers a missing SERVER_STARTED by learning the instanceId from server_info_response', async () => {
+    const port = makeNativePort();
+    const connectNative = vi.fn().mockReturnValue(port);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({
+          status: 'ok',
+          service: 'browserpaw-native-host',
+          instanceId: 'server-c',
+        }),
+      }),
+    );
+    const chromeStub = stubNativeChrome(connectNative);
+
+    const nativeHost = await import('../entrypoints/background/native-host');
+    expect(nativeHost.connectNativeHost(9014)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    const infoRequest = port.postMessage.mock.calls
+      .map(([message]) => message)
+      .find((message) => message?.type === 'get_server_info');
+    expect(infoRequest).toBeDefined();
+    expect(fetch).not.toHaveBeenCalled();
+
+    await port.messageListeners[0]({
+      type: 'server_info_response',
+      responseToRequestId: infoRequest.requestId,
+      payload: { isRunning: true, port: 9014, instanceId: 'server-c', token: 'token-c' },
+    });
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(storedServerStatuses(chromeStub).at(-1)).toMatchObject({
+      isRunning: true,
+      port: 9014,
+      token: 'token-c',
+    });
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('disconnects after a timed-out handshake whose server_info identity fails /ping', async () => {
+    const port = makeNativePort();
+    const connectNative = vi.fn().mockReturnValue(port);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 503, json: vi.fn() }));
+    const chromeStub = stubNativeChrome(connectNative);
+
+    const nativeHost = await import('../entrypoints/background/native-host');
+    expect(nativeHost.connectNativeHost(9015)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    const firstInfo = port.postMessage.mock.calls
+      .map(([message]) => message)
+      .find((message) => message?.type === 'get_server_info');
+    expect(firstInfo).toBeDefined();
+
+    await port.messageListeners[0]({
+      type: 'server_info_response',
+      responseToRequestId: firstInfo.requestId,
+      payload: { isRunning: true, port: 9015, instanceId: 'server-d', token: 'token-d' },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(port.disconnect).toHaveBeenCalledTimes(1);
+    expect(
+      port.postMessage.mock.calls.filter(([message]) => message?.type === 'get_server_info'),
+    ).toHaveLength(1);
+    expect(storedServerStatuses(chromeStub).some((status) => status.isRunning === true)).toBe(
+      false,
+    );
   });
 });
 
@@ -259,6 +393,9 @@ describe('interaction outcome and contextmenu fallback', () => {
             return [
               { result: { delivered, hits: delivered ? ['contextmenu'] : [], missing: false } },
             ] as any;
+          }
+          if (fnName === 'inPageCheckOcclusion') {
+            return [{ result: { x: 120, y: 140 } }] as any;
           }
           if (fnName === 'inPageDispatchSyntheticClick') syntheticCalls += 1;
           return [{ result: { success: true, armed: true } }] as any;

@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkPackageVersions } from './validate-docs.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -273,10 +274,17 @@ export function runCheck(options = {}) {
     valid: true,
     templateValid: true,
     releasingDocExists: true,
+    packageVersionResult: null,
     newReleasesChecked: 0,
     historicalReleasesSkipped: 0,
     errors: [],
   };
+  const packageVersionResult = checkPackageVersions(root);
+  report.packageVersionResult = packageVersionResult;
+  if (!packageVersionResult.matched) {
+    report.valid = false;
+    report.errors.push(...packageVersionResult.errors.map((error) => `Package version: ${error}`));
+  }
   let version;
   try {
     version = JSON.parse(fs.readFileSync(packageFile, 'utf8')).version;
@@ -369,6 +377,9 @@ if (isDirectRun) {
     console.log('   - docs/releases/RELEASING.md present');
     console.log('   - docs/releases/TEMPLATE.md valid');
     console.log('   - docs/releases/README.md links the root package version');
+    console.log(
+      `   - Package manifest versions agree (${result.packageVersionResult?.canonicalVersion || 'unknown'})`,
+    );
     if (result.newReleasesChecked > 0) {
       console.log(`   - Verified ${result.newReleasesChecked} new release note(s)`);
     } else {

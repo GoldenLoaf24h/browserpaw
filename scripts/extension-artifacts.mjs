@@ -4,6 +4,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  rmdirSync,
   writeFileSync,
   copyFileSync,
   renameSync,
@@ -12,7 +13,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import { resolve, join, relative, dirname, sep, isAbsolute, win32 } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import process from 'node:process';
 import os from 'node:os';
@@ -24,6 +25,12 @@ export { REQUIRED_STEP_NAMES };
 export const repoRoot = resolve(dirname(dirname(fileURLToPath(import.meta.url))));
 export const defaultOutDir = resolve(repoRoot, 'app/chrome-extension/.output/chrome-mv3');
 export const defaultSrcDir = resolve(repoRoot, 'app/chrome-extension');
+export const REQUIRED_VERIFICATION_EVIDENCE = Object.freeze([
+  'extensionBuildId',
+  'extensionArtifactDigest',
+  'extensionProvenanceDigest',
+  'nativePackageDigest',
+]);
 
 export function sha256Buffer(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -88,13 +95,25 @@ export function calculateExtensionSourceFingerprint(root = repoRoot) {
     files.push(...scanDirectoryFiles(extensionDir, excludes, root));
   }
   if (existsSync(sharedDir)) {
-    files.push(...scanDirectoryFiles(sharedDir, new Set(['node_modules']), root));
+    files.push(
+      ...scanDirectoryFiles(
+        sharedDir,
+        new Set(['node_modules', 'tests', '__tests__']),
+        root,
+      ).filter((file) => !/\.(?:test|spec)\.[^/]+$/i.test(file.relPath)),
+    );
+  }
+  for (const sharedFile of ['packages/shared/package.json', 'packages/shared/tsconfig.json']) {
+    const full = resolve(root, sharedFile);
+    if (existsSync(full)) {
+      files.push({ fullPath: full, relPath: sharedFile });
+    }
   }
   if (existsSync(scriptFile)) {
     files.push({ fullPath: scriptFile, relPath: 'scripts/extension-artifacts.mjs' });
   }
 
-  for (const rootFile of ['pnpm-lock.yaml', 'package.json', 'pnpm-workspace.yaml']) {
+  for (const rootFile of ['pnpm-lock.yaml', 'package.json', 'pnpm-workspace.yaml', 'NOTICE']) {
     const full = resolve(root, rootFile);
     if (existsSync(full)) {
       files.push({ fullPath: full, relPath: rootFile });
@@ -117,14 +136,45 @@ export function calculateExtensionSourceFingerprint(root = repoRoot) {
   return { sourceHash, sourceInputs };
 }
 
+export function calculateSharedBuildDigest(root = repoRoot) {
+  const sharedDist = resolve(root, 'packages/shared/dist');
+  if (!existsSync(sharedDist)) {
+    throw new Error(
+      `Shared build output is missing: ${sharedDist}. Run pnpm build:shared before building the extension.`,
+    );
+  }
+  assertNoSymlinksInTree(sharedDist);
+  const files = scanDirectoryFiles(sharedDist).sort((a, b) => a.relPath.localeCompare(b.relPath));
+  if (files.length === 0) {
+    throw new Error(
+      `Shared build output is empty: ${sharedDist}. Run pnpm build:shared before building the extension.`,
+    );
+  }
+
+  const artifacts = {};
+  const lines = [];
+  for (const file of files) {
+    assertSafeArtifactRelativePath(file.relPath);
+    const digest = sha256File(file.fullPath);
+    artifacts[file.relPath] = digest;
+    lines.push(`${file.relPath}:${digest}`);
+  }
+  return {
+    sharedBuildDigest: sha256Buffer(Buffer.from(lines.join('\n'), 'utf-8')),
+    artifacts,
+  };
+}
+
 export function createBuildInfo(options = {}) {
   const root = options.repoRoot || repoRoot;
   const buildMode = options.buildMode || 'production';
   const { sourceHash, sourceInputs } = calculateExtensionSourceFingerprint(root);
+  const { sharedBuildDigest } = calculateSharedBuildDigest(root);
   const identityHash = sha256Buffer(
     Buffer.from(
       JSON.stringify({
         sourceHash,
+        sharedBuildDigest,
         extensionKey: options.extensionKey || '',
         buildMode,
       }),
@@ -138,6 +188,7 @@ export function createBuildInfo(options = {}) {
     buildTime: new Date().toISOString(),
     buildMode,
     sourceHash,
+    sharedBuildDigest,
     identityHash,
     sourceInputs,
   };
@@ -161,6 +212,7 @@ export function writeBuildProvenance(outDir = defaultOutDir, buildInfo) {
     buildTime: buildInfo.buildTime || new Date().toISOString(),
     buildMode: buildInfo.buildMode || 'production',
     sourceHash: buildInfo.sourceHash,
+    sharedBuildDigest: buildInfo.sharedBuildDigest,
     identityHash: buildInfo.identityHash,
     sourceInputs: buildInfo.sourceInputs,
     artifacts,
@@ -169,6 +221,172 @@ export function writeBuildProvenance(outDir = defaultOutDir, buildInfo) {
   const provenancePath = join(outDir, 'browserpaw-build.json');
   writeFileSync(provenancePath, JSON.stringify(provenance, null, 2), 'utf-8');
   return provenance;
+}
+
+function manifestReferenceError(label, reference) {
+  return new Error(`Invalid manifest reference (${label}): ${String(reference)}`);
+}
+
+function containsControlCharacters(value) {
+  for (const char of value) {
+    const code = char.charCodeAt(0);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function resolveManifestReference(outDir, reference, label, options = {}) {
+  const allowLeadingSlash = options.allowLeadingSlash === true;
+  if (
+    typeof reference !== 'string' ||
+    !reference ||
+    reference !== reference.trim() ||
+    containsControlCharacters(reference) ||
+    reference.includes('\\')
+  ) {
+    throw manifestReferenceError(label, reference);
+  }
+
+  let rel = reference;
+  if (rel.startsWith('/')) {
+    if (!allowLeadingSlash || rel.startsWith('//')) {
+      throw manifestReferenceError(label, reference);
+    }
+    rel = rel.slice(1);
+  }
+  if (!rel || isAbsolute(rel) || win32.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel)) {
+    throw manifestReferenceError(label, reference);
+  }
+
+  const segments = rel.split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+    throw manifestReferenceError(label, reference);
+  }
+
+  const resolved = resolve(outDir, rel);
+  if (!isPathInsideRelative(relative(outDir, resolved))) {
+    throw manifestReferenceError(label, reference);
+  }
+  return { rel, resolved, hasGlob: /[*?]/.test(rel) };
+}
+
+function globToRegExp(pattern) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped.replace(/\*/g, '.*').replace(/\?/g, '.')}$`);
+}
+
+function assertManifestFileReference(outDir, reference, label, options = {}) {
+  const { rel, resolved, hasGlob } = resolveManifestReference(outDir, reference, label, options);
+  if (hasGlob) {
+    const pattern = globToRegExp(rel);
+    if (!scanDirectoryFiles(outDir).some((file) => pattern.test(file.relPath))) {
+      throw manifestReferenceError(label, reference);
+    }
+    return;
+  }
+  const stat = lstatSync(resolved, { throwIfNoEntry: false });
+  if (!stat?.isFile()) {
+    throw manifestReferenceError(label, reference);
+  }
+}
+
+function assertWebAccessibleMatchPattern(pattern, index) {
+  const label = `web_accessible_resources[${index}].matches`;
+  if (
+    typeof pattern !== 'string' ||
+    !pattern ||
+    pattern !== pattern.trim() ||
+    containsControlCharacters(pattern) ||
+    pattern.includes('\\')
+  ) {
+    throw manifestReferenceError(label, pattern);
+  }
+  if (pattern === '<all_urls>') return;
+
+  const match = /^(?:\*|https?|wss?|ftp|file):\/\/([^/]+)(\/.*)$/.exec(pattern);
+  if (!match || match[2].split('/').includes('..')) {
+    throw manifestReferenceError(label, pattern);
+  }
+}
+
+function assertStringArray(value, label) {
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
+    throw new Error(`${label} must be an array of strings`);
+  }
+}
+
+function validateManifestReferences(outDir, manifest) {
+  const fileReferences = [];
+  const addReference = (reference, label, options) => {
+    if (reference === undefined || reference === null) return;
+    fileReferences.push({ reference, label, options });
+  };
+
+  addReference(manifest.background?.service_worker, 'background.service_worker');
+  addReference(manifest.action?.default_popup, 'action.default_popup');
+  addReference(manifest.options_ui?.page, 'options_ui.page');
+  addReference(manifest.side_panel?.default_path, 'side_panel.default_path');
+
+  for (const [size, icon] of Object.entries(manifest.icons || {})) {
+    addReference(icon, `icons.${size}`);
+  }
+  if (typeof manifest.action?.default_icon === 'string') {
+    addReference(manifest.action.default_icon, 'action.default_icon');
+  } else {
+    for (const [size, icon] of Object.entries(manifest.action?.default_icon || {})) {
+      addReference(icon, `action.default_icon.${size}`);
+    }
+  }
+
+  if (manifest.content_scripts !== undefined) {
+    if (!Array.isArray(manifest.content_scripts)) {
+      throw new Error('manifest content_scripts must be an array');
+    }
+    for (const [index, script] of manifest.content_scripts.entries()) {
+      for (const kind of ['js', 'css']) {
+        if (script?.[kind] === undefined) continue;
+        assertStringArray(script[kind], `content_scripts[${index}].${kind}`);
+        for (const [fileIndex, file] of script[kind].entries()) {
+          addReference(file, `content_scripts[${index}].${kind}[${fileIndex}]`);
+        }
+      }
+    }
+  }
+
+  if (manifest.web_accessible_resources !== undefined) {
+    if (!Array.isArray(manifest.web_accessible_resources)) {
+      throw new Error('manifest web_accessible_resources must be an array');
+    }
+    for (const [index, entry] of manifest.web_accessible_resources.entries()) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error(`web_accessible_resources[${index}] must be an object`);
+      }
+      assertStringArray(entry.resources, `web_accessible_resources[${index}].resources`);
+      if (entry.resources.length === 0) {
+        throw new Error(`web_accessible_resources[${index}].resources must not be empty`);
+      }
+      for (const [resourceIndex, resource] of entry.resources.entries()) {
+        addReference(resource, `web_accessible_resources[${index}].resources[${resourceIndex}]`, {
+          allowLeadingSlash: true,
+        });
+      }
+      if (entry.matches !== undefined) {
+        assertStringArray(entry.matches, `web_accessible_resources[${index}].matches`);
+        if (entry.matches.length === 0) {
+          throw new Error(`web_accessible_resources[${index}].matches must not be empty`);
+        }
+        for (const pattern of entry.matches) {
+          assertWebAccessibleMatchPattern(pattern, index);
+        }
+      } else if (entry.extension_ids === undefined) {
+        throw new Error(`web_accessible_resources[${index}] must define matches or extension_ids`);
+      }
+    }
+  }
+
+  for (const { reference, label, options } of fileReferences) {
+    assertManifestFileReference(outDir, reference, label, options);
+  }
 }
 
 export function checkBuild(options = {}) {
@@ -207,43 +425,7 @@ export function checkBuild(options = {}) {
     );
   }
 
-  // Validate referenced files in manifest exist on disk
-  if (manifest.background?.service_worker) {
-    const swPath = join(outDir, manifest.background.service_worker);
-    if (!existsSync(swPath)) {
-      throw new Error(
-        `Service worker file referenced in manifest does not exist: ${manifest.background.service_worker}`,
-      );
-    }
-  }
-  if (manifest.action?.default_popup) {
-    const popupPath = join(outDir, manifest.action.default_popup);
-    if (!existsSync(popupPath)) {
-      throw new Error(
-        `Default popup file referenced in manifest does not exist: ${manifest.action.default_popup}`,
-      );
-    }
-  }
-  const references = [
-    ...Object.values(manifest.icons || {}),
-    ...(typeof manifest.action?.default_icon === 'string'
-      ? [manifest.action.default_icon]
-      : Object.values(manifest.action?.default_icon || {})),
-    ...(manifest.content_scripts || []).flatMap((script) => [
-      ...(script.js || []),
-      ...(script.css || []),
-    ]),
-  ];
-  for (const file of references) {
-    if (
-      typeof file !== 'string' ||
-      isAbsolute(file) ||
-      file.split(/[\\/]/).includes('..') ||
-      !existsSync(join(outDir, file))
-    ) {
-      throw new Error(`Invalid or missing manifest reference: ${file}`);
-    }
-  }
+  validateManifestReferences(outDir, manifest);
 
   const provenancePath = join(outDir, 'browserpaw-build.json');
   if (!existsSync(provenancePath)) {
@@ -257,9 +439,14 @@ export function checkBuild(options = {}) {
     throw new Error(`browserpaw-build.json is invalid JSON: ${e.message}`);
   }
 
-  if (!provenance.buildId || !provenance.sourceHash || !provenance.artifacts) {
+  if (
+    !provenance.buildId ||
+    !provenance.sourceHash ||
+    !provenance.sharedBuildDigest ||
+    !provenance.artifacts
+  ) {
     throw new Error(
-      'browserpaw-build.json is missing required fields (buildId, sourceHash, artifacts)',
+      'browserpaw-build.json is missing required fields (buildId, sourceHash, sharedBuildDigest, artifacts)',
     );
   }
   if (!provenance.identityHash) {
@@ -307,26 +494,49 @@ export function checkBuild(options = {}) {
     }
   }
 
-  // Verify source fingerprint has not drifted since build
-  const { sourceHash } = calculateExtensionSourceFingerprint(root);
-  if (sourceHash !== provenance.sourceHash) {
-    throw new Error(
-      `Source fingerprint mismatch: extension build inputs have changed since build (${sourceHash} !== ${provenance.sourceHash})`,
-    );
+  for (const [artifact, source] of [
+    ['LICENSE', 'app/chrome-extension/LICENSE'],
+    ['NOTICE', 'NOTICE'],
+  ]) {
+    if (provenance.artifacts[artifact] !== sha256File(join(root, source))) {
+      throw new Error(`Packaged ${artifact} does not match ${source}`);
+    }
   }
 
-  const expectedIdentityHash = createBuildInfo({
+  const expected = createBuildInfo({
     repoRoot: root,
     extensionKey: manifest.key,
     buildMode: provenance.buildMode || 'production',
-  }).identityHash;
-  if (provenance.identityHash !== expectedIdentityHash) {
+  });
+  if (expected.sharedBuildDigest !== provenance.sharedBuildDigest) {
     throw new Error(
-      `Build identity mismatch: manifest key or build mode changed since build (${expectedIdentityHash} !== ${provenance.identityHash})`,
+      `Shared build output digest mismatch: packages/shared/dist changed since the extension build (${expected.sharedBuildDigest} !== ${provenance.sharedBuildDigest}). Rebuild shared and the extension.`,
+    );
+  }
+  if (expected.sourceHash !== provenance.sourceHash) {
+    throw new Error(
+      `Source fingerprint mismatch: extension build inputs have changed since build (${expected.sourceHash} !== ${provenance.sourceHash})`,
+    );
+  }
+  if (
+    provenance.identityHash !== expected.identityHash ||
+    provenance.buildId !== expected.buildId
+  ) {
+    throw new Error(
+      `Build identity mismatch: manifest key or build mode changed since build (expected ${expected.buildId}, got ${provenance.buildId})`,
     );
   }
 
-  return { valid: true, provenance };
+  return {
+    valid: true,
+    manifest,
+    provenance,
+    evidence: {
+      extensionBuildId: provenance.buildId,
+      extensionArtifactDigest: calculateExtensionArtifactDigest(provenance.artifacts),
+      extensionProvenanceDigest: sha256File(provenancePath),
+    },
+  };
 }
 
 export function assertNoSymlink(p) {
@@ -385,7 +595,6 @@ export function validateSyncTargetBoundaries(target, root = repoRoot, src = defa
   if (realTarget === realSrc || isPathInsideRelative(relFromSrcToTarget)) {
     throw new Error('Security boundary violation: Target cannot be source or inside source.');
   }
-
   if (realTarget === realRepo) {
     throw new Error('Security boundary violation: Target cannot be repository root.');
   }
@@ -395,6 +604,9 @@ export function validateSyncTargetBoundaries(target, root = repoRoot, src = defa
     throw new Error(
       'Security boundary violation: Target cannot be an ancestor/parent of repository root.',
     );
+  }
+  if (isPathInsideRelative(relative(realTarget, realSrc))) {
+    throw new Error('Security boundary violation: Target cannot contain the build output.');
   }
 
   try {
@@ -464,7 +676,7 @@ function assertSafeArtifactRelativePath(relPath) {
   }
 }
 
-function verifyDirectoryArtifacts(dir, provenance, sourceProvFile, label) {
+export function verifyDirectoryArtifacts(dir, provenance, provenanceDigest, label) {
   assertNoSymlinksInTree(dir);
   const expected = new Set(Object.keys(provenance.artifacts));
   const actualFiles = scanDirectoryFiles(dir).filter(
@@ -491,15 +703,100 @@ function verifyDirectoryArtifacts(dir, provenance, sourceProvFile, label) {
   if (!existsSync(provenanceFile)) {
     throw new Error(`${label} is missing browserpaw-build.json`);
   }
-  if (sha256File(provenanceFile) !== sha256File(sourceProvFile)) {
+  if (sha256File(provenanceFile) !== provenanceDigest) {
     throw new Error(`${label} browserpaw-build.json does not match source verbatim`);
   }
 }
 
-export function deploy(options = {}) {
+function assertManagedDeploymentTarget(targetDir) {
+  const files = scanDirectoryFiles(targetDir).filter(
+    (entry) => entry.relPath !== 'browserpaw-build.json',
+  );
+  if (files.length === 0) return;
+  const metadataPath = join(targetDir, 'browserpaw-build.json');
+  const previous = existsSync(metadataPath)
+    ? JSON.parse(readFileSync(metadataPath, 'utf8'))?.artifacts
+    : undefined;
+  const unmanaged = files.find((entry) => !previous || !Object.hasOwn(previous, entry.relPath));
+  if (unmanaged) {
+    throw new Error(`Deployment target contains an unmanaged file: ${unmanaged.relPath}`);
+  }
+}
+
+async function loadPackAssets(root) {
+  const modulePath = resolve(root, 'app/native-server/scripts/pack-assets.cjs');
+  const loaded = await import(pathToFileURL(modulePath).href);
+  return loaded.default || loaded;
+}
+
+export async function getCanonicalVerificationEvidence(root = repoRoot, packAssetsOverride) {
+  const packAssets = packAssetsOverride || (await loadPackAssets(root));
+  const { evidence } = await packAssets.inspectNativePackage(root);
+  return evidence;
+}
+
+export function assertCompleteVerificationEvidence(evidence) {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) {
+    throw new Error(
+      'Verification evidence is missing; the complete canonical evidence set is required.',
+    );
+  }
+  const fields = Object.keys(evidence).sort();
+  const required = [...REQUIRED_VERIFICATION_EVIDENCE].sort();
+  if (
+    fields.length !== required.length ||
+    fields.some((field, index) => field !== required[index])
+  ) {
+    throw new Error(
+      `Verification evidence must contain exactly: ${REQUIRED_VERIFICATION_EVIDENCE.join(', ')}`,
+    );
+  }
+  for (const field of REQUIRED_VERIFICATION_EVIDENCE) {
+    if (typeof evidence[field] !== 'string' || !evidence[field]) {
+      throw new Error(`Verification evidence ${field} must be a non-empty string`);
+    }
+  }
+}
+
+function pruneEmptySubdirs(dir, isRoot = true) {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      pruneEmptySubdirs(join(dir, entry.name), false);
+    }
+  }
+  if (!isRoot && readdirSync(dir).length === 0) {
+    rmdirSync(dir);
+  }
+}
+
+function restoreTargetInPlace(targetDir, backupDir, previousFiles, previousSet, hadTarget) {
+  if (!hadTarget) {
+    if (existsSync(targetDir)) {
+      rmSync(targetDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+    }
+    return;
+  }
+  for (const { fullPath, relPath } of scanDirectoryFiles(targetDir)) {
+    if (!previousSet.has(relPath)) {
+      rmSync(fullPath, { force: true, maxRetries: 2, retryDelay: 100 });
+    }
+  }
+  for (const { relPath } of previousFiles) {
+    const backupSrc = join(backupDir, relPath);
+    const destPath = join(targetDir, relPath);
+    if (!existsSync(backupSrc)) continue;
+    mkdirSync(dirname(destPath), { recursive: true });
+    copyFileSync(backupSrc, destPath);
+  }
+  pruneEmptySubdirs(targetDir);
+}
+
+export async function deploy(options = {}) {
   const root = options.repoRoot || repoRoot;
   const outDir = options.outDir || defaultOutDir;
   const targetDir = options.targetDir || resolveSyncTarget({ repoRoot: root });
+  const verifyDirectory = options.verifyDirectory || verifyDirectoryArtifacts;
 
   if (!targetDir) {
     throw new Error(
@@ -507,12 +804,17 @@ export function deploy(options = {}) {
     );
   }
 
-  // 1. Verify source build provenance first
-  const { provenance } = checkBuild({ repoRoot: root, outDir });
+  // 1. Bind the receipt to both the extension and the Native package.
+  const packAssets = options.packAssets || (await loadPackAssets(root));
+  const { provenance, evidence } = await packAssets.inspectNativePackage(root, {
+    extensionDir: outDir,
+  });
+  await assertVerificationReceipt(root, evidence, { canonicalEvidence: evidence });
 
   // 2. Validate target boundaries & verify existing target tree has no symlinks
   validateSyncTargetBoundaries(targetDir, root, outDir);
   assertNoSymlinksInTree(targetDir);
+  assertManagedDeploymentTarget(targetDir);
 
   // 3. Stage a complete copy in a sibling directory and verify every artifact
   // before the live target is touched.
@@ -520,57 +822,85 @@ export function deploy(options = {}) {
   const stageDir = siblingTempPath(targetDir, '.browserpaw-stage');
   const backupDir = siblingTempPath(targetDir, '.browserpaw-backup');
   const sourceProvFile = join(outDir, 'browserpaw-build.json');
-  let activeBackup = null;
-  let deployed = false;
+  const artifactEntries = Object.keys(provenance.artifacts).sort();
+  const expectedEntries = [...artifactEntries, 'browserpaw-build.json'];
+  const expectedSet = new Set(expectedEntries);
+  let backupCreated = false;
+  let hadTarget = false;
+  let previousFiles = [];
+  let previousSet = new Set();
   try {
     mkdirSync(stageDir, { recursive: true });
-    for (const relPath of Object.keys(provenance.artifacts).sort()) {
+    for (const relPath of artifactEntries) {
       assertSafeArtifactRelativePath(relPath);
       const destination = join(stageDir, relPath);
       mkdirSync(dirname(destination), { recursive: true });
       copyFileSync(join(outDir, relPath), destination);
     }
     copyFileSync(sourceProvFile, join(stageDir, 'browserpaw-build.json'));
-    verifyDirectoryArtifacts(stageDir, provenance, sourceProvFile, 'Staging directory');
+    verifyDirectory(stageDir, provenance, evidence.extensionProvenanceDigest, 'Staging directory');
 
-    // 4. Atomic swap: move the old directory aside first, then move the fully
-    // verified staging tree into place. A failure restores the backup.
-    const hadTarget = existsSync(targetDir);
-    if (hadTarget) {
-      renameSync(targetDir, backupDir);
-      activeBackup = backupDir;
-    }
-    try {
-      renameSync(stageDir, targetDir);
-    } catch (error) {
-      if (activeBackup && !existsSync(targetDir)) {
-        renameSync(activeBackup, targetDir);
-        activeBackup = null;
+    // 4. Sync in place so targetDir itself keeps its directory identity/handle.
+    // Moving or replacing the loaded unpacked directory causes Chrome on Windows
+    // to unload/drop the extension from chrome://extensions.
+    hadTarget = existsSync(targetDir);
+    if (!hadTarget) {
+      mkdirSync(targetDir, { recursive: true });
+    } else {
+      previousFiles = scanDirectoryFiles(targetDir);
+      previousSet = new Set(previousFiles.map((entry) => entry.relPath));
+      if (previousFiles.length > 0) {
+        mkdirSync(backupDir, { recursive: true });
+        backupCreated = true;
+        for (const { fullPath, relPath } of previousFiles) {
+          const backupDest = join(backupDir, relPath);
+          mkdirSync(dirname(backupDest), { recursive: true });
+          copyFileSync(fullPath, backupDest);
+        }
       }
-      throw new Error(
-        `Deployment swap failed; previous extension directory restored: ${error.message}`,
+    }
+
+    try {
+      for (const relPath of expectedEntries) {
+        assertSafeArtifactRelativePath(relPath);
+        const stagePath = join(stageDir, relPath);
+        const destPath = join(targetDir, relPath);
+        const expectedHash =
+          relPath === 'browserpaw-build.json'
+            ? evidence.extensionProvenanceDigest
+            : provenance.artifacts[relPath];
+        if (existsSync(destPath) && sha256File(destPath) === expectedHash) {
+          continue;
+        }
+        mkdirSync(dirname(destPath), { recursive: true });
+        renameSync(stagePath, destPath);
+      }
+
+      for (const { fullPath, relPath } of previousFiles) {
+        if (!expectedSet.has(relPath)) {
+          rmSync(fullPath, { force: true, maxRetries: 2, retryDelay: 100 });
+        }
+      }
+      pruneEmptySubdirs(targetDir);
+
+      verifyDirectory(
+        targetDir,
+        provenance,
+        evidence.extensionProvenanceDigest,
+        'Deployed directory',
       );
-    }
-
-    try {
-      verifyDirectoryArtifacts(targetDir, provenance, sourceProvFile, 'Deployed directory');
     } catch (error) {
-      rmSync(targetDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
-      if (activeBackup) {
-        renameSync(activeBackup, targetDir);
-        activeBackup = null;
-      }
+      restoreTargetInPlace(targetDir, backupDir, previousFiles, previousSet, hadTarget);
       throw new Error(
         `Deployment verification failed; previous extension directory restored: ${error.message}`,
       );
     }
-    deployed = true;
   } finally {
     if (existsSync(stageDir)) {
       rmSync(stageDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
     }
-    if (deployed && activeBackup) {
-      rmSync(activeBackup, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+    if (backupCreated && existsSync(backupDir)) {
+      rmSync(backupDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
     }
   }
 
@@ -578,11 +908,11 @@ export function deploy(options = {}) {
     success: true,
     targetDir,
     buildId: provenance.buildId,
-    artifactDigest: calculateExtensionArtifactDigest(provenance.artifacts),
+    artifactDigest: evidence.extensionArtifactDigest,
   };
 }
 
-export function checkDeployment(options = {}) {
+export async function checkDeployment(options = {}) {
   const root = options.repoRoot || repoRoot;
   const outDir = options.outDir || defaultOutDir;
   const targetDir = options.targetDir || resolveSyncTarget({ repoRoot: root });
@@ -593,8 +923,11 @@ export function checkDeployment(options = {}) {
     );
   }
 
-  // 1. Check source build provenance & source inputs freshness
-  const { provenance: sourceProvenance } = checkBuild({ repoRoot: root, outDir });
+  // 1. Check source build provenance, Native package inputs, and receipt freshness.
+  const packAssets = options.packAssets || (await loadPackAssets(root));
+  const { provenance: sourceProvenance, evidence } = await packAssets.inspectNativePackage(root, {
+    extensionDir: outDir,
+  });
 
   // 2. Target must exist, pass boundaries, and have clean symlink tree
   if (!existsSync(targetDir)) {
@@ -654,21 +987,46 @@ export function checkDeployment(options = {}) {
     }
   }
 
-  // 3. Verify .artifacts/verification/latest.json evidence
+  await assertVerificationReceipt(root, evidence, { canonicalEvidence: evidence });
+  return {
+    valid: true,
+    targetDir,
+    buildId: sourceProvenance.buildId,
+    artifactDigest: evidence.extensionArtifactDigest,
+  };
+}
+
+export async function assertVerificationReceipt(root, evidence, options = {}) {
+  if (evidence) assertCompleteVerificationEvidence(evidence);
+  const canonicalEvidence =
+    options.canonicalEvidence || (await getCanonicalVerificationEvidence(root));
+  assertCompleteVerificationEvidence(canonicalEvidence);
+  if (evidence) {
+    for (const field of REQUIRED_VERIFICATION_EVIDENCE) {
+      if (evidence[field] !== canonicalEvidence[field]) {
+        throw new Error(
+          `Verification evidence ${field} does not match the current artifacts. Run pnpm verify.`,
+        );
+      }
+    }
+  }
+
   const reportPath = join(root, '.artifacts', 'verification', 'latest.json');
   if (!existsSync(reportPath)) {
-    throw new Error(`Verification report missing: ${reportPath}`);
+    throw new Error(`Verification report missing: ${reportPath}. Run pnpm verify.`);
   }
 
   let report;
   try {
     report = JSON.parse(readFileSync(reportPath, 'utf-8'));
   } catch (e) {
-    throw new Error(`Verification report is invalid JSON: ${e.message}`);
+    throw new Error(`Verification report is invalid JSON: ${e.message}. Run pnpm verify.`);
   }
 
-  if (report.status !== 'passed') {
-    throw new Error(`Verification gate failed: status is "${report.status}", expected "passed"`);
+  if (report?.status !== 'passed') {
+    throw new Error(
+      `Verification gate failed: status is "${report?.status}", expected "passed". Run pnpm verify.`,
+    );
   }
 
   if (!Array.isArray(report.steps)) {
@@ -676,7 +1034,7 @@ export function checkDeployment(options = {}) {
   }
 
   const passedStepNames = new Set(
-    report.steps.filter((s) => s.status === 'passed').map((s) => s.name),
+    report.steps.filter((step) => step?.status === 'passed').map((step) => step.name),
   );
 
   for (const stepName of REQUIRED_STEP_NAMES) {
@@ -685,90 +1043,69 @@ export function checkDeployment(options = {}) {
     }
   }
 
-  // Verify gate repo fingerprint matches live workspace
   if (
     report.steps.length !== REQUIRED_STEP_NAMES.length ||
     report.steps.some(
-      (step) => step.status !== 'passed' || !REQUIRED_STEP_NAMES.includes(step.name),
+      (step) => step?.status !== 'passed' || !REQUIRED_STEP_NAMES.includes(step.name),
     )
   ) {
     throw new Error('Verification report must contain exactly the complete passed step set');
   }
 
-  const expectedArtifactDigest = calculateExtensionArtifactDigest(sourceProvenance.artifacts);
-  if (!report.extensionBuildId || typeof report.extensionBuildId !== 'string') {
-    throw new Error(
-      'Verification report is missing extensionBuildId evidence for the built extension',
-    );
-  }
-  if (report.extensionBuildId !== sourceProvenance.buildId) {
-    throw new Error(
-      `Verification report extensionBuildId mismatch: report has ${report.extensionBuildId}, built extension has ${sourceProvenance.buildId}`,
-    );
-  }
-  if (!report.extensionArtifactDigest || typeof report.extensionArtifactDigest !== 'string') {
-    throw new Error(
-      'Verification report is missing extensionArtifactDigest evidence for the built extension',
-    );
-  }
-  if (report.extensionArtifactDigest !== expectedArtifactDigest) {
-    throw new Error(
-      `Verification report extensionArtifactDigest mismatch: report has ${report.extensionArtifactDigest}, built extension has ${expectedArtifactDigest}`,
-    );
-  }
-  {
-    const currentGateFingerprint = sourceFingerprint(root);
-    if (report.sourceFingerprint !== currentGateFingerprint) {
+  for (const field of REQUIRED_VERIFICATION_EVIDENCE) {
+    const expected = canonicalEvidence[field];
+    if (report[field] !== expected) {
       throw new Error(
-        `Verification gate sourceFingerprint mismatch: workspace source has changed since verification (${currentGateFingerprint} !== ${report.sourceFingerprint})`,
+        `Verification report ${field} mismatch for the current artifacts. Run pnpm verify.`,
       );
     }
   }
-
-  return {
-    valid: true,
-    targetDir,
-    buildId: sourceProvenance.buildId,
-    artifactDigest: expectedArtifactDigest,
-  };
+  if (report.sourceFingerprint !== sourceFingerprint(root)) {
+    throw new Error('Verification gate sourceFingerprint mismatch. Run pnpm verify again.');
+  }
 }
 
-// CLI entrypoint
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+// CLI entrypoint. Keep this as an async function rather than top-level await:
+// deploy() dynamically imports pack-assets.cjs, which imports this module back.
+// A top-level await here would deadlock that circular import.
+async function runCli() {
   const args = process.argv.slice(2);
+  const usage =
+    'Usage: node scripts/extension-artifacts.mjs <--check-build | --check-verified-build | --deploy | --check-deployment>';
   if (args.length !== 1) {
-    console.error(
-      'Usage: node scripts/extension-artifacts.mjs <--check-build | --deploy | --check-deployment>',
-    );
+    console.error(usage);
     process.exit(1);
   }
 
   const arg = args[0];
   try {
-    if (arg === '--check-build') {
+    if (arg === '--check-build' || arg === '--check-verified-build') {
       const res = checkBuild();
+      if (arg === '--check-verified-build') await assertVerificationReceipt(repoRoot);
       console.log(
         `[CHECK-BUILD] Passed: buildId=${res.provenance.buildId}, artifacts=${Object.keys(res.provenance.artifacts).length}`,
       );
       process.exit(0);
     } else if (arg === '--deploy') {
-      const res = deploy();
+      const res = await deploy();
       console.log(
         `[DEPLOY] Succeeded: synced and verified buildId=${res.buildId} to ${res.targetDir}`,
       );
       process.exit(0);
     } else if (arg === '--check-deployment') {
-      const res = checkDeployment();
+      const res = await checkDeployment();
       console.log(`[CHECK-DEPLOYMENT] Passed: verified buildId=${res.buildId} in ${res.targetDir}`);
       process.exit(0);
     } else {
-      console.error(
-        `Unknown argument: ${arg}. Usage: node scripts/extension-artifacts.mjs <--check-build | --deploy | --check-deployment>`,
-      );
+      console.error(`Unknown argument: ${arg}. ${usage}`);
       process.exit(1);
     }
   } catch (err) {
     console.error(`[ARTIFACTS-ERROR] ${err.message}`);
     process.exit(1);
   }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  void runCli();
 }

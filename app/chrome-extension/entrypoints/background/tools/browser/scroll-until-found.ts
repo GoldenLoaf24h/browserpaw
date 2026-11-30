@@ -7,18 +7,7 @@ import {
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { executeInPage } from './in-page-engine';
 
-export interface ScrollUntilFoundParams {
-  query?: string;
-  selector?: string;
-  role?: string;
-  actionOnFound?: 'none' | 'scroll_into_view' | 'click' | 'focus';
-  isRegex?: boolean;
-  maxSteps?: number;
-  stepPx?: number;
-  direction?: 'down' | 'up';
-  timeoutMs?: number;
-  containerSelector?: string;
-  settleMs?: number;
+export interface ScrollUntilFoundParams extends ScrollUntilFoundOptions {
   scrollDelayMs?: number;
   tabId?: number;
   windowId?: number;
@@ -64,6 +53,8 @@ export class ScrollUntilFoundTool extends BaseBrowserToolExecutor {
         direction: args.direction,
         timeoutMs,
         containerSelector: args.containerSelector,
+        containerRef: args.containerRef,
+        edge: args.edge,
         settleMs: args.settleMs ?? args.scrollDelayMs,
       };
 
@@ -90,12 +81,19 @@ export class ScrollUntilFoundTool extends BaseBrowserToolExecutor {
             sessionId: args.sessionId || args.sessionContext,
           });
           if (clickRes.isError) {
-            const errMsg = clickRes.content?.[0]?.type === 'text' ? (clickRes.content[0] as any).text : 'Click action failed';
-            return createErrorResponse(`Target found at index [${res.index}], but actionOnFound click failed: ${errMsg}`);
+            const errMsg =
+              clickRes.content?.[0]?.type === 'text'
+                ? (clickRes.content[0] as any).text
+                : 'Click action failed';
+            return createErrorResponse(
+              `Target found at index [${res.index}], but actionOnFound click failed: ${errMsg}`,
+            );
           }
           res.message += ` (Auto-clicked on index [${res.index}] via trusted interaction executor)`;
         } catch (clickErr) {
-          return createErrorResponse(`Target found at index [${res.index}], but actionOnFound click threw: ${clickErr instanceof Error ? clickErr.message : String(clickErr)}`);
+          return createErrorResponse(
+            `Target found at index [${res.index}], but actionOnFound click threw: ${clickErr instanceof Error ? clickErr.message : String(clickErr)}`,
+          );
         }
       }
 

@@ -206,7 +206,11 @@ describe('BrowserPaw CLI dispatch regressions', () => {
     );
 
     expect(response.isError).toBe(true);
-    expect(response.structuredContent?.failedStepIndex).toBeUndefined();
+    expect(response.structuredContent).toMatchObject({
+      completedSteps: 1,
+      failedStepIndex: 1,
+      totalSteps: 2,
+    });
     expect(response.structuredContent?.steps).toEqual([
       expect.objectContaining({
         command: 'text',

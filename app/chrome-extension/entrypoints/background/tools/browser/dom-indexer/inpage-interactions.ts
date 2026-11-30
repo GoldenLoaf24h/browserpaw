@@ -1,22 +1,22 @@
 import { composedClosest, composedContains, composedParent, isCustomElement } from './composed-dom';
+import { getDeepActiveElement } from './composed-focus';
 import { querySelectorAllDeep } from './deep-query';
+import { actionPointForElement, extractElementLocationDetails } from './element-location';
 import {
   derefElement,
+  findIndexedElement,
   getIsolatedIndexMap,
   indexElement,
+  parseElementIndex,
   safeClickPointWeakMap,
 } from './index-state';
+import { DIAGNOSTIC_REFRESH_GUIDANCE } from './inpage-diagnostics';
 import { inPageVerifyInputCommitment, parseStrictBoolean } from './input-commitment';
-import { collapseNestedLocatorMatches, isLocatorCandidateVisible } from './locators';
-import {
-  DIAGNOSTIC_REFRESH_GUIDANCE,
-  actionPointForElement,
-  deepElementFromPoint,
-  extractElementLocationDetails,
-  findIndexedElement,
-  getDeepActiveElement,
-  parseElementIndex,
-} from '../dom-indexer';
+import { deepElementFromPoint } from './pointer-reachability';
+import { isClippedOutOfView } from './viewport-clipping';
+
+export { isClippedOutOfView } from './viewport-clipping';
+
 /**
  * Retrieve element coordinates and info for native CDP interaction.
  * Supports numeric 1-based index or string ref (e.g. "1" or "ref_1").
@@ -82,86 +82,6 @@ export type ActionableResult = ReturnType<typeof inPageGetElementCoordinates> & 
   durationMs?: number;
   method?: 'raf' | 'timer';
 };
-
-export function isClippedOutOfView(el: Element, rect: DOMRect, win: Window): boolean {
-  const visible = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
-  let positionMode: 'normal' | 'absolute' | 'fixed' = 'normal';
-  if (typeof win.getComputedStyle === 'function') {
-    try {
-      const ownPos = win.getComputedStyle(el).position;
-      if (ownPos === 'fixed') positionMode = 'fixed';
-      else if (ownPos === 'absolute') positionMode = 'absolute';
-    } catch {}
-  }
-  const createsFixedBlock = (style: CSSStyleDeclaration): boolean =>
-    (Boolean(style.transform) && style.transform !== 'none') ||
-    (Boolean(style.perspective) && style.perspective !== 'none') ||
-    (Boolean(style.filter) && style.filter !== 'none') ||
-    (Boolean((style as any).backdropFilter) && (style as any).backdropFilter !== 'none') ||
-    /\b(paint|layout|strict|content)\b/.test((style as any).contain || '');
-
-  let ancestor = composedParent(el);
-  const seenAnc = new Set<Element>();
-  while (
-    ancestor &&
-    !seenAnc.has(ancestor) &&
-    ancestor !== el.ownerDocument.body &&
-    ancestor !== el.ownerDocument.documentElement
-  ) {
-    seenAnc.add(ancestor);
-    if (typeof win.getComputedStyle === 'function') {
-      const style = win.getComputedStyle(ancestor);
-      const ancPos = style.position || 'static';
-      const isFixedContainer = createsFixedBlock(style);
-      let ancestorClips = true;
-      if (positionMode === 'fixed') {
-        if (!isFixedContainer) {
-          ancestorClips = false;
-        } else {
-          positionMode =
-            ancPos === 'fixed' ? 'fixed' : ancPos === 'absolute' ? 'absolute' : 'normal';
-        }
-      } else if (positionMode === 'absolute') {
-        if (ancPos === 'static' && !isFixedContainer) {
-          ancestorClips = false;
-        } else {
-          positionMode =
-            ancPos === 'fixed' ? 'fixed' : ancPos === 'absolute' ? 'absolute' : 'normal';
-        }
-      } else {
-        if (ancPos === 'fixed') positionMode = 'fixed';
-        else if (ancPos === 'absolute') positionMode = 'absolute';
-      }
-
-      if (ancestorClips) {
-        const overflowX = style.overflowX || style.overflow;
-        const overflowY = style.overflowY || style.overflow;
-        const clipsX = /^(hidden|clip|auto|scroll|overlay)$/.test(overflowX);
-        const clipsY = /^(hidden|clip|auto|scroll|overlay)$/.test(overflowY);
-        if (clipsX || clipsY) {
-          const area = ancestor.getBoundingClientRect();
-          const left = area.left + (ancestor.clientLeft || 0);
-          const top = area.top + (ancestor.clientTop || 0);
-          const right = left + (ancestor.clientWidth || area.width);
-          const bottom = top + (ancestor.clientHeight || area.height);
-          if (clipsX) {
-            visible.left = Math.max(visible.left, left);
-            visible.right = Math.min(visible.right, right);
-          }
-          if (clipsY) {
-            visible.top = Math.max(visible.top, top);
-            visible.bottom = Math.min(visible.bottom, bottom);
-          }
-          if (visible.right <= visible.left || visible.bottom <= visible.top) {
-            return true;
-          }
-        }
-      }
-    }
-    ancestor = composedParent(ancestor);
-  }
-  return false;
-}
 
 function getActionableBlockReason(
   el: Element,
@@ -1453,9 +1373,10 @@ export function inPageFillIndex(
       el.isConnected && el.selectedOptions.length === 1 && el.selectedOptions[0] === option;
     expectedSelectedValues = [option.value];
   } else if (
-    el.getAttribute('role') === 'combobox' ||
-    el.getAttribute('role') === 'listbox' ||
-    el.getAttribute('aria-haspopup') === 'listbox'
+    !resolveEditableTextTarget(el) &&
+    (el.getAttribute('role') === 'combobox' ||
+      el.getAttribute('role') === 'listbox' ||
+      el.getAttribute('aria-haspopup') === 'listbox')
   ) {
     return { success: false, index, error: 'Use the indexed combobox selection path.' };
   } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {

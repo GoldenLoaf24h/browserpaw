@@ -127,6 +127,9 @@ export interface PageAsset {
 export interface PrunedDOMTreeResult {
   treeString: string;
   elementCount: number;
+  totalCandidates?: number;
+  omittedCandidates?: number;
+  occlusionBudgetExhausted?: boolean;
   interactiveCount: number;
   compressionRatio: number;
   indexMap: Record<
@@ -194,6 +197,7 @@ export interface BatchActionItem {
   at?: number;
   text?: string;
   value?: string;
+  selectValues?: string[];
   key?: string;
   x?: number;
   y?: number;
@@ -270,13 +274,16 @@ export interface CapturedNetworkResult {
 
 export interface BatchActionResult {
   success: boolean;
-  status?: 'success' | 'partial' | 'unknown';
+  status?: 'success' | 'partial' | 'unknown' | 'blocked' | 'cancelled';
   partial?: boolean;
   retry?: boolean;
   requestDispatched?: boolean;
   executedActions?: number;
   completedActions: number;
   totalActions: number;
+  completedSteps?: number;
+  totalSteps?: number;
+  failedStepIndex?: number;
   extractedData?: Record<string, string>;
   assertions?: Array<{ actionIndex: number; passed: boolean; condition?: string; error?: string }>;
   delta?: any;
@@ -465,6 +472,8 @@ export interface ScrollUntilFoundOptions {
   direction?: 'down' | 'up';
   timeoutMs?: number;
   containerSelector?: string;
+  containerRef?: number;
+  edge?: 'top' | 'bottom';
   settleMs?: number;
 }
 
@@ -477,6 +486,18 @@ export interface ScrollUntilFoundResult {
   scrolledPx: number;
   coordinates?: { x: number; y: number };
   message: string;
+  reason?:
+    | 'found'
+    | 'not_found'
+    | 'at_edge'
+    | 'max_steps'
+    | 'timeout'
+    | 'stalled'
+    | 'container_not_found'
+    | 'ambiguous';
+  atEdge?: boolean;
+  budgetExhausted?: boolean;
+  ambiguous?: boolean;
 }
 
 export interface DownloadObservation {

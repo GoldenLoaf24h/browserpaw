@@ -1,6 +1,6 @@
 # BrowserPaw development
 
-Run `pnpm install --frozen-lockfile` and `pnpm verify`. Builds stay in the repository. Build and package with `pnpm build` and `npm pack` from the Native package directory.
+Run `pnpm install --frozen-lockfile` and `pnpm verify`. Builds stay in the repository. Package the verified build with `pnpm pack:native --pack-destination <directory>` from the repository root. The command rechecks the complete verification receipt, stages the Native assets, runs `npm pack --ignore-scripts`, and verifies the tarball contents. A direct `npm pack` still runs the receipt-protected `prepack`, but the repository command is the canonical release path.
 
 The shared command registry drives help and generated Markdown. After editing it, run `pnpm build:shared`, `pnpm docs:commands`, and `node scripts/sync-skills.mjs`. Edit the Skill in the canonical directory.
 
@@ -24,7 +24,7 @@ Chrome MV3 extension reloads commonly appear to fail or keep serving old UI (for
 
 1. **Build is intentionally separated from deployment (`pnpm verify` and `pnpm build` do not sync `browserpaw.local.json`)**:
    - `pnpm verify`, `pnpm build`, and `pnpm build:extension` build locally. They do not deploy when an extension target is configured.
-   - To sync a build into Chrome's loaded unpacked folder (configured via `browserpaw.local.json` `extensionSyncDir` or `BROWSERPAW_EXTENSION_SYNC_DIR`), always run `pnpm build:deploy` followed by `pnpm verify:delivery`. `--deploy` prunes obsolete files tracked in the prior `browserpaw-build.json`, copies the new build, and checks SHA-256 hashes; `--check-deployment` enforces exact file-set and hash parity.
+   - After `pnpm verify` passes, run `pnpm build:deploy` followed by `pnpm verify:delivery` to sync the verified build into Chrome's loaded unpacked folder. Configure the target with `browserpaw.local.json` `extensionSyncDir` or `BROWSERPAW_EXTENSION_SYNC_DIR`. Deploy checks the receipt before replacing the installed files and rejects files absent from the prior `browserpaw-build.json`. Delivery verification checks the exact file set and SHA-256 hashes.
 2. **Split load paths across development and CLI setup**:
    - Three directories can exist simultaneously: `app/chrome-extension/.output/chrome-mv3` (repo build output), the local sync target in `browserpaw.local.json`, and `~/.browserpaw/extension` (populated by `browserpaw setup`).
    - Before reloading, confirm the exact directory shown under `chrome://extensions` (Details) or Chrome's `Preferences` / `Secure Preferences` matches the target you just deployed to, and never keep two unpacked copies of BrowserPaw enabled in the same Chrome profile.
@@ -34,7 +34,7 @@ Chrome MV3 extension reloads commonly appear to fail or keep serving old UI (for
    - Setup refreshes the Native Host and base Skills. It prepares the bundled extension on first installation. For later releases, users download and unpack the matching ZIP, then load or reload it in Chrome. Close open popups and DevTools before reloading, and refresh existing test tabs when verifying updated content scripts.
 5. **Mandatory live `buildId` verification**:
    - Disk copy logs and clicking Reload are never sufficient acceptance evidence. Always follow the full reload loop:
-     1. For local development, deploy to the actual loaded folder using `pnpm build:deploy && pnpm verify:delivery`. For a released build, use the extension ZIP for the matching CLI version.
+     1. For local development, run `pnpm build`, then deploy to the actual loaded folder with `pnpm build:deploy && pnpm verify:delivery`. For a released build, use the extension ZIP for the matching CLI version.
      2. Close any open BrowserPaw popup window and extension DevTools.
      3. Click **Reload** in `chrome://extensions` (or remove the stale entry and **Load unpacked** if switching directories), and refresh existing test tabs if testing content scripts.
      4. Reopen the popup and confirm that its version has no hover tooltip unless an update dot is shown. Use `browserpaw status` or `browserpaw doctor` to read the build ID and compare it with `browserpaw-build.json` in Chrome's loaded directory.

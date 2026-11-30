@@ -79,9 +79,18 @@ describe('inPageWaitForActionable pre-flight & stability watchdog', () => {
       btn.textContent = 'Submit';
       attachBox(btn, 80, 40, 100, 200);
       document.body.appendChild(btn);
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: (x: number, y: number) => (x === 115 && y === 225 ? [btn] : []),
+      });
 
       const idx = indexElement(btn);
-      const res = await inPageWaitForActionable(idx, 'click', 500);
+      let res;
+      try {
+        res = await inPageWaitForActionable(idx, 'click', 500);
+      } finally {
+        Reflect.deleteProperty(document, 'elementsFromPoint');
+      }
 
       expect(res.success).toBe(true);
       expect(res.actionable).toBe(true);

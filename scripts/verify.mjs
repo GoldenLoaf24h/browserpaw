@@ -185,6 +185,7 @@ export function findScriptsForSyntaxCheck(root = repoRoot) {
     walk(scriptsDir);
   }
   for (const relative of [
+    'app/native-server/scripts/bundled-recipes.cjs',
     'app/native-server/scripts/pack-assets.cjs',
     'app/native-server/src/cli-files.cjs',
     'test/package-smoke.mjs',
@@ -198,8 +199,6 @@ export function findScriptsForSyntaxCheck(root = repoRoot) {
 
 // 7. Find root test scripts (*.test.{mjs,cjs}) recursively under scripts/
 export function findScriptTestFiles(root = repoRoot) {
-  const scriptsDir = path.resolve(root, 'scripts');
-  if (!fs.existsSync(scriptsDir)) return [];
   const files = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -211,7 +210,10 @@ export function findScriptTestFiles(root = repoRoot) {
       }
     }
   };
-  walk(scriptsDir);
+  for (const relativeDirectory of ['scripts', 'packages/shared/src']) {
+    const directory = path.resolve(root, relativeDirectory);
+    if (fs.existsSync(directory)) walk(directory);
+  }
   return files.sort();
 }
 
@@ -531,10 +533,10 @@ export async function executeSteps(root = repoRoot) {
     });
 
     // Step 7: Root script tests (disallows new skips)
-    recordStep('root-script-tests', 'node --test <scripts/*.test.{mjs,cjs}>', () => {
+    recordStep('root-script-tests', 'node --test <scripts and shared package test files>', () => {
       const testFiles = findScriptTestFiles(root);
       if (testFiles.length === 0) {
-        throw new Error('No script test files found matching scripts/*.test.{mjs,cjs}');
+        throw new Error('No script or shared package test files found.');
       }
       const res = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...testFiles], {
         cwd: root,
@@ -693,7 +695,7 @@ export async function executeSteps(root = repoRoot) {
       });
       if (res.status !== 0)
         throw new Error(`Package smoke failed: ${res.error?.message ?? res.stdout + res.stderr}`);
-      return { status: 0 };
+      return JSON.parse(res.stdout);
     });
 
     // Step 13: Validate docs
@@ -753,22 +755,6 @@ export function writeLatestReport(reportData, root = repoRoot) {
   const reportPath = path.join(artifactDir, 'latest.json');
   fs.writeFileSync(reportPath, JSON.stringify(reportData, null, 2), 'utf-8');
   return reportPath;
-}
-
-// 15. Bind the verification receipt to the actual built extension artifacts.
-export async function readExtensionArtifactEvidence(root = repoRoot) {
-  const outDir = path.resolve(root, 'app/chrome-extension/.output/chrome-mv3');
-  const provenancePath = path.join(outDir, 'browserpaw-build.json');
-  if (!fs.existsSync(provenancePath)) return null;
-  const { checkBuild, calculateExtensionArtifactDigest } =
-    await import('./extension-artifacts.mjs');
-  // checkBuild re-hashes every on-disk artifact, rejects stale source inputs,
-  // and verifies the exact file set before its buildId is accepted as evidence.
-  const { provenance } = checkBuild({ repoRoot: root, outDir });
-  return {
-    extensionBuildId: provenance.buildId,
-    extensionArtifactDigest: calculateExtensionArtifactDigest(provenance.artifacts),
-  };
 }
 
 // 16. Main runner entrypoint
@@ -835,12 +821,15 @@ export async function main(root = repoRoot) {
   let artifactEvidence = null;
   if (status === 'passed') {
     try {
-      artifactEvidence = await readExtensionArtifactEvidence(root);
-      if (!artifactEvidence) {
-        throw new Error(
-          'Extension artifact provenance missing: cannot bind verification evidence to built artifacts',
-        );
+      const { default: packAssets } = await import('../app/native-server/scripts/pack-assets.cjs');
+      const { evidence } = await packAssets.inspectNativePackage(root);
+      const smokeEvidence = steps.find((step) => step.name === 'package-smoke')?.details;
+      for (const [field, expected] of Object.entries(evidence)) {
+        if (smokeEvidence?.[field] !== expected) {
+          throw new Error(`Verified artifacts changed after package smoke: ${field}`);
+        }
       }
+      artifactEvidence = evidence;
     } catch (err) {
       status = 'failed';
       failureError = err;
@@ -866,6 +855,8 @@ export async function main(root = repoRoot) {
     sourceFingerprint: startFingerprint,
     extensionBuildId: artifactEvidence?.extensionBuildId ?? null,
     extensionArtifactDigest: artifactEvidence?.extensionArtifactDigest ?? null,
+    extensionProvenanceDigest: artifactEvidence?.extensionProvenanceDigest ?? null,
+    nativePackageDigest: artifactEvidence?.nativePackageDigest ?? null,
     startedAt,
     endedAt,
     durationMs,

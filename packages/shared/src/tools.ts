@@ -328,8 +328,10 @@ const schemas: Tool[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        directUrl: { type: 'string' },
         tabId: { type: 'integer', minimum: 1 },
         guid: { type: 'string', minLength: 1, maxLength: 128 },
+        downloadId: { type: 'integer', minimum: 1 },
         clickTargetIndex: { type: 'integer', minimum: 1 },
         index: { type: 'number' },
         frameId: { type: 'integer', minimum: 0 },
@@ -342,14 +344,28 @@ const schemas: Tool[] = [
         {
           required: ['guid'],
           anyOf: [{ required: ['tabId'] }, { required: ['taskId'] }],
-          not: { anyOf: [{ required: ['clickTargetIndex'] }, { required: ['frameId'] }] },
+          not: {
+            anyOf: [
+              { required: ['clickTargetIndex'] },
+              { required: ['frameId'] },
+              { required: ['downloadId'] },
+              { required: ['directUrl'] },
+            ],
+          },
         },
         {
           required: ['clickTargetIndex'],
           anyOf: [{ required: ['tabId'] }, { required: ['taskId'] }],
-          not: { required: ['guid'] },
+          not: {
+            anyOf: [
+              { required: ['guid'] },
+              { required: ['downloadId'] },
+              { required: ['directUrl'] },
+            ],
+          },
         },
         {
+          required: ['downloadId'],
           not: {
             anyOf: [
               { required: ['tabId'] },
@@ -357,6 +373,17 @@ const schemas: Tool[] = [
               { required: ['guid'] },
               { required: ['clickTargetIndex'] },
               { required: ['frameId'] },
+              { required: ['directUrl'] },
+            ],
+          },
+        },
+        {
+          required: ['directUrl'],
+          not: {
+            anyOf: [
+              { required: ['guid'] },
+              { required: ['clickTargetIndex'] },
+              { required: ['downloadId'] },
             ],
           },
         },
@@ -573,6 +600,7 @@ const schemas: Tool[] = [
         frameId: { type: 'integer', minimum: 0 },
         text: { type: 'string' },
         value: { type: 'string' },
+        selectValues: { type: 'array', minItems: 1, items: { type: 'string' } },
         clear: { type: 'boolean' },
         pressEnter: { type: 'boolean' },
         submit: { type: 'boolean' },
@@ -643,6 +671,7 @@ const schemas: Tool[] = [
               },
               text: { type: 'string' },
               value: { type: 'string' },
+              selectValues: { type: 'array', minItems: 1, maxItems: 1, items: { type: 'string' } },
               key: { type: 'string' },
               coordinate: {
                 oneOf: [
@@ -753,6 +782,25 @@ const schemas: Tool[] = [
         selector: { type: 'string' },
         ref: { type: 'number' },
         index: { type: 'number' },
+        until: {
+          type: 'object',
+          properties: {
+            query: { type: 'string' },
+            selector: { type: 'string' },
+            role: { type: 'string' },
+            actionOnFound: { type: 'string', enum: ['none', 'scroll_into_view', 'click', 'focus'] },
+            isRegex: { type: 'boolean' },
+            maxSteps: { type: 'integer', minimum: 1, maximum: 1000 },
+            stepPx: { type: 'number', minimum: 1 },
+            direction: { type: 'string', enum: ['up', 'down'] },
+            timeoutMs: { type: 'number', minimum: 1000, maximum: 60000 },
+            containerSelector: { type: 'string' },
+            containerRef: { type: 'integer', minimum: 1 },
+            edge: { type: 'string', enum: ['top', 'bottom'] },
+            settleMs: { type: 'number' },
+            scrollDelayMs: { type: 'number' },
+          },
+        },
         coordinate: {
           oneOf: [
             {

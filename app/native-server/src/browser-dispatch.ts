@@ -84,15 +84,37 @@ export async function callToolInternal(
   sessionId?: string,
   timeoutMs = 120000,
   signal?: AbortSignal,
-) {
+): Promise<CallToolResult> {
+  const isDownload = name === TOOL_NAMES.BROWSER.HANDLE_DOWNLOAD;
+  const downloadId = isDownload ? args.downloadId : undefined;
+  const hasDownloadScope =
+    isDownload &&
+    ['taskId', 'tabId', 'guid', 'clickTargetIndex', 'frameId', 'index'].some(
+      (key) => args[key] !== undefined,
+    );
+  if (
+    downloadId !== undefined &&
+    (typeof downloadId !== 'number' ||
+      !Number.isSafeInteger(downloadId) ||
+      downloadId < 1 ||
+      args.directUrl !== undefined ||
+      hasDownloadScope)
+  ) {
+    throw Object.assign(
+      new Error('downloadId must be a positive integer used without a URL or page scope.'),
+      { requestDispatched: false },
+    );
+  }
   if (typeof args.taskId === 'string') {
     services ??= createBrowserServices(extension);
     return services.tasks.callTool(args.taskId, name, args, sessionId, signal);
   }
-  const sourceDownload =
-    name === 'chrome_handle_download' &&
-    !args.directUrl &&
-    ['tabId', 'guid', 'clickTargetIndex', 'frameId'].some((key) => args[key] !== undefined);
+  const sourceDownload = hasDownloadScope && !args.directUrl;
+  if (isDownload && !args.directUrl && !sourceDownload && downloadId === undefined) {
+    throw Object.assign(new Error('Provide an explicit downloadId or use a tab-scoped download.'), {
+      requestDispatched: false,
+    });
+  }
   if (sourceDownload) {
     const observation = await extension(
       'get_windows_and_tabs',
@@ -112,6 +134,23 @@ export async function callToolInternal(
     assertSourceDownloadRequest(args, capabilities?.sourceDownloads === true);
   }
   const result = await extension(name, args, sessionId, signal, undefined, undefined, timeoutMs);
+  if (downloadId !== undefined && !result.isError) {
+    const payload = tryParseCallResult(result);
+    const download = payload?.download as { id?: unknown } | undefined;
+    if (payload?.success !== false && download?.id !== downloadId) {
+      const failure = {
+        success: false,
+        status: 'unknown',
+        retry: false,
+        error: 'The extension did not confirm the requested download ID.',
+      };
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(failure) }],
+        structuredContent: failure,
+      };
+    }
+  }
   return sourceDownload ? verifySourceDownloadResult(args, result) : result;
 }
 

@@ -12,6 +12,25 @@ export interface FrameBuckets<T> {
   items: T[];
 }
 
+function renderFrameLines(
+  source: string,
+  elements: IndexedElement[],
+  render: (element: IndexedElement) => string,
+): string[] {
+  const remaining = new Map(elements.map((element) => [element.index, element]));
+  const lines = source
+    ? source.split('\n').map((line) => {
+        const index = line.match(/^\[(\d+)\]/)?.[1];
+        const element = index === undefined ? undefined : remaining.get(Number(index));
+        if (!element) return line;
+        remaining.delete(element.index);
+        return render(element);
+      })
+    : [];
+  for (const element of remaining.values()) lines.push(render(element));
+  return lines;
+}
+
 export function roundRobinUniqueByFrame<T>(
   buckets: FrameBuckets<T>[],
   keyOf: (item: T) => string | number,
@@ -87,7 +106,8 @@ export function mergeStandardFrames(
   }
 
   for (const frame of results) {
-    if (frame === mainFrame || !frame.result || (frame.result as any).isErrorPage) continue;
+    if (frame.frameId === mainFrame.frameId || !frame.result || (frame.result as any).isErrorPage)
+      continue;
     const subData = frame.result;
     mergedData.elementCount += subData.elementCount;
 
@@ -105,27 +125,29 @@ export function mergeStandardFrames(
     }
 
     if (subData.indexedElements && subData.indexedElements.length > 0) {
-      subframeLines.push(`\n<!-- Frame ${frame.frameId} -->`);
       for (const element of subData.indexedElements) {
         mergedData.indexedElements!.push(element);
         mergedData.indexMap[element.index] = {
-          selector: subData.indexMap?.[element.index]?.selector,
+          ...subData.indexMap?.[element.index],
           frameId: String(frame.frameId),
           tagName: element.tagName,
         };
-
-        if (format === 'html') {
+      }
+      subframeLines.push(`\n<!-- Frame ${frame.frameId} -->`);
+      for (const line of renderFrameLines(
+        subData.treeString,
+        subData.indexedElements,
+        (element) => {
+          if (format !== 'html') return renderElement(element, frame.frameId);
           const attributes = Object.entries(element.attributes || {})
             .map(([key, value]) => `${key}="${value}"`)
             .join(' ');
           const text = element.text ? ` "${element.text}"` : '';
           const shadow = element.inShadowDom ? ' [shadow]' : '';
-          subframeLines.push(
-            `[${element.index}]${shadow} <${element.tagName}${attributes ? ' ' + attributes : ''} frame="${frame.frameId}">${text}</${element.tagName}>`,
-          );
-        } else {
-          subframeLines.push(renderElement(element, frame.frameId));
-        }
+          return `[${element.index}]${shadow} <${element.tagName}${attributes ? ' ' + attributes : ''} frame="${frame.frameId}">${text}</${element.tagName}>`;
+        },
+      )) {
+        subframeLines.push(line);
       }
     }
 
@@ -147,7 +169,10 @@ export function mergeStandardFrames(
     }
   }
 
-  const orderedFrames = [mainFrame, ...results.filter((result) => result !== mainFrame)];
+  const orderedFrames = [
+    mainFrame,
+    ...results.filter((result) => result.frameId !== mainFrame.frameId),
+  ];
   const standardFrameBuckets = orderedFrames
     .filter((result) => result.result && !(result.result as any).isErrorPage)
     .map((result) => ({ frameId: result.frameId, items: [] as IndexedElement[] }));
@@ -172,20 +197,32 @@ export function rebuildTreeAfterAxFusion(
   mainFrame: FrameObservation,
   renderElement: (element: IndexedElement, frameId?: number) => string,
 ): string[] {
-  const mainElements = (mergedData.indexedElements || []).filter((element) => {
-    const frameId = mergedData.indexMap[element.index]?.frameId;
-    return !frameId || frameId === '0';
-  });
-  mergedData.treeString = mainElements.map((element) => renderElement(element)).join('\n');
+  const mainFrameId = String(mainFrame.frameId);
+  const elementsByFrame = new Map<string, IndexedElement[]>();
+  for (const element of mergedData.indexedElements || []) {
+    const frameId = mergedData.indexMap[element.index]?.frameId ?? mainFrameId;
+    const elements = elementsByFrame.get(frameId);
+    if (elements) elements.push(element);
+    else elementsByFrame.set(frameId, [element]);
+  }
+  mergedData.treeString = renderFrameLines(
+    mainFrame.result?.treeString ?? mergedData.treeString,
+    elementsByFrame.get(mainFrameId) ?? [],
+    renderElement,
+  ).join('\n');
 
   const lines: string[] = [];
   for (const frame of results) {
-    if (frame === mainFrame || !frame.result) continue;
-    lines.push('\n<!-- Frame ' + frame.frameId + ' -->');
-    const frameElements = (mergedData.indexedElements || []).filter(
-      (element) => String(mergedData.indexMap[element.index]?.frameId) === String(frame.frameId),
-    );
-    for (const element of frameElements) lines.push(renderElement(element, frame.frameId));
+    if (frame.frameId === mainFrame.frameId || !frame.result || (frame.result as any).isErrorPage)
+      continue;
+    const frameElements = elementsByFrame.get(String(frame.frameId));
+    if (!frameElements?.length) continue;
+    lines.push(`\n<!-- Frame ${frame.frameId} -->`);
+    for (const line of renderFrameLines(frame.result.treeString, frameElements, (element) =>
+      renderElement(element, frame.frameId),
+    )) {
+      lines.push(line);
+    }
   }
   return lines;
 }

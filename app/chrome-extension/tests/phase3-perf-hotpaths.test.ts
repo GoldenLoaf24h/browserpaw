@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createDomQueryCache,
@@ -12,8 +10,7 @@ import {
 } from '../entrypoints/background/tools/browser/dom-indexer';
 import { isLocatorCandidateVisible } from '../entrypoints/background/tools/browser/dom-indexer/locators';
 
-const a11yHelperPath = path.resolve(__dirname, '../inject-scripts/accessibility-tree-helper.js');
-const a11yHelperSource = fs.readFileSync(a11yHelperPath, 'utf8');
+import { installAccessibilityTreeHelper } from '../inject-scripts/accessibility-tree-helper.js';
 
 function mockRect(el: Element, x: number, y: number, width = 100, height = 30): DOMRect {
   const rect = {
@@ -46,7 +43,7 @@ function loadAccessibilityTreeHelper(): void {
   delete win.__mcpElementReverseMap;
   delete win.__mcpElementReverseMapSource;
   delete win.__generateAccessibilityTree;
-  (0, eval)(a11yHelperSource);
+  installAccessibilityTreeHelper();
 }
 
 describe('Phase 3 performance hot-path optimizations & modularization', () => {

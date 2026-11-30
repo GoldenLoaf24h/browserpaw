@@ -215,6 +215,8 @@ function pruneNestedQueryContexts(contexts: ParentNode[]): ParentNode[] {
 function querySelectorAllDeepSingle(
   selector: string,
   root: ParentNode,
+  shadowFor: (el: Element) => ShadowRoot | null,
+  firstOnly: boolean,
   seenResults: Set<Element> = new Set<Element>(),
   results: Element[] = [],
   visitedRoots: Set<Node> = new Set<Node>(),
@@ -238,14 +240,26 @@ function querySelectorAllDeepSingle(
         }
       } catch {}
     }
-    const sr = getShadowRoot(el);
+    if (firstOnly && results.length > 0) return;
+    const sr = shadowFor(el);
     if (sr) search(sr);
     search(el);
   };
 
   function search(currentRoot: ParentNode) {
+    if (firstOnly && results.length > 0) return;
     if (!currentRoot || visitedRoots.has(currentRoot)) return;
     visitedRoots.add(currentRoot);
+
+    if (firstOnly) {
+      try {
+        const match = currentRoot.querySelector(selector);
+        if (match) {
+          pushResult(match);
+          return;
+        }
+      } catch {}
+    }
 
     let allEls: NodeListOf<Element>;
     try {
@@ -254,24 +268,27 @@ function querySelectorAllDeepSingle(
       return;
     }
 
-    if (isWildcard) {
-      for (let i = 0; i < allEls.length; i++) {
-        pushResult(allEls[i]);
-      }
-    } else {
-      try {
-        const matches = currentRoot.querySelectorAll(selector);
-        for (let i = 0; i < matches.length; i++) {
-          pushResult(matches[i]);
+    if (!firstOnly) {
+      if (isWildcard) {
+        for (let i = 0; i < allEls.length; i++) {
+          pushResult(allEls[i]);
         }
-      } catch {}
+      } else {
+        try {
+          const matches = currentRoot.querySelectorAll(selector);
+          for (let i = 0; i < matches.length; i++) {
+            pushResult(matches[i]);
+          }
+        } catch {}
+      }
     }
 
     for (let i = 0; i < allEls.length; i++) {
       const el = allEls[i];
-      const shadow = getShadowRoot(el);
+      const shadow = shadowFor(el);
       if (shadow) {
         search(shadow);
+        if (firstOnly && results.length > 0) return;
       }
       if (
         (el.tagName === 'SLOT' || el.tagName === 'slot') &&
@@ -280,6 +297,7 @@ function querySelectorAllDeepSingle(
         try {
           for (const assigned of (el as HTMLSlotElement).assignedElements({ flatten: true })) {
             inspectSlotted(assigned);
+            if (firstOnly && results.length > 0) return;
           }
         } catch {}
       }
@@ -287,7 +305,7 @@ function querySelectorAllDeepSingle(
   }
 
   if (typeof Element !== 'undefined' && root instanceof Element) {
-    const rootShadow = getShadowRoot(root);
+    const rootShadow = shadowFor(root);
     if (rootShadow) {
       search(rootShadow);
     }
@@ -303,9 +321,11 @@ function querySelectorAllDeepSingle(
  * Supports explicit piercing (' >> ', '>>>', '/deep/') and composite descendant selectors
  * (e.g. 'shreddit-markdown-composer textarea') across shadow boundaries.
  */
-export function querySelectorAllDeep(
+function searchDeep(
   selector: string,
-  root: ParentNode = typeof document !== 'undefined' ? document : (null as any),
+  root: ParentNode,
+  firstOnly: boolean,
+  shadowFor: (el: Element) => ShadowRoot | null,
 ): Element[] {
   if (!root || !selector || typeof selector !== 'string') return [];
 
@@ -318,7 +338,8 @@ export function querySelectorAllDeep(
       const combined: Element[] = [];
       const seenCombined = new Set<Element>();
       for (const sub of commaSeparators) {
-        const subMatches = querySelectorAllDeep(sub, root);
+        const subMatches = searchDeep(sub, root, firstOnly, shadowFor);
+        if (firstOnly && subMatches.length > 0) return subMatches;
         for (const match of subMatches) {
           if (!seenCombined.has(match)) {
             seenCombined.add(match);
@@ -328,19 +349,19 @@ export function querySelectorAllDeep(
       }
       return combined;
     }
-    return querySelectorAllDeepSingle(selector, root);
+    return querySelectorAllDeepSingle(selector, root, shadowFor, firstOnly);
   }
 
   const segments = splitSelectorSafely(selector, ' ');
   if (segments.length === 0) return [];
 
   if (segments.length === 1) {
-    return querySelectorAllDeepSingle(segments[0], root);
+    return querySelectorAllDeepSingle(segments[0], root, shadowFor, firstOnly);
   }
 
   let currentContexts: ParentNode[] = [root];
   if (typeof Element !== 'undefined' && root instanceof Element) {
-    const rootShadow = getShadowRoot(root);
+    const rootShadow = shadowFor(root);
     if (rootShadow) {
       currentContexts.push(rootShadow);
     }
@@ -360,10 +381,13 @@ export function querySelectorAllDeep(
       querySelectorAllDeepSingle(
         subSelector,
         activeContexts[ctxIndex],
+        shadowFor,
+        firstOnly && isLast,
         seenNext,
         nextMatches,
         visitedRoots,
       );
+      if (firstOnly && isLast && nextMatches.length > 0) return nextMatches;
     }
 
     if (isLast) {
@@ -378,7 +402,7 @@ export function querySelectorAllDeep(
         seenContexts.add(match);
         nextContexts.push(match);
       }
-      const sr = getShadowRoot(match);
+      const sr = shadowFor(match);
       if (sr && !seenContexts.has(sr)) {
         seenContexts.add(sr);
         nextContexts.push(sr);
@@ -391,6 +415,24 @@ export function querySelectorAllDeep(
   return [];
 }
 
+function cacheShadowRoots() {
+  const roots = new WeakMap<Element, ShadowRoot | null>();
+  return (element: Element) => {
+    const cached = roots.get(element);
+    if (cached !== undefined) return cached;
+    const root = getShadowRoot(element);
+    roots.set(element, root);
+    return root;
+  };
+}
+
+export function querySelectorAllDeep(
+  selector: string,
+  root: ParentNode = typeof document !== 'undefined' ? document : (null as any),
+): Element[] {
+  return searchDeep(selector, root, false, cacheShadowRoots());
+}
+
 /**
  * Deep query selector returning the first matching element across all shadow boundaries.
  */
@@ -398,6 +440,5 @@ export function querySelectorDeep(
   selector: string,
   root: ParentNode = typeof document !== 'undefined' ? document : (null as any),
 ): Element | null {
-  const results = querySelectorAllDeep(selector, root);
-  return results.length > 0 ? results[0] : null;
+  return searchDeep(selector, root, true, cacheShadowRoots())[0] ?? null;
 }

@@ -9,7 +9,6 @@ export const GITHUB_REPO_NAME = 'browserpaw';
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`;
 export const GITHUB_API_LATEST_RELEASE_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`;
 export const GITHUB_RELEASES_PER_PAGE = 30;
-export const GITHUB_RELEASES_MAX_PAGES = 5;
 export const GITHUB_API_RELEASES_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases?per_page=${GITHUB_RELEASES_PER_PAGE}`;
 export const EXTENSION_RELEASE_ASSET = 'browserpaw-extension.zip';
 export const CURRENT_VERSION = '5.0.1';
@@ -299,25 +298,14 @@ function selectMatchingRelease(
   return release;
 }
 
-function releasePageSize(apiUrl: string): number {
-  try {
-    const raw = new URL(apiUrl).searchParams.get('per_page');
-    const parsed = raw === null ? NaN : Number.parseInt(raw, 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : GITHUB_RELEASES_PER_PAGE;
-  } catch {
-    return GITHUB_RELEASES_PER_PAGE;
+function nextReleasePage(header: string | null | undefined, current: string): string | undefined {
+  const next = header?.match(/<([^>]+)>\s*;\s*rel="next"/i)?.[1];
+  if (!next) return undefined;
+  const resolved = new URL(next, current);
+  if (resolved.origin !== new URL(current).origin || resolved.username || resolved.password) {
+    throw new Error('Unexpected origin for the next release page');
   }
-}
-
-function releasePageUrl(apiUrl: string, page: number, pageSize: number): string {
-  try {
-    const url = new URL(apiUrl);
-    if (!url.searchParams.has('per_page')) url.searchParams.set('per_page', String(pageSize));
-    url.searchParams.set('page', String(page));
-    return url.toString();
-  } catch {
-    return apiUrl;
-  }
+  return resolved.href;
 }
 
 /**
@@ -410,35 +398,37 @@ export async function checkVersionUpdate(
     if (typeof window === 'undefined') {
       headers['User-Agent'] = 'BrowserPaw';
     }
-    if (cached?.etag) {
+    if (!requiredAssetName && cached?.etag) {
       headers['If-None-Match'] = cached.etag;
     }
 
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    if (controller && timeoutMs > 0) {
-      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    }
-
-    const pageSize = releasePageSize(apiUrl);
-    const maxPages = requiredAssetName ? GITHUB_RELEASES_MAX_PAGES : 1;
+    const deadline = performance.now() + (requiredAssetName ? timeoutMs * 2 : timeoutMs);
+    const fetchedPages = new Set<string>();
+    let requestUrl: string | undefined = apiUrl;
     let matchedRelease: GitHubReleaseLike | null = null;
     let etag: string | undefined;
     let remoteFailed = false;
 
-    for (let page = 1; page <= maxPages; page++) {
-      const requestUrl = page === 1 ? apiUrl : releasePageUrl(apiUrl, page, pageSize);
-      const pageHeaders: Record<string, string> = { ...headers };
-      if (page > 1) delete pageHeaders['If-None-Match'];
+    while (requestUrl) {
+      if (fetchedPages.has(requestUrl)) throw new Error('Repeated release page');
+      const firstPage = fetchedPages.size === 0;
+      fetchedPages.add(requestUrl);
+      const controller = new AbortController();
+      const remaining = deadline - performance.now();
+      if (timeoutMs > 0) {
+        if (remaining <= 0) throw new Error('Release check timed out');
+        timeoutId = setTimeout(() => controller.abort(), Math.min(timeoutMs, remaining));
+      }
 
       const res = await customFetch(requestUrl, {
         method: 'GET',
-        headers: pageHeaders,
-        signal: controller?.signal,
+        headers,
+        signal: controller.signal,
       });
-      if (page === 1) etag = res.headers?.get?.('etag') || undefined;
+      if (!requiredAssetName && firstPage) etag = res.headers?.get?.('etag') || undefined;
 
       // 3. Handle 304 Not Modified: Cache is still valid
-      if (page === 1 && res.status === 304 && cached) {
+      if (firstPage && res.status === 304 && cached && !requiredAssetName) {
         cached.lastChecked = now;
         cached.expiresAt = now + ttlMs; // slide TTL
         try {
@@ -464,11 +454,12 @@ export async function checkVersionUpdate(
       }
 
       const data: unknown = await res.json();
+      if (timeoutId) clearTimeout(timeoutId);
+      timeoutId = null;
       if (Array.isArray(data)) {
         matchedRelease = findFirstMatchingRelease(data, requiredAssetName);
-        // A short page proves this is the end of the release list. A full page
-        // without a match means the extension release may be on the next page.
-        if (matchedRelease || data.length < pageSize) break;
+        if (matchedRelease || !requiredAssetName) break;
+        requestUrl = nextReleasePage(res.headers?.get?.('link'), requestUrl);
         continue;
       }
       matchedRelease = selectMatchingRelease(data, requiredAssetName);

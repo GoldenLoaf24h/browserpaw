@@ -64,17 +64,6 @@ describe('BrowserPaw neutral skill installer', () => {
       const installed = installSkill({ sourceDir, targetRoot, version: '5.0.0' });
       const skillFile = path.join(installed.installedPath, 'SKILL.md');
       const original = fs.readFileSync(skillFile, 'utf8');
-      const entries = [
-        {
-          id: 'example',
-          kind: 'recipe' as const,
-          name: 'Example',
-          description: 'Example workflow',
-          domains: ['example.com'],
-          command: 'browserpaw recipe run example',
-        },
-      ];
-
       for (const suffix of [
         `\n${start}\n`,
         `\n${end}\n`,
@@ -82,7 +71,7 @@ describe('BrowserPaw neutral skill installer', () => {
         `\n${start}\n${end}\n${start}\n${end}\n`,
       ]) {
         fs.writeFileSync(skillFile, `${original.trimEnd()}${suffix}`);
-        expect(() => syncInstalledSkillRouting(installed.installedPath, entries)).toThrow(
+        expect(() => syncInstalledSkillRouting(installed.installedPath, 1)).toThrow(
           /Malformed BrowserPaw Learned Workflows markers.*run setup again/,
         );
         expect(fs.readFileSync(skillFile, 'utf8')).toBe(`${original.trimEnd()}${suffix}`);
@@ -148,28 +137,28 @@ describe('BrowserPaw neutral skill installer', () => {
         path.join(projectRoot, '.agents', 'skills', 'browserpaw'),
       );
 
-      const entries = [
-        {
-          id: 'x-search-thread',
-          kind: 'skill' as const,
-          name: 'X search results reader',
-          description: 'Read visible X search results',
-          domains: ['x.com', 'twitter.com'],
-          command: 'browserpaw recipe run x-search-thread query=<query>',
-        },
-      ];
-      expect(syncInstalledSkillRouting(installed.installedPath, entries)).toBe(true);
+      const skillFile = path.join(installed.installedPath, 'SKILL.md');
+      const canonical = fs.readFileSync(skillFile, 'utf8');
+      fs.writeFileSync(
+        skillFile,
+        canonical.replace(
+          'description: neutral',
+          'description: "neutral Learned workflows ready: example."',
+        ),
+      );
+      expect(syncInstalledSkillRouting(installed.installedPath, 1)).toBe(true);
       const firstSync = fs.readFileSync(path.join(installed.installedPath, 'SKILL.md'), 'utf8');
-      expect(firstSync).toContain('x-search-thread (x.com/twitter.com)');
-      expect(firstSync).toContain('browserpaw recipe run x-search-thread query=<query>');
+      expect(firstSync).toContain('browserpaw recipe find <query> --url <url>');
+      expect(firstSync).toContain('(1 indexed)');
+      expect(firstSync).not.toContain('Learned workflows ready:');
 
-      expect(syncInstalledSkillRouting(installed.installedPath, entries)).toBe(true);
+      expect(syncInstalledSkillRouting(installed.installedPath, 1)).toBe(true);
       const secondSync = fs.readFileSync(path.join(installed.installedPath, 'SKILL.md'), 'utf8');
       expect(secondSync).toBe(firstSync);
 
-      expect(syncInstalledSkillRouting(installed.installedPath, [])).toBe(true);
+      expect(syncInstalledSkillRouting(installed.installedPath, 0)).toBe(true);
       const cleared = fs.readFileSync(path.join(installed.installedPath, 'SKILL.md'), 'utf8');
-      expect(cleared).not.toContain('x-search-thread');
+      expect(cleared).not.toContain('browserpaw:learned:start');
       expect(cleared).toContain('description: "neutral"');
 
       const unmarked = path.join(projectRoot, 'unmarked');
@@ -178,7 +167,7 @@ describe('BrowserPaw neutral skill installer', () => {
         path.join(unmarked, 'SKILL.md'),
         '---\nname: custom\ndescription: keep\n---\n',
       );
-      expect(syncInstalledSkillRouting(unmarked, entries)).toBe(false);
+      expect(syncInstalledSkillRouting(unmarked, 1)).toBe(false);
       expect(fs.readFileSync(path.join(unmarked, 'SKILL.md'), 'utf8')).toContain(
         'description: keep',
       );

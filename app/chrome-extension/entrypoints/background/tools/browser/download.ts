@@ -15,6 +15,7 @@ export { waitForDownload, type WaitForDownloadOptions, type DownloadDetails };
 
 interface HandleDownloadParams {
   directUrl?: string;
+  downloadId?: number;
   tabId?: number;
   guid?: string;
   clickTargetIndex?: number;
@@ -154,13 +155,26 @@ class HandleDownloadTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.HANDLE_DOWNLOAD as any;
 
   async execute(args: HandleDownloadParams, context?: ToolCallContext): Promise<ToolResult> {
+    if (args?.downloadId !== undefined && (args.directUrl !== undefined || isScoped(args))) {
+      return scopedFailure('downloadId cannot be combined with a URL or a scoped download.', {
+        status: 'blocked',
+        dispatched: false,
+      });
+    }
     if (args?.directUrl !== undefined) return this.downloadUrl(args, context);
     if (isScoped(args || {})) return this.executeScoped(args || {}, context);
+    if (!positiveInt(args?.downloadId)) {
+      return scopedFailure('Provide an explicit downloadId or use a tab-scoped download.', {
+        status: 'blocked',
+        dispatched: false,
+      });
+    }
     const filenameContains = String(args?.filenameContains || '').trim();
     const waitForComplete = args?.waitForComplete !== false;
     const timeoutMs = Math.max(50, Math.min(Number(args?.timeoutMs ?? 60000), 300000));
     try {
       const result = await waitForDownload({
+        id: args.downloadId,
         filenameContains,
         waitForComplete,
         timeoutMs,

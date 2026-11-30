@@ -33,19 +33,19 @@ describe('native host /ping identity', () => {
       })),
     );
     const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
-    expect(await verifyServerViaHttp(9101)).toBe(false);
+    expect(await verifyServerViaHttp(9101, 'instance-1')).toBe(false);
   });
 
   it('rejects JSON that does not name the BrowserPaw native host service', async () => {
     reply({ status: 'ok' });
     const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
-    expect(await verifyServerViaHttp(9102)).toBe(false);
+    expect(await verifyServerViaHttp(9102, 'instance-1')).toBe(false);
   });
 
   it('rejects a non-ok HTTP status even with a valid body', async () => {
     reply({ status: 'ok', service: 'browserpaw-native-host' }, false);
     const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
-    expect(await verifyServerViaHttp(9103)).toBe(false);
+    expect(await verifyServerViaHttp(9103, 'instance-1')).toBe(false);
   });
 
   it('accepts a verified BrowserPaw identity', async () => {
@@ -55,7 +55,18 @@ describe('native host /ping identity', () => {
       instanceId: 'instance-1',
     });
     const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
-    expect(await verifyServerViaHttp(9104)).toBe(true);
+    expect(await verifyServerViaHttp(9104, 'instance-1')).toBe(true);
+  });
+
+  it('requires an instance id from Native Messaging before treating HTTP as proof', async () => {
+    reply({
+      status: 'ok',
+      service: 'browserpaw-native-host',
+      instanceId: 'instance-1',
+    });
+    const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
+    expect(await verifyServerViaHttp(9104)).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('rejects a different instance id on the same port', async () => {

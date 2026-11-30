@@ -1,26 +1,26 @@
 import {
-  detectEditorSemantics,
-  getSameRootReference,
-  extractElementLocationDetails,
-} from '../dom-indexer';
-import {
-  composedParent,
-  extractComposedVisibleText,
-  isElementHiddenInComposedTree,
-} from './composed-dom';
+  getLocatorAccessibleName,
+  getLocatorLabelText,
+  normalizeLocatorText,
+} from './accessible-names';
+import { isValidAriaRoleToken, resolveAriaRole, STANDARD_ARIA_ROLES } from './aria-roles';
+import { composedParent, indexComposedVisibleText } from './composed-dom';
 import { querySelectorAllDeep } from './deep-query';
 import {
   createDomQueryCache,
+  type DomQueryCache,
   getCachedBoundingClientRect,
   getCachedComputedStyle,
-  type DomQueryCache,
 } from './dom-cache';
-import {
-  STANDARD_ARIA_ROLES,
-  isValidAriaRoleToken,
-  parseExplicitRole,
-  resolveAriaRole,
-} from './aria-roles';
+import { extractElementLocationDetails } from './element-location';
+import { detectEditorSemantics } from './element-semantics';
+
+export {
+  getAriaLabelledByText,
+  getLocatorAccessibleName,
+  getNativeLabelText,
+  getReferencedSvgName,
+} from './accessible-names';
 
 export function isLocatorCandidateVisible(el: Element, cache?: DomQueryCache): boolean {
   const view = el.ownerDocument?.defaultView || window;
@@ -205,128 +205,6 @@ export function inPageLocateBySelector(
   }
 }
 
-function normalizeLocatorText(value: string): string {
-  return String(value || '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function getLocatorVisibleText(el: Element, cache?: DomQueryCache): string {
-  return normalizeLocatorText(extractComposedVisibleText(el, { cache }));
-}
-
-export function getAriaLabelledByText(el: Element): string {
-  const ariaLabelledBy = el.getAttribute?.('aria-labelledby')?.trim();
-  if (!ariaLabelledBy) return '';
-  const parts: string[] = [];
-  for (const id of ariaLabelledBy.split(/\s+/).filter(Boolean)) {
-    const labelEl = getSameRootReference(el, id);
-    const text = labelEl ? getLocatorVisibleText(labelEl) : '';
-    if (text) parts.push(text);
-  }
-  return normalizeLocatorText(parts.join(' '));
-}
-
-export function getNativeLabelText(el: Element): string {
-  const labels = (el as HTMLElement & { labels?: NodeListOf<HTMLLabelElement> }).labels;
-  if (labels && labels.length > 0) {
-    return normalizeLocatorText(
-      Array.from(labels)
-        .map((label) => getLocatorVisibleText(label))
-        .join(' '),
-    );
-  }
-
-  const id = el.getAttribute?.('id');
-  if (id) {
-    const explicitLabels = Array.from(
-      (el.getRootNode() as ParentNode).querySelectorAll('label[for]'),
-    ).filter((label) => label.getAttribute('for') === id);
-    if (explicitLabels.length > 0) {
-      return normalizeLocatorText(
-        explicitLabels.map((label) => getLocatorVisibleText(label)).join(' '),
-      );
-    }
-  }
-  const wrappingLabel = el.closest?.('label');
-  return wrappingLabel ? getLocatorVisibleText(wrappingLabel) : '';
-}
-
-export function getReferencedSvgName(
-  use: Element | null | undefined,
-  cache?: DomQueryCache,
-): string {
-  if (use?.namespaceURI !== 'http://www.w3.org/2000/svg') return '';
-  const href = use.getAttribute('href') ?? use.getAttribute('xlink:href');
-  if (!href?.startsWith('#') || href.length === 1) return '';
-  const symbol = getSameRootReference(use, href.slice(1));
-  if (symbol?.localName !== 'symbol' || symbol.namespaceURI !== use.namespaceURI) return '';
-  if (isElementHiddenInComposedTree(use, use.ownerDocument.defaultView, { cache })) return '';
-  return normalizeLocatorText(
-    getAriaLabelledByText(symbol) ||
-      symbol.getAttribute('aria-label') ||
-      symbol.querySelector(':scope > title, :scope > desc')?.textContent ||
-      '',
-  );
-}
-
-export function getLocatorAccessibleName(el: Element): string {
-  const labelledBy = getAriaLabelledByText(el);
-  if (labelledBy) return labelledBy;
-
-  const ariaLabel = normalizeLocatorText(el.getAttribute?.('aria-label') || '');
-  if (ariaLabel) return ariaLabel;
-
-  const nativeLabel = getNativeLabelText(el);
-  if (nativeLabel) return nativeLabel;
-
-  const tag = el.tagName.toLowerCase();
-  if (tag === 'input') {
-    const input = el as HTMLInputElement;
-    const type = (input.type || 'text').toLowerCase();
-    if (type === 'button' || type === 'submit' || type === 'reset') {
-      return normalizeLocatorText(input.value || '');
-    }
-  }
-  if (tag === 'img') {
-    return normalizeLocatorText(el.getAttribute('alt') || '');
-  }
-
-  const contentNameRoles = new Set(['button', 'link', 'heading', 'option', 'tab', 'menuitem']);
-  const role = parseExplicitRole(el.getAttribute?.('role')) ?? resolveAriaRole(el);
-  if (
-    contentNameRoles.has(role || '') ||
-    tag === 'button' ||
-    tag === 'a' ||
-    tag === 'option' ||
-    tag === 'summary' ||
-    /^h[1-6]$/.test(tag)
-  ) {
-    const contentName = getLocatorVisibleText(el);
-    if (contentName) return contentName;
-  }
-
-  const innerName =
-    normalizeLocatorText(el.querySelector?.('img[alt]')?.getAttribute('alt') || '') ||
-    normalizeLocatorText(
-      el.querySelector?.('[role="img"][aria-label], [aria-label]')?.getAttribute('aria-label') ||
-        '',
-    ) ||
-    normalizeLocatorText(el.querySelector?.('svg title, svg desc')?.textContent || '') ||
-    getReferencedSvgName(el.querySelector?.('svg use'));
-  if (innerName) return innerName;
-
-  return normalizeLocatorText(el.getAttribute?.('title') || '');
-}
-
-function getLocatorLabelText(el: Element): string {
-  return (
-    getAriaLabelledByText(el) ||
-    normalizeLocatorText(el.getAttribute?.('aria-label') || '') ||
-    getNativeLabelText(el)
-  );
-}
-
 function locatorIsInteractive(el: Element): boolean {
   const tag = el.tagName.toLowerCase();
   if (tag === 'body' || tag === 'html') return false;
@@ -358,20 +236,45 @@ function locatorIsInteractive(el: Element): boolean {
   );
 }
 
-export function collapseNestedLocatorMatches(elements: Element[]): Element[] {
+export function collapseNestedLocatorMatches(
+  elements: Element[],
+  isInteractive = locatorIsInteractive,
+  parentOf = composedParent,
+): Element[] {
   if (elements.length <= 1) return elements;
-  const interactive = new Map(elements.map((el) => [el, locatorIsInteractive(el)]));
-  const dominated = new Set<Element>();
+  const interactive = new Map(elements.map((element) => [element, isInteractive(element)]));
+  const interactiveAncestors = new Set<Element>();
+  const passiveAncestors = new Set<Element>();
   for (const el of elements) {
-    const elInteractive = interactive.get(el)!;
-    for (let ancestor = composedParent(el); ancestor; ancestor = composedParent(ancestor)) {
-      const ancestorInteractive = interactive.get(ancestor);
-      if (ancestorInteractive === undefined) continue;
-      if (!ancestorInteractive || elInteractive) dominated.add(ancestor);
-      if (ancestorInteractive && !elInteractive) dominated.add(el);
+    const ancestors = interactive.get(el) ? interactiveAncestors : passiveAncestors;
+    for (let parent = parentOf(el); parent && !ancestors.has(parent); parent = parentOf(parent)) {
+      ancestors.add(parent);
     }
   }
-  return elements.filter((el) => !dominated.has(el));
+
+  const hasInteractiveAncestor = new WeakMap<Element, boolean>();
+  return elements.filter((el) => {
+    if (interactiveAncestors.has(el)) return false;
+    if (interactive.get(el)) return true;
+    if (passiveAncestors.has(el)) return false;
+
+    const trail: Element[] = [];
+    let dominated = false;
+    for (let parent = parentOf(el); parent; parent = parentOf(parent)) {
+      if (interactive.get(parent)) {
+        dominated = true;
+        break;
+      }
+      const cached = hasInteractiveAncestor.get(parent);
+      if (cached !== undefined) {
+        dominated = cached;
+        break;
+      }
+      trail.push(parent);
+    }
+    for (const ancestor of trail) hasInteractiveAncestor.set(ancestor, dominated);
+    return !dominated;
+  });
 }
 
 function finalizeLocatorMatches(elements: Element[], descriptor: string) {
@@ -508,6 +411,36 @@ export interface LocateByTextOptions {
   mode?: 'legacy' | 'text';
 }
 
+const MAX_TEXT_LOCATOR_NODES = 16_384;
+
+const MAX_TEXT_LOCATOR_CANDIDATES = 8_192;
+
+const MAX_TEXT_LOCATOR_CHARACTERS = 1024 * 1024;
+
+function indexTextOccurrences(source: string, query: string): Uint32Array {
+  const prefixes = new Uint32Array(query.length);
+  for (let index = 1, matched = 0; index < query.length; index++) {
+    while (matched && query[matched] !== query[index]) matched = prefixes[matched - 1];
+    if (query[matched] === query[index]) matched++;
+    prefixes[index] = matched;
+  }
+
+  const nextOccurrence = new Uint32Array(source.length + 1);
+  for (let index = 0, matched = 0; index < source.length; index++) {
+    while (matched && query[matched] !== source[index]) matched = prefixes[matched - 1];
+    if (query[matched] === source[index]) matched++;
+    if (matched === query.length) {
+      const start = index - query.length + 1;
+      nextOccurrence[start] = start + 1;
+      matched = prefixes[matched - 1];
+    }
+  }
+  for (let index = source.length - 1; index >= 0; index--) {
+    if (!nextOccurrence[index]) nextOccurrence[index] = nextOccurrence[index + 1];
+  }
+  return nextOccurrence;
+}
+
 /**
  * Locate element coordinates and info by visible text content and/or ARIA role.
  * Enforces strict uniqueness within the frame: multiple matching visible elements fail closed with matchCount and strict error.
@@ -519,6 +452,7 @@ export function inPageLocateByText(
   success: boolean;
   matchCount?: number;
   notFound?: boolean;
+  budgetExceeded?: boolean;
   index?: number;
   x?: number;
   y?: number;
@@ -552,10 +486,18 @@ export function inPageLocateByText(
     return { success: false, error: 'Either text or role must be provided' };
   }
 
+  const budgetExceeded = {
+    success: false,
+    budgetExceeded: true,
+    error: 'Text lookup exceeded its scan budget. Use a unique CSS selector or a fresh ref.',
+  };
+  if (text && text.length > MAX_TEXT_LOCATOR_CHARACTERS) return budgetExceeded;
+
   try {
     const displayTarget = normalizeLocatorText(text || '');
     const normalizedTarget = displayTarget.toLowerCase();
     const isSeekingComposer = role === 'composer' || role === 'editor';
+    const normalizedRole = role?.toLowerCase();
 
     let selector: string;
     if (role) {
@@ -569,61 +511,86 @@ export function inPageLocateByText(
       selector = 'button, a, input, textarea, select, span, p, div, h1, h2, h3, h4, [role]';
     }
 
-    let rawCandidates: Element[];
-    try {
-      rawCandidates = querySelectorAllDeep(selector, document);
-    } catch {
-      rawCandidates = querySelectorAllDeep('*', document);
-    }
-
-    const candidates = Array.from(new Set(rawCandidates));
+    const visibilityCache = createDomQueryCache();
+    const projection = indexComposedVisibleText(document, visibilityCache, {
+      maxNodes: MAX_TEXT_LOCATOR_NODES,
+      maxCharacters: MAX_TEXT_LOCATOR_CHARACTERS,
+      maxCandidates: MAX_TEXT_LOCATOR_CANDIDATES,
+      candidatesOnly: !displayTarget,
+      isCandidate: (el) => el.matches(selector),
+    });
+    if (!projection) return budgetExceeded;
+    const caseSensitive = textOnly && isExact;
+    const targetText = caseSensitive ? displayTarget : normalizedTarget;
+    const sharedOffsets =
+      caseSensitive || !/(?![A-Z])\p{Changes_When_Lowercased}/u.test(projection.text);
+    const nextOccurrence =
+      targetText && sharedOffsets
+        ? indexTextOccurrences(
+            caseSensitive ? projection.text : projection.text.toLowerCase(),
+            targetText,
+          )
+        : null;
+    const foldedMatches = new Map<string, { full: boolean; partial: boolean }>();
+    let remainingCharacters = MAX_TEXT_LOCATOR_CHARACTERS;
     const exactMatches: Element[] = [];
     const substringMatches: Element[] = [];
     const roleOnlyMatches: Element[] = [];
 
-    const visibilityCache = createDomQueryCache();
-    for (let i = 0; i < candidates.length; i++) {
-      const el = candidates[i];
-      if (!isLocatorCandidateVisible(el, visibilityCache)) continue;
-
-      const semantics = detectEditorSemantics(el);
-      if (role === 'composer') {
-        if (!semantics.isComposer && !semantics.isEditor) continue;
-      } else if (role === 'editor') {
+    for (const [el, range] of projection.ranges) {
+      if (isSeekingComposer) {
+        const semantics = detectEditorSemantics(el);
         if (!semantics.isEditor && !semantics.isComposer) continue;
-      } else if (typeof role === 'string' && role.length > 0) {
-        if (resolveAriaRole(el) !== role.toLowerCase()) continue;
+      } else if (normalizedRole && resolveAriaRole(el) !== normalizedRole) {
+        continue;
       }
 
-      if (normalizedTarget) {
-        const displayText = getLocatorVisibleText(el, visibilityCache);
-        const elText = displayText.toLowerCase();
-        const ariaLabel = (el.getAttribute('aria-label') || '').trim().toLowerCase();
-        const placeholder = (el.getAttribute('placeholder') || '').trim().toLowerCase();
-        const value = ((el as HTMLInputElement).value || '').trim().toLowerCase();
+      if (!targetText) {
+        if (isLocatorCandidateVisible(el, visibilityCache)) roleOnlyMatches.push(el);
+        continue;
+      }
 
-        const exactMatch = textOnly
-          ? isExact
-            ? displayText === displayTarget
-            : elText === normalizedTarget
-          : elText === normalizedTarget ||
-            ariaLabel === normalizedTarget ||
-            placeholder === normalizedTarget ||
-            value === normalizedTarget;
-        if (exactMatch) {
-          exactMatches.push(el);
-        } else if (
-          !isExact &&
-          (textOnly
-            ? elText.includes(normalizedTarget)
-            : elText.includes(normalizedTarget) ||
-              ariaLabel.includes(normalizedTarget) ||
-              placeholder.includes(normalizedTarget))
-        ) {
-          substringMatches.push(el);
+      const start = range.start + Number(projection.text[range.start] === ' ');
+      const end = range.end - Number(projection.text[range.end - 1] === ' ');
+      let full = false;
+      let partial = false;
+      if (end > start) {
+        if (nextOccurrence) {
+          const occurrence = nextOccurrence[start];
+          partial = occurrence > 0 && occurrence - 1 + targetText.length <= end;
+          full = partial && end - start === targetText.length;
+        } else {
+          const key = start + ':' + end;
+          let matches = foldedMatches.get(key);
+          if (!matches) {
+            remainingCharacters -= end - start;
+            if (remainingCharacters < 0) return budgetExceeded;
+            const folded = projection.text.slice(start, end).toLowerCase();
+            matches = { full: folded === targetText, partial: folded.includes(targetText) };
+            foldedMatches.set(key, matches);
+          }
+          ({ full, partial } = matches);
         }
-      } else {
-        roleOnlyMatches.push(el);
+      }
+
+      if (!textOnly && !full) {
+        const value = (el as HTMLInputElement).value;
+        const rawLabel = el.getAttribute('aria-label') || '';
+        const rawPlaceholder = el.getAttribute('placeholder') || '';
+        const rawValue = typeof value === 'string' ? value : '';
+        remainingCharacters -= rawLabel.length + rawPlaceholder.length + rawValue.length;
+        if (remainingCharacters < 0) return budgetExceeded;
+        const ariaLabel = rawLabel.trim().toLowerCase();
+        const placeholder = rawPlaceholder.trim().toLowerCase();
+        full =
+          ariaLabel === targetText ||
+          placeholder === targetText ||
+          rawValue.trim().toLowerCase() === targetText;
+        partial ||= ariaLabel.includes(targetText) || placeholder.includes(targetText);
+      }
+
+      if ((full || (partial && !isExact)) && isLocatorCandidateVisible(el, visibilityCache)) {
+        (full ? exactMatches : substringMatches).push(el);
       }
     }
 
@@ -686,32 +653,15 @@ export function inPageLocateByText(
       ) {
         return true;
       }
-      let st: CSSStyleDeclaration | null = null;
-      try {
-        const win = el.ownerDocument?.defaultView || window;
-        st = win.getComputedStyle(el);
-      } catch {}
-      if (st?.cursor === 'pointer') {
-        return true;
-      }
-      return false;
+      return getCachedComputedStyle(el, undefined, visibilityCache)?.cursor === 'pointer';
     }
 
     function collapseNested(elements: Element[]): Element[] {
-      if (elements.length <= 1) return elements;
-      const interactive = new Map(elements.map((el) => [el, isInteractive(el)]));
-      const dominated = new Set<Element>();
-      for (const el of elements) {
-        const isElInteractive = interactive.get(el)!;
-        // Only matched ancestors can dominate a candidate or be dominated by it.
-        for (let ancestor = el.parentElement; ancestor; ancestor = ancestor.parentElement) {
-          const isAncestorInteractive = interactive.get(ancestor);
-          if (isAncestorInteractive === undefined) continue;
-          if (!isAncestorInteractive || isElInteractive) dominated.add(ancestor);
-          if (isAncestorInteractive && !isElInteractive) dominated.add(el);
-        }
-      }
-      return elements.filter((el) => !dominated.has(el));
+      return collapseNestedLocatorMatches(
+        elements,
+        isInteractive,
+        (el) => el?.parentElement ?? null,
+      );
     }
 
     let targetElementList: Element[] = [];

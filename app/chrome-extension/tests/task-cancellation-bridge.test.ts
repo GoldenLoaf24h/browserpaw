@@ -82,8 +82,8 @@ describe('task cancellation bridge', () => {
       if (fnName === 'inPageWaitForActionable') {
         return [{ frameId: 0, result: { success: true, x: 200, y: 300 } }] as any;
       }
-      if (fnName === 'inPageCheckInterception') {
-        return [{ frameId: 0, result: { intercepted: false } }] as any;
+      if (fnName === 'inPageCheckOcclusion') {
+        return [{ frameId: 0, result: { x: 200, y: 300 } }] as any;
       }
       if (fnName === 'inPageDetectPerceptiveSignature') {
         return [{ frameId: 0, result: { alerts: [] } }] as any;

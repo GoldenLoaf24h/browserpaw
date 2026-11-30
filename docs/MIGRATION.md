@@ -1,18 +1,18 @@
-# Migrating to BrowserPaw v5.0.0 (For Users and AI Agents)
+# Migrating to BrowserPaw v5.0.1 (For Users and AI Agents)
 
 [Simplified Chinese](MIGRATION.zh-CN.md)
 
-BrowserPaw v5.0.0 replaces the v4.x MCP server, persistent REPL, Jev service, and legacy MCP client wrappers with a single CLI-first package (`browserpaw`), a standard Agent Skill (`~/.agents/skills/browserpaw`), unified v5 client plugins (DeepSeek Harness, Hermes Agent, Claude Code, and ChatGPT/Codex), a Jev-free Chrome MV3 connector extension (`com.browserpaw.nativehost` on loopback port `12307`), and a self-learning workflow directory (`~/.browserpaw`).
+BrowserPaw v5.0.1 replaces the v4.x MCP server, persistent REPL, Jev service, and legacy MCP client wrappers with a single CLI-first package (`browserpaw`), a standard Agent Skill (`~/.agents/skills/browserpaw`), unified v5 client plugins (DeepSeek Harness, Hermes Agent, Claude Code, and ChatGPT/Codex), a Jev-free Chrome MV3 connector extension (`com.browserpaw.nativehost` on loopback port `12307`), and a self-learning workflow directory (`~/.browserpaw`).
 
 Both **human users** and **AI Agents** can follow this guide end to end. To delegate migration to an Agent, instruct it:
 
 ```text
-Read docs/MIGRATION.md and migrate my local BrowserPaw setup from v4 to v5.0.0.
+Read docs/MIGRATION.md and migrate my local BrowserPaw setup from v4 to v5.0.1.
 ```
 
-## 1. What Changed from v4.x to v5.0.0
+## 1. What Changed from v4.x to v5.0.1
 
-| Area                   | BrowserPaw v4.x (Legacy)                                                                 | BrowserPaw v5.0.0 (Current)                                                                                                                          |
+| Area                   | BrowserPaw v4.x (Legacy)                                                                 | BrowserPaw v5.0.1 (Current)                                                                                                                          |
 | :--------------------- | :--------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Primary Entrypoint** | MCP HTTP (`http://127.0.0.1:12306/mcp`), SSE, stdio bridge, or `browserpaw session` REPL | `browserpaw` CLI commands executed directly by the Agent or user                                                                                     |
 | **Agent Integration**  | Client MCP tool schemas (`chrome_*` / `mcp__browserpaw__*`) and MCP wrapper plugins      | Quick Start: global Agent Skill (`~/.agents/skills/browserpaw`) + npm CLI; optional v5 plugins for DSH, Hermes, Claude Code, and Codex/ChatGPT       |
@@ -30,25 +30,25 @@ Read docs/MIGRATION.md and migrate my local BrowserPaw setup from v4 to v5.0.0.
    - **Claude Code / Claude Desktop:** `~/.claude.json` or `claude_desktop_config.json` (remove `browserpaw` / `chrome-mcp` under `mcpServers`)
    - **Cursor / Windsurf / Other MCP Clients:** remove `browserpaw` / `chrome-mcp` from the client's `mcp.json` or MCP settings
    - **Hermes Agent:** remove `mcp_servers.browserpaw` and `plugins.entries.browserpaw.mcp_allowlist` from `~/.hermes/config.yaml`, then upgrade to the v5 CLI-backed plugin (`plugins/browserpaw-hermes`) or switch to the global Skill.
-   - **DeepSeek Harness (`dsh`):** upgrade `dsh-browserpaw` from v4 (MCP `browserpaw_session`) to v5.0.0 (which bundles the `browserpaw` npm CLI and canonical Skill with no `@deepseek-ai/dsh-mcp-client` dependency), or switch to the global Skill.
+   - **DeepSeek Harness (`dsh`):** upgrade `dsh-browserpaw` from v4 (MCP `browserpaw_session`) to v5.0.1 (which bundles the `browserpaw` npm CLI and canonical Skill with no `@deepseek-ai/dsh-mcp-client` dependency), or switch to the global Skill.
 2. **Remove outdated system prompts or custom instructions** that tell the Agent to call `mcp__browserpaw__*`, `chrome_read_dom`, `chrome_interact_index`, `chrome_tool_docs`, or `browserpaw session ...`.
 3. **Stop any lingering v4 processes** listening on port `12306` if present.
-4. **Uninstall the legacy v4 global npm package** (`npm uninstall -g mcp-chrome-bridge`) if installed, so an old `browserpaw` shim on `PATH` does not shadow the v5 CLI (`browserpaw --version` should report `5.0.0` after Step 2).
+4. **Uninstall the legacy v4 global npm package** (`npm uninstall -g mcp-chrome-bridge`) if installed, so an old `browserpaw` shim on `PATH` does not shadow the v5 CLI (`browserpaw --version` should report `5.0.1` after Step 2).
 
-### Step 2: Install BrowserPaw v5.0.0 CLI, Host, and Agent Skill
+### Step 2: Install BrowserPaw v5.0.1 CLI, Host, and Agent Skill
 
 Run the recommended Quick Start (requires Node.js 22.6 or later):
 
 ```sh
 # Option A (Recommended Quick Start): Global npm install + global Agent Skill + extension unpack
-npm install -g browserpaw@5.0.0
+npm install -g browserpaw@5.0.1
 browserpaw setup
 
 # Option B: Direct setup with npx (no global install)
-npx browserpaw@5.0.0 setup
+npx browserpaw@5.0.1 setup
 
 # Option C: From a local release tarball
-npx --yes --package /path/to/browserpaw-5.0.0.tgz browserpaw setup
+npx --yes --package /path/to/browserpaw-5.0.1.tgz browserpaw setup
 ```
 
 **Skill Scope Options during `setup`:**
@@ -92,7 +92,7 @@ browserpaw status
 browserpaw doctor
 ```
 
-- `browserpaw status` should report `"connected": true` and extension version `5.0.0`.
+- `browserpaw status` should report `"connected": true` and extension version `5.0.1`.
 - If registration is missing or stale, run `browserpaw doctor --fix`.
 - Check available learned workflows and recipes with:
 
@@ -107,7 +107,7 @@ browserpaw recipe find search
 
 Use this mapping when updating Agent skills, automation scripts, or manual workflows from v4 to v5:
 
-| v4.x MCP Tool or REPL Command                       | v5.0.0 CLI Equivalent                                                                  | Notes                                                                                |
+| v4.x MCP Tool or REPL Command                       | v5.0.1 CLI Equivalent                                                                  | Notes                                                                                |
 | :-------------------------------------------------- | :------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------- |
 | `chrome_task` / `browserpaw session create`         | `browserpaw task start NAME --json`                                                    | Returns a `taskId`; pass `--task TASK_ID` on subsequent commands                     |
 | `browserpaw session close`                          | `browserpaw task finish --task TASK_ID`                                                | Completes the task and cleans up task-owned temporary state                          |

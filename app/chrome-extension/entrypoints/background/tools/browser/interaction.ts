@@ -14,6 +14,7 @@ import {
 } from '@/utils/interaction-outcome';
 import { interactIndexTool } from './interact-index';
 import { logUnexpectedToolError } from '@/utils/restricted-url';
+import { ACCESSIBILITY_HELPER_FILE } from '@/common/accessibility-helper';
 
 /**
  * D3 (TESTING-NOTES #19): resolveAffinityTab falls back to the user's ACTIVE
@@ -201,7 +202,7 @@ class ClickTool extends BaseBrowserToolExecutor {
 
       // If selector is XPath, convert to ref first
       if (selector && selectorType === 'xpath') {
-        await this.injectContentScript(tabId, ['inject-scripts/accessibility-tree-helper.js']);
+        await this.injectContentScript(tabId, [ACCESSIBILITY_HELPER_FILE]);
         try {
           const resolved = await this.sendMessageToTab(
             tabId,

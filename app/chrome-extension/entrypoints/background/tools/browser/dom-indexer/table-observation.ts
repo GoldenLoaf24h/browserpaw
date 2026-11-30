@@ -1,9 +1,6 @@
-import {
-  indexElement,
-  extractCleanElementText,
-  getSameRootReference,
-  getVisibleReferenceText,
-} from '../dom-indexer';
+import { getSameRootReference, getVisibleReferenceText } from './element-references';
+import { extractCleanElementText } from './element-text';
+import { indexElement } from './index-state';
 
 export type TableObservationRole =
   'table' | 'grid' | 'row' | 'header' | 'cell' | 'gridcell' | 'columnheader' | 'rowheader';
@@ -192,6 +189,7 @@ export function buildTableObservation(
   el: Element,
   maxTextLength = 120,
   cache?: TableObservationCache,
+  indexReference: (element: Element) => number | undefined = indexElement,
 ): TableObservation | null {
   const role = getTableObservationRole(el);
   if (!role) return null;
@@ -203,8 +201,8 @@ export function buildTableObservation(
   const nativeTable = table.tagName.toLowerCase() === 'table';
   const metadata = getTableObservationMetadata(table, nativeTable, cache);
   const rowEl = role === 'row' ? el : el.closest('tr,[role="row"]');
-  const tableIndex = indexElement(table);
-  const rowIndex = rowEl ? indexElement(rowEl) : undefined;
+  const tableIndex = indexReference(table);
+  const rowIndex = rowEl ? indexReference(rowEl) : undefined;
   const attributes: Record<string, string> = {};
 
   for (const attr of [
@@ -246,7 +244,9 @@ export function buildTableObservation(
     if (role === 'header') attributes.headerDirection = 'unknown';
   }
 
-  if (role !== 'table' && role !== 'grid') attributes.parentTable = String(tableIndex);
+  if (role !== 'table' && role !== 'grid' && tableIndex !== undefined) {
+    attributes.parentTable = String(tableIndex);
+  }
   if (role !== 'table' && role !== 'grid' && role !== 'row' && rowIndex !== undefined) {
     attributes.parentRow = String(rowIndex);
   }
@@ -333,7 +333,10 @@ export function buildTableObservation(
   if (headerRefs.elements.length > 0) {
     attributes.headerRelation = 'explicit';
     if (headerRefs.texts.length > 0) attributes.headerText = headerRefs.texts.join(' ');
-    attributes.headerRefs = headerRefs.elements.map((header) => indexElement(header)).join(' ');
+    const indices = headerRefs.elements
+      .map((header) => indexReference(header))
+      .filter((index) => index !== undefined);
+    if (indices.length > 0) attributes.headerRefs = indices.join(' ');
     const rowHeaderTexts = headerRefs.elements
       .filter((header) => getTableObservationRole(header) === 'rowheader')
       .map((header) => getVisibleReferenceText(header, 120))

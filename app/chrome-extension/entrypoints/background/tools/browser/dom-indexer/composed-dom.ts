@@ -329,15 +329,36 @@ export interface ComposedVisibleTextOptions {
   cache?: DomQueryCache;
 }
 
-/**
- * Extract clean visible text from a subtree across Shadow DOM and <slot> boundaries.
- * Never leaks <style>, <script>, <noscript>, <template>, or hidden descendant text.
- */
-export function extractComposedVisibleText(
-  root: Node | null | undefined,
-  options: ComposedVisibleTextOptions = {},
-): string {
-  if (!root) return '';
+interface VisibleTextRange {
+  start: number;
+  end: number;
+}
+
+interface VisibleTextIndexLimits {
+  maxNodes: number;
+  maxCharacters: number;
+  maxCandidates: number;
+  candidatesOnly?: boolean;
+  isCandidate(element: Element): boolean;
+}
+
+interface VisibleTextBranch {
+  children: ArrayLike<Node>;
+  lightChildren?: NodeListOf<ChildNode>;
+  cursor: number;
+  insideSvg: boolean;
+  visibilityHidden: boolean;
+  block?: boolean;
+  ownTextElement?: HTMLElement;
+  beforeCount?: number;
+  range?: VisibleTextRange;
+}
+
+function collectComposedVisibleText(
+  root: Node,
+  options: ComposedVisibleTextOptions,
+  limits?: VisibleTextIndexLimits,
+): { text: string; ranges: Map<Element, VisibleTextRange> } | null {
   const maxLen = options.maxLen ?? 0;
   const includeSvgTitle = options.includeSvgTitle === true;
   const includeHidden = options.includeHidden === true;
@@ -350,8 +371,13 @@ export function extractComposedVisibleText(
   const view = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : null);
 
   const visited = new Set<Node>();
+  const ranges = new Map<Element, VisibleTextRange>();
+  const stack: VisibleTextBranch[] = [];
   const parts: string[] = [];
+  let nodesVisited = 0;
   let charCount = 0;
+  let normalizedLength = 0;
+  let trailingSpace = false;
 
   const inspectNodeVisibility = (
     el: Element,
@@ -388,27 +414,35 @@ export function extractComposedVisibleText(
   };
 
   const pushChunk = (raw: string) => {
-    if (!raw) return;
-    parts.push(raw);
+    if (!raw || limits?.candidatesOnly) return;
     charCount += raw.length;
+    if (!limits) {
+      parts.push(raw);
+      return;
+    }
+    if (charCount > limits.maxCharacters) return;
+    let chunk = raw.replace(/[\s\uE000-\uF8FF]+/g, ' ');
+    if (trailingSpace && chunk[0] === ' ') chunk = chunk.slice(1);
+    if (!chunk) return;
+    parts.push(chunk);
+    normalizedLength += chunk.length;
+    trailingSpace = chunk.endsWith(' ');
   };
 
-  const walk = (node: Node, insideSvg: boolean, visibilityHidden: boolean): void => {
-    if (!node || visited.has(node)) return;
-    if (maxLen > 0 && charCount >= maxLen * 2 + 64) return;
+  const visit = (node: Node, insideSvg: boolean, visibilityHidden: boolean): void => {
+    nodesVisited++;
+    if (visited.has(node)) return;
     visited.add(node);
 
     if (node.nodeType === 3) {
-      if (visibilityHidden) return;
+      if (visibilityHidden || limits?.candidatesOnly) return;
       const val = node.textContent || '';
       if (val) pushChunk(val);
       return;
     }
 
     if (node.nodeType === 11 || node.nodeType === 9) {
-      for (const child of Array.from(node.childNodes || [])) {
-        walk(child, insideSvg, visibilityHidden);
-      }
+      stack.push({ children: node.childNodes, cursor: 0, insideSvg, visibilityHidden });
       return;
     }
 
@@ -435,6 +469,11 @@ export function extractComposedVisibleText(
     }
 
     const nextInsideSvg = insideSvg || tag === 'svg';
+    const range =
+      limits && !vis.visibilityHidden && limits.isCandidate(el)
+        ? { start: normalizedLength, end: normalizedLength }
+        : undefined;
+    if (range) ranges.set(el, range);
 
     if (tag === 'slot') {
       let assigned: Node[] = [];
@@ -443,51 +482,105 @@ export function extractComposedVisibleText(
           assigned = (el as HTMLSlotElement).assignedNodes({ flatten: true });
         }
       } catch {}
-      const children = assigned.length > 0 ? assigned : Array.from(el.childNodes || []);
-      for (const child of children) {
-        walk(child, nextInsideSvg, vis.visibilityHidden);
-      }
+      stack.push({
+        children: assigned.length > 0 ? assigned : el.childNodes,
+        cursor: 0,
+        insideSvg: nextInsideSvg,
+        visibilityHidden: vis.visibilityHidden,
+        range,
+      });
       return;
     }
 
     const block = isBlockLikeElement(el, view, vis.style, cache);
-    if (block && parts.length > 0) pushChunk(' ');
+    if (block && charCount > 0) pushChunk(' ');
 
     const shadow = getShadowRoot(el);
-    if (shadow) {
-      walk(shadow, nextInsideSvg, vis.visibilityHidden);
-      if (fallbackLightDomWithoutSlot && !shadow.querySelector?.('slot')) {
-        for (const child of Array.from(el.childNodes || [])) {
-          walk(child, nextInsideSvg, vis.visibilityHidden);
-        }
-      }
-    } else {
-      const beforeCount = charCount;
-      for (const child of Array.from(el.childNodes || [])) {
-        walk(child, nextInsideSvg, vis.visibilityHidden);
-      }
-      // jsdom does not back innerText with child Text nodes; own-property check avoids native reflow.
-      if (
-        charCount === beforeCount &&
-        !vis.visibilityHidden &&
-        Object.prototype.hasOwnProperty.call(el, 'innerText')
-      ) {
-        const ownInnerText = (el as HTMLElement).innerText;
-        if (typeof ownInnerText === 'string' && ownInnerText) {
-          pushChunk(ownInnerText);
-        }
-      }
-    }
-
-    if (block && parts.length > 0) pushChunk(' ');
+    stack.push({
+      children: shadow?.childNodes ?? el.childNodes,
+      lightChildren:
+        shadow && fallbackLightDomWithoutSlot && !shadow.querySelector?.('slot')
+          ? el.childNodes
+          : undefined,
+      cursor: 0,
+      insideSvg: nextInsideSvg,
+      visibilityHidden: vis.visibilityHidden,
+      block,
+      ownTextElement:
+        !shadow && !vis.visibilityHidden && !limits?.candidatesOnly
+          ? (el as HTMLElement)
+          : undefined,
+      beforeCount: charCount,
+      range,
+    });
   };
 
-  walk(root, false, false);
+  const exceedsLimits = () =>
+    limits &&
+    (charCount > limits.maxCharacters ||
+      ranges.size > limits.maxCandidates ||
+      nodesVisited > limits.maxNodes);
 
+  visit(root, false, false);
+  while (stack.length > 0) {
+    if (exceedsLimits()) return null;
+    const branch = stack[stack.length - 1];
+    const child =
+      branch.cursor < branch.children.length
+        ? branch.children[branch.cursor]
+        : branch.lightChildren?.[branch.cursor - branch.children.length];
+    if (child) {
+      if (maxLen > 0 && charCount >= maxLen * 2 + 64) {
+        branch.cursor = branch.children.length + (branch.lightChildren?.length ?? 0);
+      } else {
+        branch.cursor++;
+        visit(child, branch.insideSvg, branch.visibilityHidden);
+      }
+      continue;
+    }
+
+    stack.pop();
+    const ownTextElement = branch.ownTextElement;
+    // jsdom does not back innerText with child Text nodes; own-property check avoids native reflow.
+    if (
+      ownTextElement &&
+      charCount === branch.beforeCount &&
+      Object.prototype.hasOwnProperty.call(ownTextElement, 'innerText')
+    ) {
+      const ownInnerText = ownTextElement.innerText;
+      if (typeof ownInnerText === 'string') {
+        pushChunk(ownInnerText);
+      }
+    }
+    if (branch.block && charCount > 0) pushChunk(' ');
+    if (branch.range) branch.range.end = normalizedLength;
+  }
+
+  if (exceedsLimits()) return null;
   let text = parts.join('');
+  if (limits) return { text, ranges };
   if (stripPua) {
     text = text.replace(/[\uE000-\uF8FF]/g, ' ');
   }
   text = text.replace(/\s+/g, ' ').trim();
-  return maxLen > 0 ? text.slice(0, maxLen) : text;
+  return { text: maxLen > 0 ? text.slice(0, maxLen) : text, ranges };
+}
+
+/**
+ * Extract clean visible text from a subtree across Shadow DOM and <slot> boundaries.
+ * Never leaks <style>, <script>, <noscript>, <template>, or hidden descendant text.
+ */
+export function extractComposedVisibleText(
+  root: Node | null | undefined,
+  options: ComposedVisibleTextOptions = {},
+): string {
+  return root ? (collectComposedVisibleText(root, options)?.text ?? '') : '';
+}
+
+export function indexComposedVisibleText(
+  root: Node,
+  cache: DomQueryCache,
+  limits: VisibleTextIndexLimits,
+) {
+  return collectComposedVisibleText(root, { cache }, limits);
 }

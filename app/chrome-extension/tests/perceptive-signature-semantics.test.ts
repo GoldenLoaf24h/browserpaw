@@ -60,7 +60,7 @@ describe('Perceptive signature semantics', () => {
     expect(signature.stepCurrent).toBeUndefined();
   });
 
-  it('accepts a bare ratio inside an element with progress context', () => {
+  it('does not infer progress from a class name and a bare ratio', () => {
     const wrapper = document.createElement('div');
     wrapper.className = 'question-progress';
     const ratio = document.createElement('span');
@@ -70,7 +70,7 @@ describe('Perceptive signature semantics', () => {
     placeInViewport(wrapper);
     placeInViewport(ratio);
 
-    expect(inPageDetectPerceptiveSignature().progress).toBe('2 / 5');
+    expect(inPageDetectPerceptiveSignature().progress).toBeUndefined();
   });
 
   it('reads native progress and ARIA progressbar values', () => {

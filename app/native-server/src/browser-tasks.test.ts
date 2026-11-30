@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { BrowserTaskManager, type BrowserCall, type BrowserTaskResult } from './browser-tasks';
+import { reserveCommandTab, withCommandTabReservation } from './command-tab-reservation';
 
 const USER_TAB = {
   tabId: 10,
@@ -335,6 +336,202 @@ describe('BrowserTaskManager', () => {
     expect(finished.ok).toBe(true);
     expect(call.mock.calls.map(([name]) => name)).not.toContain('chrome_close_tabs');
     expect(finished.task?.pages).toEqual([]);
+  });
+
+  it('fails closed without a reservation context and blocks concurrent use of a tab', async () => {
+    const storageDir = testDir('tab-reservation');
+    const call = jest.fn<BrowserCall>(async (name: string) => {
+      if (name === 'get_windows_and_tabs') return live();
+      throw new Error(`Unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const started = await manager.execute({ action: 'start', name: 'Reservation' });
+    const taskId = started.task!.id;
+    expect((await manager.execute({ action: 'borrow', taskId, tabId: 10 })).ok).toBe(true);
+
+    expect(reserveCommandTab(10)).toBe(false);
+
+    let release!: () => void;
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const holding = withCommandTabReservation(async () => {
+      expect(reserveCommandTab(10)).toBe(true);
+      entered();
+      await gate;
+    });
+    await enteredPromise;
+
+    try {
+      const blocked = await withCommandTabReservation(() =>
+        manager.callTool(taskId, 'chrome_read_dom', {}),
+      );
+      expect(blocked.structuredContent).toMatchObject({
+        status: 'blocked',
+        code: 'busy',
+        error: 'Another command is running on tab 10.',
+      });
+    } finally {
+      release();
+      await holding;
+    }
+  });
+
+  it('opens a new tab normally when no page lease exists', async () => {
+    const storageDir = testDir('lease-normal-open');
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') return opened(295, String(args.url));
+      if (name === 'get_windows_and_tabs') return live([tab(295, String(args.url))]);
+      throw new Error(`Unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'Normal open' });
+    const result = await manager.execute({
+      action: 'open',
+      taskId: task!.id,
+      url: 'https://normal.example/',
+    });
+    expect(result).toMatchObject({ ok: true, action: 'open', tabId: 295 });
+    expect(result.task?.pages).toEqual([
+      expect.objectContaining({ tabId: 295, documentId: 'doc-295' }),
+    ]);
+    expect(result.task?.pendingCreations).toEqual([]);
+  });
+
+  it('blocks a same-task duplicate tab lease and retains the pending creation receipt', async () => {
+    const storageDir = testDir('lease-same-task');
+    let navigations = 0;
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') {
+        navigations++;
+        return opened(300, String(args.url));
+      }
+      if (name === 'get_windows_and_tabs') {
+        return navigations === 1
+          ? live([tab(300, 'https://first.example/')])
+          : live([tab(300, 'https://reused.example/', true, 'doc-300-reused')]);
+      }
+      throw new Error(`Unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'Same task lease' });
+    const first = await manager.execute({
+      action: 'open',
+      taskId: task!.id,
+      url: 'https://first.example/',
+    });
+    expect(first.ok).toBe(true);
+
+    const duplicate = await manager.execute({
+      action: 'open',
+      taskId: task!.id,
+      url: 'https://reused.example/',
+    });
+    expect(duplicate).toMatchObject({
+      ok: false,
+      action: 'open',
+      status: 'blocked',
+      retry: false,
+      code: 'tab_lease_conflict',
+    });
+    expect(duplicate.error).toContain('already recorded for task');
+    expect(duplicate.error).toContain('different document identity');
+    expect(duplicate.pendingCreation).toMatchObject({ tabId: 300 });
+    expect(duplicate.ledgerPersisted).toBe(true);
+    expect(duplicate.task?.pages).toHaveLength(1);
+    expect(duplicate.task?.pendingCreations).toEqual([expect.objectContaining({ tabId: 300 })]);
+  });
+
+  it('blocks a cross-task duplicate tab lease and retains the pending creation receipt', async () => {
+    const storageDir = testDir('lease-cross-task');
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') return opened(301, String(args.url));
+      if (name === 'get_windows_and_tabs') return live([tab(301, 'https://shared.example/')]);
+      throw new Error(`Unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const firstTask = await manager.execute({ action: 'start', name: 'First lease' });
+    const secondTask = await manager.execute({ action: 'start', name: 'Second lease' });
+    expect(
+      (
+        await manager.execute({
+          action: 'open',
+          taskId: firstTask.task!.id,
+          url: 'https://shared.example/',
+        })
+      ).ok,
+    ).toBe(true);
+
+    const duplicate = await manager.execute({
+      action: 'open',
+      taskId: secondTask.task!.id,
+      url: 'https://shared.example/',
+    });
+    expect(duplicate).toMatchObject({
+      ok: false,
+      action: 'open',
+      status: 'blocked',
+      code: 'tab_lease_conflict',
+    });
+    expect(duplicate.error).toContain(`already leased by active task ${firstTask.task!.id}`);
+    expect(duplicate.pendingCreation).toMatchObject({ tabId: 301 });
+    expect(duplicate.task?.pages).toEqual([]);
+    expect(duplicate.task?.pendingCreations).toHaveLength(1);
+  });
+
+  it('allows the same tabId in a different browser instance', async () => {
+    const storageDir = testDir('lease-browser-instance');
+    let navigations = 0;
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') {
+        navigations++;
+        return opened(302, String(args.url));
+      }
+      if (name === 'get_windows_and_tabs') {
+        return navigations === 1
+          ? live(
+              [tab(302, 'https://browser-one.example/', true, 'doc-browser-1', 'browser-1')],
+              'browser-1',
+            )
+          : live(
+              [tab(302, 'https://browser-two.example/', true, 'doc-browser-2', 'browser-2')],
+              'browser-2',
+            );
+      }
+      throw new Error(`Unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const firstTask = await manager.execute({ action: 'start', name: 'Browser one' });
+    const secondTask = await manager.execute({ action: 'start', name: 'Browser two' });
+    const first = await manager.execute({
+      action: 'open',
+      taskId: firstTask.task!.id,
+      url: 'https://browser-one.example/',
+    });
+    expect(first.task?.pages[0]).toMatchObject({ browserInstanceId: 'browser-1' });
+
+    const second = await manager.execute({
+      action: 'open',
+      taskId: secondTask.task!.id,
+      url: 'https://browser-two.example/',
+    });
+    expect(second).toMatchObject({ ok: true, action: 'open', tabId: 302 });
+    expect(second.task?.pages[0]).toMatchObject({
+      tabId: 302,
+      browserInstanceId: 'browser-2',
+    });
+    const firstStatus = await manager.execute({
+      action: 'status',
+      taskId: firstTask.task!.id,
+    });
+    expect(firstStatus.task?.pages[0]).toMatchObject({
+      tabId: 302,
+      browserInstanceId: 'browser-1',
+    });
   });
 
   it('finish closes owned but not borrowed, while keep turns owned pages over without releasing loans', async () => {
@@ -3099,6 +3296,65 @@ describe('BrowserTaskManager', () => {
     expect(resumed.error).toMatch(/resume.*adopt|pending/i);
   });
 
+  it('refuses to adopt a pending creation leased by another active task and retains the receipt', async () => {
+    const storageDir = testDir('pending-creation-lease-conflict');
+    let inventoryCalls = 0;
+    const call = jest.fn<BrowserCall>(async (name: string) => {
+      if (name === 'chrome_navigate') return opened(126, 'https://pending-lease.example/');
+      if (name === 'get_windows_and_tabs') {
+        inventoryCalls++;
+        return inventoryCalls === 1
+          ? result({
+              browserInstanceId: 'browser-1',
+              windowCount: 1,
+              tabCount: 1,
+              windows: [
+                {
+                  windowId: 1,
+                  tabs: [
+                    { tabId: 126, url: 'https://pending-lease.example/', isAgentManaged: true },
+                  ],
+                },
+              ],
+            })
+          : live([tab(126, 'https://pending-lease.example/', true, 'doc-126')]);
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const first = await manager.execute({ action: 'start', name: 'Pending owner' });
+    const second = await manager.execute({ action: 'start', name: 'Later owner' });
+    const pending = await manager.execute({
+      action: 'open',
+      taskId: first.task!.id,
+      url: 'https://pending-lease.example/',
+    });
+    expect(pending.task?.pendingCreations).toHaveLength(1);
+    const later = await manager.execute({
+      action: 'open',
+      taskId: second.task!.id,
+      url: 'https://pending-lease.example/',
+    });
+    expect(later.ok).toBe(true);
+    expect(later.task?.pages).toEqual([expect.objectContaining({ tabId: 126 })]);
+
+    const resumed = await manager.execute({
+      action: 'resume',
+      taskId: first.task!.id,
+      adopt: true,
+    });
+    expect(resumed).toMatchObject({
+      ok: false,
+      action: 'resume',
+      status: 'blocked',
+      retry: false,
+      code: 'tab_lease_conflict',
+    });
+    expect(resumed.error).toContain(`already leased by active task ${second.task!.id}`);
+    expect(resumed.task?.pages).toEqual([]);
+    expect(resumed.task?.pendingCreations).toEqual([expect.objectContaining({ tabId: 126 })]);
+  });
+
   it('retains a known pending tab only through explicit finish confirmation without closing it', async () => {
     const storageDir = testDir('pending-creation-explicit-retain');
     let inventoryCalls = 0;
@@ -4955,6 +5211,7 @@ describe('BrowserTaskManager', () => {
         ok: true,
         status: 'navigation_pending',
         navigationPending: true,
+        committed: false,
         tabId: 77,
       });
       const pendingStatus = await manager.execute({ action: 'status', taskId: task!.id });

@@ -1,13 +1,11 @@
 import { build } from 'tsup';
 import fs from 'fs';
 import path from 'path';
+import { listBundledRecipeFiles } from '../../scripts/bundled-recipes.cjs';
 
 const distDir = path.join(__dirname, '..', '..', 'dist', 'v5');
 export const PORTABLE_SKILL_EXCLUDED_NAMES = Object.freeze(
   new Set(['AGENTS.md', 'HERMES_PLUGIN_SKILL.md', '.DS_Store', 'Thumbs.db', 'desktop.ini']),
-);
-export const RECIPE_META_FILE_NAMES = Object.freeze(
-  new Set(['AGENTS.md', 'README.md', 'template.md']),
 );
 
 // QUAL-01: Ensure required host wrapper scripts are verified and copied fail-fast
@@ -32,26 +30,6 @@ export function copyRecipeDataFiles(canonicalDir: string, destDir: string): void
     fs.mkdirSync(destDir, { recursive: true });
     fs.copyFileSync(path.join(canonicalDir, name), path.join(destDir, name));
   }
-}
-
-/**
- * Canonical bundled recipe inventory: every non-dotfile *.json/*.md entry under
- * skills/browserpaw/assets/recipes. Build, pack, and smoke checks all derive
- * from this one rule instead of hand-maintained filename lists.
- */
-export function listBundledRecipeFiles(canonicalDir: string): string[] {
-  if (!fs.existsSync(canonicalDir)) return [];
-  return fs
-    .readdirSync(canonicalDir, { withFileTypes: true })
-    .filter(
-      (entry) =>
-        entry.isFile() &&
-        !entry.name.startsWith('.') &&
-        !RECIPE_META_FILE_NAMES.has(entry.name) &&
-        (entry.name.endsWith('.md') || entry.name.endsWith('.json')),
-    )
-    .map((entry) => entry.name)
-    .sort();
 }
 
 export function assertBundledRecipeSet(sourceDir: string, destDir: string): string[] {
@@ -171,6 +149,7 @@ export async function runBuild(): Promise<void> {
   });
 
   copyCliClientFiles(path.join(__dirname, '..'), distDir);
+  fs.copyFileSync(path.join(__dirname, '../../../..', 'NOTICE'), path.join(distDir, 'NOTICE'));
 
   // Copy installation instructions
   const pkgReadme = path.join(__dirname, '..', '..', 'README.md');

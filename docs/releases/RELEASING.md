@@ -59,6 +59,8 @@ The following pwsh example creates a new local directory for this version and pa
 
 ```powershell
 $includeExtension = $false # Set to $true only when the Chrome extension changed in this release.
+node scripts/extension-artifacts.mjs --check-verified-build
+if ($LASTEXITCODE -ne 0) { throw 'Run pnpm verify before packaging.' }
 $releaseDir = Join-Path 'releases' $releaseTag
 if (Test-Path -LiteralPath $releaseDir) { throw "Inspect existing release directory: $releaseDir" }
 New-Item -ItemType Directory -Path $releaseDir -ErrorAction Stop | Out-Null
@@ -73,7 +75,7 @@ Get-FileHash $zipAssets -Algorithm SHA256
 
 Inspect the generated archives: the skill must contain `browserpaw/SKILL.md` plus its referenced resources, and when `browserpaw-extension.zip` is included it must contain `manifest.json` and `browserpaw-build.json` at its root. Do not include local configuration, API keys, caches or developer instruction files. Confirm the embedded version and build ID against the verification report.
 
-From `app/native-server`, run `npm pack --json --pack-destination ABSOLUTE_RELEASE_DIR`. Inspect the resulting `browserpaw-X.Y.Z.tgz` and include it alongside the packaged ZIP(s) in `SHA256SUMS.txt`. Run the isolated browser fixture against the CLI extracted from that tarball.
+From the repository root, run `pnpm pack:native --pack-destination ABSOLUTE_RELEASE_DIR`. The command verifies the complete receipt and required tarball entries before reporting the resulting `browserpaw-X.Y.Z.tgz`. Inspect that tarball and include it alongside the packaged ZIP(s) in `SHA256SUMS.txt`. Run the isolated browser fixture against the CLI extracted from it.
 
 Keep computed SHA-256 values with local release evidence. Do not put build-dependent hashes into tracked notes and trigger a build/hash/rewrite loop. Compare local and downloaded draft assets before publication.
 

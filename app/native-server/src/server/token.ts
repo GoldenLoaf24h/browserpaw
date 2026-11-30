@@ -9,6 +9,12 @@ export const TOKEN_DIR = path.resolve(
 export const TOKEN_FILE = path.join(TOKEN_DIR, 'token');
 
 const TOKEN_PATTERN = /^[0-9a-fA-F]{48}$|^[0-9a-fA-F]{64}$/;
+const TOKEN_READ_LIMIT = 128;
+const TOKEN_READ_FLAGS =
+  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const { assertNoLinks } = require('../cli-files.cjs') as {
+  assertNoLinks(target: string): void;
+};
 
 export function isValidTokenFormat(token: unknown): token is string {
   return typeof token === 'string' && TOKEN_PATTERN.test(token.trim());
@@ -17,23 +23,49 @@ export function isValidTokenFormat(token: unknown): token is string {
 let cachedToken: string | null = null;
 
 export async function initializeBridgeToken(): Promise<string> {
+  assertNoLinks(TOKEN_DIR);
   await fs.promises.mkdir(TOKEN_DIR, { recursive: true, mode: 0o700 });
+  assertNoLinks(TOKEN_FILE);
+  if (process.platform !== 'win32') {
+    const directory = await fs.promises.open(
+      TOKEN_DIR,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY,
+    );
+    try {
+      const stat = await directory.stat();
+      if ((stat.mode & 0o077) !== 0) await directory.chmod(0o700);
+    } finally {
+      await directory.close();
+    }
+  }
 
   try {
-    let content = await fs.promises.readFile(TOKEN_FILE, 'utf8');
-    if (content.trim().length === 0) {
-      for (let attempt = 0; attempt < 5; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        content = await fs.promises.readFile(TOKEN_FILE, 'utf8');
-        if (content.trim().length > 0) break;
+    const handle = await fs.promises.open(TOKEN_FILE, TOKEN_READ_FLAGS);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.nlink !== 1) {
+        throw new Error('Bridge token must be a regular file with one link');
       }
+      if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+        await handle.chmod(0o600);
+      }
+      const bytes = Buffer.alloc(TOKEN_READ_LIMIT);
+      let token = '';
+      for (let attempt = 0; attempt <= 5; attempt++) {
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+        if (bytesRead === bytes.length) break;
+        token = bytes.toString('utf8', 0, bytesRead).trim();
+        if (token || attempt === 5) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      if (!isValidTokenFormat(token)) {
+        throw new Error('Corrupt bridge token in ' + TOKEN_FILE + ': format invalid');
+      }
+      cachedToken = token;
+      return token;
+    } finally {
+      await handle.close();
     }
-    const trimmed = content.trim();
-    if (!isValidTokenFormat(trimmed)) {
-      throw new Error('Corrupt bridge token in ' + TOKEN_FILE + ': format invalid');
-    }
-    cachedToken = trimmed;
-    return cachedToken;
   } catch (err: any) {
     if (err.code !== 'ENOENT') {
       throw err;
@@ -58,17 +90,28 @@ export async function initializeBridgeToken(): Promise<string> {
 }
 
 export function readBridgeToken(): string {
-  let content: string;
+  let token: string;
   try {
-    content = fs.readFileSync(TOKEN_FILE, 'utf8');
+    assertNoLinks(TOKEN_FILE);
+    const descriptor = fs.openSync(TOKEN_FILE, TOKEN_READ_FLAGS);
+    try {
+      const stat = fs.fstatSync(descriptor);
+      if (!stat.isFile() || stat.nlink !== 1) {
+        throw new Error('Bridge token must be a regular file with one link');
+      }
+      const bytes = Buffer.alloc(TOKEN_READ_LIMIT);
+      const count = fs.readSync(descriptor, bytes, 0, bytes.length, 0);
+      token = count === bytes.length ? '' : bytes.toString('utf8', 0, count).trim();
+    } finally {
+      fs.closeSync(descriptor);
+    }
   } catch (err: any) {
     throw new Error('Bridge token not found or unreadable at ' + TOKEN_FILE + ': ' + err.message);
   }
-  const trimmed = content.trim();
-  if (!isValidTokenFormat(trimmed)) {
+  if (!isValidTokenFormat(token)) {
     throw new Error('Corrupt bridge token in ' + TOKEN_FILE + ': format invalid');
   }
-  return trimmed;
+  return token;
 }
 
 export function getBridgeToken(): string {

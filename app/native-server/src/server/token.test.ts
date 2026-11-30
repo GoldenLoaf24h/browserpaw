@@ -93,6 +93,20 @@ describe('token: Native Bridge credentials lifecycle & isolation', () => {
     expect(fs.readFileSync(TOKEN_FILE, 'utf8').trim()).toBe(existing64);
   });
 
+  if (process.platform !== 'win32') {
+    it('restricts the existing bridge directory and token file without rotating the token', async () => {
+      const existing = crypto.randomBytes(32).toString('hex');
+      fs.mkdirSync(TOKEN_DIR, { recursive: true });
+      fs.writeFileSync(TOKEN_FILE, existing, 'utf8');
+      fs.chmodSync(TOKEN_DIR, 0o755);
+      fs.chmodSync(TOKEN_FILE, 0o644);
+
+      await expect(initializeBridgeToken()).resolves.toBe(existing);
+      expect(fs.statSync(TOKEN_DIR).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(TOKEN_FILE).mode & 0o777).toBe(0o600);
+    });
+  }
+
   it('readBridgeToken does not create directory or file when missing', () => {
     expect(() => readBridgeToken()).toThrow(/not found or unreadable/i);
     expect(fs.existsSync(TOKEN_DIR)).toBe(false);

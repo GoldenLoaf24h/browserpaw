@@ -1,4 +1,4 @@
-import { getShadowRoot } from '../dom-indexer';
+import { getShadowRoot } from './composed-dom';
 
 export interface SemanticMarkdownOptions {
   includeLinks?: boolean;
