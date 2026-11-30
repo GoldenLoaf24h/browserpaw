@@ -70,6 +70,8 @@ try {
   );
   write(path.join(root, 'plugins/browserpaw/skills/browserpaw/AGENTS.md'), 'internal\n');
   assert.match(syncSkills(root, { check: true }).problems.join('\n'), /Excluded: AGENTS\.md/);
+  write(path.join(root, 'plugins/browserpaw/skills/browserpaw/.DS_Store'), 'junk\n');
+  assert.match(syncSkills(root, { check: true }).problems.join('\n'), /Excluded: \.DS_Store/);
   fs.rmSync(path.join(root, 'plugins/browserpaw-claude/skills/browserpaw/scripts'), {
     recursive: true,
   });

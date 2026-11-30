@@ -94,6 +94,40 @@ describe('JavaScript execution outcome classification', () => {
     delete (chrome as unknown as { scripting?: unknown }).scripting;
   });
 
+  it.each([
+    {
+      value: { name: 'fixture', token: 'fixture-secret' },
+      expected: { name: 'fixture', token: '<redacted>' },
+    },
+    {
+      value: { ['__proto__']: { token: 'fixture-secret' } },
+      expected: { ['__proto__']: { token: '<redacted>' } },
+    },
+    { value: [1, { nested: true }], expected: [1, { nested: true }] },
+    { value: '{"name":"literal"}', expected: undefined },
+    { value: { large: 'x'.repeat(400) }, expected: undefined, maxOutputBytes: 100 },
+  ])(
+    'exposes sanitized structured results only for complete objects and arrays',
+    async ({ value, expected, maxOutputBytes }) => {
+      vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, fn) =>
+        fn(),
+      );
+      vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({ result: { value } });
+
+      const result = await javascriptTool.execute({
+        code: 'return document.title;',
+        tabId: 42,
+        maxOutputBytes,
+      });
+      expect(result.isError).toBe(false);
+      const payload = JSON.parse((result.content[0] as { text: string }).text);
+
+      expect(payload.resultValue).toEqual(expected);
+      if (expected) expect(JSON.parse(payload.result)).toEqual(expected);
+      if (maxOutputBytes) expect(payload.truncated).toBe(true);
+    },
+  );
+
   it('never replays root JavaScript through scripting after Runtime.evaluate was dispatched', async () => {
     let sideEffects = 0;
     let scriptingRuns = 0;
@@ -516,6 +550,7 @@ describe('D-15 scripting fallback teardown', () => {
       polyfillActiveDuringEval: true,
       pageGlobalsUntouched: true,
     });
+    expect(payload.resultValue).toEqual(JSON.parse(payload.result));
 
     expect(Document.prototype.querySelector).toBe(orig.docQS);
     expect(Document.prototype.querySelectorAll).toBe(orig.docQSA);

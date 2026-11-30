@@ -65,6 +65,7 @@ import {
   inPageLocateByText,
   getAriaLabelledByText,
   getNativeLabelText,
+  getReferencedSvgName,
   type LocateByLabelOptions,
   type LocateByRoleOptions,
   type LocateByTextOptions,
@@ -83,11 +84,7 @@ import {
 } from './dom-indexer/smart-scroll';
 import { renderCompactElementLine } from './dom-indexer/compact-renderer';
 import { isClippedOutOfView } from './dom-indexer/inpage-interactions';
-import {
-  OVERLAY_OCCLUDER_SELECTOR,
-  planScrollToReveal,
-  scrollToRevealOccludedControl,
-} from './dom-indexer/occlusion-scroll';
+import { planScrollToReveal, scrollToRevealOccludedControl } from './dom-indexer/occlusion-scroll';
 
 export {
   derefElement,
@@ -585,6 +582,8 @@ const PRUNER_ATTRS_TO_KEEP = [
   'aria-required',
   'aria-describedby',
   'aria-errormessage',
+  'multiple',
+  'size',
 ] as const;
 const FORM_CONSTRAINT_ATTRS = ['pattern', 'min', 'max', 'minlength', 'maxlength', 'step'] as const;
 
@@ -684,6 +683,7 @@ export function extractCleanElementText(
               else if (svgAria) text = svgAria;
               else if (svgTitle) text = svgTitle;
               else if (anyInnerAria) text = anyInnerAria;
+              else text = getReferencedSvgName(querySelectorDeep('svg use', el), domCache);
             } catch {}
           }
         }
@@ -863,8 +863,12 @@ export function detectEditorSemantics(el: Element): {
 }
 
 /**
- * Detect fixed/sticky top and bottom occlusion bars (navbars, sticky headers, floating toolbars).
- * Returns safe margins to ensure elements scrolled or targeted are not occluded.
+ * Measure fixed/sticky chrome that actually intersects a viewport edge.
+ *
+ * Kept as an exported compatibility helper for callers that still need a coarse
+ * margin (smart scrolling, diagnostics, external imports). Locating and action
+ * point selection no longer use it: they prove reachability with a live hit test.
+ * There is deliberately no tag/class allowlist, width ratio, height band, or cap.
  */
 export function getStickyOcclusionMargins(
   win: Window,
@@ -875,31 +879,251 @@ export function getStickyOcclusionMargins(
   try {
     const doc = win.document;
     if (!doc || typeof doc.querySelectorAll !== 'function') return { top: 0, bottom: 0 };
-    const vpW = win.innerWidth || 1280;
-    const vpH = win.innerHeight || 800;
-    const candidates = doc.querySelectorAll(
-      'header, nav, [role="banner"], [role="navigation"], [class*="header" i], [class*="nav" i], [class*="topbar" i], [class*="toolbar" i], [class*="floating" i], [class*="sticky" i], [class*="fixed" i]',
-    );
+    const vpH = win.innerHeight || doc.documentElement?.clientHeight || 800;
+    const candidates = doc.querySelectorAll('*');
     for (const c of Array.from(candidates)) {
       if (!(c instanceof (win as any).HTMLElement)) continue;
       if (target && composedContains(c, target)) continue;
-      const s = win.getComputedStyle(c);
-      if (s.position === 'fixed' || s.position === 'sticky') {
-        const r = c.getBoundingClientRect();
-        if (r.width >= vpW * 0.4 && r.height >= 20 && r.height <= vpH * 0.4) {
-          if (r.top <= 15) {
-            topMargin = Math.max(topMargin, Math.round(r.bottom));
-          } else if (r.bottom >= vpH - 15) {
-            bottomMargin = Math.max(bottomMargin, Math.round(vpH - r.top));
-          }
-        }
+      let s: CSSStyleDeclaration;
+      try {
+        s = win.getComputedStyle(c);
+      } catch {
+        continue;
+      }
+      if (s.position !== 'fixed' && s.position !== 'sticky') continue;
+      if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') {
+        continue;
+      }
+      if (s.pointerEvents === 'none') continue;
+      const r = c.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.top <= 0.5 && r.bottom > 0) {
+        topMargin = Math.max(topMargin, Math.round(r.bottom));
+      }
+      if (r.bottom >= vpH - 0.5 && r.top < vpH) {
+        bottomMargin = Math.max(bottomMargin, Math.round(vpH - r.top));
       }
     }
   } catch {}
-  return {
-    top: Math.min(topMargin, 160),
-    bottom: Math.min(bottomMargin, 160),
+  return { top: topMargin, bottom: bottomMargin };
+}
+
+export interface PointerPoint {
+  x: number;
+  y: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+export interface PointerReachability {
+  status: 'reachable' | 'blocked' | 'unknown';
+  point?: PointerPoint;
+  blockers: Set<Element>;
+  occludedBy?: string;
+  sampled: number;
+  blockedSamples: number;
+  unknownSamples: number;
+}
+
+/** Raw paint-order stack at a viewport point, or null when the environment has no usable hit test. */
+export function getHitStackAt(x: number, y: number, doc?: Document | null): Element[] | null {
+  const targetDoc = doc ?? (typeof document !== 'undefined' ? document : null);
+  if (!targetDoc || typeof (targetDoc as any).elementsFromPoint !== 'function') return null;
+  try {
+    const stack = (targetDoc as any).elementsFromPoint(x, y);
+    if (!Array.isArray(stack) || stack.length === 0) return null;
+    return stack.filter((entry): entry is Element => Boolean(entry) && entry.nodeType === 1);
+  } catch {
+    return null;
+  }
+}
+
+function isLabelControlFor(node: Element, target: Element): boolean {
+  if (node.tagName?.toLowerCase() !== 'label') return false;
+  const label = node as HTMLLabelElement;
+  return label.control === target || (Boolean(target.id) && label.htmlFor === target.id);
+}
+
+function hitBelongsToTarget(hit: Element, target: Element): boolean {
+  if (hit === target || isLabelControlFor(hit, target)) return true;
+  return composedContains(target, hit);
+}
+
+function pointerBlockingStyle(node: Element, win: Window): CSSStyleDeclaration | null {
+  try {
+    const style = win.getComputedStyle(node);
+    if (!style) return null;
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse'
+    ) {
+      return null;
+    }
+    if (style.pointerEvents === 'none') return null;
+    return style;
+  } catch {
+    return null;
+  }
+}
+
+function describePointerOccluder(node: Element): string {
+  const tag = node.tagName?.toLowerCase() || 'element';
+  const id = node.id ? `#${node.id}` : '';
+  return `${tag}${id}`;
+}
+
+function probeTargetPoint(
+  target: Element,
+  x: number,
+  y: number,
+  win: Window,
+): { status: 'reachable' | 'blocked' | 'unknown'; blockers: Element[]; top: Element | null } {
+  const doc = target.ownerDocument;
+  let hit: Element | null = null;
+  let threw = false;
+  try {
+    hit =
+      deepElementFromPoint(x, y, doc) ||
+      (typeof doc.elementFromPoint === 'function' ? doc.elementFromPoint(x, y) : null);
+  } catch {
+    threw = true;
+  }
+  if (!hit) return { status: threw ? 'unknown' : 'unknown', blockers: [], top: null };
+  if (hitBelongsToTarget(hit, target)) return { status: 'reachable', blockers: [], top: hit };
+
+  const blockers: Element[] = [];
+  const stack = getHitStackAt(x, y, doc);
+  if (stack) {
+    for (const layer of stack) {
+      // Reaching the target (or one of its ancestors) means everything later in
+      // the paint stack is behind it and cannot intercept the pointer.
+      if (layer === target || composedContains(layer, target) || composedContains(target, layer)) {
+        break;
+      }
+      if (pointerBlockingStyle(layer, win)) blockers.push(layer);
+    }
+  }
+  if (blockers.length === 0) {
+    if (pointerBlockingStyle(hit, win)) blockers.push(hit);
+    else return { status: 'unknown', blockers: [], top: hit };
+  }
+  return { status: 'blocked', blockers, top: hit };
+}
+
+/**
+ * Prove pointer reachability with real hit-test evidence.
+ *
+ * Probes the geometric center first, then near-edge insets of the actual clipped
+ * visible rect, then points just outside every discovered occluder boundary. A
+ * point is only "reachable" when the top pointer-receiving element is the target,
+ * one of its descendants/ancestors, or its associated label. Transparency is not
+ * treated as click-through: an external element that receives the pointer blocks.
+ */
+export function probeElementPointerReachability(
+  target: Element,
+  rect: DOMRect,
+  win: Window = target.ownerDocument?.defaultView || window,
+  options?: { maxProbes?: number },
+): PointerReachability {
+  const result: PointerReachability = {
+    status: 'unknown',
+    blockers: new Set<Element>(),
+    sampled: 0,
+    blockedSamples: 0,
+    unknownSamples: 0,
   };
+  if (!rect || rect.width <= 0 || rect.height <= 0) return result;
+
+  const vw = win.innerWidth || 0;
+  const vh = win.innerHeight || 0;
+  const left = Math.max(0, rect.left);
+  const top = Math.max(0, rect.top);
+  const right = Math.min(vw, rect.right);
+  const bottom = Math.min(vh, rect.bottom);
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0) return result;
+
+  const maxProbes = Math.max(8, options?.maxProbes ?? 48);
+  const insetX = Math.min(4, width * 0.08);
+  const insetY = Math.min(4, height * 0.08);
+  const centerX = left + width / 2;
+  const centerY = top + height / 2;
+  const seen = new Set<string>();
+  const queue: Array<{ x: number; y: number }> = [];
+  const enqueue = (x: number, y: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const cx = Math.max(left, Math.min(right, x));
+    const cy = Math.max(top, Math.min(bottom, y));
+    if (cx < 0 || cy < 0 || cx >= vw || cy >= vh) return;
+    const key = `${Math.round(cx * 10)}:${Math.round(cy * 10)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    queue.push({ x: cx, y: cy });
+  };
+
+  // Center first, then the near-edge inset points that expose narrow slivers.
+  enqueue(centerX, centerY);
+  enqueue(left + insetX, centerY);
+  enqueue(right - insetX, centerY);
+  enqueue(centerX, top + insetY);
+  enqueue(centerX, bottom - insetY);
+  enqueue(left + insetX, top + insetY);
+  enqueue(right - insetX, top + insetY);
+  enqueue(left + insetX, bottom - insetY);
+  enqueue(right - insetX, bottom - insetY);
+
+  while (queue.length > 0 && result.sampled < maxProbes) {
+    const point = queue.shift()!;
+    result.sampled++;
+    const probe = probeTargetPoint(target, point.x, point.y, win);
+    if (probe.status === 'reachable') {
+      result.status = 'reachable';
+      result.point = {
+        x: Math.round(point.x),
+        y: Math.round(point.y),
+        offsetX: point.x - rect.left,
+        offsetY: point.y - rect.top,
+      };
+      return result;
+    }
+    if (probe.status === 'unknown') {
+      result.unknownSamples++;
+      continue;
+    }
+
+    result.blockedSamples++;
+    if (!result.occludedBy && probe.top) result.occludedBy = describePointerOccluder(probe.top);
+    for (const blocker of probe.blockers) {
+      result.blockers.add(blocker);
+      let bRect: DOMRect | null = null;
+      try {
+        bRect = blocker.getBoundingClientRect();
+      } catch {}
+      if (!bRect || bRect.width <= 0 || bRect.height <= 0) continue;
+
+      // Adaptive occluder-boundary probing: an uncovered sliver often starts a
+      // couple of pixels outside the blocker, not on a ratio grid.
+      enqueue(bRect.left - 2, point.y);
+      enqueue(bRect.right + 2, point.y);
+      enqueue(point.x, bRect.top - 2);
+      enqueue(point.x, bRect.bottom + 2);
+      enqueue(bRect.left - 2, centerY);
+      enqueue(bRect.right + 2, centerY);
+      enqueue(centerX, bRect.top - 2);
+      enqueue(centerX, bRect.bottom + 2);
+      enqueue(bRect.left - 2, bRect.top - 2);
+      enqueue(bRect.right + 2, bRect.bottom + 2);
+    }
+  }
+
+  if (result.blockedSamples > 0 && result.unknownSamples === 0) {
+    result.status = 'blocked';
+  } else {
+    result.status = 'unknown';
+  }
+  return result;
 }
 
 /**
@@ -933,6 +1157,26 @@ export function flattenCompositeCards(
   domCache?: DomQueryCache,
 ): number {
   if (!candidates || candidates.length < 3) return 0;
+
+  const DISTINCT_CARD_CONTROL_SELECTOR =
+    'button, a[href], input, textarea, select, [role="button"], [role="link"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="textbox"], [role="slider"], [role="spinbutton"], [role="menuitem"], [role="option"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]';
+  const DESCRIPTION_BLOCKING_CONTROL_SELECTOR =
+    'button, input, textarea, select, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="slider"], [role="spinbutton"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]';
+
+  const isDistinctCardControl = (node: Element): boolean => {
+    try {
+      return Boolean(composedClosest(node, DISTINCT_CARD_CONTROL_SELECTOR));
+    } catch {
+      return false;
+    }
+  };
+  const isDescriptionBlockingControl = (node: Element): boolean => {
+    try {
+      return Boolean(composedClosest(node, DESCRIPTION_BLOCKING_CONTROL_SELECTOR));
+    } catch {
+      return false;
+    }
+  };
 
   // Group candidate elements by their closest ancestor card container
   const cardMap = new Map<Element, Array<(typeof candidates)[0]>>();
@@ -979,10 +1223,7 @@ export function flattenCompositeCards(
     const infoTexts: string[] = [];
     for (const it of items) {
       // Exclude action buttons, checkboxes, radios from the card description
-      const isControl = it.node.matches?.(
-        'button, [role="button"], input[type="checkbox"], input[type="radio"], [role="checkbox"]',
-      );
-      if (isControl) continue;
+      if (isDescriptionBlockingControl(it.node)) continue;
 
       const t = extractCleanElementText(it.node, maxTextLength, domCache);
       if (t) {
@@ -1075,13 +1316,18 @@ export function flattenCompositeCards(
     for (const it of items) {
       if (it === primaryCandidate) continue;
       if ((it as any).isTableStructure) continue;
-      const isControl = it.node.matches?.(
-        'button, [role="button"], input[type="checkbox"], input[type="radio"], [role="checkbox"]',
-      );
+      // Never swallow a distinct interactive control into decorative card text.
+      // Toggles, switches, checkboxes, secondary buttons, links and inputs keep
+      // their own reference so they remain discoverable and actionable.
+      const isControl = isDistinctCardControl(it.node);
       const trigger = detectActionTrigger(it.node, primaryHref);
       if (trigger.isTrigger) {
         (it as any).isActionTrigger = true;
         (it as any).actionTriggerType = trigger.type;
+        it.isInteractive = true;
+      } else if (isControl) {
+        (it as any).isActionTrigger = true;
+        (it as any).actionTriggerType = 'control';
         it.isInteractive = true;
       } else if (!isControl) {
         it.isCardSecondary = true;
@@ -1583,171 +1829,49 @@ export function inPageDOMPruner(options?: {
     occludedBy?: string;
     occludingElements?: Set<Element>;
     safeClickPoint: { x: number; y: number; offsetX: number; offsetY: number };
+    probeStatus: 'complete' | 'unknown';
   }
 
-  /**
-   * 9-point grid occlusion sampling (3x3 grid at 15%, 50%, 85% width/height).
-   * Determines whether an element is fully occluded, partially occluded, or clear,
-   * and calculates the optimal unoccluded safe click point.
-   */
   function checkOcclusionGrid(el: Element, rect: DOMRect): OcclusionResult {
-    const visibleLeft = Math.max(0, rect.left);
-    const visibleTop = Math.max(0, rect.top);
-    const visibleRight = Math.min(winWidth, rect.right);
-    const visibleBottom = Math.min(winHeight, rect.bottom);
-    const visibleWidth = visibleRight - visibleLeft;
-    const visibleHeight = visibleBottom - visibleTop;
-
     const defaultCenter = {
       x: Math.round(rect.left + rect.width / 2),
       y: Math.round(rect.top + rect.height / 2),
       offsetX: rect.width / 2,
       offsetY: rect.height / 2,
     };
-
-    if (rect.width <= 0 || rect.height <= 0) {
-      return { isFullyOccluded: false, isOccluded: false, safeClickPoint: defaultCenter };
-    }
-
-    if (visibleWidth <= 0 || visibleHeight <= 0) {
-      return { isFullyOccluded: false, isOccluded: false, safeClickPoint: defaultCenter };
-    }
-
-    const makeSamplePoint = (px: number, py: number) => ({
-      x: Math.round(px),
-      y: Math.round(py),
-      offsetX: px - rect.left,
-      offsetY: py - rect.top,
-    });
-
-    const ratios = [0.15, 0.5, 0.85];
-    let totalSampled = 0;
-    let occludedCount = 0;
-    let primaryOccluder: string | undefined = undefined;
-    let occludingElements: Set<Element> | undefined;
-    const clearPoints: Array<{ x: number; y: number; offsetX: number; offsetY: number }> = [];
-    let centerClearPoint: { x: number; y: number; offsetX: number; offsetY: number } | null = null;
-
-    for (const ry of ratios) {
-      for (const rx of ratios) {
-        const px = visibleLeft + visibleWidth * rx;
-        const py = visibleTop + visibleHeight * ry;
-
-        if (px < 0 || py < 0 || px >= winWidth || py >= winHeight) {
-          continue;
-        }
-        totalSampled++;
-
-        let topEl: Element | null = null;
-        try {
-          topEl = deepElementFromPoint(px, py);
-          if (!topEl && typeof document.elementFromPoint === 'function') {
-            topEl = document.elementFromPoint(px, py);
-          }
-        } catch {}
-
-        if (!topEl || topEl === el || composedContains(el, topEl) || composedContains(topEl, el)) {
-          const pt = makeSamplePoint(px, py);
-          clearPoints.push(pt);
-          if (rx === 0.5 && ry === 0.5) centerClearPoint = pt;
-          continue;
-        }
-
-        try {
-          const topStyle = getCachedComputedStyle(topEl, window, domCache);
-          if (!topStyle) continue;
-          const isVisible = topStyle.display !== 'none' && topStyle.visibility !== 'hidden';
-          const isPointerBlocking = topStyle.pointerEvents !== 'none';
-          const hasSignificantOpacity = parseFloat(topStyle.opacity || '1') >= 0.35;
-
-          if (
-            isVisible &&
-            isPointerBlocking &&
-            (hasSignificantOpacity || composedClosest(topEl, OVERLAY_OCCLUDER_SELECTOR))
-          ) {
-            occludedCount++;
-            (occludingElements ??= new Set()).add(topEl);
-            if (!primaryOccluder) {
-              const tag = topEl.tagName?.toLowerCase() || 'element';
-              const id = topEl.id ? `#${topEl.id}` : '';
-              primaryOccluder = `${tag}${id}`;
-            }
-            continue;
-          }
-        } catch {}
-
-        const pt = makeSamplePoint(px, py);
-        clearPoints.push(pt);
-        if (rx === 0.5 && ry === 0.5) centerClearPoint = pt;
-      }
-    }
-
-    if (totalSampled > 0 && occludedCount === totalSampled) {
+    const probe = probeElementPointerReachability(el, rect, window);
+    if (probe.status === 'reachable' && probe.point) {
       return {
-        isFullyOccluded: true,
-        isOccluded: true,
-        occludedBy: primaryOccluder,
-        occludingElements,
-        safeClickPoint: defaultCenter,
+        isFullyOccluded: false,
+        isOccluded: probe.blockedSamples > 0,
+        occludedBy: probe.blockedSamples > 0 ? probe.occludedBy : undefined,
+        occludingElements: probe.blockers.size > 0 ? probe.blockers : undefined,
+        safeClickPoint: probe.point,
+        probeStatus: 'complete',
       };
     }
 
-    const isPartiallyOccluded = occludedCount > 0;
-    let safePoint = defaultCenter;
-
-    if (clearPoints.length > 0) {
-      // Prefer the geometric center whenever it is unoccluded. Previously a
-      // partially occluded element skipped this branch and averaged every clear
-      // sample, which biased the point toward whichever 15%/85% column survived.
-      // On a ~40px control that is a +8..+18px drift off center — enough to land
-      // on a neighbouring element. Centre-first removes that bias.
-      if (centerClearPoint) {
-        safePoint = centerClearPoint;
-      } else {
-        const avgOffsetX = clearPoints.reduce((sum, p) => sum + p.offsetX, 0) / clearPoints.length;
-        const avgOffsetY = clearPoints.reduce((sum, p) => sum + p.offsetY, 0) / clearPoints.length;
-        const avgX = Math.round(rect.left + avgOffsetX);
-        const avgY = Math.round(rect.top + avgOffsetY);
-
-        let centroidClear = false;
-        try {
-          const topAtAvg =
-            deepElementFromPoint(avgX, avgY) ||
-            (typeof document.elementFromPoint === 'function'
-              ? document.elementFromPoint(avgX, avgY)
-              : null);
-          if (
-            !topAtAvg ||
-            topAtAvg === el ||
-            composedContains(el, topAtAvg) ||
-            composedContains(topAtAvg, el)
-          ) {
-            centroidClear = true;
-          }
-        } catch {}
-
-        if (centroidClear) {
-          safePoint = { x: avgX, y: avgY, offsetX: avgOffsetX, offsetY: avgOffsetY };
-        } else {
-          let bestDist = Infinity;
-          let bestPt = clearPoints[0];
-          for (const pt of clearPoints) {
-            const d = Math.hypot(pt.x - avgX, pt.y - avgY);
-            if (d < bestDist) {
-              bestDist = d;
-              bestPt = pt;
-            }
-          }
-          safePoint = bestPt;
-        }
-      }
+    if (probe.status === 'blocked' && probe.blockedSamples > 0) {
+      safeClickPointWeakMap.delete(el);
+      return {
+        isFullyOccluded: true,
+        isOccluded: true,
+        occludedBy: probe.occludedBy,
+        occludingElements: probe.blockers.size > 0 ? probe.blockers : undefined,
+        safeClickPoint: defaultCenter,
+        probeStatus: 'complete',
+      };
     }
 
+    // No usable hit test, or the probe budget ended with unclassified points.
+    // Keep the control and its undiscovered state instead of dropping it.
     return {
       isFullyOccluded: false,
-      isOccluded: isPartiallyOccluded,
-      occludedBy: isPartiallyOccluded ? primaryOccluder : undefined,
-      safeClickPoint: safePoint,
+      isOccluded: probe.blockedSamples > 0,
+      occludedBy: probe.blockedSamples > 0 ? probe.occludedBy : undefined,
+      occludingElements: probe.blockers.size > 0 ? probe.blockers : undefined,
+      safeClickPoint: defaultCenter,
+      probeStatus: 'unknown',
     };
   }
 
@@ -1755,14 +1879,53 @@ export function inPageDOMPruner(options?: {
     const tag = el.tagName?.toLowerCase() || '';
     if (tag === 'ins' && el.classList?.contains?.('adsbygoogle')) return true;
     const idAndClass = `${el.id || ''} ${(el as HTMLElement).className || ''}`.toLowerCase();
-    if (
+    const adIdentity =
       /(^|[\s_-])(adsbygoogle|google[-_]?ads?|ad[-_]?banner|ad[-_]?wrapper|ad[-_]?container|taboola|outbrain|sponsored[-_]?post|advertisement)([\s_-]|$)/i.test(
         idAndClass,
-      )
-    ) {
-      return true;
+      );
+    if (!adIdentity) return false;
+
+    const isVisibleControl = (control: Element): boolean => {
+      if (
+        control.hasAttribute('hidden') ||
+        control.hasAttribute('inert') ||
+        control.getAttribute('aria-hidden') === 'true'
+      ) {
+        return false;
+      }
+      let style: CSSStyleDeclaration | null = null;
+      try {
+        style = getCachedComputedStyle(control, window, domCache);
+      } catch {}
+      if (
+        style &&
+        (style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.visibility === 'collapse' ||
+          style.pointerEvents === 'none')
+      ) {
+        return false;
+      }
+      let rect: DOMRect | null = null;
+      try {
+        rect = getCachedBoundingClientRect(control, domCache);
+      } catch {}
+      return Boolean(rect && (rect.width > 0 || rect.height > 0));
+    };
+
+    // An ad-sounding ancestor is not permission to drop the interactive page
+    // inside it. A visible control at or below the node keeps the subtree.
+    const controlSelector =
+      'button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="textbox"], [role="slider"], [role="spinbutton"], [role="menuitem"], [role="option"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [tabindex]:not([tabindex="-1"])';
+    try {
+      if (el.matches(controlSelector) && isVisibleControl(el)) return false;
+    } catch {}
+    const controls = querySelectorAllDeep(controlSelector, el);
+    for (const control of controls) {
+      if (control === el) continue;
+      if (isVisibleControl(control)) return false;
     }
-    return false;
+    return true;
   }
 
   function isInformationalNode(el: Element): boolean {
@@ -1952,7 +2115,11 @@ export function inPageDOMPruner(options?: {
     const attributes: Record<string, string> = {};
     for (const attr of PRUNER_ATTRS_TO_KEEP) {
       const val = cand.node.getAttribute(attr);
-      if (val) attributes[attr] = val.slice(0, 100);
+      if (val) {
+        attributes[attr] = val.slice(0, 100);
+      } else if (val !== null && attr === 'multiple') {
+        attributes[attr] = '';
+      }
     }
     if (typeof cand.node.getAttributeNames === 'function') {
       for (const attr of cand.node.getAttributeNames()) {
@@ -2014,7 +2181,8 @@ export function inPageDOMPruner(options?: {
       const node = cand.node as HTMLInputElement;
       const inputType = (attributes.type || node.getAttribute('type') || '').toLowerCase();
       if (cand.tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
-        attributes['checked'] = node.checked ? 'true' : 'false';
+        attributes['checked'] =
+          inputType === 'checkbox' && node.indeterminate ? 'mixed' : String(node.checked);
       }
       if (cand.tag === 'option') {
         attributes['selected'] = (node as unknown as HTMLOptionElement).selected ? 'true' : 'false';
@@ -2332,22 +2500,19 @@ export function actionPointForElement(
 
   const vw = typeof view?.innerWidth === 'number' && view.innerWidth > 0 ? view.innerWidth : 1280;
   const vh = typeof view?.innerHeight === 'number' && view.innerHeight > 0 ? view.innerHeight : 800;
-  const margins = getStickyOcclusionMargins(view, target);
-  const safeTop = margins.top > 0 ? margins.top : 0;
-  const safeBottom = margins.bottom > 0 ? vh - margins.bottom : vh;
 
   let best = null;
   for (const rect of rects) {
     const left = Math.max(0, rect.left);
-    const top = Math.max(safeTop, rect.top);
+    const top = Math.max(0, rect.top);
     const right = Math.min(vw, rect.right);
-    const bottom = Math.min(safeBottom, rect.bottom);
+    const bottom = Math.min(vh, rect.bottom);
     const visibleArea = Math.max(0, right - left) * Math.max(0, bottom - top);
 
     const centerX = (rect.left + rect.right) / 2;
     const centerY = (rect.top + rect.bottom) / 2;
     const distanceX = centerX - Math.max(0, Math.min(vw, centerX));
-    const distanceY = centerY - Math.max(safeTop, Math.min(safeBottom, centerY));
+    const distanceY = centerY - Math.max(0, Math.min(vh, centerY));
     const viewportDistance = distanceX * distanceX + distanceY * distanceY;
 
     if (
@@ -2360,6 +2525,13 @@ export function actionPointForElement(
   }
 
   if (best && best.visibleArea > 0) {
+    // An already reachable point wins immediately, even at y=10 near the edge.
+    // This keeps edge controls and virtualized rows from being remounted by an
+    // unnecessary scroll.
+    const probe = probeElementPointerReachability(target, best.rect, view);
+    if (probe.status === 'reachable' && probe.point) {
+      return { x: probe.point.x, y: probe.point.y };
+    }
     return {
       x: (best.left + best.right) / 2,
       y: (best.top + best.bottom) / 2,
@@ -2490,23 +2662,12 @@ export function extractElementLocationDetails(
   const initialRect = el.getBoundingClientRect();
   const vh = win.innerHeight || 0;
   const vw = win.innerWidth || 0;
-  const margins = getStickyOcclusionMargins(win, el);
-  const elStyle = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
-  const scrollMarginTop = parseFloat(elStyle?.scrollMarginTop || '0') || 0;
-  const scrollMarginBottom = parseFloat(elStyle?.scrollMarginBottom || '0') || 0;
-  const safeTop = Math.min(Math.max(margins.top, scrollMarginTop, 80), Math.round(vh * 0.35));
-  const safeBottom = Math.min(
-    Math.max(margins.bottom, scrollMarginBottom, 80),
-    Math.round(vh * 0.35),
-  );
-  const minSafeTop = safeTop;
-  const maxSafeBottom = Math.max(minSafeTop, vh - safeBottom);
 
   const inViewport =
     vh > 0 &&
     vw > 0 &&
-    initialRect.top >= minSafeTop &&
-    initialRect.bottom <= maxSafeBottom &&
+    initialRect.top >= 0 &&
+    initialRect.bottom <= vh &&
     initialRect.left >= 0 &&
     initialRect.right <= vw &&
     initialRect.width > 0 &&
@@ -2515,140 +2676,102 @@ export function extractElementLocationDetails(
   const clippedOut =
     initialRect.width > 0 && initialRect.height > 0 && isClippedOutOfView(el, initialRect, win);
 
-  if ((!inViewport || clippedOut) && allowScroll) {
-    // Try local scroll first
-    const point = actionPointForElement(el, win);
-    if (point) {
-      const scrollReq = scrollRequestForPoint(el, point.x, point.y);
-      if (scrollReq && (scrollReq.deltaX || scrollReq.deltaY)) {
-        let ancestor = composedParent(el);
-        let scrolled = false;
-        while (ancestor && !scrolled) {
-          if (ancestor !== el.ownerDocument.body && ancestor !== el.ownerDocument.documentElement) {
-            const style = win.getComputedStyle(ancestor);
-            const canScrollX =
-              /^(auto|scroll|overlay)$/.test(style.overflowX) &&
-              ancestor.scrollWidth > ancestor.clientWidth + 1;
-            const canScrollY =
-              /^(auto|scroll|overlay)$/.test(style.overflowY) &&
-              ancestor.scrollHeight > ancestor.clientHeight + 1;
-            if (
-              ((scrollReq.deltaX !== 0 && canScrollX) || (scrollReq.deltaY !== 0 && canScrollY)) &&
-              typeof ancestor.scrollBy === 'function'
-            ) {
-              ancestor.scrollBy({
-                left: scrollReq.deltaX,
-                top: scrollReq.deltaY,
-                behavior: 'instant' as any,
-              });
-              scrolled = true;
-            }
-          }
-          ancestor = composedParent(ancestor);
-        }
-        if (!scrolled) {
-          try {
-            if (typeof (el as any).scrollIntoView === 'function') {
-              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
-            }
-          } catch {}
-        }
-      } else if (!inViewport) {
-        try {
-          if (typeof (el as any).scrollIntoView === 'function') {
-            el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
-          }
-        } catch {}
-      }
-    } else if (!inViewport) {
+  const initialProbe = probeElementPointerReachability(el, initialRect, win);
+  const initiallyReachable = initialProbe.status === 'reachable';
+
+  if (
+    allowScroll &&
+    !initiallyReachable &&
+    (clippedOut || !inViewport || initialProbe.status === 'blocked')
+  ) {
+    // Bring a clipped or off-screen control into the viewport first. If it is
+    // already inside the viewport, leave layout untouched until the exact reveal
+    // plan is known.
+    if (clippedOut || !inViewport) {
       try {
-        if (typeof (el as any).scrollIntoView === 'function') {
+        const point = actionPointForElement(el, win);
+        const scrollReq = point ? scrollRequestForPoint(el, point.x, point.y) : null;
+        let scrolled = false;
+        if (scrollReq && (scrollReq.deltaX || scrollReq.deltaY)) {
+          let ancestor = composedParent(el);
+          while (ancestor && !scrolled) {
+            if (
+              ancestor !== el.ownerDocument.body &&
+              ancestor !== el.ownerDocument.documentElement
+            ) {
+              const style = win.getComputedStyle(ancestor);
+              const canScrollX =
+                /^(auto|scroll|overlay)$/.test(style.overflowX) &&
+                ancestor.scrollWidth > ancestor.clientWidth + 1;
+              const canScrollY =
+                /^(auto|scroll|overlay)$/.test(style.overflowY) &&
+                ancestor.scrollHeight > ancestor.clientHeight + 1;
+              if (
+                ((scrollReq.deltaX !== 0 && canScrollX) ||
+                  (scrollReq.deltaY !== 0 && canScrollY)) &&
+                typeof ancestor.scrollBy === 'function'
+              ) {
+                ancestor.scrollBy({
+                  left: scrollReq.deltaX,
+                  top: scrollReq.deltaY,
+                  behavior: 'instant' as any,
+                });
+                scrolled = true;
+              }
+            }
+            ancestor = composedParent(ancestor);
+          }
+        }
+        if (!scrolled && typeof (el as any).scrollIntoView === 'function') {
           el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
         }
       } catch {}
     }
 
-    // Secondary safety check: if element ended up occluded by a sticky top header or bottom bar, nudge scroll
-    try {
-      const isJsdom =
-        typeof win.navigator !== 'undefined' &&
-        typeof win.navigator.userAgent === 'string' &&
-        win.navigator.userAgent.includes('jsdom');
-      const updatedR = el.getBoundingClientRect();
-      if (!isJsdom && updatedR.top < safeTop + 10) {
-        const delta = updatedR.top - safeTop - 20;
-        win.scrollBy?.({ top: delta, behavior: 'instant' as any });
-        let anc = composedParent(el);
-        while (anc && anc !== win.document.body && anc !== win.document.documentElement) {
-          anc.scrollBy?.({ top: delta, behavior: 'instant' as any });
-          anc = composedParent(anc);
-        }
-      } else if (!isJsdom && updatedR.bottom > vh - safeBottom - 10) {
-        const delta = updatedR.bottom - (vh - safeBottom) + 20;
-        win.scrollBy?.({ top: delta, behavior: 'instant' as any });
-        let anc = composedParent(el);
-        while (anc && anc !== win.document.body && anc !== win.document.documentElement) {
-          anc.scrollBy?.({ top: delta, behavior: 'instant' as any });
-          anc = composedParent(anc);
-        }
-      }
-    } catch {}
-  }
-
-  // Exact occlusion-aware scroll recovery: if the target center is still occluded by a
-  // stationary bar or floating layer (at any inset or viewport position), scroll the exact
-  // ancestor container into the verified clear slot.
-  if (allowScroll && vw > 0 && vh > 0) {
+    // Re-measure and plan against live geometry. The plan is executed once, then
+    // the live hit test is re-run so reflow, snap points and sticky transitions
+    // are confirmed before coordinates are published.
     try {
       const postRect = el.getBoundingClientRect();
-      if (postRect.width > 0 && postRect.height > 0 && !isClippedOutOfView(el, postRect, win)) {
-        const centerX = postRect.left + postRect.width / 2;
-        const centerY = postRect.top + postRect.height / 2;
-        if (centerX >= 0 && centerX < vw && centerY >= 0 && centerY < vh) {
-          const doc = el.ownerDocument;
-          const hit =
-            deepElementFromPoint(centerX, centerY, doc) ||
-            (typeof doc.elementFromPoint === 'function'
-              ? doc.elementFromPoint(centerX, centerY)
-              : null);
-          const isTargetLabel =
-            hit !== null &&
-            hit.tagName.toLowerCase() === 'label' &&
-            ((hit as HTMLLabelElement).control === el ||
-              (Boolean(el.id) && (hit as HTMLLabelElement).htmlFor === el.id));
-          if (
-            hit &&
-            hit !== el &&
-            !isTargetLabel &&
-            !composedContains(el, hit) &&
-            !composedContains(hit, el)
-          ) {
-            const plan = planScrollToReveal(el, postRect, new Set([hit]), createDomQueryCache());
-            if (plan && plan.deltaY !== 0) {
-              const root = doc.scrollingElement || doc.documentElement;
-              if (plan.container === root) {
-                try {
-                  if (typeof win.scrollBy === 'function') {
-                    win.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
-                  } else {
-                    plan.container.scrollTop += plan.deltaY;
-                  }
-                } catch {
+      if (postRect.width > 0 && postRect.height > 0) {
+        const postProbe = probeElementPointerReachability(el, postRect, win);
+        if (postProbe.status !== 'reachable' && postProbe.blockers.size > 0) {
+          const plan = planScrollToReveal(el, postRect, postProbe.blockers, createDomQueryCache());
+          if (plan && plan.deltaY !== 0) {
+            const root = el.ownerDocument.scrollingElement || el.ownerDocument.documentElement;
+            if (plan.container === root) {
+              try {
+                if (typeof win.scrollBy === 'function') {
+                  win.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
+                } else {
                   plan.container.scrollTop += plan.deltaY;
                 }
-              } else {
-                try {
-                  if (typeof plan.container.scrollBy === 'function') {
-                    plan.container.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
-                  } else {
-                    plan.container.scrollTop += plan.deltaY;
-                  }
-                } catch {
+              } catch {
+                plan.container.scrollTop += plan.deltaY;
+              }
+            } else {
+              try {
+                if (typeof plan.container.scrollBy === 'function') {
+                  plan.container.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
+                } else {
                   plan.container.scrollTop += plan.deltaY;
                 }
+              } catch {
+                plan.container.scrollTop += plan.deltaY;
               }
             }
+            const confirmedRect = el.getBoundingClientRect();
+            const confirmed = probeElementPointerReachability(el, confirmedRect, win);
+            if (confirmed.status === 'reachable' && confirmed.point) {
+              safeClickPointWeakMap.set(el, confirmed.point);
+            } else {
+              safeClickPointWeakMap.delete(el);
+            }
+          } else {
+            safeClickPointWeakMap.delete(el);
           }
+        } else if (postProbe.status === 'reachable' && postProbe.point) {
+          safeClickPointWeakMap.set(el, postProbe.point);
         }
       }
     } catch {}
@@ -2700,7 +2823,12 @@ export function extractElementLocationDetails(
     safePoint!.offsetY <= Math.max(rect.height, 1) &&
     (vw <= 0 || (candidateSafeX >= 0 && candidateSafeX <= vw)) &&
     (vh <= 0 || (candidateSafeY >= 0 && candidateSafeY <= vh));
+  let storedPointReachable = true;
   if (safePointValid) {
+    const liveProbe = probeElementPointerReachability(el, rect, win, { maxProbes: 12 });
+    storedPointReachable = liveProbe.status !== 'blocked';
+  }
+  if (safePointValid && storedPointReachable) {
     clickX = candidateSafeX;
     clickY = candidateSafeY;
   } else {

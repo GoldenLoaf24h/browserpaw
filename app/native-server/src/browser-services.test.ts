@@ -138,7 +138,12 @@ describe('Native task and skill entry points', () => {
     try {
       const service = createBrowserServices(jest.fn(), root);
       const bundled = data(
-        await service.execute('chrome_skill', { action: 'get', id: 'mdn-search' }),
+        await service.execute('chrome_skill', {
+          action: 'get',
+          id: 'mdn-search',
+          tabId: 5,
+          frameId: 0,
+        }),
       );
       expect(bundled.definition.id).toBe('mdn-search');
     } finally {
@@ -287,29 +292,23 @@ describe('Native task and skill entry points', () => {
     expect(opened.task.currentTabId).toBe(9);
     await expect(service.tasks.callTool(taskId, 'chrome_read_dom', { tabId: 8 })).rejects.toThrow();
     await service.tasks.callTool(taskId, 'chrome_read_dom', { tabId: 9 });
-    expect(call).toHaveBeenCalledWith(
-      'chrome_read_dom',
-      expect.objectContaining({ tabId: 9 }),
-      undefined,
-      expect.any(AbortSignal),
-    );
+    const readDom = call.mock.calls.find(([name]) => name === 'chrome_read_dom');
+    expect(readDom?.[1]).toMatchObject({ tabId: 9 });
+    expect((readDom as unknown as unknown[] | undefined)?.[2]).toBeUndefined();
+    expect((readDom as unknown as unknown[] | undefined)?.[3]).toBeInstanceOf(AbortSignal);
     const finished = await service.execute('chrome_task', { action: 'finish', taskId });
     expect(finished.isError).toBe(false);
-    expect(call).toHaveBeenCalledWith(
-      'chrome_close_tabs',
-      expect.objectContaining({
-        tabIds: [9],
-        expectedTabs: [
-          {
-            tabId: 9,
-            documentId: 'task-doc',
-            browserInstanceId: 'browser-1',
-          },
-        ],
-      }),
-      undefined,
-      undefined,
-    );
+    const closeTabs = call.mock.calls.find(([name]) => name === 'chrome_close_tabs');
+    expect(closeTabs?.[1]).toMatchObject({
+      tabIds: [9],
+      expectedTabs: [
+        {
+          tabId: 9,
+          documentId: 'task-doc',
+          browserInstanceId: 'browser-1',
+        },
+      ],
+    });
     expect(call.mock.calls.filter(([name]) => name === 'chrome_close_tabs')).toHaveLength(1);
   });
 
@@ -420,5 +419,19 @@ describe('Native task and skill entry points', () => {
     expect(parsed.version).toBe(1);
     expect(parsed.hash).toBe(hash);
     expect(parsed.definitionHash).toBeUndefined();
+  });
+
+  it('loads one bundled skill by id without scanning every recipe file', async () => {
+    const service = createBrowserServices(jest.fn(), root);
+    const readdir = jest.spyOn(fs, 'readdirSync');
+    try {
+      const bundled = data(
+        await service.execute('chrome_skill', { action: 'get', id: 'mdn-search' }),
+      );
+      expect(bundled.definition.id).toBe('mdn-search');
+      expect(readdir).not.toHaveBeenCalled();
+    } finally {
+      readdir.mockRestore();
+    }
   });
 });

@@ -194,14 +194,16 @@ describe('Production Boost: Priority Scroll, Multiline Newlines, and Media Injec
   });
 
   describe('2. Multiline Newline Preservation (inPageFillIndex)', () => {
-    it('dispatches paragraph/enter events for contenteditable elements containing newlines', async () => {
+    it('inserts newlines without synthesizing Enter key events on contenteditable elements', async () => {
       const { inPageDOMPruner, getIsolatedIndexMap } =
         await import('../entrypoints/background/tools/browser/dom-indexer');
 
       const editor = document.createElement('div');
       editor.setAttribute('contenteditable', 'true');
       editor.id = 'rich-editor';
-      document.body.appendChild(editor);
+      const form = document.createElement('form');
+      form.appendChild(editor);
+      document.body.appendChild(form);
 
       editor.getBoundingClientRect = () =>
         ({
@@ -217,8 +219,12 @@ describe('Production Boost: Priority Scroll, Multiline Newlines, and Media Injec
         }) as DOMRect;
 
       let keydownEnterCount = 0;
+      let formEnterSubmitCount = 0;
       editor.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') keydownEnterCount++;
+      });
+      form.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') formEnterSubmitCount++;
       });
 
       try {
@@ -236,8 +242,13 @@ describe('Production Boost: Priority Scroll, Multiline Newlines, and Media Injec
 
         const result = inPageFillIndex(editorIndex, 'Line 1\nLine 2\nLine 3', true, false);
         expect(result.success).toBe(true);
-        expect(keydownEnterCount).toBeGreaterThanOrEqual(2);
+        expect(editor.textContent).toContain('Line 1');
+        expect(editor.textContent).toContain('Line 2');
+        expect(editor.textContent).toContain('Line 3');
+        expect(keydownEnterCount).toBe(0);
+        expect(formEnterSubmitCount).toBe(0);
       } finally {
+        form.remove();
         editor.remove();
       }
     });

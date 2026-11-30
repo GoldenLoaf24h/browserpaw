@@ -102,6 +102,7 @@ export const historyTool = {
         .slice(0, limit),
       sampledUrls: selected.length,
       truncated: items.length >= maxResults,
+      rankingScope: items.length >= maxResults ? 'sample' : 'complete',
       startTime,
       endTime,
     });

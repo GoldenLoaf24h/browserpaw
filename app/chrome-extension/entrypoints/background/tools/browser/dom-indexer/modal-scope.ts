@@ -8,6 +8,7 @@ import {
 import { querySelectorAllDeep, querySelectorDeep } from './deep-query';
 import { indexElement } from './index-state';
 import { getDeepActiveElement, getSameRootReference } from '../dom-indexer';
+import { describeConfirmationTrap } from './confirmation-trap';
 export interface ActiveModalBlockerInfo {
   el: HTMLElement;
   coverage: number;
@@ -111,16 +112,19 @@ export function detectActiveModalBlocker(win: Window = window): ActiveModalBlock
     const vpHeight = win.innerHeight || doc.documentElement?.clientHeight || 800;
     const vpArea = vpWidth * vpHeight;
 
+    // Class/id markers are discovery hints only. Qualification below uses
+    // top-layer truth, explicit dialog semantics, or a verified full-viewport
+    // scrim with a real surface.
     const positionedCandidates = Array.from(
       doc.querySelectorAll(
-        'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover], [class*="modal"], [class*="dialog"], [class*="backdrop"], [class*="overlay"], [class*="mask"], [id*="modal"], [id*="dialog"], [id*="overlay"], [style*="fixed"], [style*="absolute"], body > div, body > section, body > aside',
+        'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover], [class*="modal"], [class*="dialog"], [class*="backdrop"], [class*="overlay"], [class*="mask"], [id*="modal"], [id*="dialog"], [id*="overlay"], [style*="fixed"], [style*="absolute"], body > *',
       ),
     ) as HTMLElement[];
     const seenPositionedCandidates = new Set<HTMLElement>(positionedCandidates);
 
     try {
       const shadowCandidates = querySelectorAllDeep(
-        'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover], [class*="modal"], [class*="dialog"]',
+        'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover], [class*="modal"], [class*="dialog"], [class*="backdrop"], [class*="overlay"], [class*="mask"]',
         doc,
       );
       for (const sc of shadowCandidates) {
@@ -131,7 +135,16 @@ export function detectActiveModalBlocker(win: Window = window): ActiveModalBlock
       }
     } catch {}
 
-    let topBlocker: ActiveModalBlockerInfo | null = null;
+    interface ModalCandidate {
+      el: HTMLElement;
+      coverage: number;
+      kind: 'modal' | 'mask';
+      tier: 1 | 2 | 3;
+      desc: string;
+      domOrder: number;
+    }
+    const candidates: ModalCandidate[] = [];
+    const canHitTest = hasUsableHitTest(doc, vpWidth, vpHeight);
 
     for (let i = 0; i < positionedCandidates.length; i++) {
       const d = positionedCandidates[i];
@@ -162,6 +175,7 @@ export function detectActiveModalBlocker(win: Window = window): ActiveModalBlock
 
       const isNativeOpenDialog = tag === 'dialog' && Boolean((d as HTMLDialogElement).open);
       let isNativeModalDialog = false;
+      let isPopoverOpen = false;
       if (isNativeOpenDialog) {
         try {
           isNativeModalDialog = (d as HTMLDialogElement).matches(':modal');
@@ -169,19 +183,23 @@ export function detectActiveModalBlocker(win: Window = window): ActiveModalBlock
           isNativeModalDialog = false;
         }
       }
+      try {
+        isPopoverOpen = Boolean((d as any).matches?.(':popover-open'));
+      } catch {
+        isPopoverOpen = false;
+      }
+      const isPopover = isPopoverOpen || d.hasAttribute('popover');
+      const explicitModalSemantics =
+        ariaModal === 'true' || role === 'dialog' || role === 'alertdialog';
+      const isTopLayer = isNativeModalDialog || (isPopoverOpen && explicitModalSemantics);
+
       if (ariaModal === 'false' && !isNativeModalDialog) continue;
-      // An open non-modal <dialog> participates in the normal document flow and
-      // must not turn into an interaction blocker merely because of its tag.
+      // An open non-modal <dialog> and a non-modal popover are normal layers.
       if (isNativeOpenDialog && !isNativeModalDialog && ariaModal !== 'true') continue;
-      const isExplicitModal = ariaModal === 'true' || role === 'alertdialog' || isNativeModalDialog;
-      // Large positioned application shells are not evidence of a modal blocker.
-      const hasModalIdentity = /modal|dialog|backdrop|overlay|mask/i.test(
-        `${d.id} ${d.getAttribute('class') || ''}`,
-      );
-      const isPopover = Boolean((d as any).matches?.(':popover-open')) || d.hasAttribute('popover');
-      if (isPopover && !isExplicitModal) continue;
-      if (!isExplicitModal && !hasModalIdentity) continue;
-      if (!isPositioned && !isNativeOpenDialog) continue;
+      if (isPopover && !isPopoverOpen) continue;
+      if (isPopoverOpen && !explicitModalSemantics) continue;
+      const isExplicitModal = explicitModalSemantics || isNativeModalDialog;
+      if (!isTopLayer && !isPositioned && !isNativeOpenDialog) continue;
 
       const rect = d.getBoundingClientRect();
       const ix = Math.max(0, Math.min(rect.right, vpWidth) - Math.max(rect.left, 0));
@@ -197,22 +215,35 @@ export function detectActiveModalBlocker(win: Window = window): ActiveModalBlock
         declaredWidth > 0 ||
         declaredHeight > 0;
 
-      const qualifies =
-        cov >= 0.6 ||
-        (isExplicitModal && hasBox) ||
-        (hasModalIdentity && hasBox && composedContains(d, getDeepActiveElement()));
-      if (!qualifies) continue;
+      const fullViewportScrim =
+        style.position === 'fixed' &&
+        cov >= 0.95 &&
+        rect.left <= 1 &&
+        rect.top <= 1 &&
+        rect.right >= vpWidth * 0.95 &&
+        rect.bottom >= vpHeight * 0.95 &&
+        isBlockingForModal(d, style);
 
-      const hasInputs = querySelectorAllDeep(
-        'input, textarea, select, button, a[href], [role="button"], [role="menuitem"], [role="option"]',
-        d,
-      ).some((el) => el !== d && el.getAttribute('aria-hidden') !== 'true');
-      const kind: 'modal' | 'mask' =
-        isExplicitModal || role === 'dialog' || hasInputs ? 'modal' : 'mask';
-      // A mask/backdrop without a visible modal surface or controls must not isolate the page.
-      if (kind === 'mask' && !maskHasVisibleModalSurface(d, win, vpWidth, vpHeight)) {
-        continue;
+      let kind: 'modal' | 'mask' | null = null;
+      let tier: 1 | 2 | 3 = 1;
+      if (isTopLayer) {
+        kind = 'modal';
+        tier = 3;
+      } else if (isExplicitModal && hasBox) {
+        const verifiedBlocking =
+          hasModalInteractionEvidence(d, win, vpWidth, vpHeight, rect) || !canHitTest;
+        if (!verifiedBlocking) continue;
+        kind = 'modal';
+        tier = 2;
+      } else if (
+        fullViewportScrim &&
+        scrimParticipatesAcrossViewport(d, win, vpWidth, vpHeight) &&
+        maskHasVisibleModalSurface(d, win, vpWidth, vpHeight)
+      ) {
+        kind = 'mask';
+        tier = 1;
       }
+      if (!kind) continue;
 
       const id = d.id ? `#${d.id}` : '';
       const name =
@@ -224,55 +255,240 @@ export function detectActiveModalBlocker(win: Window = window): ActiveModalBlock
       const desc = name
         ? `${tag}${id} "${name}"`
         : `${tag}${id || (kind === 'mask' ? '.mask' : '.modal')}`;
-
-      const textSnippet = `${desc} ${name || ''} ${extractComposedVisibleText(d, { maxLen: 300 })}`;
-      const isDiscardOrConfirm =
-        /(discard|abandon|unsaved|confirm|放弃|取消|未保存|确认放弃|是否放弃|离开)/i.test(
-          textSnippet,
-        );
-
-      // Stacking score: Top-Layer > confirmation trap > alertdialog > aria-modal > z-index > DOM order
-      let score = 0;
-      const isPopoverOpen =
-        Boolean((d as any).matches?.(':popover-open')) ||
-        (d.hasAttribute('popover') && style.display !== 'none');
-      if (isNativeOpenDialog || isPopoverOpen) {
-        score += 1_000_000;
-      }
-      if (isDiscardOrConfirm) {
-        score += 500_000;
-      } else if (d.getAttribute('role') === 'alertdialog') {
-        score += 200_000;
-      } else if (d.getAttribute('aria-modal') === 'true') {
-        score += 100_000;
-      } else if (kind === 'modal') {
-        score += 50_000;
-      }
-
-      let z = 0;
-      if (style.zIndex && style.zIndex !== 'auto') {
-        const parsedZ = parseInt(style.zIndex, 10);
-        if (!isNaN(parsedZ)) z = parsedZ;
-      }
-      score += Math.max(0, Math.min(z, 99_999)) * 10;
-      score += i;
-
-      if (!topBlocker || score > topBlocker.stackingScore) {
-        topBlocker = {
-          el: d,
-          coverage: cov,
-          stackingScore: score,
-          kind,
-          name: isDiscardOrConfirm ? `${desc} [CONFIRMATION_TRAP]` : desc,
-          isTrap: isDiscardOrConfirm,
-        };
-      }
+      candidates.push({ el: d, coverage: cov, kind, tier, desc, domOrder: i });
     }
 
-    return topBlocker;
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => compareModalCandidates(a, b, win));
+    const winner = candidates[candidates.length - 1];
+    const trap = describeConfirmationTrap(winner.el, win);
+    const name = trap.detected ? `${winner.desc} [CONFIRMATION_TRAP]` : winner.desc;
+    return {
+      el: winner.el,
+      coverage: winner.coverage,
+      stackingScore: winner.tier * 500_000,
+      kind: winner.kind,
+      name,
+      isTrap: trap.detected,
+    };
   } catch {
     return null;
   }
+}
+
+function isBlockingForModal(node: Element, style: CSSStyleDeclaration): boolean {
+  if (
+    style.display === 'none' ||
+    style.visibility === 'hidden' ||
+    style.visibility === 'collapse'
+  ) {
+    return false;
+  }
+  return style.pointerEvents !== 'none';
+}
+
+function scrimParticipatesAcrossViewport(
+  scrim: Element,
+  win: Window,
+  vpWidth: number,
+  vpHeight: number,
+): boolean {
+  const doc = scrim.ownerDocument;
+  if (typeof (doc as any).elementsFromPoint !== 'function') return true;
+  const shadowProxies = new Set<Element>();
+  for (
+    let cur = composedParent(scrim);
+    cur && cur !== doc.body && cur !== doc.documentElement;
+    cur = composedParent(cur)
+  ) {
+    shadowProxies.add(cur);
+  }
+  let sampled = 0;
+  for (const fx of [0.1, 0.5, 0.9]) {
+    for (const fy of [0.1, 0.5, 0.9]) {
+      let stack: Element[] = [];
+      try {
+        stack = (doc as any).elementsFromPoint(
+          Math.max(1, Math.min(vpWidth - 1, Math.round(vpWidth * fx))),
+          Math.max(1, Math.min(vpHeight - 1, Math.round(vpHeight * fy))),
+        );
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(stack) || stack.length === 0) continue;
+      sampled++;
+      if (
+        !stack.some(
+          (layer) => layer === scrim || composedContains(scrim, layer) || shadowProxies.has(layer),
+        )
+      ) {
+        return false;
+      }
+    }
+  }
+  return sampled > 0;
+}
+
+function hasUsableHitTest(doc: Document, vpWidth: number, vpHeight: number): boolean {
+  if (typeof (doc as any).elementFromPoint !== 'function') return false;
+  try {
+    const hit = (doc as any).elementFromPoint(
+      Math.max(1, Math.min(vpWidth - 1, Math.round(vpWidth / 2))),
+      Math.max(1, Math.min(vpHeight - 1, Math.round(vpHeight / 2))),
+    );
+    return Boolean(hit);
+  } catch {
+    return false;
+  }
+}
+
+function hasModalInteractionEvidence(
+  el: HTMLElement,
+  win: Window,
+  vpWidth: number,
+  vpHeight: number,
+  rect: DOMRect,
+): boolean {
+  const active = getDeepActiveElement();
+  if (active && composedContains(el, active)) return true;
+
+  for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
+    if (cur.hasAttribute?.('inert') || cur.getAttribute?.('aria-hidden') === 'true') return true;
+  }
+  const siblings = el.parentElement?.children || [];
+  for (const sibling of Array.from(siblings)) {
+    if (sibling === el) continue;
+    if (
+      sibling.hasAttribute('inert') ||
+      sibling.getAttribute?.('aria-hidden') === 'true' ||
+      isBackdropElement(sibling, win, vpWidth, vpHeight)
+    ) {
+      return true;
+    }
+  }
+
+  // A large surface that owns the pointer across probes outside its own box is
+  // interaction-blocking even when the page uses JS focus traps without inert.
+  const probes = [
+    { x: Math.max(1, rect.left - 8), y: Math.max(1, rect.top - 8) },
+    { x: Math.min(vpWidth - 1, rect.right + 8), y: Math.min(vpHeight - 1, rect.bottom + 8) },
+  ];
+  let blocked = 0;
+  for (const point of probes) {
+    if (point.x <= 0 || point.y <= 0 || point.x >= vpWidth || point.y >= vpHeight) continue;
+    let hit: Element | null = null;
+    try {
+      hit =
+        (el.ownerDocument as any).elementFromPoint?.(point.x, point.y) ||
+        (el.ownerDocument as any).elementsFromPoint?.(point.x, point.y)?.[0] ||
+        null;
+    } catch {}
+    if (hit && hit !== el && !composedContains(el, hit)) {
+      try {
+        const hitStyle = win.getComputedStyle(hit);
+        const hitRect = hit.getBoundingClientRect();
+        if (
+          (hitStyle.position === 'fixed' || hitStyle.position === 'absolute') &&
+          hitStyle.pointerEvents !== 'none' &&
+          hitRect.width >= vpWidth * 0.9 &&
+          hitRect.height >= vpHeight * 0.9
+        ) {
+          blocked++;
+        }
+      } catch {}
+    }
+  }
+  return blocked > 0;
+}
+
+function isBackdropElement(el: Element, win: Window, vpWidth: number, vpHeight: number): boolean {
+  try {
+    const style = win.getComputedStyle(el);
+    if (style.pointerEvents === 'none' || style.display === 'none') return false;
+    const rect = el.getBoundingClientRect();
+    return (
+      rect.width >= vpWidth * 0.95 &&
+      rect.height >= vpHeight * 0.95 &&
+      rect.left <= 2 &&
+      rect.top <= 2
+    );
+  } catch {
+    return false;
+  }
+}
+
+function overlayStackingIsolation(el: Element, win: Window): Element | null {
+  for (let cur: Element | null = composedParent(el); cur; cur = composedParent(cur)) {
+    if (cur === win.document.body || cur === win.document.documentElement) return null;
+    try {
+      const style = win.getComputedStyle(cur);
+      if (
+        style.zIndex !== 'auto' ||
+        style.isolation === 'isolate' ||
+        (style.transform && style.transform !== 'none') ||
+        (style.filter && style.filter !== 'none') ||
+        (style.opacity && Number.parseFloat(style.opacity) < 1) ||
+        (style.contain && /\b(paint|layout|strict|content)\b/.test(style.contain))
+      ) {
+        return cur;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function compareModalCandidates(
+  a: { el: HTMLElement; tier: number; domOrder: number },
+  b: { el: HTMLElement; tier: number; domOrder: number },
+  win: Window,
+): number {
+  if (a.tier !== b.tier) return a.tier - b.tier;
+
+  // Mixed candidate order can be resolved by paint order at an overlapping point.
+  const ao = a.el.getBoundingClientRect();
+  const bo = b.el.getBoundingClientRect();
+  const ix = Math.max(ao.left, bo.left);
+  const iy = Math.max(ao.top, bo.top);
+  const ir = Math.min(ao.right, bo.right);
+  const ib = Math.min(ao.bottom, bo.bottom);
+  if (ir > ix && ib > iy) {
+    const x = (ix + ir) / 2;
+    const y = (iy + ib) / 2;
+    try {
+      const stack = (win.document as any).elementsFromPoint?.(x, y) as Element[] | undefined;
+      if (Array.isArray(stack) && stack.length > 0) {
+        const aDepth = stack.findIndex((layer) => layer === a.el || composedContains(layer, a.el));
+        const bDepth = stack.findIndex((layer) => layer === b.el || composedContains(layer, b.el));
+        if (aDepth !== -1 && bDepth !== -1 && aDepth !== bDepth) {
+          // Lower depth is painted on top.
+          return bDepth - aDepth;
+        }
+      }
+    } catch {}
+  }
+
+  // A descendant modal is painted above its containing modal.
+  if (composedContains(a.el, b.el)) return -1;
+  if (composedContains(b.el, a.el)) return 1;
+
+  // Local z-index is only comparable inside the same stacking context.
+  const aContext = overlayStackingIsolation(a.el, win);
+  const bContext = overlayStackingIsolation(b.el, win);
+  if (aContext === bContext) {
+    const z = (el: Element) => {
+      try {
+        const parsed = Number.parseInt(win.getComputedStyle(el).zIndex || '0', 10);
+        return Number.isFinite(parsed) ? parsed : 0;
+      } catch {
+        return 0;
+      }
+    };
+    const az = z(a.el);
+    const bz = z(b.el);
+    if (az !== bz) return az - bz;
+  }
+
+  return a.domOrder - b.domOrder;
 }
 
 function elementIsVisibleForScope(el: Element, win: Window): boolean {

@@ -3,6 +3,18 @@ import { argumentCount, CommandError, integer, type CommandRun } from './command
 
 export const profileCommands = new Set(['history', 'bookmark', 'downloads', 'cookies']);
 
+function validCalendarDate(value: string): number | undefined {
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:T.*(?:Z|[+-]\d{2}:\d{2}))?$/.exec(value);
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || month < 1 || month > 12 || day < 1) return undefined;
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day > daysInMonth) return undefined;
+  return Date.parse(value);
+}
+
 export function time(value: string, now = Date.now(), direction: 1 | -1 = -1) {
   const relative = /^(\d+)([mhdw])$/.exec(value);
   const result = relative
@@ -12,11 +24,11 @@ export function time(value: string, now = Date.now(), direction: 1 | -1 = -1) {
         { m: 60000, h: 3600000, d: 86400000, w: 604800000 }[relative[2]]!
     : /^\d+$/.test(value)
       ? Number(value)
-      : /^\d{4}-\d{2}-\d{2}(?:T.*(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)
-        ? Date.parse(value)
-        : NaN;
+      : (validCalendarDate(value) ?? NaN);
   if (!Number.isSafeInteger(result) || result < 0 || result > 8640000000000000)
-    throw new CommandError('Use an ISO date, epoch milliseconds, or a relative time such as 7d.');
+    throw new CommandError(
+      'Use a valid ISO calendar date, epoch milliseconds, or a relative time such as 7d.',
+    );
   return result;
 }
 

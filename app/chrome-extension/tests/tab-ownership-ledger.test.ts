@@ -207,7 +207,7 @@ describe('Ego Page Ledger & Tab Ownership MV3 Recovery Suite', () => {
     );
     const response = await windowTool.execute();
     const data = JSON.parse((response.content[0] as any).text);
-    expect(data.capabilities).toEqual({ sourceDownloads: true });
+    expect(data.capabilities).toEqual({ sourceDownloads: true, exactTaskNavigation: true });
     expect(data.windows[0].tabs[0].downloads).toEqual([
       { guid: 'g-10', tabId: 10, suggestedFilename: 'same.txt' },
     ]);

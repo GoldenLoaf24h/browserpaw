@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { BrowserSkillStore, type SkillBrowser, type SkillDefinition } from './browser-skills';
-import { createDomExtractionStep } from './skill-read-program';
+import { DOM_EXTRACTION_OUTPUT_SCHEMA, createDomExtractionStep } from './skill-read-program';
 
 const result = (value: unknown, isError = false) => ({
   content: [{ type: 'text' as const, text: JSON.stringify(value) }],
@@ -657,5 +657,175 @@ describe('verified browser skills', () => {
 
     releaseRun();
     await expect(inFlightRun).resolves.toMatchObject({ id: 'example-search', version: 1 });
+  });
+
+  it('deduplicates verification inputs after schema defaults are applied', async () => {
+    const bad = definition();
+    bad.inputSchema = {
+      type: 'object',
+      properties: {
+        query: { type: 'string', minLength: 1 },
+        limit: { type: 'integer', default: 5 },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    };
+    bad.tests = [
+      { ...bad.tests[0], inputs: { query: 'alpha' } },
+      { ...bad.tests[1], inputs: { query: 'alpha', limit: 5 } },
+    ];
+
+    await expect(store.propose(bad)).rejects.toThrow(/different inputs/i);
+  });
+
+  it('validates a fixed-page skill with one test and no inputs', async () => {
+    const fixed = definition();
+    fixed.inputSchema = { type: 'object', properties: {}, additionalProperties: false };
+    fixed.startUrl = 'https://example.com/fixed';
+    fixed.outputSchema = DOM_EXTRACTION_OUTPUT_SCHEMA;
+    fixed.verification = {
+      tool: 'chrome_read_dom',
+      args: { format: 'compact' },
+      resultPath: '/text',
+    };
+    fixed.steps = [
+      createDomExtractionStep({ fields: [{ name: 'title', selector: 'h1', value: 'text' }] }),
+    ];
+    fixed.tests = [
+      {
+        inputs: {},
+        expect: {
+          type: 'object',
+          properties: {
+            fields: { properties: { title: { const: 'fixed' } } },
+            sources: { required: ['page'] },
+          },
+          required: ['fields', 'sources'],
+        },
+        observe: { type: 'string', pattern: 'fixed' },
+      },
+    ];
+    const fixedBrowser: SkillBrowser = {
+      ...browser,
+      call: jest.fn(async (_taskId, tool) =>
+        tool === 'chrome_javascript'
+          ? result({
+              success: true,
+              result: JSON.stringify({
+                success: true,
+                fields: { title: 'fixed' },
+                sources: { page: 'https://example.com/fixed' },
+              }),
+            })
+          : result({ text: 'fixed' }),
+      ),
+    };
+    const fixedStore = new BrowserSkillStore({ root, browser: fixedBrowser });
+
+    await fixedStore.propose(fixed);
+    await expect(fixedStore.validate('example-search')).resolves.toMatchObject({
+      status: 'active',
+    });
+    expect(jest.mocked(fixedBrowser.start)).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows newer bundled candidates after a runtime contract failure but not after user disable', async () => {
+    const bundle = path.join(root, 'bundle');
+    fs.mkdirSync(bundle);
+    const bundled = (description: string): SkillDefinition => ({
+      id: 'runtime-degraded',
+      name: 'Runtime degraded reader',
+      description,
+      source: { type: 'builtin', urls: ['https://example.com/'] },
+      domains: ['example.com'],
+      keywords: ['example'],
+      startUrl: 'https://example.com/search?q={{query}}',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string', minLength: 1 } },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      outputSchema: DOM_EXTRACTION_OUTPUT_SCHEMA,
+      steps: [
+        createDomExtractionStep({ fields: [{ name: 'title', selector: 'h1', value: 'text' }] }),
+      ],
+      verification: { tool: 'chrome_read_dom', args: { format: 'compact' }, resultPath: '/text' },
+      tests: [
+        {
+          inputs: { query: 'alpha' },
+          expect: {
+            type: 'object',
+            properties: {
+              fields: { properties: { title: { const: 'alpha' } } },
+              sources: { required: ['page'] },
+            },
+          },
+          observe: { type: 'string', pattern: 'alpha' },
+        },
+        {
+          inputs: { query: 'beta' },
+          expect: {
+            type: 'object',
+            properties: {
+              fields: { properties: { title: { const: 'beta' } } },
+              sources: { required: ['page'] },
+            },
+          },
+          observe: { type: 'string', pattern: 'beta' },
+        },
+      ],
+    });
+    const writeBundle = (description: string) =>
+      fs.writeFileSync(
+        path.join(bundle, 'runtime-degraded.json'),
+        JSON.stringify(bundled(description)),
+      );
+
+    writeBundle('v1');
+    await store.loadBundledSkills(bundle);
+    await store.validate('runtime-degraded');
+    jest.mocked(browser.call).mockResolvedValueOnce(
+      result({
+        success: true,
+        result: JSON.stringify({
+          success: true,
+          fields: { title: 9 },
+          sources: { page: 'https://example.com/' },
+        }),
+      }),
+    );
+    await expect(store.run('runtime-degraded', { query: 'gamma' })).rejects.toThrow(/output/i);
+    expect(store.get('runtime-degraded').degraded).toBe(true);
+
+    writeBundle('v2 with a newer bundled revision');
+    await store.loadBundledSkills(bundle);
+    expect(store.get('runtime-degraded').pendingBundledCandidate).toEqual({
+      version: 2,
+      hash: expect.any(String),
+    });
+
+    await store.disable('runtime-degraded');
+    writeBundle('v3 after the user explicitly disabled the skill');
+    await store.loadBundledSkills(bundle);
+    expect(store.get('runtime-degraded').pendingBundledCandidate).toBeUndefined();
+  });
+
+  it('rejects a skill record that would exceed the readable 4 MiB budget before writing', () => {
+    const writer = store as unknown as { write(record: unknown): void };
+    const oversized = {
+      id: 'oversized-record',
+      versions: [
+        {
+          version: 1,
+          definition: { id: 'oversized-record', name: 'x'.repeat(4 * 1024 * 1024 + 1024) },
+          hash: 'hash',
+          status: 'candidate',
+          evidence: [],
+        },
+      ],
+    };
+    expect(() => writer.write(oversized)).toThrow(/4 MiB/i);
+    expect(fs.existsSync(path.join(root, 'oversized-record.json'))).toBe(false);
   });
 });

@@ -77,3 +77,14 @@ test('relative history ranges use a common clock', () => {
     nowSpy.mockRestore();
   }
 });
+
+test('rejects impossible calendar dates before destructive history dispatch', () => {
+  expect(() => time('2026-02-30')).toThrow(/valid ISO calendar date/);
+  expect(() => time('2025-02-29')).toThrow(/valid ISO calendar date/);
+  expect(time('2024-02-29')).toBe(Date.UTC(2024, 1, 29));
+
+  expect(() =>
+    dispatch('history', 'rm', '--since', '2026-02-01', '--until', '2026-02-30', '--yes'),
+  ).toThrow(/valid ISO calendar date/);
+  expect(run).not.toHaveBeenCalled();
+});

@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CallToolResult } from 'chrome-mcp-shared';
 import { parseCommand } from 'chrome-mcp-shared';
 import { handleBrowserCall } from './browser-dispatch';
-import { dispatchCommand } from './command-dispatch';
+import { dispatchCommand, matchesUrlExpectation } from './command-dispatch';
 import { validateSavedRecipe } from './learned-recipes';
 
 jest.mock('./browser-dispatch', () => ({
@@ -62,9 +62,13 @@ describe('BrowserPaw CLI dispatch regressions', () => {
       ['--tab', '12'],
       ['--frame', '0'],
     ]) {
-      await expect(resume('--task', id, option, value, '--adopt')).rejects.toThrow(
-        'Task resume applies to the whole task.',
-      );
+      const parsed = parseCommand(['task', 'resume', '--task', id, '--adopt']);
+      await expect(
+        dispatchCommand(
+          { ...parsed, options: { ...parsed.options, [option.slice(2)]: value } },
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow('Task resume applies to the whole task.');
     }
     expect(mockedBrowserCall).not.toHaveBeenCalled();
   });
@@ -213,5 +217,149 @@ describe('BrowserPaw CLI dispatch regressions', () => {
         result: expect.objectContaining({ isError: true }),
       }),
     ]);
+  });
+
+  it('matches wait URLs structurally instead of searching unrelated query values', () => {
+    expect(
+      matchesUrlExpectation(
+        'https://example.test/done',
+        'https://shop.test/checkout?next=https://example.test/done',
+      ).matched,
+    ).toBe(false);
+    expect(matchesUrlExpectation('/done', 'https://shop.test/checkout?next=/done').matched).toBe(
+      false,
+    );
+    expect(matchesUrlExpectation('/done', 'https://shop.test/done?step=2').matched).toBe(true);
+    expect(matchesUrlExpectation('/done', 'https://shop.test/done/more').matched).toBe(true);
+    expect(
+      matchesUrlExpectation(
+        'https://example.test/done?step=2',
+        'https://example.test/done?step=2&ref=mail',
+      ).matched,
+    ).toBe(true);
+    expect(
+      matchesUrlExpectation('https://example.test/done?step=2', 'https://example.test/done?step=3')
+        .matched,
+    ).toBe(false);
+    expect(matchesUrlExpectation('*', 'https://shop.test/anything').matched).toBe(true);
+    expect(matchesUrlExpectation('/checkout/*', 'https://shop.test/checkout/thanks').matched).toBe(
+      true,
+    );
+  });
+
+  it('does not satisfy wait --url from a URL embedded in a query parameter', async () => {
+    mockedBrowserCall.mockResolvedValue(
+      result({ result: 'https://shop.test/checkout?next=https://example.test/done' }),
+    );
+
+    const response = await dispatchCommand(
+      parseCommand([
+        'wait',
+        '--url',
+        'https://example.test/done',
+        '--tab',
+        '12',
+        '--timeout',
+        '250',
+      ]),
+      new AbortController().signal,
+    );
+
+    expect(response.isError).toBe(true);
+    expect(mockedBrowserCall).toHaveBeenCalled();
+  });
+
+  it('returns the observed URL and forwards frameId with a bounded wait RPC', async () => {
+    mockedBrowserCall.mockResolvedValueOnce(
+      result({ result: 'https://example.test/done?ref=mail' }),
+    );
+    const urlResponse = await dispatchCommand(
+      parseCommand(['wait', '--url', 'https://example.test/done', '--tab', '12']),
+      new AbortController().signal,
+    );
+    expect(urlResponse.structuredContent).toMatchObject({
+      matched: true,
+      conditionMet: true,
+      actualUrl: 'https://example.test/done?ref=mail',
+      expectedUrl: 'https://example.test/done',
+      matchMode: 'full-url',
+    });
+
+    mockedBrowserCall.mockClear();
+    mockedBrowserCall.mockResolvedValueOnce(result({ result: 'iframe ready' }));
+    const textResponse = await dispatchCommand(
+      parseCommand(['wait', '--text', 'ready', '--tab', '12', '--frame', '3']),
+      new AbortController().signal,
+    );
+    expect(textResponse.structuredContent).toMatchObject({ matched: true, expectedText: 'ready' });
+    const [, args] = mockedBrowserCall.mock.lastCall ?? [];
+    expect(args).toMatchObject({ frameId: 3 });
+    expect(typeof (args as Record<string, unknown>).timeoutMs).toBe('number');
+  });
+
+  it('sends edge scroll intent instead of a billion-pixel amount', async () => {
+    mockedBrowserCall.mockResolvedValue(result({ success: true }));
+
+    await dispatchCommand(
+      parseCommand(['scroll', '--top', '--tab', '12']),
+      new AbortController().signal,
+    );
+    expect(mockedBrowserCall).toHaveBeenLastCalledWith(
+      'chrome_smart_scroll',
+      { tabId: 12, direction: 'top', toEdge: true },
+      'cli-tab:12',
+      expect.any(AbortSignal),
+    );
+
+    await dispatchCommand(
+      parseCommand(['scroll', '--bottom', 'css:#feed', '--tab', '12']),
+      new AbortController().signal,
+    );
+    expect(mockedBrowserCall).toHaveBeenLastCalledWith(
+      'chrome_smart_scroll',
+      { tabId: 12, selector: '#feed', direction: 'bottom', toEdge: true },
+      'cli-tab:12',
+      expect.any(AbortSignal),
+    );
+
+    await dispatchCommand(
+      parseCommand(['scroll', '--down', '--by', '240', '--tab', '12']),
+      new AbortController().signal,
+    );
+    expect(mockedBrowserCall).toHaveBeenLastCalledWith(
+      'chrome_smart_scroll',
+      { tabId: 12, direction: 'down', amount: 240 },
+      'cli-tab:12',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('does not activate a candidate whose find verification returns zero matches', async () => {
+    const recipes = join(homeDir, 'recipes');
+    mkdirSync(recipes, { recursive: true });
+    const candidatePath = join(recipes, 'zero-find.candidate.json');
+    writeFileSync(
+      candidatePath,
+      JSON.stringify({
+        id: 'zero-find',
+        status: 'candidate',
+        steps: [['find', 'expected text']],
+      }),
+    );
+    mockedBrowserCall.mockResolvedValue(result({ success: true, totalMatches: 0, matches: [] }));
+    const command = parseCommand(['recipe', 'validate', 'zero-find']);
+    command.options.tab = '7';
+
+    const response = await dispatchCommand(command, new AbortController().signal);
+
+    expect(response.isError).toBe(true);
+    expect(response.structuredContent).toMatchObject({
+      status: 'candidate',
+      code: 'recipe_verification_empty',
+      failedStepIndex: 0,
+      retry: false,
+    });
+    expect(existsSync(join(recipes, 'zero-find.json'))).toBe(false);
+    expect(existsSync(candidatePath)).toBe(true);
   });
 });

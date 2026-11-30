@@ -83,6 +83,308 @@ export interface ReadDOMParams {
   flattenCards?: boolean;
 }
 
+const AX_UNKNOWN_FRAME = 'unknown';
+
+interface AxNodeInfo {
+  role?: string;
+  name?: string;
+  value?: string;
+  frameToken: string;
+  backendDOMNodeId?: number;
+}
+
+interface AxFrameBucket {
+  idMap: Map<string, AxNodeInfo>;
+  idCounts: Map<string, number>;
+  nameMap: Map<string, AxNodeInfo>;
+  nameCounts: Map<string, number>;
+}
+
+interface DomFrameCounts {
+  idCounts: Map<string, number>;
+  nameCounts: Map<string, number>;
+}
+
+function readAxString(field: unknown): string | undefined {
+  const raw = (field as { value?: unknown } | undefined)?.value;
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw);
+  return undefined;
+}
+
+function normalizeIdentity(value: string | undefined): string {
+  return (value || '').trim().toLowerCase();
+}
+
+function axNodeFrameToken(node: any): string {
+  const raw = node?.frameId;
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
+  if (typeof raw === 'number') return String(raw);
+  return AX_UNKNOWN_FRAME;
+}
+
+function numericFrameToken(token: string | undefined): number | undefined {
+  if (!token) return undefined;
+  const trimmed = token.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  return Number(trimmed);
+}
+
+function isMainFrameValue(raw: unknown): boolean {
+  if (raw === undefined || raw === null || raw === '') return true;
+  return String(raw) === '0';
+}
+
+function resolveDomFrameToken(rawFrameId: unknown, mainFrameToken: string | undefined): string {
+  return isMainFrameValue(rawFrameId) ? (mainFrameToken ?? AX_UNKNOWN_FRAME) : String(rawFrameId);
+}
+
+function elementIdentityName(element: IndexedElement): string {
+  return normalizeIdentity(
+    element.text || element.attributes?.['aria-label'] || element.attributes?.['title'] || '',
+  );
+}
+
+function createAxFrameBucket(): AxFrameBucket {
+  return {
+    idMap: new Map(),
+    idCounts: new Map(),
+    nameMap: new Map(),
+    nameCounts: new Map(),
+  };
+}
+
+function addBucketEntry(
+  map: Map<string, AxNodeInfo>,
+  counts: Map<string, number>,
+  key: string,
+  info: AxNodeInfo,
+): void {
+  counts.set(key, (counts.get(key) || 0) + 1);
+  if (!map.has(key)) map.set(key, info);
+}
+
+function combineAxFrameBuckets(buckets: AxFrameBucket[]): AxFrameBucket | undefined {
+  if (buckets.length === 0) return undefined;
+  if (buckets.length === 1) return buckets[0];
+  const combined = createAxFrameBucket();
+  for (const bucket of buckets) {
+    for (const [key, count] of bucket.idCounts) {
+      const info = bucket.idMap.get(key);
+      if (!info) continue;
+      combined.idCounts.set(key, (combined.idCounts.get(key) || 0) + count);
+      if (!combined.idMap.has(key)) combined.idMap.set(key, info);
+    }
+    for (const [key, count] of bucket.nameCounts) {
+      const info = bucket.nameMap.get(key);
+      if (!info) continue;
+      combined.nameCounts.set(key, (combined.nameCounts.get(key) || 0) + count);
+      if (!combined.nameMap.has(key)) combined.nameMap.set(key, info);
+    }
+  }
+  return combined;
+}
+
+function isAxFrameConflict(elementRawFrameId: unknown, axFrameToken: string): boolean {
+  if (isMainFrameValue(elementRawFrameId)) return false;
+  const elementFrame = numericFrameToken(String(elementRawFrameId));
+  const axFrame = numericFrameToken(axFrameToken);
+  if (elementFrame === undefined || axFrame === undefined) return false;
+  return elementFrame !== axFrame;
+}
+
+function applyAxInfoToElement(element: IndexedElement, info: AxNodeInfo): boolean {
+  const tagName = (element.tagName || '').toLowerCase();
+  let changed = false;
+
+  if (info.role === 'button' || info.role === 'link') {
+    if (tagName === 'div' || tagName === 'span') {
+      element.role = info.role;
+      element.isInteractive = true;
+      if (element.attributes) element.attributes.role = info.role;
+      changed = true;
+    }
+  }
+  if (info.value !== undefined && (tagName === 'input' || tagName === 'textarea')) {
+    element.value = info.value;
+    if (element.attributes) element.attributes.value = info.value;
+    changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Merge CDP Accessibility nodes onto indexed DOM elements using frame + node
+ * identity. AX frame tokens are not guaranteed to match numeric extension
+ * frame ids, so name/id matching is scoped to a single frame bucket.
+ */
+export function fuseAccessibilityTreeIntoElements(
+  mergedData: PrunedDOMTreeResult,
+  axNodes: any[],
+): boolean {
+  const elements = mergedData.indexedElements;
+  if (!Array.isArray(elements) || elements.length === 0) return false;
+
+  const buckets = new Map<string, AxFrameBucket>();
+  const backendIndex = new Map<number, AxNodeInfo[]>();
+  let mainFrameToken: string | undefined;
+  let mainFrameFromNodeOne = false;
+
+  for (const node of axNodes) {
+    if (!node || typeof node !== 'object') continue;
+    const frameToken = axNodeFrameToken(node);
+    const backendDOMNodeId =
+      typeof node.backendDOMNodeId === 'number' && Number.isFinite(node.backendDOMNodeId)
+        ? node.backendDOMNodeId
+        : undefined;
+    const info: AxNodeInfo = {
+      role: readAxString(node.role),
+      name: readAxString(node.name),
+      value: readAxString(node.value),
+      frameToken,
+      backendDOMNodeId,
+    };
+
+    const nodeId = node.nodeId === undefined ? '' : String(node.nodeId);
+    const isRoot = nodeId === '1' || (info.role === 'RootWebArea' && !node.parentId);
+    if (isRoot) {
+      const fromNodeOne = nodeId === '1';
+      if (mainFrameToken === undefined || (fromNodeOne && !mainFrameFromNodeOne)) {
+        mainFrameToken = frameToken;
+        mainFrameFromNodeOne = fromNodeOne;
+      }
+    }
+
+    const bucket = buckets.get(frameToken) ?? createAxFrameBucket();
+    buckets.set(frameToken, bucket);
+
+    const nameKey = normalizeIdentity(info.name);
+    if (nameKey) addBucketEntry(bucket.nameMap, bucket.nameCounts, nameKey, info);
+
+    if (Array.isArray(node.properties)) {
+      for (const property of node.properties) {
+        if (property?.name !== 'id') continue;
+        const idKey = normalizeIdentity(readAxString(property.value));
+        if (idKey) addBucketEntry(bucket.idMap, bucket.idCounts, idKey, info);
+      }
+    }
+
+    if (backendDOMNodeId !== undefined) {
+      const entries = backendIndex.get(backendDOMNodeId) ?? [];
+      entries.push(info);
+      backendIndex.set(backendDOMNodeId, entries);
+    }
+  }
+
+  const domFrameCounts = new Map<string, DomFrameCounts>();
+  for (const element of elements) {
+    const frameToken = resolveDomFrameToken(
+      mergedData.indexMap[element.index]?.frameId,
+      mainFrameToken,
+    );
+    const counts = domFrameCounts.get(frameToken) ?? {
+      idCounts: new Map(),
+      nameCounts: new Map(),
+    };
+    domFrameCounts.set(frameToken, counts);
+    const idKey = normalizeIdentity(element.attributes?.id);
+    if (idKey) counts.idCounts.set(idKey, (counts.idCounts.get(idKey) || 0) + 1);
+    const nameKey = elementIdentityName(element);
+    if (nameKey) counts.nameCounts.set(nameKey, (counts.nameCounts.get(nameKey) || 0) + 1);
+  }
+
+  const primaryMainToken = mainFrameToken ?? AX_UNKNOWN_FRAME;
+  const mainBuckets: AxFrameBucket[] = [];
+  const primaryBucket = buckets.get(primaryMainToken);
+  if (primaryBucket) mainBuckets.push(primaryBucket);
+  if (primaryMainToken !== AX_UNKNOWN_FRAME) {
+    const unknownBucket = buckets.get(AX_UNKNOWN_FRAME);
+    if (unknownBucket) mainBuckets.push(unknownBucket);
+  }
+  const mainAx = combineAxFrameBuckets(mainBuckets);
+
+  let treeChanged = false;
+  for (const element of elements) {
+    const indexEntry = mergedData.indexMap[element.index];
+    const rawFrameId = indexEntry?.frameId;
+    const elementIsMain = isMainFrameValue(rawFrameId);
+
+    const backendNodeId =
+      typeof element.backendNodeId === 'number' && Number.isFinite(element.backendNodeId)
+        ? element.backendNodeId
+        : typeof indexEntry?.backendNodeId === 'number' && Number.isFinite(indexEntry.backendNodeId)
+          ? indexEntry.backendNodeId
+          : undefined;
+
+    if (backendNodeId !== undefined) {
+      const candidates = backendIndex.get(backendNodeId);
+      if (candidates && candidates.length > 0) {
+        const exactFrame = candidates.find(
+          (candidate) => candidate.frameToken === String(rawFrameId),
+        );
+        const selected =
+          exactFrame ??
+          candidates.find((candidate) => !isAxFrameConflict(rawFrameId, candidate.frameToken));
+        // A backendNodeId match is authoritative. If every candidate belongs to
+        // another frame, do not fall back to name matching in a different bucket.
+        if (selected && applyAxInfoToElement(element, selected)) treeChanged = true;
+        continue;
+      }
+    }
+
+    if (!elementIsMain || !mainAx) continue;
+
+    const elementFrameToken = resolveDomFrameToken(rawFrameId, mainFrameToken);
+    const domCounts = domFrameCounts.get(elementFrameToken);
+    let info: AxNodeInfo | undefined;
+
+    const elementId = normalizeIdentity(element.attributes?.id);
+    if (elementId && (domCounts?.idCounts.get(elementId) || 0) <= 1) {
+      if ((mainAx.idCounts.get(elementId) || 0) === 1) info = mainAx.idMap.get(elementId);
+    }
+
+    if (!info) {
+      const nameKey = elementIdentityName(element);
+      if (nameKey) {
+        const domCount = domCounts?.nameCounts.get(nameKey) || 0;
+        const axCount = mainAx.nameCounts.get(nameKey) || 0;
+        if (domCount === 1 && axCount === 1) info = mainAx.nameMap.get(nameKey);
+      }
+    }
+
+    if (info && applyAxInfoToElement(element, info)) treeChanged = true;
+  }
+
+  return treeChanged;
+}
+
+/**
+ * Group every indexed line with the `~` omission/continuation lines that
+ * immediately follow it. Select option budgets emit these lines after their
+ * `[ref]`, so they must page together with the element they describe.
+ */
+function isContinuationLine(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.startsWith('~') || /^<!--\s*\[/.test(trimmed);
+}
+
+function buildElementBlocks(lines: string[]): Map<number, string[]> {
+  const blocks = new Map<number, string[]>();
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(/^\[(\d+)\]/);
+    if (!match) continue;
+    const block = [lines[i]];
+    let next = i + 1;
+    while (next < lines.length && !/^\[\d+\]/.test(lines[next])) {
+      if (!isContinuationLine(lines[next])) break;
+      block.push(lines[next]);
+      next++;
+    }
+    blocks.set(Number(match[1]), block);
+  }
+  return blocks;
+}
+
 export class ReadDOMTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.READ_DOM;
 
@@ -657,104 +959,18 @@ export class ReadDOMTool extends BaseBrowserToolExecutor {
             {},
           );
           if (axRes && Array.isArray(axRes.nodes)) {
-            const axNodes = axRes.nodes;
-            const axRoleMap = new Map<string, { role?: string; name?: string; value?: string }>();
-            const axIdMap = new Map<string, { role?: string; name?: string; value?: string }>();
-            const axNameCounts = new Map<string, number>();
-
-            for (const n of axNodes) {
-              const roleVal = n.role?.value;
-              const nameVal = n.name?.value;
-              const valVal = n.value?.value;
-              const info = { role: roleVal, name: nameVal, value: valVal };
-              if (nameVal) {
-                const norm = nameVal.trim().toLowerCase();
-                axNameCounts.set(norm, (axNameCounts.get(norm) || 0) + 1);
-                axRoleMap.set(norm, info);
-              }
-              if (Array.isArray(n.properties)) {
-                for (const p of n.properties) {
-                  if (p.name === 'id' && p.value?.value) {
-                    axIdMap.set(String(p.value.value).trim().toLowerCase(), info);
-                  }
-                }
-              }
-            }
-
-            const domTextCounts = new Map<string, number>();
-            if (Array.isArray(mergedData.indexedElements)) {
-              for (const el of mergedData.indexedElements) {
-                const t = (
-                  el.text ||
-                  el.attributes?.['aria-label'] ||
-                  el.attributes?.['title'] ||
-                  ''
-                )
-                  .trim()
-                  .toLowerCase();
-                if (t) domTextCounts.set(t, (domTextCounts.get(t) || 0) + 1);
-              }
-            }
-
-            // Align AXTree attributes onto indexedElements
-            let treeChanged = false;
-            if (Array.isArray(mergedData.indexedElements)) {
-              for (const el of mergedData.indexedElements) {
-                const elText = (
-                  el.text ||
-                  el.attributes?.['aria-label'] ||
-                  el.attributes?.['title'] ||
-                  ''
-                )
-                  .trim()
-                  .toLowerCase();
-                const elId = (el.attributes?.id || '').trim().toLowerCase();
-
-                let axInfo: { role?: string; name?: string; value?: string } | undefined =
-                  undefined;
-                if (elId && axIdMap.has(elId)) {
-                  axInfo = axIdMap.get(elId);
-                } else if (elText) {
-                  const axCount = axNameCounts.get(elText) || 0;
-                  const domCount = domTextCounts.get(elText) || 0;
-                  if (axCount <= 1 && domCount <= 1) {
-                    axInfo = axRoleMap.get(elText);
-                  }
-                }
-
-                if (axInfo) {
-                  if (axInfo.role === 'button' || axInfo.role === 'link') {
-                    if (el.tagName.toLowerCase() === 'div' || el.tagName.toLowerCase() === 'span') {
-                      el.role = axInfo.role;
-                      el.isInteractive = true;
-                      if (el.attributes) el.attributes.role = axInfo.role;
-                      treeChanged = true;
-                    }
-                  }
-                  if (
-                    axInfo.value !== undefined &&
-                    (el.tagName.toLowerCase() === 'input' ||
-                      el.tagName.toLowerCase() === 'textarea')
-                  ) {
-                    el.value = axInfo.value;
-                    if (el.attributes) el.attributes.value = axInfo.value;
-                    treeChanged = true;
-                  }
-                }
-              }
-
-              if (treeChanged && args.format !== 'html') {
-                subframeLines.splice(
-                  0,
-                  subframeLines.length,
-                  ...rebuildTreeAfterAxFusion(
-                    mergedData,
-                    results,
-                    mainFrame,
-                    renderCompactElementLine,
-                  ),
-                );
-              }
+            const treeChanged = fuseAccessibilityTreeIntoElements(mergedData, axRes.nodes);
+            if (treeChanged && args.format !== 'html') {
+              subframeLines.splice(
+                0,
+                subframeLines.length,
+                ...rebuildTreeAfterAxFusion(
+                  mergedData,
+                  results,
+                  mainFrame,
+                  renderCompactElementLine,
+                ),
+              );
             }
           }
         } catch {
@@ -893,31 +1109,37 @@ export class ReadDOMTool extends BaseBrowserToolExecutor {
       const allTreeLines = mergedData.treeString ? mergedData.treeString.split('\n') : [];
       const hasIndexedLines = allTreeLines.some((l) => /^\[\d+\]/.test(l));
       if (hasIndexedLines) {
-        const elementLines = new Map<number, string>();
-        for (const line of allTreeLines) {
-          const match = line.match(/^\[(\d+)\]/);
-          if (match) elementLines.set(Number(match[1]), line);
-        }
+        const elementBlocks = buildElementBlocks(allTreeLines);
         const firstElementLine = allTreeLines.findIndex((line) => /^\[\d+\]/.test(line));
         const lastElementLine = allTreeLines.findLastIndex((line) => /^\[\d+\]/.test(line));
         const leadingLines = cursor === 0 ? allTreeLines.slice(0, firstElementLine) : [];
-        const trailingLines = !hasMore ? allTreeLines.slice(lastElementLine + 1) : [];
-        const pageElementLines = returnElements.map((element) => {
-          const existingLine = elementLines.get(element.index);
-          if (existingLine) return existingLine;
+        let elementRegionEnd = lastElementLine;
+        while (
+          elementRegionEnd + 1 < allTreeLines.length &&
+          !/^\[\d+\]/.test(allTreeLines[elementRegionEnd + 1]) &&
+          isContinuationLine(allTreeLines[elementRegionEnd + 1])
+        ) {
+          elementRegionEnd++;
+        }
+        const trailingLines = !hasMore ? allTreeLines.slice(elementRegionEnd + 1) : [];
+        const pageElementLines = returnElements.flatMap((element) => {
+          const block = elementBlocks.get(element.index);
+          if (block) return block;
           const frameId = mergedData.indexMap[element.index]?.frameId;
-          return args.format === 'html'
-            ? `[${element.index}]${element.inShadowDom ? ' [shadow]' : ''} <${element.tagName}${Object.entries(
-                element.attributes || {},
-              )
-                .map(([key, value]) => ` ${key}="${value}"`)
-                .join(
-                  '',
-                )}${frameId && frameId !== '0' ? ` frame="${frameId}"` : ''}>${element.text ? ` "${element.text}"` : ''}</${element.tagName}>`
-            : renderCompactElementLine(
-                element,
-                frameId && frameId !== '0' ? Number(frameId) : undefined,
-              );
+          return [
+            args.format === 'html'
+              ? `[${element.index}]${element.inShadowDom ? ' [shadow]' : ''} <${element.tagName}${Object.entries(
+                  element.attributes || {},
+                )
+                  .map(([key, value]) => ` ${key}="${value}"`)
+                  .join(
+                    '',
+                  )}${frameId && frameId !== '0' ? ` frame="${frameId}"` : ''}>${element.text ? ` "${element.text}"` : ''}</${element.tagName}>`
+              : renderCompactElementLine(
+                  element,
+                  frameId && frameId !== '0' ? Number(frameId) : undefined,
+                ),
+          ];
         });
         treeString = [...leadingLines, ...pageElementLines, ...trailingLines].join('\n');
       } else {

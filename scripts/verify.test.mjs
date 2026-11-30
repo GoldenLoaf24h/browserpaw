@@ -373,6 +373,25 @@ describe('Verification Runner Core Contract', () => {
       assert.ok(list.some((f) => f.includes('verify.test.mjs')));
     });
 
+    it('finds nested script test files below scripts/', () => {
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-nested-scripts-'));
+      try {
+        fs.mkdirSync(path.join(temp, 'scripts', 'nested', 'deeper'), { recursive: true });
+        fs.writeFileSync(path.join(temp, 'scripts', 'top.test.mjs'), '');
+        fs.writeFileSync(path.join(temp, 'scripts', 'nested', 'deeper', 'child.test.mjs'), '');
+        fs.writeFileSync(path.join(temp, 'scripts', 'nested', 'helper.mjs'), '');
+        const found = findScriptTestFiles(temp).map((file) =>
+          path.relative(temp, file).replace(/\\/g, '/'),
+        );
+        assert.deepStrictEqual(found, [
+          'scripts/nested/deeper/child.test.mjs',
+          'scripts/top.test.mjs',
+        ]);
+      } finally {
+        fs.rmSync(temp, { recursive: true, force: true });
+      }
+    });
+
     it('finds extension test files', () => {
       const list = findExtensionTestFiles(repoRoot);
       assert.ok(list.length > 0, 'Should find extension test files');

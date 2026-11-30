@@ -139,6 +139,7 @@ const pageFor = (url: string) => {
 
 const executePageCode = async (code: string, page: ReturnType<typeof pageFor>) => {
   const document = {
+    querySelector: (selector: string) => (page.elements[selector] || [])[0] || null,
     querySelectorAll: (selector: string) => page.elements[selector] || [],
   };
   const fn = new Function('location', 'document', `return (async () => {${code}})();`) as (
@@ -331,6 +332,25 @@ describe('reviewed read-only programs', () => {
       output,
     });
     expect(await store.find('https://new.example/search?q=alpha', 'extract')).toEqual([]);
+  });
+
+  it('reads a single value without scanning past the first of many matches', async () => {
+    const page = {
+      location: { href: 'https://new.example/search?q=alpha' },
+      text: '',
+      elements: {
+        li: Array.from({ length: DOM_EXTRACTION_MAX_MATCHES + 1 }, (_, index) => ({
+          textContent: `item-${index}`,
+        })),
+      },
+    };
+    const config = { fields: [{ name: 'first', selector: 'li', value: 'text' }] };
+    const output = await executePageCode(
+      `const input = ${JSON.stringify({ config })};\n${DOM_EXTRACTION_PROGRAM}`,
+      page,
+    );
+
+    expect(output).toMatchObject({ success: true, fields: { first: 'item-0' } });
   });
 
   it.each([

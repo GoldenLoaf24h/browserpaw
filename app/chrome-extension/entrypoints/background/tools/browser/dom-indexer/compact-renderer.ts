@@ -1,40 +1,24 @@
 import type { IndexedElement } from 'chrome-mcp-shared';
+import { parseExplicitRole, resolveRoleFromSnapshot } from './aria-roles';
 
 /**
  * Format an indexed element into a concise, Accessibility-Tree-inspired line.
  * Omits closing tags and redundant markup, cutting token usage by 60%+.
  */
 export function renderCompactElementLine(el: IndexedElement, frameId?: string | number): string {
-  let role = el.role || el.tagName.toLowerCase();
   const tag = el.tagName.toLowerCase();
   const inputType = el.attributes?.type?.toLowerCase();
+  const role =
+    el.role === 'card'
+      ? 'card'
+      : (parseExplicitRole(el.role) ??
+        resolveRoleFromSnapshot({ tagName: tag, attributes: el.attributes }) ??
+        tag);
   const compactValue = (value: string | undefined) =>
     String(value || '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 120);
-
-  if (el.role === 'card') {
-    role = 'card';
-  } else if (tag === 'input') {
-    if (inputType === 'checkbox') role = 'checkbox';
-    else if (inputType === 'radio') role = 'radio';
-    else if (inputType === 'submit' || inputType === 'button') role = 'button';
-    else if (inputType === 'password') role = 'password';
-    else if (inputType === 'file') role = 'file';
-    else if (inputType === 'search' || el.isSearch || role === 'searchbox') role = 'searchbox';
-    else role = 'textbox';
-  } else if (tag === 'a') {
-    role = 'link';
-  } else if (tag === 'button') {
-    role = 'button';
-  } else if (tag === 'textarea') {
-    role = 'textbox';
-  } else if (tag === 'select') {
-    role = 'combobox';
-  } else if (tag === 'option') {
-    role = 'option';
-  }
 
   let text = el.text ? `"${el.text}"` : '';
   if (!text && el.attributes?.['aria-label']) {
@@ -107,6 +91,7 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
     parts.push(`name="${el.attributes.name}"`);
   }
   if (el.attributes?.placeholder) parts.push(`placeholder="${el.attributes.placeholder}"`);
+  if (tag === 'input' && inputType === 'password') parts.push('type="password"');
   if (tag === 'a' && el.attributes?.href) parts.push(`href="${el.attributes.href}"`);
   if (el.value !== undefined && el.value !== '') {
     const isSensitive =
@@ -145,13 +130,20 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
   if (el.attributes?.description) {
     parts.push(`description="${compactValue(el.attributes.description)}"`);
   }
-  if (
-    el.attributes?.['aria-checked'] === 'true' ||
-    el.attributes?.checked === 'true' ||
-    el.attributes?.checked === ''
-  )
-    parts.push('checked');
-  if (el.attributes?.['aria-selected'] === 'true') parts.push('selected');
+  const checked = el.attributes?.checked ?? el.attributes?.['aria-checked'];
+  if (checked === 'true' || checked === '') parts.push('checked');
+  else if (checked === 'mixed' || checked === 'false') parts.push(`checked=${checked}`);
+  const selected = el.attributes?.selected ?? el.attributes?.['aria-selected'];
+  if (selected === 'true' || selected === '') parts.push('selected');
+  else if (selected === 'false') parts.push('selected=false');
+  const pressed = el.attributes?.['aria-pressed'];
+  if (pressed === 'true' || pressed === 'false' || pressed === 'mixed') {
+    parts.push(`pressed=${pressed}`);
+  }
+  const current = el.attributes?.['aria-current'];
+  if (current && /^(true|page|step|location|date|time)$/.test(current)) {
+    parts.push(`current=${current}`);
+  }
   if (el.attributes?.['aria-expanded']) parts.push(`expanded=${el.attributes['aria-expanded']}`);
   if (el.attributes?.focused === 'true') parts.push('focused');
 

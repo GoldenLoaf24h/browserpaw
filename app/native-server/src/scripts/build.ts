@@ -3,6 +3,12 @@ import fs from 'fs';
 import path from 'path';
 
 const distDir = path.join(__dirname, '..', '..', 'dist', 'v5');
+export const PORTABLE_SKILL_EXCLUDED_NAMES = Object.freeze(
+  new Set(['AGENTS.md', 'HERMES_PLUGIN_SKILL.md', '.DS_Store', 'Thumbs.db', 'desktop.ini']),
+);
+export const RECIPE_META_FILE_NAMES = Object.freeze(
+  new Set(['AGENTS.md', 'README.md', 'template.md']),
+);
 
 // QUAL-01: Ensure required host wrapper scripts are verified and copied fail-fast
 export function copyHostWrapperScripts(srcDir: string, destDir: string): void {
@@ -22,19 +28,58 @@ export function copyRecipeDataFiles(canonicalDir: string, destDir: string): void
   if (!fs.existsSync(canonicalDir)) {
     return;
   }
-  const ignored = new Set(['AGENTS.md', 'README.md', 'template.md']);
-  const entries = fs.readdirSync(canonicalDir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (
-      !entry.isFile() ||
-      (!entry.name.endsWith('.md') && !entry.name.endsWith('.json')) ||
-      ignored.has(entry.name)
-    ) {
-      continue;
-    }
+  for (const name of listBundledRecipeFiles(canonicalDir)) {
     fs.mkdirSync(destDir, { recursive: true });
-    fs.copyFileSync(path.join(canonicalDir, entry.name), path.join(destDir, entry.name));
+    fs.copyFileSync(path.join(canonicalDir, name), path.join(destDir, name));
   }
+}
+
+/**
+ * Canonical bundled recipe inventory: every non-dotfile *.json/*.md entry under
+ * skills/browserpaw/assets/recipes. Build, pack, and smoke checks all derive
+ * from this one rule instead of hand-maintained filename lists.
+ */
+export function listBundledRecipeFiles(canonicalDir: string): string[] {
+  if (!fs.existsSync(canonicalDir)) return [];
+  return fs
+    .readdirSync(canonicalDir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        !entry.name.startsWith('.') &&
+        !RECIPE_META_FILE_NAMES.has(entry.name) &&
+        (entry.name.endsWith('.md') || entry.name.endsWith('.json')),
+    )
+    .map((entry) => entry.name)
+    .sort();
+}
+
+export function assertBundledRecipeSet(sourceDir: string, destDir: string): string[] {
+  const expected = listBundledRecipeFiles(sourceDir);
+  const actual = fs.existsSync(destDir)
+    ? fs
+        .readdirSync(destDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => entry.name)
+        .sort()
+    : [];
+  const actualSet = new Set(actual);
+  const expectedSet = new Set(expected);
+  const missing = expected.filter((name) => !actualSet.has(name));
+  const unexpected = actual.filter((name) => !expectedSet.has(name));
+  if (missing.length || unexpected.length || expected.length === 0) {
+    throw new Error(
+      `[RECIPES] Bundled recipe set mismatch (missing: [${missing.join(', ')}], unexpected: [${unexpected.join(', ')}])`,
+    );
+  }
+  for (const name of expected) {
+    if (
+      !fs.readFileSync(path.join(sourceDir, name)).equals(fs.readFileSync(path.join(destDir, name)))
+    ) {
+      throw new Error(`[RECIPES] Recipe content drift after copy: ${name}`);
+    }
+  }
+  return expected;
 }
 
 export function copyPortableSkill(canonicalDir: string, destDir: string): void {
@@ -42,11 +87,10 @@ export function copyPortableSkill(canonicalDir: string, destDir: string): void {
   if (!fs.existsSync(skillFile) || !fs.statSync(skillFile).isFile()) {
     throw new Error(`[SKILL] Canonical BrowserPaw skill is missing: ${skillFile}`);
   }
-  const ignored = new Set(['AGENTS.md', 'HERMES_PLUGIN_SKILL.md', '.DS_Store']);
   fs.rmSync(destDir, { recursive: true, force: true });
   const copy = (source: string, destination: string) => {
     for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
-      if (ignored.has(entry.name)) continue;
+      if (PORTABLE_SKILL_EXCLUDED_NAMES.has(entry.name)) continue;
       const from = path.join(source, entry.name);
       const to = path.join(destination, entry.name);
       const stat = fs.lstatSync(from);
@@ -72,33 +116,20 @@ export function copyCliClientFiles(srcDir: string, destDir: string): void {
   }
 }
 
-export function assertRequiredRecipeFiles(canonicalDir: string): void {
-  const required = [
-    'developer.mozilla.org.md',
-    'bilibili-popular-videos.json',
-    'bilibili-video-detail.json',
-    'github-issue-thread.json',
-    'github-releases.json',
-    'github-repo-readme.json',
-    'github-repo-search.json',
-    'mdn-search.json',
-    'npm-compare.json',
-    'reddit-post-read.json',
-    'reddit-subreddit-posts.json',
-    'v2ex-node-topics.json',
-    'v2ex-topic-read.json',
-    'x-profile-posts.json',
-    'x-search-thread.json',
-    'x-visible-thread.json',
-    'youtube-search-videos.json',
-    'youtube-video-read.json',
-  ];
+export function assertRequiredRecipeFiles(canonicalDir: string): string[] {
+  const required = listBundledRecipeFiles(canonicalDir);
+  if (required.length === 0) {
+    throw new Error(
+      `[RECIPES] Required bundled recipe files missing: no bundled recipes found in ${canonicalDir}`,
+    );
+  }
   for (const filename of required) {
     const filePath = path.join(canonicalDir, filename);
     if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
       throw new Error(`[RECIPES] Required bundled recipe missing: ${filePath}`);
     }
   }
+  return required;
 }
 
 export function cleanDistDir(targetDir: string): void {
@@ -161,9 +192,10 @@ export async function runBuild(): Promise<void> {
   );
   const distRecipesDir = path.join(distDir, 'recipes');
   try {
-    assertRequiredRecipeFiles(canonicalRecipesDir);
+    const recipeNames = assertRequiredRecipeFiles(canonicalRecipesDir);
     copyRecipeDataFiles(canonicalRecipesDir, distRecipesDir);
-    console.log(`Copied recipe data files to ${distRecipesDir}`);
+    assertBundledRecipeSet(canonicalRecipesDir, distRecipesDir);
+    console.log(`Copied ${recipeNames.length} recipe data files to ${distRecipesDir}`);
   } catch (error) {
     console.error('Error copying built-in site recipes:', error);
     throw error;

@@ -15,7 +15,9 @@ import {
   resolveSyncTarget,
   deploy,
   checkDeployment,
+  calculateExtensionArtifactDigest,
   calculateExtensionSourceFingerprint,
+  isPathInsideRelative,
   REQUIRED_STEP_NAMES,
 } from './extension-artifacts.mjs';
 
@@ -61,9 +63,20 @@ function createFixtureSandbox() {
 function createPassingVerificationReport(root, fingerprint = 'mock-fp') {
   const repDir = path.join(root, '.artifacts', 'verification');
   fs.mkdirSync(repDir, { recursive: true });
+  const provenancePath = path.join(
+    root,
+    'app',
+    'chrome-extension',
+    '.output',
+    'chrome-mv3',
+    'browserpaw-build.json',
+  );
+  const provenance = JSON.parse(fs.readFileSync(provenancePath, 'utf8'));
   const report = {
     status: 'passed',
     sourceFingerprint: fingerprint,
+    extensionBuildId: provenance.buildId,
+    extensionArtifactDigest: calculateExtensionArtifactDigest(provenance.artifacts),
     steps: REQUIRED_STEP_NAMES.map((name) => ({
       name,
       status: 'passed',
@@ -71,6 +84,17 @@ function createPassingVerificationReport(root, fingerprint = 'mock-fp') {
     })),
   };
   fs.writeFileSync(path.join(repDir, 'latest.json'), JSON.stringify(report, null, 2), 'utf-8');
+}
+
+// 0. Windows cross-drive containment must not be mistaken for a subdirectory
+{
+  const crossDrive = path.win32.relative('D:\\workspace\\build', 'C:\\Users\\chrome-ext');
+  assert.strictEqual(path.win32.isAbsolute(crossDrive), true);
+  assert.strictEqual(isPathInsideRelative(crossDrive), false);
+  assert.strictEqual(isPathInsideRelative(path.win32.relative('C:\\ext', 'C:\\ext\\chunks')), true);
+  assert.strictEqual(isPathInsideRelative('..'), false);
+  assert.strictEqual(isPathInsideRelative(''), false);
+  assert.strictEqual(isPathInsideRelative('../escape'), false);
 }
 
 // 1. Source fingerprint calculation covers extension, shared, root manifest/lock, and scripts
@@ -307,6 +331,15 @@ function createPassingVerificationReport(root, fingerprint = 'mock-fp') {
     const deployRes = deploy({ repoRoot: root, outDir, targetDir });
     assert.strictEqual(deployRes.success, true);
     assert.strictEqual(deployRes.buildId, buildInfo.buildId);
+    assert.deepStrictEqual(
+      fs
+        .readdirSync(path.dirname(targetDir))
+        .filter(
+          (name) => name.startsWith('.browserpaw-stage-') || name.startsWith('.browserpaw-backup-'),
+        ),
+      [],
+      'Successful deployment must leave no staging or backup directories',
+    );
 
     const retiredMetadataPath = path.join(targetDir, 'browserpaw-build.json');
     const retiredMetadata = JSON.parse(fs.readFileSync(retiredMetadataPath, 'utf-8'));
@@ -355,6 +388,17 @@ function createPassingVerificationReport(root, fingerprint = 'mock-fp') {
     );
     createPassingVerificationReport(root, sourceFingerprint(root));
     assert.strictEqual(checkDeployment({ repoRoot: root, outDir, targetDir }).valid, true);
+
+    const digestReport = JSON.parse(fs.readFileSync(repPath, 'utf-8'));
+    fs.writeFileSync(
+      repPath,
+      JSON.stringify({ ...digestReport, extensionArtifactDigest: 'wrong-digest' }),
+    );
+    assert.throws(
+      () => checkDeployment({ repoRoot: root, outDir, targetDir }),
+      /extensionArtifactDigest mismatch/,
+    );
+    fs.writeFileSync(repPath, JSON.stringify(digestReport));
 
     const unownedFile = path.join(targetDir, 'unowned.md');
     fs.writeFileSync(unownedFile, '# Unowned document');

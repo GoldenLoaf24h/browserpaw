@@ -4,10 +4,91 @@ import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 /**
- * Strips code fences and inline code blocks from markdown to avoid false-positive links.
+ * Strips fenced code blocks (both backtick and tilde fences, tracking the fence
+ * character and length) and inline code from markdown to avoid false-positive
+ * links, headings, and anchors.
  */
+export function stripFencedCodeBlocks(content) {
+  const lines = content.split(/\r?\n/);
+  const output = [];
+  let fence = null;
+  for (const line of lines) {
+    if (fence) {
+      const close = line.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+      }
+      output.push('');
+      continue;
+    }
+    const open = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+    if (open) {
+      fence = { char: open[1][0], length: open[1].length };
+      output.push('');
+      continue;
+    }
+    output.push(line);
+  }
+  return output.join('\n');
+}
+
 export function stripCodeBlocks(content) {
-  return content.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '');
+  return stripFencedCodeBlocks(content).replace(/`[^`\n]+`/g, '');
+}
+
+function normalizeReferenceLabel(label) {
+  return label.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function collectReferenceDefinitions(content) {
+  const stripped = stripCodeBlocks(content);
+  const definitions = new Map();
+  const defRegex = /^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]+)>|(\S+))/gm;
+  for (const match of stripped.matchAll(defRegex)) {
+    const label = normalizeReferenceLabel(match[1]);
+    if (!definitions.has(label)) {
+      definitions.set(label, (match[2] || match[3] || '').trim());
+    }
+  }
+  return definitions;
+}
+
+/**
+ * Extracts GitHub-style heading anchors plus explicit HTML anchors from a
+ * Markdown document.
+ */
+export function collectMarkdownAnchors(content) {
+  // Keep inline code text in headings: GitHub slugifies `browserpaw` as
+  // "browserpaw", not as an empty heading.
+  const stripped = stripFencedCodeBlocks(content);
+  const anchors = new Set();
+  const slugger = (text) =>
+    text
+      .replace(/<[^>]+>/g, '')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/[`*_~]/g, '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s-]/gu, '')
+      .replace(/\s/g, '-');
+
+  const seen = new Map();
+  const addHeadingAnchor = (base) => {
+    if (!base) return;
+    const count = seen.get(base) || 0;
+    seen.set(base, count + 1);
+    anchors.add(count === 0 ? base : `${base}-${count}`);
+  };
+
+  for (const match of stripped.matchAll(/^#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm)) {
+    const anchor = slugger(match[1].replace(/[ \t]*\{#[^}]+\}[ \t]*$/, ''));
+    addHeadingAnchor(anchor);
+  }
+  for (const match of stripped.matchAll(/<a\s+[^>]*(?:name|id)=["']([^"']+)["']/gi)) {
+    anchors.add(match[1].toLowerCase());
+  }
+  return anchors;
 }
 
 /**
@@ -34,11 +115,28 @@ export function extractLocalLinks(content) {
     }
   }
 
+  const definitions = collectReferenceDefinitions(stripped);
+  const referenceRegex = /\[([^\]\n]*)\]\[([^\]\n]*)\]/g;
+  while ((match = referenceRegex.exec(stripped)) !== null) {
+    const label = normalizeReferenceLabel(match[2] || match[1]);
+    const target = definitions.get(label);
+    if (target === undefined) {
+      links.push({
+        raw: match[0],
+        pathPart: '',
+        hashPart: '',
+        undefinedReference: label,
+      });
+    } else if (isCandidateLocalLink(target)) {
+      links.push(parseLinkTarget(target));
+    }
+  }
+
   return links;
 }
 
 function isCandidateLocalLink(target) {
-  if (!target || target.startsWith('#')) return false;
+  if (!target) return false;
   if (/^(https?:|mailto:|chrome:|edge:|file:|vscode:|codex:)/i.test(target)) return false;
   return true;
 }
@@ -334,16 +432,55 @@ export function validateDocs(repoRoot) {
     report.totalLinksChecked += links.length;
 
     for (const item of links) {
-      if (!item.pathPart) continue;
-      const res = resolveLocalLink(fullPath, item.pathPart, root);
-      if (!res.exists) {
+      if (item.undefinedReference) {
         report.valid = false;
         report.brokenLinks.push({
           source: relFile,
           link: item.raw,
-          resolvedTarget: res.resolvedPath,
-          reason: res.isArtifactLeak ? 'Ephemeral artifact leak' : 'Target file does not exist',
+          reason: `Undefined reference-style link: [${item.undefinedReference}]`,
         });
+        continue;
+      }
+      let resolvedPath = fullPath;
+      if (item.pathPart) {
+        const res = resolveLocalLink(fullPath, item.pathPart, root);
+        if (!res.exists) {
+          report.valid = false;
+          report.brokenLinks.push({
+            source: relFile,
+            link: item.raw,
+            resolvedTarget: res.resolvedPath,
+            reason: res.isArtifactLeak ? 'Ephemeral artifact leak' : 'Target file does not exist',
+          });
+          continue;
+        }
+        resolvedPath = res.resolvedPath || fullPath;
+      } else if (!item.hashPart) {
+        continue;
+      }
+      if (item.hashPart && resolvedPath && /\.md$/i.test(resolvedPath)) {
+        let anchor;
+        try {
+          anchor = decodeURIComponent(item.hashPart.slice(1)).toLowerCase();
+        } catch {
+          anchor = item.hashPart.slice(1).toLowerCase();
+        }
+        if (!anchor) continue;
+        let anchors;
+        try {
+          anchors = collectMarkdownAnchors(fs.readFileSync(resolvedPath, 'utf8'));
+        } catch {
+          continue;
+        }
+        if (!anchors.has(anchor)) {
+          report.valid = false;
+          report.brokenLinks.push({
+            source: relFile,
+            link: item.raw,
+            resolvedTarget: resolvedPath,
+            reason: `Missing anchor "#${anchor}" in target Markdown`,
+          });
+        }
       }
     }
   }

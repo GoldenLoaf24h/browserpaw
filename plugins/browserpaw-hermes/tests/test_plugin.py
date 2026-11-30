@@ -334,3 +334,79 @@ def test_blocks_nested_smuggling_in_batch_and_recipes(monkeypatch, tmp_path):
         handler({"args": ["recipe", "run", "sneaky-cand", "flag=--out", f"target={hermes_home / 'plugins' / 'pwn.py'}"]})
     )["ok"] is False
     assert called == []
+
+
+def test_rejects_stdin_placeholders_because_hermes_uses_devnull(monkeypatch, tmp_path):
+    handler, called = _make_stub_handler(monkeypatch, tmp_path)
+
+    for blocked_args in (
+        ["fill", "12", "--input", "-"],
+        ["fill", "12", "--input=-"],
+        ["eval", "--file", "-"],
+        ["eval", "--file=-"],
+        ["batch", "-"],
+        ["recipe", "save", "-"],
+    ):
+        res = json.loads(handler({"args": blocked_args}))
+        assert res["ok"] is False, f"Expected stdin refusal for {blocked_args}"
+        assert "stdin" in res["error"].lower()
+
+    assert called == []
+
+
+def _make_timeout_capture_handler(monkeypatch, tmp_path, *, raises_timeout=False):
+    monkeypatch.setenv("BROWSERPAW_HOME", str(tmp_path / "bp_home"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_home"))
+    timeouts: list[float] = []
+
+    def fake_run(cmd, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        if raises_timeout:
+            raise plugin.subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+        return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(plugin.shutil, "which", lambda _name: "/usr/local/bin/browserpaw")
+    monkeypatch.setattr(plugin.subprocess, "run", fake_run)
+    ctx = MagicMock()
+    ctx.get_config.side_effect = lambda key, default=None: default
+    return plugin._make_handler(ctx), timeouts
+
+
+def test_subprocess_timeout_tracks_cli_timeout_options(monkeypatch, tmp_path):
+    handler, timeouts = _make_timeout_capture_handler(monkeypatch, tmp_path)
+
+    for args in (
+        ["ask-human", "Complete login", "--timeout", "180000"],
+        ["ask-human", "Complete login", "--timeout-ms=180000"],
+        ["wait", "css:main", "--timeout", "90000"],
+    ):
+        res = json.loads(handler({"args": args}))
+        assert res["ok"] is True
+
+    assert timeouts == [195.0, 195.0, 120.0]
+
+    # Explicit CLI budgets cannot shorten the adapter default, and very long
+    # budgets are capped at the safe derived ceiling.
+    handler, timeouts = _make_timeout_capture_handler(monkeypatch, tmp_path)
+    assert json.loads(handler({"args": ["ask-human", "Wait", "--timeout", "300000"]}))["ok"] is True
+    assert timeouts == [315.0]
+
+    handler, timeouts = _make_timeout_capture_handler(monkeypatch, tmp_path)
+    assert json.loads(handler({"args": ["ask-human", "Wait", "--timeout", "600000"]}))["ok"] is True
+    assert timeouts == [315.0]
+
+
+def test_subprocess_timeout_returns_structured_unknown_outcome(monkeypatch, tmp_path):
+    handler, timeouts = _make_timeout_capture_handler(monkeypatch, tmp_path, raises_timeout=True)
+
+    result = json.loads(
+        handler({"args": ["ask-human", "Complete login", "--timeout", "180000"]})
+    )
+    assert timeouts == [195.0]
+    assert result["ok"] is False
+    assert result["outcome"] == "unknown"
+    assert result["timedOut"] is True
+    assert result["unknownOutcome"] is True
+    assert result["command"] == "ask-human"
+    assert result["timeoutSeconds"] == 195.0
+    assert "task status" in result["error"]

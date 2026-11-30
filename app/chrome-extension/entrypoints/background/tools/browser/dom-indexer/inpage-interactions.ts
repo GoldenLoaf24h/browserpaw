@@ -1,10 +1,16 @@
 import { composedClosest, composedContains, composedParent, isCustomElement } from './composed-dom';
 import { querySelectorAllDeep } from './deep-query';
-import { derefElement, getIsolatedIndexMap, indexElement } from './index-state';
-import { inPageSelectCustomCombobox, inPageVerifyInputCommitment } from './input-commitment';
+import {
+  derefElement,
+  getIsolatedIndexMap,
+  indexElement,
+  safeClickPointWeakMap,
+} from './index-state';
+import { inPageVerifyInputCommitment, parseStrictBoolean } from './input-commitment';
 import { collapseNestedLocatorMatches, isLocatorCandidateVisible } from './locators';
 import {
   DIAGNOSTIC_REFRESH_GUIDANCE,
+  actionPointForElement,
   deepElementFromPoint,
   extractElementLocationDetails,
   findIndexedElement,
@@ -1190,9 +1196,45 @@ export function inPagePrepareAppend(refOrIndex: number | string): {
   };
 }
 
-/**
- * Fill input or textarea by 1-based index inside active tab.
- */
+function nativeChoiceBlockReason(el: HTMLInputElement | HTMLSelectElement): string | null {
+  const reason = getActionableBlockReason(el, 'fill');
+  if (reason) return reason;
+  if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true })) return 'hidden';
+
+  const doc = el.ownerDocument;
+  if (typeof doc.elementFromPoint !== 'function') return null;
+  const rect = el.getBoundingClientRect();
+  const offset = safeClickPointWeakMap.get(el);
+  const observedPoint = offset && { x: rect.left + offset.offsetX, y: rect.top + offset.offsetY };
+  for (const point of [observedPoint, actionPointForElement(el)]) {
+    if (!point || point.x < rect.left || point.x >= rect.right) continue;
+    if (point.y < rect.top || point.y >= rect.bottom) continue;
+    const hit = deepElementFromPoint(point.x, point.y, doc);
+    if (hit && composedContains(el, hit)) return null;
+  }
+  return 'occluded';
+}
+
+function focusNativeChoice(el: HTMLInputElement | HTMLSelectElement): string | null {
+  const reason = nativeChoiceBlockReason(el);
+  if (reason) return reason;
+  el.focus({ preventScroll: true });
+  return nativeChoiceBlockReason(el);
+}
+
+function isEnabledOption(option: HTMLOptionElement): boolean {
+  return (
+    !option.disabled &&
+    !(option.parentElement instanceof HTMLOptGroupElement && option.parentElement.disabled)
+  );
+}
+
+function dispatchChoiceChange(el: HTMLInputElement | HTMLSelectElement): void {
+  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+}
+
+/** Fill an editable control by 1-based index. */
 export function inPageFillIndex(
   refOrIndex: number | string,
   textToFill: string,
@@ -1207,6 +1249,7 @@ export function inPageFillIndex(
   filledText?: string;
   submitButtonState?: { found: boolean; disabled?: boolean; text?: string };
   pressEnterDispatched?: boolean;
+  readback?: { text: string; selectedValues?: string[] };
   diagnostics?: string;
   error?: string;
 } {
@@ -1233,38 +1276,53 @@ export function inPageFillIndex(
     if (!(el instanceof HTMLSelectElement) || !el.multiple || el.disabled || !selectValues.length) {
       return { success: false, index, error: 'Target must be an enabled multiple select.' };
     }
+    const reason = nativeChoiceBlockReason(el);
+    if (reason) return { success: false, index, error: `Select is not actionable (${reason}).` };
     const wanted = new Set(selectValues);
     const options = Array.from(el.options);
     const selectable = options.filter(
-      (option) =>
-        wanted.has(option.value) &&
-        !option.disabled &&
-        !(option.parentElement instanceof HTMLOptGroupElement && option.parentElement.disabled),
+      (option) => wanted.has(option.value) && isEnabledOption(option),
     );
-    if (selectable.length !== wanted.size) {
+    if (
+      selectable.length !== wanted.size ||
+      new Set(selectable.map((option) => option.value)).size !== wanted.size
+    ) {
       return { success: false, index, error: 'Each value must identify one enabled option.' };
     }
-    for (const option of options) option.selected = selectable.includes(option);
-    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    const selection = new Set(selectable);
+    let changed = false;
+    for (const option of options) {
+      const selected = selection.has(option);
+      if (option.selected === selected) continue;
+      option.selected = selected;
+      changed = true;
+    }
+    if (changed) dispatchChoiceChange(el);
     const selected = Array.from(el.selectedOptions, (option) => option.value);
     const committed =
-      selected.length === wanted.size && selected.every((value) => wanted.has(value));
+      el.isConnected &&
+      selected.length === wanted.size &&
+      selected.every((value) => wanted.has(value));
     return {
       success: committed,
       committed,
       index,
       tagName: 'select',
       filledText: selected.join(', '),
+      readback: { text: textToFill, selectedValues: [...wanted] },
     };
   }
 
-  try {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
-  } catch {}
-
-  if (typeof (el as HTMLElement).focus === 'function') {
-    (el as HTMLElement).focus();
+  const isCheckable =
+    el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio');
+  if (!isCheckable && !(el instanceof HTMLSelectElement)) {
+    try {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
+    } catch {}
+    if (typeof (el as HTMLElement).focus === 'function') (el as HTMLElement).focus();
+    if (!el.isConnected || el.ownerDocument !== document) {
+      return { success: false, index, error: 'The target was replaced before fill.' };
+    }
   }
 
   let expectedAfterFill = textToFill;
@@ -1291,21 +1349,34 @@ export function inPageFillIndex(
   };
 
   const nativeInputValueSetter = getNativeSetter(el, 'value');
-  const nativeCheckboxSetter = getNativeSetter(el, 'checked');
   const nativeTextAreaValueSetter = nativeInputValueSetter;
+  let nativeChoiceCommitted: boolean | undefined;
+  let expectedSelectedValues: string[] | undefined;
 
-  if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
-    const isTruthy =
-      textToFill === 'true' ||
-      textToFill === '1' ||
-      textToFill === 'checked' ||
-      textToFill === 'on' ||
-      (textToFill !== 'false' && textToFill !== '0' && textToFill !== 'off' && Boolean(textToFill));
-    if (nativeCheckboxSetter) {
-      nativeCheckboxSetter.call(el, isTruthy);
-    } else {
-      el.checked = isTruthy;
+  if (isCheckable) {
+    const isTruthy = parseStrictBoolean(textToFill);
+    if (isTruthy === null) {
+      return {
+        success: false,
+        committed: false,
+        index,
+        error: `Invalid ${el.type} value "${textToFill}"; expected true/false, 1/0, yes/no, on/off, or checked/unchecked.`,
+      };
     }
+    const reason = el.checked === isTruthy ? nativeChoiceBlockReason(el) : focusNativeChoice(el);
+    if (reason) return { success: false, index, error: `Input is not actionable (${reason}).` };
+    if (el.checked !== isTruthy) {
+      if (el.type === 'radio' && !isTruthy) {
+        // Native activation can select a radio but cannot clear it.
+        const setChecked = getNativeSetter(el, 'checked');
+        if (setChecked) setChecked.call(el, false);
+        else el.checked = false;
+        dispatchChoiceChange(el);
+      } else {
+        el.click();
+      }
+    }
+    nativeChoiceCommitted = el.isConnected && el.checked === isTruthy;
   } else if (el instanceof HTMLInputElement && nativeInputValueSetter) {
     nativeInputValueSetter.call(el, clear ? textToFill : `${el.value || ''}${textToFill}`);
     try {
@@ -1343,27 +1414,50 @@ export function inPageFillIndex(
     }
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   } else if (el instanceof HTMLSelectElement) {
-    let matched = false;
-    for (const opt of Array.from(el.options)) {
-      if (
-        opt.value === textToFill ||
-        opt.text === textToFill ||
-        opt.text.trim() === textToFill.trim()
-      ) {
-        el.value = opt.value;
-        matched = true;
-        break;
-      }
+    const options = Array.from(el.options);
+    const label = textToFill.trim();
+    const valueMatches = options.filter(
+      (candidate) => candidate.value === textToFill || candidate.value.trim() === label,
+    );
+    const textMatches = options.filter(
+      (candidate) => candidate.label.trim() === label || candidate.text.trim() === label,
+    );
+    const matches = valueMatches.length > 0 ? valueMatches : textMatches;
+    if (matches.length === 0) {
+      return { success: false, index, error: 'Value must identify an enabled option.' };
     }
-    if (!matched) el.value = textToFill;
+    if (matches.length > 1) {
+      return {
+        success: false,
+        index,
+        error: `Ambiguous select option "${label}" matches ${matches.length} options with the same value or label.`,
+      };
+    }
+    const option = matches[0];
+    if (!isEnabledOption(option)) {
+      return { success: false, index, error: 'Value must identify an enabled option.' };
+    }
+    const reason =
+      option.selected && el.selectedOptions.length === 1
+        ? nativeChoiceBlockReason(el)
+        : focusNativeChoice(el);
+    if (reason) return { success: false, index, error: `Select is not actionable (${reason}).` };
+    if (el.options[option.index] !== option || !isEnabledOption(option)) {
+      return { success: false, index, error: 'The requested option changed before selection.' };
+    }
+    if (!option.selected || el.selectedOptions.length !== 1) {
+      el.selectedIndex = option.index;
+      dispatchChoiceChange(el);
+    }
+    nativeChoiceCommitted =
+      el.isConnected && el.selectedOptions.length === 1 && el.selectedOptions[0] === option;
+    expectedSelectedValues = [option.value];
   } else if (
     el.getAttribute('role') === 'combobox' ||
     el.getAttribute('role') === 'listbox' ||
     el.getAttribute('aria-haspopup') === 'listbox'
   ) {
-    try {
-      void inPageSelectCustomCombobox(index, undefined, textToFill);
-    } catch {}
+    return { success: false, index, error: 'Use the indexed combobox selection path.' };
   } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
     el.value = clear ? textToFill : `${el.value || ''}${textToFill}`;
     try {
@@ -1413,45 +1507,36 @@ export function inPageFillIndex(
         }
         if (i < lines.length - 1) {
           const beforeBreak = String(editTarget.innerText ?? editTarget.textContent ?? '');
-          let paraInserted = false;
+          let breakInserted = false;
           try {
-            paraInserted = document.execCommand('insertParagraph', false);
+            breakInserted = document.execCommand('insertLineBreak', false);
           } catch {}
-          if (!paraInserted) {
+          if (!breakInserted) {
             try {
-              paraInserted = document.execCommand('insertLineBreak', false);
+              breakInserted = document.execCommand('insertText', false, '\n');
             } catch {}
           }
-          const afterBreak = String(editTarget.innerText ?? editTarget.textContent ?? '');
+          let afterBreak = String(editTarget.innerText ?? editTarget.textContent ?? '');
+          if (!breakInserted && afterBreak === beforeBreak) {
+            try {
+              const beforeInput = new InputEvent('beforeinput', {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                inputType: 'insertLineBreak',
+              });
+              editTarget.dispatchEvent(beforeInput);
+              afterBreak = String(editTarget.innerText ?? editTarget.textContent ?? '');
+              breakInserted = afterBreak !== beforeBreak;
+            } catch {}
+          }
           if (
-            !paraInserted &&
+            !breakInserted &&
             afterBreak === beforeBreak &&
             typeof editTarget.appendChild === 'function'
           ) {
             editTarget.appendChild(document.createElement('br'));
           }
-          try {
-            editTarget.dispatchEvent(
-              new KeyboardEvent('keydown', {
-                key: 'Enter',
-                code: 'Enter',
-                keyCode: 13,
-                which: 13,
-                bubbles: true,
-                composed: true,
-              }),
-            );
-            editTarget.dispatchEvent(
-              new KeyboardEvent('keyup', {
-                key: 'Enter',
-                code: 'Enter',
-                keyCode: 13,
-                which: 13,
-                bubbles: true,
-                composed: true,
-              }),
-            );
-          } catch {}
         }
       }
     } else {
@@ -1488,7 +1573,13 @@ export function inPageFillIndex(
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   }
 
-  if (pressEnter) {
+  const verification = inPageVerifyInputCommitment(
+    index,
+    expectedAfterFill,
+    expectedSelectedValues,
+  );
+  const committed = nativeChoiceCommitted ?? verification.committed;
+  if (pressEnter && committed) {
     el.dispatchEvent(
       new KeyboardEvent('keydown', {
         key: 'Enter',
@@ -1521,20 +1612,21 @@ export function inPageFillIndex(
     );
   }
 
-  const verification: any = textToFill
-    ? inPageVerifyInputCommitment(index, expectedAfterFill)
-    : { committed: true };
+  const diagnostics = committed
+    ? undefined
+    : verification?.diagnostics || 'The control did not retain the requested state.';
 
   return {
-    success: verification.committed,
-    committed: verification.committed,
+    success: committed,
+    committed,
     index,
     tagName: el.tagName.toLowerCase(),
     filledText: textToFill,
-    ...(verification.submitButtonState
+    readback: { text: expectedAfterFill, selectedValues: expectedSelectedValues },
+    ...(verification?.submitButtonState
       ? { submitButtonState: verification.submitButtonState }
       : {}),
-    ...(pressEnter ? { pressEnterDispatched: true } : {}),
-    ...(verification.diagnostics ? { diagnostics: verification.diagnostics } : {}),
+    ...(pressEnter && committed ? { pressEnterDispatched: true } : {}),
+    ...(diagnostics ? { diagnostics } : {}),
   };
 }

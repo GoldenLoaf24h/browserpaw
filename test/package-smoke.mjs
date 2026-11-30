@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -13,11 +14,26 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const root = resolve('app/native-server');
+const repoRoot = resolve(root, '..', '..');
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 assert.equal(manifest.name, 'browserpaw');
 assert.deepEqual(Object.keys(manifest.bin), ['browserpaw']);
 assert.deepEqual(manifest.dependencies ?? {}, {});
 assert.equal(manifest.scripts.postinstall, undefined);
+const recipeMetaFileNames = new Set(['AGENTS.md', 'README.md', 'template.md']);
+const recipeFiles = readdirSync(join(repoRoot, 'skills/browserpaw/assets/recipes'), {
+  withFileTypes: true,
+})
+  .filter(
+    (entry) =>
+      entry.isFile() &&
+      !entry.name.startsWith('.') &&
+      !recipeMetaFileNames.has(entry.name) &&
+      (entry.name.endsWith('.md') || entry.name.endsWith('.json')),
+  )
+  .map((entry) => entry.name)
+  .sort();
+assert.ok(recipeFiles.length > 0, 'Canonical bundled recipe inventory must not be empty');
 execFileSync(process.execPath, [join(root, 'scripts/pack-assets.cjs')]);
 const sandbox = mkdtempSync(join(tmpdir(), 'browserpaw-package-'));
 try {
@@ -45,6 +61,15 @@ try {
       .filter((entry) => entry && !entry.endsWith('/'))
       .map((entry) => entry.replace(/^package\//, '')),
   );
+  const packedRecipes = [...entries]
+    .filter((entry) => entry.startsWith('dist/v5/recipes/'))
+    .map((entry) => entry.slice('dist/v5/recipes/'.length))
+    .sort();
+  assert.deepEqual(
+    packedRecipes,
+    recipeFiles,
+    `Packed recipes must exactly match skills/browserpaw/assets/recipes (missing or unexpected entries)`,
+  );
   for (const file of [
     'LICENSE',
     'dist/v5/cli.cjs',
@@ -55,24 +80,7 @@ try {
     'dist/v5/extension/manifest.json',
     'dist/v5/skill/browserpaw/SKILL.md',
     'dist/v5/skill/browserpaw/references/commands.md',
-    'dist/v5/recipes/developer.mozilla.org.md',
-    'dist/v5/recipes/bilibili-popular-videos.json',
-    'dist/v5/recipes/bilibili-video-detail.json',
-    'dist/v5/recipes/github-issue-thread.json',
-    'dist/v5/recipes/github-releases.json',
-    'dist/v5/recipes/github-repo-readme.json',
-    'dist/v5/recipes/github-repo-search.json',
-    'dist/v5/recipes/mdn-search.json',
-    'dist/v5/recipes/npm-compare.json',
-    'dist/v5/recipes/reddit-post-read.json',
-    'dist/v5/recipes/reddit-subreddit-posts.json',
-    'dist/v5/recipes/v2ex-node-topics.json',
-    'dist/v5/recipes/v2ex-topic-read.json',
-    'dist/v5/recipes/x-profile-posts.json',
-    'dist/v5/recipes/x-search-thread.json',
-    'dist/v5/recipes/x-visible-thread.json',
-    'dist/v5/recipes/youtube-search-videos.json',
-    'dist/v5/recipes/youtube-video-read.json',
+    ...recipeFiles.map((name) => `dist/v5/recipes/${name}`),
   ]) {
     assert.ok(entries.has(file), `npm tarball is missing ${file}`);
   }

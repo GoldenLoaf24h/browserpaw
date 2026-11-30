@@ -196,15 +196,23 @@ export function findScriptsForSyntaxCheck(root = repoRoot) {
   return files.sort();
 }
 
-// 7. Find root test scripts (*.test.{mjs,cjs})
+// 7. Find root test scripts (*.test.{mjs,cjs}) recursively under scripts/
 export function findScriptTestFiles(root = repoRoot) {
   const scriptsDir = path.resolve(root, 'scripts');
   if (!fs.existsSync(scriptsDir)) return [];
-  return fs
-    .readdirSync(scriptsDir)
-    .filter((f) => /\.test\.(mjs|cjs)$/.test(f))
-    .map((f) => path.resolve(scriptsDir, f))
-    .sort();
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!['node_modules', '.artifacts', '.output', 'dist'].includes(entry.name)) walk(full);
+      } else if (entry.isFile() && /\.test\.(mjs|cjs)$/.test(entry.name)) {
+        files.push(full);
+      }
+    }
+  };
+  walk(scriptsDir);
+  return files.sort();
 }
 
 // 8. Find extension test files (tests/**/*.test.ts)
@@ -623,7 +631,7 @@ export async function executeSteps(root = repoRoot) {
 
     recordStep(
       'hermes-pytest',
-      'python -m pytest plugins/browserpaw-hermes/tests/test_plugin.py --junitxml=<tmp>',
+      'python -m pytest plugins/browserpaw-hermes/tests --junitxml=<tmp>',
       () => {
         const junitXmlPath = path.join(tempDir, 'pytest-junit.xml');
         const python = process.env.PYTHON || 'python';
@@ -645,19 +653,14 @@ export async function executeSteps(root = repoRoot) {
                 '--with',
                 'pytest',
                 'pytest',
-                'plugins/browserpaw-hermes/tests/test_plugin.py',
+                'plugins/browserpaw-hermes/tests',
                 `--junitxml=${junitXmlPath}`,
               ],
               { cwd: root, encoding: 'utf-8' },
             )
           : spawnSync(
               python,
-              [
-                '-m',
-                'pytest',
-                'plugins/browserpaw-hermes/tests/test_plugin.py',
-                `--junitxml=${junitXmlPath}`,
-              ],
+              ['-m', 'pytest', 'plugins/browserpaw-hermes/tests', `--junitxml=${junitXmlPath}`],
               { cwd: root, encoding: 'utf-8' },
             );
         if (res.error) throw new Error(`Failed to spawn pytest: ${res.error.message}`);
@@ -752,7 +755,23 @@ export function writeLatestReport(reportData, root = repoRoot) {
   return reportPath;
 }
 
-// 15. Main runner entrypoint
+// 15. Bind the verification receipt to the actual built extension artifacts.
+export async function readExtensionArtifactEvidence(root = repoRoot) {
+  const outDir = path.resolve(root, 'app/chrome-extension/.output/chrome-mv3');
+  const provenancePath = path.join(outDir, 'browserpaw-build.json');
+  if (!fs.existsSync(provenancePath)) return null;
+  const { checkBuild, calculateExtensionArtifactDigest } =
+    await import('./extension-artifacts.mjs');
+  // checkBuild re-hashes every on-disk artifact, rejects stale source inputs,
+  // and verifies the exact file set before its buildId is accepted as evidence.
+  const { provenance } = checkBuild({ repoRoot: root, outDir });
+  return {
+    extensionBuildId: provenance.buildId,
+    extensionArtifactDigest: calculateExtensionArtifactDigest(provenance.artifacts),
+  };
+}
+
+// 16. Main runner entrypoint
 export async function main(root = repoRoot) {
   const startedAt = new Date().toISOString();
   const t0 = Date.now();
@@ -813,6 +832,21 @@ export async function main(root = repoRoot) {
     testCounts = err.testCounts || {};
   }
 
+  let artifactEvidence = null;
+  if (status === 'passed') {
+    try {
+      artifactEvidence = await readExtensionArtifactEvidence(root);
+      if (!artifactEvidence) {
+        throw new Error(
+          'Extension artifact provenance missing: cannot bind verification evidence to built artifacts',
+        );
+      }
+    } catch (err) {
+      status = 'failed';
+      failureError = err;
+    }
+  }
+
   // End-time concurrency drift detection: verify fingerprint did not mutate
   const endFingerprint = sourceFingerprint(root);
   if (status === 'passed' && endFingerprint !== startFingerprint) {
@@ -830,6 +864,8 @@ export async function main(root = repoRoot) {
   const reportData = {
     status,
     sourceFingerprint: startFingerprint,
+    extensionBuildId: artifactEvidence?.extensionBuildId ?? null,
+    extensionArtifactDigest: artifactEvidence?.extensionArtifactDigest ?? null,
     startedAt,
     endedAt,
     durationMs,

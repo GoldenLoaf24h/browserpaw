@@ -39,8 +39,8 @@ export const DOM_EXTRACTION_PROGRAM = `const config = input && input.config;
 if (!config || !Array.isArray(config.fields) || config.fields.length < 1 || config.fields.length > 32) {
   return { success: false, status: 'invalid_config', message: 'DOM extraction requires 1-32 fields' };
 }
-if (!document || typeof document.querySelectorAll !== 'function') {
-  return { success: false, status: 'invalid_page', message: 'document.querySelectorAll is unavailable' };
+if (!document || (typeof document.querySelector !== 'function' && typeof document.querySelectorAll !== 'function')) {
+  return { success: false, status: 'invalid_page', message: 'document query APIs are unavailable' };
 }
 const fields = {};
 for (let index = 0; index < config.fields.length; index += 1) {
@@ -54,17 +54,28 @@ for (let index = 0; index < config.fields.length; index += 1) {
   if (Object.prototype.hasOwnProperty.call(fields, field.name)) {
     return { success: false, status: 'invalid_config', message: 'DOM extraction field names must be unique', field: field.name };
   }
-  let matches;
+  let nodes;
   try {
-    matches = document.querySelectorAll(field.selector);
+    if (field.multiple === true) {
+      if (typeof document.querySelectorAll !== 'function') {
+        return { success: false, status: 'invalid_page', message: 'document.querySelectorAll is unavailable', field: field.name };
+      }
+      const matches = document.querySelectorAll(field.selector);
+      const count = typeof matches.length === 'number' ? matches.length : Array.from(matches).length;
+      if (count > ${DOM_EXTRACTION_MAX_MATCHES}) {
+        return { success: false, status: 'limit_exceeded', field: field.name, count, limit: ${DOM_EXTRACTION_MAX_MATCHES} };
+      }
+      nodes = Array.from(matches);
+    } else if (typeof document.querySelector === 'function') {
+      const node = document.querySelector(field.selector);
+      nodes = node ? [node] : [];
+    } else {
+      const matches = document.querySelectorAll(field.selector);
+      nodes = matches && matches.length ? [matches[0]] : [];
+    }
   } catch (error) {
     return { success: false, status: 'invalid_selector', message: String(error && error.message || error), field: field.name };
   }
-  const count = typeof matches.length === 'number' ? matches.length : Array.from(matches).length;
-  if (count > ${DOM_EXTRACTION_MAX_MATCHES}) {
-    return { success: false, status: 'limit_exceeded', field: field.name, count, limit: ${DOM_EXTRACTION_MAX_MATCHES} };
-  }
-  const nodes = Array.from(matches);
   const values = [];
   for (let nodeIndex = 0; nodeIndex < nodes.length; nodeIndex += 1) {
     const node = nodes[nodeIndex];
@@ -196,22 +207,22 @@ export function programHash(code: string): string {
 export const DOM_EXTRACTION_PROGRAM_HASH = programHash(DOM_EXTRACTION_PROGRAM);
 
 export const PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, string>> = Object.freeze({
-  'bilibili-popular-videos': '9365eeb13a6dd90bb5114282b92381b5cf5e9865a2778c1cce276924cf2d35f1',
+  'bilibili-popular-videos': 'ccd894b96de51e1b52d4cf1a0ab5cbe8e1dbe405143c85320369567d0f376954',
   'bilibili-video-detail': '940f9aaeb008fbf3f1d3180cb60c6b0efd6588d74dfbca4cd1384b0a225f94b7',
   'github-issue-thread': '4e2e21ce0247a08544fd7a8ca0bce3ee84cf2e06c0086f02d9e2488b81cb05ef',
   'github-releases': '34bee85d1ab7184f5a065dc61a8faf57e680681f0dd6fb23917bdeb8a6e5b8cd',
   'github-repo-readme': '55d7de67ff423593ce21c586f0650043a50b10b60abe86d2d4835982c91c872f',
-  'github-repo-search': 'dcd573dbcf66e4071186c4a69c226af984f095cac13ce5f2aca974016fe871f2',
-  'mdn-search': '1ff226134f13fd1b923623887628b96256d51c9535a08f5c3df3a19a5ebb02ad',
+  'github-repo-search': 'b27fe5abc092e7a0d38f0fe90eb323c7943967befa50ea85fe0858c7ae104222',
+  'mdn-search': '71dd52d5cd2e11b63c7de68264197edecec948a56707ced47ff23277ac5b245e',
   'npm-compare': '5785a9129d5c88e4df8a8b25745fa095e163b91eb1ee0477f58081e8a9329401',
   'reddit-post-read': 'a8db61c52d2246b417374436cab2867cf51082c73d45102040ceaec2d8264cbf',
   'reddit-subreddit-posts': 'cc9dc138b60209908aab7cb49205321ce59f480f6d744e8938e444dc230f2d0b',
-  'v2ex-node-topics': 'ab6b30af79f295bae137b928a6284574f58858c63dcd3e84f597d9dda7ae11b3',
+  'v2ex-node-topics': 'c25312a140e0ddb5d937130cdbb2c75aa7d6245e7f4c6d388ebef057bef9950f',
   'v2ex-topic-read': 'ee9ae86e6881e38a540d9efc51fd7282dd069195a33e700d3ae786122140b5c2',
   'x-profile-posts': 'fb0869522e1aff847a4a70c124bd42712107bb3ba2b1d061073e2faa55e41064',
-  'x-search-thread': '59fb2cd25479f332563c217bad8722c388967864bc056dd6f98e970ce11d6c11',
+  'x-search-thread': '405b4148642c646c7b60117aaabf99a68f4e5616d7db88d51646116490e9fc87',
   'x-visible-thread': '9db24745e0451e22390001e825e9fd6a229d461d52383b8caa19bea6ebc0f710',
-  'youtube-search-videos': '4a4e2a8b5316920c1229815a926921527b85dd9bc0388b9dcb9708fca0d5a9c0',
+  'youtube-search-videos': 'a088545e157be5be1bcd1ed7148db3d7c6ffd7e7d69ed149fddbf60a2dfd2070',
   'youtube-video-read': 'b0c33f1c76499c2913461e553466a8ff648094990b8677631239b6fe5b11ace5',
 });
 
@@ -224,6 +235,7 @@ export const PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, read
   Object.freeze({
     'bilibili-popular-videos': Object.freeze([
       '450dc01c9a427ccd7ec17c1422983b1fa8b00e87f33118c30f4763bd737943d3',
+      '9365eeb13a6dd90bb5114282b92381b5cf5e9865a2778c1cce276924cf2d35f1',
     ]),
     'bilibili-video-detail': Object.freeze([
       'd2da238b495b8980d072cdc380f9f637d20487cc847e543d66780e0bb8ec88b2',
@@ -238,10 +250,13 @@ export const PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, read
       'f9fc48e7f46d395e9eadc5ec6ac0f89f97a232ed0d4c5e47ecda16d78d09df67',
     ]),
     'github-repo-search': Object.freeze([
+      'dcd573dbcf66e4071186c4a69c226af984f095cac13ce5f2aca974016fe871f2',
       '12e93f0ca4606fcc825b983bbdc00e68e1a873a36649277d838ec15abe3f48ec',
     ]),
     'mdn-search': Object.freeze([
+      '24042671b563ec9c4eeb3bb41349a82e6beeedf8460bdcd1e056d4468de656a0',
       '533aa263b275356f18068c86d6cb1f240412f4a4dc2866fb9c5a58065cb6f17f',
+      '1ff226134f13fd1b923623887628b96256d51c9535a08f5c3df3a19a5ebb02ad',
     ]),
     'npm-compare': Object.freeze([
       'ead55b7b52e965c16e9902c916306f955a259ee860a78fd66981909f18e9436e',
@@ -255,6 +270,7 @@ export const PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, read
     ]),
     'v2ex-node-topics': Object.freeze([
       'a5dfb4036c8107c02a58e61d29af7f1d86c3a59f5969d3b0d45221e6c913f95b',
+      'ab6b30af79f295bae137b928a6284574f58858c63dcd3e84f597d9dda7ae11b3',
     ]),
     'v2ex-topic-read': Object.freeze([
       '9477b4a08c9debbdf09c02d2a546bf4d958c24ddfd2bd65e941569b5dc4954fb',
@@ -264,13 +280,17 @@ export const PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, read
       '0df6ed3703aec5713946014de767236c67bddce4092ea1c9426d647c21a7bdb2',
     ]),
     'x-search-thread': Object.freeze([
+      '14a365274c995e6c76159e4bdeadec2eadd30152b340e21bf52a41ac7f95a57d',
       'f92986d0c7d618296abcb4d9234dd0fcda17ab10674c7d2c1f9b1411331e8dc6',
+      '59fb2cd25479f332563c217bad8722c388967864bc056dd6f98e970ce11d6c11',
     ]),
     'x-visible-thread': Object.freeze([
       '0ca61ddfb91bc18c7edd2ad209a485923ac2fc4c4c9a326977c06b64e014b145',
     ]),
     'youtube-search-videos': Object.freeze([
+      '1674502d1cc388acae729313553e7f1c254fab920b772c85abd08c72ce539d2a',
       'f5aa24d95aac9610b541590106bef037ec7833cd43f1f69ec4f1974977bf0a01',
+      '4a4e2a8b5316920c1229815a926921527b85dd9bc0388b9dcb9708fca0d5a9c0',
     ]),
     'youtube-video-read': Object.freeze([
       '86ed74b0ee1a335be453bb71250cf8bccb6b1c0f8c504f8316d21ef220c696fe',

@@ -69,6 +69,15 @@ function acquireLock(target) {
       return undefined;
     }
   };
+  const readGuard = () => {
+    try {
+      const value = JSON.parse(fs.readFileSync(reapTarget, 'utf8'));
+      if (!Number.isInteger(value.pid) || value.pid < 1) return undefined;
+      return value;
+    } catch {
+      return undefined;
+    }
+  };
   const isDead = (pid) => {
     try {
       process.kill(pid, 0);
@@ -77,6 +86,18 @@ function acquireLock(target) {
       if (error.code === 'ESRCH') return true;
       return false;
     }
+  };
+  const isStaleGuard = () => {
+    const stat = fs.lstatSync(reapTarget, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return true;
+    const guard = readGuard();
+    if (guard) return isDead(guard.pid);
+    return Date.now() - stat.mtimeMs > STALE_LOCK_AGE_MS;
+  };
+  const clearStaleGuard = () => {
+    if (!isStaleGuard()) return false;
+    fs.rmSync(reapTarget, { force: true });
+    return true;
   };
   const isStaleCorruptLock = () => {
     const stat = fs.lstatSync(target, { throwIfNoEntry: false });
@@ -97,12 +118,12 @@ function acquireLock(target) {
       throw error;
     }
     fs.closeSync(descriptor);
-    // A stale reaper cannot remove this lock after this point without first
-    // observing the live PID. If it owns the guard already, yield to it.
     if (!allowReapGuard && fs.existsSync(reapTarget)) {
-      const current = readLock();
-      if (current?.token === token) fs.rmSync(target, { force: true });
-      throw busy();
+      if (!clearStaleGuard()) {
+        const current = readLock();
+        if (current?.token === token) fs.rmSync(target, { force: true });
+        throw busy();
+      }
     }
   };
 
@@ -116,14 +137,21 @@ function acquireLock(target) {
     if (existing && !isDead(existing.pid)) throw busy();
 
     let reapDescriptor;
-    try {
-      assertNoLinks(reapTarget);
-      reapDescriptor = fs.openSync(reapTarget, 'wx', 0o600);
-    } catch (reapError) {
-      if (reapError.code === 'EEXIST') throw busy();
-      throw reapError;
+    let reapAttempts = 0;
+    for (;;) {
+      try {
+        assertNoLinks(reapTarget);
+        reapDescriptor = fs.openSync(reapTarget, 'wx', 0o600);
+        break;
+      } catch (reapError) {
+        if (reapError.code !== 'EEXIST' || !clearStaleGuard() || ++reapAttempts > 3) throw busy();
+      }
     }
     try {
+      fs.writeFileSync(
+        reapDescriptor,
+        JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+      );
       const confirmed = readLock();
       if (existing) {
         if (!confirmed || confirmed.token !== existing.token || !isDead(confirmed.pid)) throw busy();
@@ -134,7 +162,7 @@ function acquireLock(target) {
       writeFresh(true);
     } finally {
       fs.closeSync(reapDescriptor);
-      fs.rmSync(reapTarget, { force: true });
+      if (readGuard()?.pid === process.pid) fs.rmSync(reapTarget, { force: true });
     }
   }
 

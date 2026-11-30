@@ -332,7 +332,7 @@ export function sanitizeValue(
       return out;
     }
 
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     ancestors.add(obj);
     let publicRepository: string | undefined;
     if (

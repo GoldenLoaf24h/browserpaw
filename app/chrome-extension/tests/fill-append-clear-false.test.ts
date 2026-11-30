@@ -248,6 +248,114 @@ describe('clear:false appends through the real DOM fill functions', () => {
     expect(inPageFillIndex(6, 'US', false).success).toBe(true);
     expect(select.value).toBe('US');
   });
+
+  it.each(['checkbox', 'radio'] as const)(
+    'notifies delegated listeners once per real %s state change',
+    (type) => {
+      const previous = document.createElement('input');
+      previous.type = type;
+      previous.name = 'preference';
+      previous.checked = true;
+      const input = document.createElement('input');
+      input.type = type;
+      input.name = previous.name;
+      attachBox(input);
+      const form = document.createElement('form');
+      form.append(previous, input);
+      document.body.append(form);
+      getIsolatedIndexMap().set(7, input);
+      const events: string[] = [];
+      for (const name of ['click', 'input', 'change']) {
+        form.addEventListener(name, () => events.push(`${name}:${input.checked}`));
+      }
+
+      expect(inPageFillIndex(7, 'true')).toMatchObject({ success: true, committed: true });
+      expect(inPageFillIndex(7, 'true').success).toBe(true);
+      expect(previous.checked).toBe(type === 'checkbox');
+      expect(events).toEqual(['click:true', 'input:true', 'change:true']);
+
+      events.length = 0;
+      expect(inPageFillIndex(7, 'off')).toMatchObject({ success: true, committed: true });
+      expect(inPageFillIndex(7, 'off').success).toBe(true);
+      expect(input.checked).toBe(false);
+      expect(events).toEqual(
+        type === 'checkbox'
+          ? ['click:false', 'input:false', 'change:false']
+          : ['input:false', 'change:false'],
+      );
+    },
+  );
+
+  it('preserves a checkbox activation veto and does not issue synthetic follow-up events', () => {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    attachBox(input);
+    document.body.append(input);
+    getIsolatedIndexMap().set(7, input);
+    const cancel = vi.fn((event: Event) => event.preventDefault());
+    const change = vi.fn();
+    input.addEventListener('click', cancel);
+    input.addEventListener('input', change);
+    input.addEventListener('change', change);
+
+    expect(inPageFillIndex(7, 'true')).toMatchObject({ success: false, committed: false });
+    expect(input.checked).toBe(false);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(change).not.toHaveBeenCalled();
+  });
+
+  it('requires a live hit before activating an indexed checkbox', () => {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    attachBox(input);
+    const overlay = document.createElement('div');
+    document.body.append(input, overlay);
+    getIsolatedIndexMap().set(7, input);
+    const click = vi.fn();
+    input.addEventListener('click', click);
+    const original = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => overlay,
+    });
+    try {
+      expect(inPageFillIndex(7, 'true')).toMatchObject({
+        success: false,
+        error: expect.stringContaining('occluded'),
+      });
+      expect(input.checked).toBe(false);
+      expect(click).not.toHaveBeenCalled();
+    } finally {
+      if (original) Object.defineProperty(document, 'elementFromPoint', original);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+    }
+  });
+
+  it('prefers exact option values and emits one bubbling event pair only when selection changes', () => {
+    const select = document.createElement('select');
+    select.innerHTML = [
+      '<option value="old">Old</option>',
+      '<option value="other">target</option>',
+      '<option value="target" label="Visible label">Different text</option>',
+      '<optgroup label="Unavailable" disabled><option value="disabled">Disabled</option></optgroup>',
+    ].join('');
+    attachBox(select);
+    const form = document.createElement('form');
+    form.append(select);
+    document.body.append(form);
+    getIsolatedIndexMap().set(8, select);
+    const events: string[] = [];
+    for (const name of ['input', 'change']) {
+      form.addEventListener(name, () => events.push(`${name}:${select.value}`));
+    }
+
+    expect(inPageFillIndex(8, 'target')).toMatchObject({ success: true, committed: true });
+    expect(inPageFillIndex(8, 'Visible label').success).toBe(true);
+    expect(inPageFillIndex(8, 'disabled').success).toBe(false);
+    expect(inPageFillIndex(8, 'missing').success).toBe(false);
+    expect(select.selectedIndex).toBe(2);
+    expect(events).toEqual(['input:target', 'change:target']);
+  });
 });
 
 describe('clear:false physical fill commitment', () => {
@@ -262,6 +370,103 @@ describe('clear:false physical fill commitment', () => {
     vi.restoreAllMocks();
     document.body.innerHTML = '';
     getIsolatedIndexMap().clear();
+  });
+
+  it('reports an unknown selector widget result without dispatching another mutation', async () => {
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.id = 'preference';
+    attachBox(checkbox);
+    document.body.append(checkbox);
+    const dispatch = vi.mocked(inPageEngine.executeInPage);
+    dispatch.mockImplementation(async (...args) => {
+      const result = await dispatchRealInPage(...args);
+      return args[1] === 'inPageFillIndex' ? [] : result;
+    });
+    const change = vi.fn();
+    checkbox.addEventListener('change', change);
+
+    const result = await performPhysicalFill({ tabId, target: '#preference', text: 'true' });
+
+    expect(result).toMatchObject({
+      success: false,
+      committed: false,
+      status: 'unknown',
+      retry: false,
+    });
+    expect(checkbox.checked).toBe(true);
+    expect(change).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls.filter(([, name]) => name === 'inPageFillIndex')).toHaveLength(1);
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it.each(['rollback', 'replacement'] as const)(
+    'checks a native selection after a microtask %s without selecting again',
+    async (behavior) => {
+      const select = document.createElement('select');
+      select.id = 'controlled-choice';
+      select.innerHTML =
+        '<option value="before">Before</option><option value="after">After</option>';
+      attachBox(select);
+      document.body.append(select);
+      const changed = vi.fn(() => {
+        queueMicrotask(() => {
+          if (behavior === 'replacement') select.replaceWith(select.cloneNode(true));
+          else select.value = 'before';
+        });
+      });
+      select.addEventListener('change', changed);
+
+      const result = await performPhysicalFill({
+        tabId,
+        target: '#controlled-choice',
+        text: 'After',
+      });
+
+      expect(result).toMatchObject({
+        success: false,
+        committed: false,
+        status: 'unknown',
+        retry: false,
+      });
+      expect(document.querySelector<HTMLSelectElement>('#controlled-choice')?.value).toBe('before');
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(
+        vi
+          .mocked(inPageEngine.executeInPage)
+          .mock.calls.filter(([, fn]) => fn === 'inPageFillIndex'),
+      ).toHaveLength(1);
+    },
+  );
+
+  it('does not replay a synthetic fill when a controlled input restores its previous value', async () => {
+    const input = document.createElement('input');
+    input.value = 'before';
+    attachBox(input);
+    document.body.append(input);
+    getIsolatedIndexMap().set(1, input);
+    const changed = vi.fn(() => {
+      input.value = 'before';
+    });
+    input.addEventListener('input', changed);
+    vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
+      new Error('CDP session unavailable'),
+    );
+    vi.spyOn(agentCursor, 'animateAgentCursor').mockResolvedValue();
+
+    const result = await performPhysicalFill({ tabId, target: 1, text: 'after' });
+
+    expect(result).toMatchObject({
+      success: false,
+      committed: false,
+      status: 'unknown',
+      retry: false,
+    });
+    expect(input.value).toBe('before');
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(inPageEngine.executeInPage).mock.calls.filter(([, fn]) => fn === 'inPageFillIndex'),
+    ).toHaveLength(1);
   });
 
   it.each(['input', 'textarea'] as const)(

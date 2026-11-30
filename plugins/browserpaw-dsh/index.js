@@ -32,31 +32,51 @@ export function resolveBundledCliBin(fromUrl = import.meta.url) {
 }
 
 export function readLearnedWorkflows(homeDir = resolveBrowserPawHome()) {
+  return readLearnedWorkflowState(homeDir).workflows;
+}
+
+export function readLearnedWorkflowState(homeDir = resolveBrowserPawHome()) {
   const indexPath = path.join(homeDir, 'learned-index.json');
+  const empty = {
+    workflows: [],
+    total: 0,
+    remaining: 0,
+    truncated: false,
+    oversized: false,
+    sizeBytes: 0,
+    indexPath,
+  };
   try {
     const stat = fs.lstatSync(indexPath);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_INDEX_BYTES) return [];
+    if (stat.isSymbolicLink() || !stat.isFile()) return empty;
+    if (stat.size > MAX_INDEX_BYTES) {
+      return { ...empty, oversized: true, sizeBytes: stat.size };
+    }
     const parsed = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
-    if (!parsed || !Array.isArray(parsed.workflows)) return [];
-    return parsed.workflows
-      .filter(
-        (item) =>
-          item &&
-          typeof item.id === 'string' &&
-          (!item.status || item.status === 'active' || item.status === 'bundled'),
-      )
-      .slice(0, MAX_ROUTING_ROWS)
-      .map((item) => ({
-        id: item.id,
-        domains: Array.isArray(item.domains)
-          ? item.domains.filter((d) => typeof d === 'string')
-          : [],
-        command:
-          typeof item.command === 'string' ? item.command : `browserpaw recipe run ${item.id}`,
-        description: typeof item.description === 'string' ? item.description : '',
-      }));
+    if (!parsed || !Array.isArray(parsed.workflows)) return empty;
+    const eligible = parsed.workflows.filter(
+      (item) =>
+        item &&
+        typeof item.id === 'string' &&
+        (!item.status || item.status === 'active' || item.status === 'bundled'),
+    );
+    const workflows = eligible.slice(0, MAX_ROUTING_ROWS).map((item) => ({
+      id: item.id,
+      domains: Array.isArray(item.domains) ? item.domains.filter((d) => typeof d === 'string') : [],
+      command: typeof item.command === 'string' ? item.command : `browserpaw recipe run ${item.id}`,
+      description: typeof item.description === 'string' ? item.description : '',
+    }));
+    return {
+      workflows,
+      total: eligible.length,
+      remaining: Math.max(0, eligible.length - workflows.length),
+      truncated: eligible.length > workflows.length,
+      oversized: false,
+      sizeBytes: stat.size,
+      indexPath,
+    };
   } catch {
-    return [];
+    return empty;
   }
 }
 
@@ -97,7 +117,7 @@ export function buildRuntimeNote({ bundledCliPath = null, homeDir = '~/.browserp
   ];
   if (bundledCliPath) {
     lines.push(
-      `> **Bundled CLI**: Invoke the plugin-bundled CLI via \`node "${bundledCliPath}"\` (avoiding stale global \`PATH\` installs), or fall back to \`browserpaw\` on \`PATH\` if needed. For first-time setup run \`node "${bundledCliPath}" setup --no-skill\` (or \`dsh plugin --profile web exec browserpaw setup --no-skill\`) and load the printed Chrome extension directory.`,
+      `> **Bundled CLI**: Invoke the plugin-bundled CLI via \`node "${bundledCliPath}"\` (avoiding stale global \`PATH\` installs), or fall back to \`browserpaw\` on \`PATH\` if needed. For first-time setup run \`node "${bundledCliPath}" setup --no-skill\` (or \`dsh plugin --profile <name> exec browserpaw setup --no-skill\`) and load the printed Chrome extension directory.`,
     );
   } else {
     lines.push(
@@ -107,10 +127,20 @@ export function buildRuntimeNote({ bundledCliPath = null, homeDir = '~/.browserp
   return lines.join('\n');
 }
 
-export function buildLearnedWorkflowsSection(workflows = []) {
+export function buildLearnedWorkflowsSection(workflows = [], state = null) {
+  if (state?.oversized) {
+    return [
+      '## Learned Workflow Index',
+      '',
+      `\`learned-index.json\` at \`${state.indexPath}\` is larger than 1 MiB (${state.sizeBytes} bytes), so static routing rows were skipped. Use \`browserpaw recipe find <query>\` for live discovery.`,
+    ].join('\n');
+  }
   if (!workflows.length) return '';
+  const bounded = state?.truncated
+    ? ` (showing ${workflows.length} of ${state.total}; ${state.remaining} more available via \`browserpaw recipe find <query>\`)`
+    : '';
   const lines = [
-    '## Active Learned Workflows (`~/.browserpaw`)',
+    `## Active Learned Workflows (\`~/.browserpaw\`)${bounded}`,
     '',
     '| Workflow | Domains | Command | Summary |',
     '| :--- | :--- | :--- | :--- |',
@@ -131,9 +161,9 @@ export function apply(ctx) {
   const skillBody = stripFrontmatter(skillContent);
   const homeDir = resolveBrowserPawHome();
   const bundledCliPath = resolveBundledCliBin();
-  const workflows = readLearnedWorkflows(homeDir);
+  const state = readLearnedWorkflowState(homeDir);
   const runtimeNote = buildRuntimeNote({ bundledCliPath, homeDir });
-  const workflowsSection = buildLearnedWorkflowsSection(workflows);
+  const workflowsSection = buildLearnedWorkflowsSection(state.workflows, state);
   const content = [runtimeNote, skillBody.trimEnd(), workflowsSection].filter(Boolean).join('\n\n');
 
   ctx.skills.register({

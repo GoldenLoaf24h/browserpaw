@@ -1,4 +1,9 @@
-import type { CallToolResult, TextContent, ImageContent } from 'chrome-mcp-shared';
+import type {
+  CallToolResult,
+  TextContent,
+  ImageContent,
+  TaskNavigationTarget,
+} from 'chrome-mcp-shared';
 
 export interface ToolResult extends CallToolResult {
   content: (TextContent | ImageContent)[];
@@ -8,6 +13,8 @@ export interface ToolResult extends CallToolResult {
 export interface ToolCallContext {
   taskId?: string;
   signal?: AbortSignal;
+  taskNavigationTarget?: TaskNavigationTarget;
+  taskExecutionGuard?: { tabId: number; documentId: string; browserInstanceId: string };
 }
 
 export interface ToolExecutor {

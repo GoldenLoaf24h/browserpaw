@@ -78,6 +78,34 @@ function matchesRequestUrlPattern(url: string, pattern?: string): boolean {
     .includes(trimmed.toLowerCase());
 }
 
+/**
+ * Match the default ad/analytics list against the parsed hostname/path.
+ * Query strings must not participate: `?provider=google-analytics.com` is data,
+ * not an analytics domain.
+ */
+function matchesExcludedNetworkUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+  for (const pattern of NETWORK_FILTERS.EXCLUDED_DOMAINS) {
+    const normalizedPattern = pattern.toLowerCase();
+    const slash = normalizedPattern.indexOf('/');
+    const domain = slash === -1 ? normalizedPattern : normalizedPattern.slice(0, slash);
+    const pathPattern = slash === -1 ? undefined : normalizedPattern.slice(slash);
+    if (hostname !== domain && !hostname.endsWith(`.${domain}`)) continue;
+    if (pathPattern) {
+      if (pathname !== pathPattern && !pathname.startsWith(`${pathPattern}/`)) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 function decodeTextBody(body: string, base64Encoded: boolean): string | undefined {
   if (!base64Encoded) return body;
   try {
@@ -311,6 +339,9 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
         webSocketConnectionsTruncated: 0,
         responseBodyBytes: 0,
         limitReached: false,
+        capturedCount: 0,
+        filteredOutCount: 0,
+        limitDroppedCount: 0,
       });
 
       // Initialize request counter
@@ -530,14 +561,10 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     await this.stopCapture(tabId, true, 'inactivity_timeout');
   }
 
-  /**
-   * Check if URL should be filtered based on EXCLUDED_DOMAINS patterns.
-   * Uses full URL substring match to support patterns like 'facebook.com/tr'.
-   */
+  /** Check if the parsed URL host/path matches EXCLUDED_DOMAINS patterns. */
   private shouldFilterRequestByUrl(url: string): boolean {
-    const normalizedUrl = String(url || '').toLowerCase();
-    if (!normalizedUrl) return false;
-    return NETWORK_FILTERS.EXCLUDED_DOMAINS.some((pattern) => normalizedUrl.includes(pattern));
+    if (!String(url || '').trim()) return false;
+    return matchesExcludedNetworkUrl(url);
   }
 
   private shouldFilterRequestByExtension(url: string, includeStatic: boolean): boolean {
@@ -576,15 +603,22 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
 
     const { requestId, request, timestamp, type, loaderId, frameId } = params;
 
-    if (!matchesRequestUrlPattern(request.url, captureInfo.requestUrlPattern)) {
+    const hasPositiveFilter = Boolean(captureInfo.requestUrlPattern?.trim());
+    if (
+      hasPositiveFilter &&
+      !matchesRequestUrlPattern(request.url, captureInfo.requestUrlPattern)
+    ) {
+      captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
       return;
     }
 
-    // Initial filtering by URL (ads, analytics) and extension (if !includeStatic)
+    // A positive user filter wins over the default ad/analytics denylist.
+    const blockedByUrl = !hasPositiveFilter && this.shouldFilterRequestByUrl(request.url);
     if (
-      this.shouldFilterRequestByUrl(request.url) ||
+      blockedByUrl ||
       this.shouldFilterRequestByExtension(request.url, captureInfo.includeStatic)
     ) {
+      captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
       return;
     }
 
@@ -592,6 +626,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     if (currentCount >= NetworkDebuggerStartTool.MAX_REQUESTS_PER_CAPTURE) {
       // console.log(`NetworkDebuggerStartTool: Request limit (${NetworkDebuggerStartTool.MAX_REQUESTS_PER_CAPTURE}) reached for tab ${tabId}. Ignoring: ${request.url}`);
       captureInfo.limitReached = true; // Mark that limit was hit
+      captureInfo.limitDroppedCount = (captureInfo.limitDroppedCount ?? 0) + 1;
       return;
     }
 
@@ -614,6 +649,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       if (request.postData) {
         captureInfo.requests[requestId].requestBody = request.postData;
       }
+      captureInfo.capturedCount = (captureInfo.capturedCount ?? 0) + 1;
       // console.log(`NetworkDebuggerStartTool: Captured request for tab ${tabId}: ${request.method} ${request.url}`);
     } else {
       // This could be a redirect. Update URL and other relevant fields.
@@ -644,6 +680,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     if (this.shouldFilterByMimeType(response.mimeType, captureInfo.includeStatic)) {
       // console.log(`NetworkDebuggerStartTool: Filtering request by MIME type (${response.mimeType}): ${requestInfo.url}`);
       delete captureInfo.requests[requestId]; // Remove from captured data
+      captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
       // Note: We don't decrement requestCounter here as it's meant to track how many *potential* requests were processed up to MAX_REQUESTS.
       // Or, if MAX_REQUESTS is strictly for *stored* requests, then decrement. For now, let's assume it's for stored.
       // const currentCount = this.requestCounters.get(tabId) || 0;
@@ -919,6 +956,9 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       webSocketFramesTruncated: captureInfo.webSocketFramesTruncated || 0,
       webSocketConnectionsTruncated: captureInfo.webSocketConnectionsTruncated || 0,
       requestCount: processedRequests.length, // Actual stored requests
+      capturedCount: processedRequests.length,
+      filteredOutCount: captureInfo.filteredOutCount ?? 0,
+      limitDroppedCount: captureInfo.limitDroppedCount ?? 0,
       totalRequestsReceivedBeforeLimit: captureInfo.limitReached
         ? NetworkDebuggerStartTool.MAX_REQUESTS_PER_CAPTURE
         : processedRequests.length,
@@ -1268,6 +1308,9 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
             tabUrl: resultData.tabUrl || 'N/A',
             tabTitle: resultData.tabTitle || 'Unknown Tab',
             requestCount: resultData.requestCount || 0,
+            capturedCount: resultData.capturedCount ?? resultData.requestCount ?? 0,
+            filteredOutCount: resultData.filteredOutCount ?? 0,
+            limitDroppedCount: resultData.limitDroppedCount ?? 0,
             commonRequestHeaders: resultData.commonRequestHeaders || {},
             commonResponseHeaders: resultData.commonResponseHeaders || {},
             requests: resultData.requests || [],

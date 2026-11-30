@@ -46,6 +46,86 @@
     ['checkbox', 'checkbox'],
     ['radio', 'radio'],
     ['file', 'button'],
+    ['range', 'slider'],
+    ['number', 'spinbutton'],
+    ['search', 'searchbox'],
+    ['image', 'button'],
+  ]);
+
+  const ARIA_ROLE_TOKENS = new Set([
+    'alert',
+    'alertdialog',
+    'application',
+    'article',
+    'banner',
+    'button',
+    'cell',
+    'checkbox',
+    'columnheader',
+    'combobox',
+    'complementary',
+    'contentinfo',
+    'definition',
+    'dialog',
+    'directory',
+    'document',
+    'feed',
+    'figure',
+    'form',
+    'generic',
+    'grid',
+    'gridcell',
+    'group',
+    'heading',
+    'img',
+    'image',
+    'link',
+    'list',
+    'listbox',
+    'listitem',
+    'log',
+    'main',
+    'marquee',
+    'math',
+    'menu',
+    'menubar',
+    'menuitem',
+    'menuitemcheckbox',
+    'menuitemradio',
+    'meter',
+    'navigation',
+    'none',
+    'note',
+    'option',
+    'presentation',
+    'progressbar',
+    'radio',
+    'radiogroup',
+    'region',
+    'row',
+    'rowgroup',
+    'rowheader',
+    'scrollbar',
+    'search',
+    'searchbox',
+    'separator',
+    'slider',
+    'spinbutton',
+    'status',
+    'strong',
+    'switch',
+    'tab',
+    'table',
+    'tablist',
+    'tabpanel',
+    'term',
+    'textbox',
+    'timer',
+    'toolbar',
+    'tooltip',
+    'tree',
+    'treegrid',
+    'treeitem',
   ]);
 
   const TEXT_LABEL_TAGS = new Set(['button', 'a', 'summary']);
@@ -97,6 +177,17 @@
   const EXCLUDED_TAGS = new Set(['script', 'style', 'meta', 'link', 'title', 'noscript']);
   const SELECTOR_IDENTITY_ATTRS = ['data-testid', 'data-cy', 'name'];
   const EMPTY_GENERIC_LINE_RE = /^\s*- generic \[ref=ref_\d+\]$/;
+
+  function escapeCssToken(value) {
+    try {
+      if (typeof CSS !== 'undefined' && CSS && typeof CSS.escape === 'function') {
+        return CSS.escape(String(value));
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return String(value).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+  }
 
   function syncReverseMapAndPrune(map, reverseMap) {
     for (const key in map) {
@@ -160,19 +251,103 @@
   ensureElementRefRegistry();
 
   /**
+   * Return the first valid ARIA role token from a role attribute.
+   * @param {string | null} rawRole
+   * @returns {string}
+   */
+  function getFirstValidRoleToken(rawRole) {
+    if (!rawRole) return '';
+    const tokens = String(rawRole).trim().toLowerCase().split(/\s+/);
+    for (const token of tokens) {
+      if (ARIA_ROLE_TOKENS.has(token)) return token;
+    }
+    return '';
+  }
+
+  /**
    * Infer ARIA-like role from element
    * @param {Element} el
    * @returns {string}
    */
   function inferRole(el) {
-    const role = el.getAttribute('role');
+    const role = getFirstValidRoleToken(el.getAttribute && el.getAttribute('role'));
     if (role) return role;
     const tag = el.tagName.toLowerCase();
     if (tag === 'input') {
-      const type = el.getAttribute('type') || '';
+      const type = String(el.getAttribute('type') || '').toLowerCase();
       return INPUT_TYPE_ROLE_MAP.get(type) || 'textbox';
     }
+    if (tag === 'select') {
+      const multiple = el.hasAttribute('multiple');
+      const size = Number(el.getAttribute('size'));
+      return multiple || (Number.isFinite(size) && size > 1) ? 'listbox' : 'combobox';
+    }
+    if (HEADING_TAG_RE.test(tag)) return 'heading';
+    if (tag === 'progress') return 'progressbar';
+    if (tag === 'dialog') return 'dialog';
+    if (tag === 'option') return 'option';
+    if (tag === 'summary') return 'button';
+    if (tag === 'tr') return 'row';
+    if (tag === 'td') return 'cell';
+    if (tag === 'th') return 'columnheader';
     return TAG_ROLE_MAP.get(tag) || 'generic';
+  }
+
+  /**
+   * Resolve the tree root for id/label lookups, including shadow roots.
+   * @param {Element} el
+   * @returns {Document | ShadowRoot | Element}
+   */
+  function getQueryRoot(el) {
+    try {
+      const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+      if (root && typeof root.querySelector === 'function') return root;
+    } catch (_) {
+      /* ignore */
+    }
+    return document;
+  }
+
+  /**
+   * Resolve an element by id within the element's root.
+   * @param {Element} el
+   * @param {string} id
+   * @returns {Element | null}
+   */
+  function getElementByFragmentId(el, id) {
+    if (!id) return null;
+    const root = getQueryRoot(el);
+    try {
+      if (root && typeof root.getElementById === 'function') {
+        const direct = root.getElementById(id);
+        if (direct) return direct;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      return root.querySelector(`[id="${String(id).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * Resolve aria-labelledby ids to their concatenated text, in id order.
+   * @param {Element} el
+   * @returns {string}
+   */
+  function resolveLabelledByText(el) {
+    const labelledBy = el.getAttribute && el.getAttribute('aria-labelledby');
+    if (!labelledBy || !labelledBy.trim()) return '';
+    const parts = [];
+    for (const id of labelledBy.trim().split(/\s+/)) {
+      const referenced = getElementByFragmentId(el, id);
+      if (!referenced) continue;
+      const text = (referenced.textContent || '').trim();
+      if (text) parts.push(text);
+    }
+    return parts.join(' ').trim();
   }
 
   /**
@@ -184,9 +359,25 @@
     const tag = el.tagName.toLowerCase();
     if (tag === 'select') {
       const sel = /** @type {HTMLSelectElement} */ (el);
-      const opt = sel.querySelector('option[selected]') || sel.options[sel.selectedIndex];
+      const options = sel.options || [];
+      const selectedIndex = Number(sel.selectedIndex);
+      let opt =
+        Number.isInteger(selectedIndex) && selectedIndex >= 0 && selectedIndex < options.length
+          ? options[selectedIndex]
+          : null;
+      if (!opt) {
+        for (let i = 0; i < options.length; i++) {
+          if (options[i].selected) {
+            opt = options[i];
+            break;
+          }
+        }
+      }
+      if (!opt) opt = sel.querySelector('option[selected]');
       if (opt && opt.textContent) return opt.textContent.trim();
     }
+    const labelledByText = resolveLabelledByText(el);
+    if (labelledByText) return labelledByText;
     const aria = el.getAttribute('aria-label');
     if (aria && aria.trim()) return aria.trim();
     const placeholder = el.getAttribute('placeholder');
@@ -196,7 +387,16 @@
     const alt = el.getAttribute('alt');
     if (alt && alt.trim()) return alt.trim();
     if (/** @type {HTMLElement} */ (el).id) {
-      const lab = document.querySelector(`label[for="${/** @type {HTMLElement} */ (el).id}"]`);
+      const root = getQueryRoot(el);
+      const id = /** @type {HTMLElement} */ (el).id;
+      let lab = null;
+      try {
+        lab = root.querySelector(
+          `label[for="${String(id).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`,
+        );
+      } catch (_) {
+        /* ignore */
+      }
       if (lab && lab.textContent && lab.textContent.trim()) return lab.textContent.trim();
     }
     if (tag === 'input') {
@@ -216,7 +416,7 @@
     }
     if (HEADING_TAG_RE.test(tag)) {
       const t = el.textContent;
-      if (t && t.trim()) return t.trim().substring(0, MAX_LINE_LABEL);
+      if (t && t.trim()) return t.trim();
     }
     if (tag === 'img') {
       const src = el.getAttribute('src');
@@ -590,13 +790,13 @@
   function generateSelector(el) {
     if (!(el instanceof Element)) return '';
     if (/** @type {HTMLElement} */ (el).id) {
-      const idSel = `#${CSS.escape(/** @type {HTMLElement} */ (el).id)}`;
+      const idSel = `#${escapeCssToken(/** @type {HTMLElement} */ (el).id)}`;
       if (document.querySelectorAll(idSel).length === 1) return idSel;
     }
     for (const attr of SELECTOR_IDENTITY_ATTRS) {
       const attrValue = el.getAttribute(attr);
       if (attrValue) {
-        const s = `[${attr}="${CSS.escape(attrValue)}"]`;
+        const s = `[${attr}="${escapeCssToken(attrValue)}"]`;
         if (document.querySelectorAll(s).length === 1) return s;
       }
     }
@@ -627,10 +827,19 @@
    * @param {{filter?: 'all'|'interactive', maxDepth?: number}} cfg
    * @param {string[]} out
    * @param {Array<{ref:string, selector:string, rect:{x:number,y:number,width:number,height:number}}>} refMap
+   * @param {object} state
+   * @param {number=} domDepth
    */
-  function traverse(el, depth, cfg, out, refMap, state) {
+  function traverse(el, depth, cfg, out, refMap, state, domDepth) {
     const maxDepth = cfg && typeof cfg.maxDepth === 'number' ? cfg.maxDepth : MAX_DEPTH;
-    if (depth > maxDepth || !el || !el.tagName) return;
+    const absoluteDepth = typeof domDepth === 'number' ? domDepth : depth;
+    if (!el || !el.tagName) return;
+    state.nodesVisited++;
+    if (absoluteDepth > maxDepth) {
+      state.depthLimitHits++;
+      state.truncationReasons.add('max_depth');
+      return;
+    }
     if (state.processed >= MAX_NODES) return;
     if (state.visited.has(el)) return;
     state.visited.add(el);
@@ -644,7 +853,12 @@
       const cy = Math.round(rect.top + rect.height / 2);
       let line = `${'  '.repeat(depth)}- ${role}`;
       if (label) {
-        label = label.replace(/\s+/g, ' ').substring(0, MAX_LINE_LABEL);
+        label = label.replace(/\s+/g, ' ');
+        if (label.length > MAX_LINE_LABEL) {
+          state.labelTruncations++;
+          state.truncationReasons.add('label_truncated');
+          label = label.substring(0, MAX_LINE_LABEL);
+        }
         line += ` "${label.replace(/"/g, '\\"')}"`;
       }
       line += ` [ref=${refId}] (x=${cx},y=${cy})`;
@@ -669,40 +883,85 @@
       state.processed++;
 
       // Only collect ref mapping for interactive elements to limit cost
-      if (getCachedInteractive(el, state) && refMap.length < REF_MAP_LIMIT) {
-        refMap.push({
-          ref: /** @type {string} */ (refId),
-          selector: generateSelector(el),
-          rect: {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-          },
-        });
+      if (getCachedInteractive(el, state)) {
+        if (refMap.length < REF_MAP_LIMIT) {
+          refMap.push({
+            ref: /** @type {string} */ (refId),
+            selector: generateSelector(el),
+            rect: {
+              x: rect.x,
+              y: rect.y,
+              width: rect.width,
+              height: rect.height,
+            },
+          });
+        } else {
+          state.refMapOmitted++;
+          state.truncationReasons.add('ref_map_limit');
+        }
       }
     }
-    if (state.processed >= MAX_NODES) return;
+    let shadowRoot = null;
+    try {
+      shadowRoot = /** @type {any} */ (el).shadowRoot || null;
+    } catch (_) {
+      /* ignore shadow errors */
+    }
+    const lightChildren = /** @type {HTMLElement} */ (el).children || [];
+    const shadowChildren = (shadowRoot && shadowRoot.children) || [];
+    if (state.processed >= MAX_NODES) {
+      if (lightChildren.length > 0 || shadowChildren.length > 0) {
+        state.maxNodesHit = true;
+        state.truncationReasons.add('max_nodes');
+      }
+      return;
+    }
+    const canDescend = absoluteDepth < maxDepth;
+    if (!canDescend && (lightChildren.length > 0 || shadowChildren.length > 0)) {
+      state.depthLimitHits++;
+      state.truncationReasons.add('max_depth');
+    }
     // Traverse light DOM children
-    if (/** @type {HTMLElement} */ (el).children && depth < maxDepth) {
-      const children = /** @type {HTMLElement} */ (el).children;
-      for (let i = 0; i < children.length; i++) {
-        if (state.processed >= MAX_NODES) break;
-        traverse(children[i], include ? depth + 1 : depth, cfg, out, refMap, state);
+    if (canDescend) {
+      for (let i = 0; i < lightChildren.length; i++) {
+        if (state.processed >= MAX_NODES) {
+          state.maxNodesHit = true;
+          state.truncationReasons.add('max_nodes');
+          break;
+        }
+        traverse(
+          lightChildren[i],
+          include ? depth + 1 : depth,
+          cfg,
+          out,
+          refMap,
+          state,
+          absoluteDepth + 1,
+        );
       }
     }
     // Traverse shadow DOM roots (limited by maxDepth and MAX_NODES)
-    try {
-      const anyEl = /** @type {any} */ (el);
-      if (anyEl && anyEl.shadowRoot && depth < maxDepth) {
-        const srChildren = anyEl.shadowRoot.children || [];
-        for (let i = 0; i < srChildren.length; i++) {
-          if (state.processed >= MAX_NODES) break;
-          traverse(srChildren[i], include ? depth + 1 : depth, cfg, out, refMap, state);
+    if (canDescend) {
+      try {
+        for (let i = 0; i < shadowChildren.length; i++) {
+          if (state.processed >= MAX_NODES) {
+            state.maxNodesHit = true;
+            state.truncationReasons.add('max_nodes');
+            break;
+          }
+          traverse(
+            shadowChildren[i],
+            include ? depth + 1 : depth,
+            cfg,
+            out,
+            refMap,
+            state,
+            absoluteDepth + 1,
+          );
         }
+      } catch (_) {
+        /* ignore shadow errors */
       }
-    } catch (_) {
-      /* ignore shadow errors */
     }
   }
 
@@ -727,11 +986,17 @@
       const state = {
         processed: 0,
         included: 0,
+        nodesVisited: 0,
         visited: new WeakSet(),
         styleCache: new WeakMap(),
         rectCache: new WeakMap(),
         labelCache: new WeakMap(),
         interactiveCache: new WeakMap(),
+        truncationReasons: new Set(),
+        maxNodesHit: false,
+        depthLimitHits: 0,
+        labelTruncations: 0,
+        refMapOmitted: 0,
       };
 
       syncAndPruneElementRefs();
@@ -754,6 +1019,8 @@
       if (root) traverse(root, 0, cfg, out, refMap, state);
       const pageContent = out.filter((line) => !EMPTY_GENERIC_LINE_RE.test(line)).join('\n');
       const end = performance && performance.now ? performance.now() : Date.now();
+      const truncationReasons = Array.from(state.truncationReasons);
+      const effectiveMaxDepth = cfg && typeof cfg.maxDepth === 'number' ? cfg.maxDepth : MAX_DEPTH;
       return {
         pageContent,
         focus,
@@ -765,9 +1032,29 @@
         stats: {
           processed: state.processed,
           included: state.included,
+          visited: state.nodesVisited,
           durationMs: Math.round(end - start),
         },
         refMap,
+        truncated: truncationReasons.length > 0,
+        truncationReason: truncationReasons[0],
+        truncationReasons,
+        limits: {
+          maxDepth: effectiveMaxDepth,
+          maxNodes: MAX_NODES,
+          maxLineLabel: MAX_LINE_LABEL,
+          refMapLimit: REF_MAP_LIMIT,
+        },
+        counts: {
+          nodesVisited: state.nodesVisited,
+          nodesProcessed: state.processed,
+          nodesIncluded: state.included,
+          depthLimitHits: state.depthLimitHits,
+          maxNodesHit: state.maxNodesHit,
+          labelTruncations: state.labelTruncations,
+          refMapEntries: refMap.length,
+          refMapOmitted: state.refMapOmitted,
+        },
       };
     } catch (err) {
       throw new Error(
@@ -1088,17 +1375,17 @@
                 (c) => c && /^[a-zA-Z0-9_-]+$/.test(c),
               );
               for (const cls of classes) {
-                const sel = `.${CSS.escape(cls)}`;
+                const sel = `.${escapeCssToken(cls)}`;
                 if (document.querySelectorAll(sel).length === 1) return sel;
               }
               const tag = node.tagName ? node.tagName.toLowerCase() : '';
               for (const cls of classes) {
-                const sel = `${tag}.${CSS.escape(cls)}`;
+                const sel = `${tag}.${escapeCssToken(cls)}`;
                 if (document.querySelectorAll(sel).length === 1) return sel;
               }
               for (let i = 0; i < Math.min(classes.length, 3); i++) {
                 for (let j = i + 1; j < Math.min(classes.length, 3); j++) {
-                  const sel = `.${CSS.escape(classes[i])}.${CSS.escape(classes[j])}`;
+                  const sel = `.${escapeCssToken(classes[i])}.${escapeCssToken(classes[j])}`;
                   if (document.querySelectorAll(sel).length === 1) return sel;
                 }
               }
@@ -1109,7 +1396,7 @@
             const cands = [];
             // css by id / class / short path
             if (el.id) {
-              const idSel = `#${CSS.escape(el.id)}`;
+              const idSel = `#${escapeCssToken(el.id)}`;
               if (document.querySelectorAll(idSel).length === 1)
                 cands.push({ type: 'css', value: idSel });
             }
@@ -1119,7 +1406,7 @@
             for (const attr of ['data-testid', 'data-cy', 'name']) {
               const val = el.getAttribute(attr);
               if (val) {
-                const s = `[${attr}="${CSS.escape(val)}"]`;
+                const s = `[${attr}="${escapeCssToken(val)}"]`;
                 if (document.querySelectorAll(s).length === 1)
                   cands.push({ type: 'attr', value: s });
               }
@@ -1661,7 +1948,7 @@
           form.onsubmit = (e) => {
             e.preventDefault();
             for (const v of vars) {
-              const el = form.querySelector(`input[name="${CSS.escape(String(v.key))}"]`);
+              const el = form.querySelector(`input[name="${escapeCssToken(String(v.key))}"]`);
               if (el) values[v.key] = /** @type {HTMLInputElement} */ (el).value;
             }
             cleanup();
@@ -1696,7 +1983,7 @@
               const generateSelector = function (node) {
                 if (!(node instanceof Element)) return '';
                 if (node.id) {
-                  const idSel = `#${CSS.escape(node.id)}`;
+                  const idSel = `#${escapeCssToken(node.id)}`;
                   if (document.querySelectorAll(idSel).length === 1) return idSel;
                 }
                 // prefer unique class selectors if available
@@ -1705,17 +1992,17 @@
                     (c) => c && /^[a-zA-Z0-9_-]+$/.test(c),
                   );
                   for (const cls of classes) {
-                    const sel = `.${CSS.escape(cls)}`;
+                    const sel = `.${escapeCssToken(cls)}`;
                     if (document.querySelectorAll(sel).length === 1) return sel;
                   }
                   const tag = node.tagName ? node.tagName.toLowerCase() : '';
                   for (const cls of classes) {
-                    const sel = `${tag}.${CSS.escape(cls)}`;
+                    const sel = `${tag}.${escapeCssToken(cls)}`;
                     if (document.querySelectorAll(sel).length === 1) return sel;
                   }
                   for (let i = 0; i < Math.min(classes.length, 3); i++) {
                     for (let j = i + 1; j < Math.min(classes.length, 3); j++) {
-                      const sel = `.${CSS.escape(classes[i])}.${CSS.escape(classes[j])}`;
+                      const sel = `.${escapeCssToken(classes[i])}.${escapeCssToken(classes[j])}`;
                       if (document.querySelectorAll(sel).length === 1) return sel;
                     }
                   }
@@ -1723,7 +2010,7 @@
                 for (const attr of ['data-testid', 'data-cy', 'name']) {
                   const val = node.getAttribute(attr);
                   if (val) {
-                    const s = `[${attr}="${CSS.escape(val)}"]`;
+                    const s = `[${attr}="${escapeCssToken(val)}"]`;
                     if (document.querySelectorAll(s).length === 1) return s;
                   }
                 }

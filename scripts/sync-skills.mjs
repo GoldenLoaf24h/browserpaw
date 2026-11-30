@@ -13,7 +13,13 @@ const targets = {
 
 const clientLeak = /\b(?:Hermes|Claude|Codex|ChatGPT|DSH)\b|mcp__|\.codex-plugin|mcp-skills/;
 const aliasLeak = /\bbrowserpaw_[a-z]/;
-const excludedNames = new Set(['AGENTS.md', 'HERMES_PLUGIN_SKILL.md']);
+const excludedNames = new Set([
+  'AGENTS.md',
+  'HERMES_PLUGIN_SKILL.md',
+  '.DS_Store',
+  'Thumbs.db',
+  'desktop.ini',
+]);
 const textExtensions = new Set([
   '.md',
   '.json',

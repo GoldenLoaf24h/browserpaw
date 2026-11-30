@@ -1,4 +1,4 @@
-import type { CallToolResult } from 'chrome-mcp-shared';
+import type { CallToolResult, TaskExecutionGuard } from 'chrome-mcp-shared';
 import type { DownloadObservation } from 'chrome-mcp-shared';
 
 export type BrowserCall = (
@@ -6,6 +6,8 @@ export type BrowserCall = (
   args: Record<string, unknown>,
   sessionId?: string,
   signal?: AbortSignal,
+  taskExecutionGuard?: TaskExecutionGuard,
+  taskAgentManaged?: boolean,
 ) => Promise<CallToolResult>;
 
 export type TaskStatus = 'active' | 'finished' | 'cancelled';
@@ -55,6 +57,7 @@ export interface TaskPage {
   browserInstanceId: string;
   pendingDocumentId?: string;
   pendingUrl?: string;
+  navigationPending?: boolean;
   viewport?: BrowserTaskViewport;
   recovery?: BrowserTaskPageRecovery;
   ownership: PageOwnership;
@@ -108,6 +111,7 @@ export interface BrowserTabSnapshot {
 export interface BrowserInventory {
   browserInstanceId: string;
   sourceDownloads: boolean;
+  exactTaskNavigation: boolean;
   tabs: BrowserTabSnapshot[];
 }
 
@@ -120,6 +124,8 @@ export interface BrowserTaskPageInventory {
   documentId: string;
   browserInstanceId: string;
   pendingDocumentId?: string;
+  pendingUrl?: string;
+  navigationPending?: boolean;
   viewport?: BrowserTaskViewport;
   recovery?: BrowserTaskPageRecovery;
   exists?: boolean;
@@ -183,6 +189,7 @@ export interface BrowserTaskResult {
   content?: CallToolResult['content'];
   warning?: string;
   handedOverUnknown?: BrowserTaskPendingCreation[];
+  navigationPending?: boolean;
 }
 
 export interface BrowserTaskBudgetDiagnostic {

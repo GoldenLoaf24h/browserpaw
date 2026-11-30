@@ -33,6 +33,11 @@ type SkillMode = 'managed' | 'disabled' | 'plugin';
 
 interface Installation {
   version: string;
+  hostVersion?: string;
+  hostFingerprint?: string;
+  skillVersion?: string;
+  skillStale?: boolean;
+  skillSyncError?: string;
   browsers: BrowserType[];
   skillMode?: SkillMode;
   skillPath?: string;
@@ -133,7 +138,7 @@ function installHost(
   destination: string,
   sourceDir: string = __dirname,
   version: string = CURRENT_VERSION,
-) {
+): { version: string; fingerprint: string } {
   mkdirSync(destination, { recursive: true, mode: 0o700 });
   const replace = (file: string, bytes: Buffer, mode: number) => {
     const target = join(destination, file);
@@ -146,6 +151,10 @@ function installHost(
       rmSync(staging, { force: true });
     }
   };
+  const fingerprint = createHash('sha256')
+    .update(readFileSync(join(sourceDir, 'host.cjs')))
+    .digest('hex')
+    .slice(0, 16);
   for (const file of files) {
     const source = join(sourceDir, file);
     replace(file, readFileSync(source), statSync(source).mode & 0o777);
@@ -153,10 +162,12 @@ function installHost(
       chmodSync(join(destination, file), 0o755);
   }
   replace('node_path.txt', Buffer.from(process.execPath + '\n'), 0o600);
-  replace('host-version.txt', Buffer.from(version + '\n'), 0o600);
   replaceDirectory(join(destination, 'recipes'), (staging) =>
     cpSync(join(sourceDir, 'recipes'), staging, { recursive: true }),
   );
+  replace('host-version.txt', Buffer.from(version + '\n'), 0o600);
+  replace('host-fingerprint.txt', Buffer.from(fingerprint + '\n'), 0o600);
+  return { version, fingerprint };
 }
 
 export function syncInstalledHostFromDist(
@@ -177,29 +188,38 @@ export function syncInstalledHostFromDist(
   try {
     const current: Installation | undefined = readJson(recordPath);
     if (!current) return false;
-    installHost(join(root, 'host'), sourceDistDir, version);
+    const host = installHost(join(root, 'host'), sourceDistDir, version);
     const skillSourceDir = join(sourceDistDir, 'skill', 'browserpaw');
     const skillPaths = new Set<string>([
       ...(Array.isArray(current.skillPaths) ? current.skillPaths : []),
       ...(current.skillPath ? [current.skillPath] : []),
     ]);
+    let skillVersion = current.skillVersion;
+    const skillErrors: string[] = [];
     if (current.skillMode === 'managed' && existsSync(join(skillSourceDir, 'SKILL.md'))) {
       for (const candidate of skillPaths) {
         try {
-          upgradeInstalledSkill(candidate, { sourceDir: skillSourceDir, version });
-        } catch {
-          // Non-fatal: keep existing managed skill copy if a path is unavailable.
+          const upgraded = upgradeInstalledSkill(candidate, { sourceDir: skillSourceDir, version });
+          if (upgraded) skillVersion = upgraded.version;
+        } catch (error) {
+          skillErrors.push(`${candidate}: ${error instanceof Error ? error.message : error}`);
         }
       }
     }
     try {
       syncLearnedRouting(root, [...skillPaths]);
-    } catch {
-      // Non-fatal: routing will re-sync on the next recipe or setup command.
+    } catch (error) {
+      skillErrors.push(`routing: ${error instanceof Error ? error.message : error}`);
     }
+    const skillStale = skillErrors.length > 0;
     writeJson(recordPath, {
       ...current,
-      version,
+      version: skillStale ? current.version : version,
+      hostVersion: host.version,
+      hostFingerprint: host.fingerprint,
+      skillVersion,
+      skillStale: skillStale ? true : undefined,
+      skillSyncError: skillStale ? skillErrors.join('; ') : undefined,
     });
     return true;
   } finally {
@@ -256,6 +276,11 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
     const learnedCount = loadLearnedWorkflows(root, { includeCandidates: false }).length;
     return {
       installed: previous?.version,
+      ...(previous?.hostVersion ? { hostVersion: previous.hostVersion } : {}),
+      ...(previous?.hostFingerprint ? { hostFingerprint: previous.hostFingerprint } : {}),
+      ...(previous?.skillVersion ? { skillVersion: previous.skillVersion } : {}),
+      ...(previous?.skillStale ? { skillStale: true } : {}),
+      ...(previous?.skillSyncError ? { skillSyncError: previous.skillSyncError } : {}),
       hostPresent: installedHost,
       extension,
       extensionPresent: existsSync(join(extension, 'manifest.json')),
@@ -337,6 +362,8 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
     }
     let skillPath = previous?.skillPath;
     let skillScope = previous?.skillScope;
+    let skillVersion = previous?.skillVersion;
+    const skillErrors: string[] = [];
     const skillPaths = new Set<string>([
       ...(Array.isArray(previous?.skillPaths) ? previous.skillPaths : []),
       ...(previous?.skillPath ? [previous.skillPath] : []),
@@ -361,6 +388,9 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       const installedSkill = installSkill({
         force: true,
         version: CURRENT_VERSION,
+        ...(previous?.skillScope && !requestedScope && !requestedDir
+          ? { scopeHint: previous.skillScope }
+          : {}),
         ...(requestedScope ? { scope: requestedScope } : {}),
         ...(requestedDir
           ? { targetRoot: requestedDir }
@@ -369,6 +399,7 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
             : {}),
       });
       skillPath = installedSkill.installedPath;
+      skillVersion = installedSkill.version;
       skillScope =
         requestedScope || requestedDir
           ? installedSkill.scope
@@ -377,11 +408,15 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       skillPaths.add(skillPath);
       updatedSkillPaths.push(skillPath);
       for (const candidate of skillPaths) {
-        if (
-          candidate !== skillPath &&
-          upgradeInstalledSkill(candidate, { version: CURRENT_VERSION })
-        ) {
-          updatedSkillPaths.push(candidate);
+        if (candidate === skillPath) continue;
+        try {
+          const upgraded = upgradeInstalledSkill(candidate, { version: CURRENT_VERSION });
+          if (upgraded) {
+            updatedSkillPaths.push(candidate);
+            skillVersion = upgraded.version;
+          }
+        } catch (error) {
+          skillErrors.push(`${candidate}: ${error instanceof Error ? error.message : error}`);
         }
       }
     }
@@ -408,14 +443,25 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
         cpSync(extensionSource, target, { recursive: true }),
       );
     }
-    installHost(join(root, 'host'));
+    const host = installHost(join(root, 'host'));
     for (const browser of browsers) register(root, browser, extensionId);
     for (const browser of previous?.browsers ?? []) {
       if (!browsers.includes(browser)) unregister(root, browser, previous!.extensionId);
     }
-    const routing = syncLearnedRouting(root, [...skillPaths]);
+    let learnedCount = 0;
+    try {
+      learnedCount = syncLearnedRouting(root, [...skillPaths]).workflowCount;
+    } catch (error) {
+      skillErrors.push(`routing: ${error instanceof Error ? error.message : error}`);
+    }
+    const skillStale = skillErrors.length > 0;
     writeJson(recordPath, {
-      version: CURRENT_VERSION,
+      version: skillStale ? (previous?.version ?? CURRENT_VERSION) : CURRENT_VERSION,
+      hostVersion: host.version,
+      hostFingerprint: host.fingerprint,
+      skillVersion,
+      skillStale: skillStale ? true : undefined,
+      skillSyncError: skillStale ? skillErrors.join('; ') : undefined,
       browsers,
       skillMode,
       skillPath,
@@ -432,7 +478,8 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       updatedSkillPaths,
       ...(skillScope ? { skillScope } : {}),
       learnedHome: root,
-      learnedCount: routing.workflowCount,
+      learnedCount,
+      ...(skillStale ? { skillStale: true, skillSyncError: skillErrors.join('; ') } : {}),
       extensionPrepared,
       ...(previous && !extensionPrepared ? { releaseAsset } : {}),
       next: extensionPrepared

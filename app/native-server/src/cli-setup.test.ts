@@ -37,6 +37,7 @@ describe('BrowserPaw setup transaction', () => {
   let homeDir: string;
   let previousHome: string | undefined;
   let extensionFails: boolean;
+  let recipesFail: boolean;
   let readFileSync: ReturnType<typeof jest.spyOn>;
   let existsSync: ReturnType<typeof jest.spyOn>;
   let statSync: ReturnType<typeof jest.spyOn>;
@@ -49,6 +50,7 @@ describe('BrowserPaw setup transaction', () => {
     process.env.BROWSERPAW_HOME = homeDir;
     Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
     extensionFails = false;
+    recipesFail = false;
 
     const virtual = new Map<string, Buffer>([
       [path.join(__dirname, 'host.cjs'), Buffer.from('host\n')],
@@ -103,6 +105,7 @@ describe('BrowserPaw setup transaction', () => {
         return;
       }
       if (from === path.join(__dirname, 'recipes')) {
+        if (recipesFail) throw new Error('simulated recipes copy failure');
         fs.writeFileSync(path.join(to, 'example.json'), '{}\n');
         return;
       }
@@ -205,5 +208,89 @@ describe('BrowserPaw setup transaction', () => {
     expect(mockedInstallSkill).not.toHaveBeenCalled();
     expect(fs.existsSync(path.join(homeDir, 'extension', 'manifest.json'))).toBe(true);
     expect(JSON.parse(fs.readFileSync(recordPath, 'utf8')).skillMode).toBe('plugin');
+  });
+
+  it('publishes host version and fingerprint only after recipes are fully staged', async () => {
+    recipesFail = true;
+    await expect(
+      manageInstallation(parseCommand(['setup', '--no-skill']), requestHost),
+    ).rejects.toThrow(/recipes copy failure/);
+    expect(fs.existsSync(path.join(homeDir, 'installation.json'))).toBe(false);
+    expect(fs.existsSync(path.join(homeDir, 'host', 'host-version.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(homeDir, 'host', 'host-fingerprint.txt'))).toBe(false);
+
+    recipesFail = false;
+    await manageInstallation(parseCommand(['setup', '--no-skill']), requestHost);
+    expect(fs.readFileSync(path.join(homeDir, 'host', 'host-version.txt'), 'utf8').trim()).toBe(
+      '5.0.1',
+    );
+    expect(
+      fs.readFileSync(path.join(homeDir, 'host', 'host-fingerprint.txt'), 'utf8').trim(),
+    ).toMatch(/^[0-9a-f]{16}$/);
+    expect(fs.existsSync(path.join(homeDir, 'host', 'recipes', 'example.json'))).toBe(true);
+  });
+
+  it('keeps the recorded version and marks the skill stale when an installed skill upgrade fails', async () => {
+    await manageInstallation(parseCommand(['setup']), requestHost);
+    const recordPath = path.join(homeDir, 'installation.json');
+    const record = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as {
+      skillPath: string;
+      extensionId: string;
+    };
+    const extraSkill = path.join(homeDir, 'extra-skill', 'browserpaw');
+    fs.mkdirSync(extraSkill, { recursive: true });
+    fs.writeFileSync(
+      path.join(extraSkill, '.browserpaw-skill.json'),
+      JSON.stringify({ name: 'browserpaw', version: '5.0.0' }),
+    );
+    fs.writeFileSync(
+      recordPath,
+      JSON.stringify({
+        ...record,
+        version: '5.0.0',
+        skillScope: 'custom',
+        skillPaths: [record.skillPath, extraSkill],
+      }),
+    );
+    mockedInstallSkill.mockReturnValue({
+      installedPath: record.skillPath,
+      version: '5.0.1',
+      scope: 'custom',
+    });
+    mockedUpgradeInstalledSkill.mockImplementation(() => {
+      throw new Error('simulated stale skill upgrade failure');
+    });
+
+    const result = await manageInstallation(parseCommand(['setup']), requestHost);
+    const updated = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as {
+      version: string;
+      skillStale?: boolean;
+      skillSyncError?: string;
+    };
+    expect(result).toMatchObject({ skillStale: true });
+    expect(updated.version).toBe('5.0.0');
+    expect(updated.skillStale).toBe(true);
+    expect(updated.skillSyncError).toContain('simulated stale skill upgrade failure');
+  });
+
+  it('preserves the recorded skill scope on repeat setup', async () => {
+    await manageInstallation(parseCommand(['setup']), requestHost);
+    const recordPath = path.join(homeDir, 'installation.json');
+    const record = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as {
+      version: string;
+      skillPath: string;
+      extensionId: string;
+    };
+    fs.writeFileSync(
+      recordPath,
+      JSON.stringify({ ...record, version: '5.0.0', skillScope: 'project' }),
+    );
+    mockedInstallSkill.mockClear();
+
+    await manageInstallation(parseCommand(['setup']), requestHost);
+    expect(mockedInstallSkill).toHaveBeenCalledWith(
+      expect.objectContaining({ scopeHint: 'project' }),
+    );
+    expect(JSON.parse(fs.readFileSync(recordPath, 'utf8')).skillScope).toBe('project');
   });
 });

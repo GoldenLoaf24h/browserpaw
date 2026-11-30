@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { renderCompactElementLine } from '../entrypoints/background/tools/browser/dom-indexer';
+import {
+  getLocatorAccessibleName,
+  renderCompactElementLine,
+} from '../entrypoints/background/tools/browser/dom-indexer';
 import type { IndexedElement } from 'chrome-mcp-shared';
 
 describe('ReadDOM Compact Accessibility Format', () => {
@@ -55,6 +58,42 @@ describe('ReadDOM Compact Accessibility Format', () => {
     expect(compact).toBe('[3] checkbox "Remember login" checked');
   });
 
+  it.each([
+    { attributes: { checked: 'false', 'aria-checked': 'true' }, state: 'checked=false' },
+    { attributes: { 'aria-checked': 'mixed' }, state: 'checked=mixed' },
+    { attributes: { selected: 'true' }, state: 'selected' },
+    { attributes: { 'aria-selected': 'false' }, state: 'selected=false' },
+    { attributes: { 'aria-pressed': 'false' }, state: 'pressed=false' },
+    { attributes: { 'aria-current': 'page' }, state: 'current=page' },
+  ])('renders explicit live or ARIA state $state', ({ attributes, state }) => {
+    const compact = renderCompactElementLine({
+      index: 3,
+      tagName: 'button',
+      attributes: attributes as Record<string, string>,
+      rect: { x: 10, y: 120, width: 20, height: 20 },
+      isInteractive: true,
+    });
+    expect(compact).toBe(`[3] button ${state}`);
+  });
+
+  it('uses a local SVG symbol name and ignores decorative or external references', () => {
+    const fixture = document.createElement('div');
+    fixture.innerHTML = `
+      <svg hidden><symbol id="compact-download"><title>Download</title></symbol></svg>
+      <button><svg><use href="#compact-download"></use></svg></button>
+      <button><svg aria-hidden="true"><use href="#compact-download"></use></svg></button>
+      <button><svg style="display: none"><use href="#compact-download"></use></svg></button>
+      <button><svg><use href="/sprite.svg#compact-download"></use></svg></button>
+    `;
+    document.body.appendChild(fixture);
+    try {
+      const buttons = Array.from(fixture.querySelectorAll('button'));
+      expect(buttons.map(getLocatorAccessibleName)).toEqual(['Download', '', '', '']);
+    } finally {
+      fixture.remove();
+    }
+  });
+
   it('includes frame id for cross-frame elements and occluded markers', () => {
     const frameEl: IndexedElement = {
       index: 4,
@@ -68,6 +107,8 @@ describe('ReadDOM Compact Accessibility Format', () => {
     };
 
     const compact = renderCompactElementLine(frameEl, 2);
-    expect(compact).toBe('[4] link "Privacy Policy" href="https://example.com/privacy" frame="2" [occluded by modal-backdrop]');
+    expect(compact).toBe(
+      '[4] link "Privacy Policy" href="https://example.com/privacy" frame="2" [occluded by modal-backdrop]',
+    );
   });
 });

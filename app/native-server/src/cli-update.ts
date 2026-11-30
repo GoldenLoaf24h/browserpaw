@@ -693,10 +693,14 @@ export async function ensureOnDemandCliUpdate(
   }
 }
 
-export async function checkForCliUpdate(): Promise<string | undefined> {
+export async function checkForCliUpdate(options?: {
+  allowNetwork?: boolean;
+}): Promise<string | undefined> {
   if (process.env.BROWSERPAW_NO_UPDATE_CHECK === '1') return;
+  const allowNetwork = options?.allowNetwork !== false;
   const root = browserPawHome();
   const statePath = join(root, 'cli-update.json');
+  if (!allowNetwork && !existsSync(statePath)) return undefined;
   const { ensureDirectory, acquireLock, atomicWrite } = require('./cli-files.cjs');
   try {
     ensureDirectory(root);
@@ -710,7 +714,7 @@ export async function checkForCliUpdate(): Promise<string | undefined> {
           : undefined;
       const now = Date.now();
       const age = now - (state?.checkedAt ?? NaN);
-      const check = !(age >= 0 && age < CHECK_INTERVAL_MS);
+      const check = allowNetwork && !(age >= 0 && age < CHECK_INTERVAL_MS);
       let latest = state?.latest;
       if (check) {
         const manifest = await fetchRegistryManifest();
@@ -763,15 +767,21 @@ function skipsAutoUpdateCheck(argv: readonly string[]): boolean {
   if (argv[0] === '--version' || argv[0] === '-V') return true;
   const terminator = argv.indexOf('--');
   const flags = argv.slice(0, terminator < 0 ? undefined : terminator);
-  return flags.includes('--help') || flags.includes('-h') || argv[0] === 'help';
+  if (flags.includes('--help') || flags.includes('-h') || argv[0] === 'help') return true;
+  const command = firstCommandToken(flags);
+  return (
+    command === 'search' ||
+    (command === 'recipe' &&
+      ['list', 'find', 'show'].includes(flags[flags.indexOf('recipe') + 1] ?? ''))
+  );
 }
 
 export async function maybeDelegateToManagedCli(
   argv: readonly string[],
 ): Promise<number | undefined> {
   if (
-    process.env.BROWSERPAW_NO_AUTO_UPDATE === '1' ||
-    process.env.BROWSERPAW_CLI_DELEGATED === '1'
+    process.env.BROWSERPAW_CLI_DELEGATED === '1' ||
+    process.env.BROWSERPAW_NO_MANAGED_DELEGATE === '1'
   ) {
     return undefined;
   }
@@ -779,7 +789,11 @@ export async function maybeDelegateToManagedCli(
   if (commandToken === 'uninstall') return undefined;
 
   const root = browserPawHome();
-  if (process.env.BROWSERPAW_NO_UPDATE_CHECK !== '1' && !skipsAutoUpdateCheck(argv)) {
+  const skipNetworkCheck =
+    process.env.BROWSERPAW_NO_AUTO_UPDATE === '1' ||
+    process.env.BROWSERPAW_NO_UPDATE_CHECK === '1' ||
+    skipsAutoUpdateCheck(argv);
+  if (!skipNetworkCheck) {
     await ensureOnDemandCliUpdate({ currentVersion: CURRENT_VERSION });
   }
   const managed = resolveActiveManagedCli(root, CURRENT_VERSION);

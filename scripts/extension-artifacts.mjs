@@ -5,12 +5,13 @@ import {
   readFileSync,
   rmSync,
   writeFileSync,
-  cpSync,
+  copyFileSync,
+  renameSync,
   lstatSync,
   readlinkSync,
   realpathSync,
 } from 'node:fs';
-import { resolve, join, relative, dirname, sep, isAbsolute } from 'node:path';
+import { resolve, join, relative, dirname, sep, isAbsolute, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import process from 'node:process';
@@ -30,6 +31,30 @@ export function sha256Buffer(buffer) {
 
 export function sha256File(filePath) {
   return sha256Buffer(readFileSync(filePath));
+}
+
+/**
+ * Stable digest over the complete artifact dictionary recorded in
+ * browserpaw-build.json. Deployment/packaging gates bind to this value so a
+ * verification pass cannot be reused for a different built extension.
+ */
+export function calculateExtensionArtifactDigest(artifacts) {
+  const entries = Object.keys(artifacts || {}).sort();
+  const lines = entries.map((relPath) => `${relPath}:${artifacts[relPath]}`);
+  return sha256Buffer(Buffer.from(lines.join('\n'), 'utf-8'));
+}
+
+/**
+ * True when a path.relative() result denotes a descendant of the base path.
+ * On Windows, path.relative() returns an absolute path when the two inputs are
+ * on different drives; that must not be mistaken for a subdirectory.
+ */
+export function isPathInsideRelative(relPath) {
+  if (!relPath || relPath === '..') return false;
+  if (isAbsolute(relPath) || win32.isAbsolute(relPath)) return false;
+  return (
+    !relPath.startsWith('..' + sep) && !relPath.startsWith('../') && !relPath.startsWith('..\\')
+  );
 }
 
 export function scanDirectoryFiles(dir, excludeDirs = new Set(), baseDir = dir) {
@@ -357,12 +382,7 @@ export function validateSyncTargetBoundaries(target, root = repoRoot, src = defa
   const realTarget = resolveRealSafe(target);
 
   const relFromSrcToTarget = relative(realSrc, realTarget);
-  if (
-    realTarget === realSrc ||
-    (relFromSrcToTarget !== '' &&
-      !relFromSrcToTarget.startsWith('..' + sep) &&
-      relFromSrcToTarget !== '..')
-  ) {
+  if (realTarget === realSrc || isPathInsideRelative(relFromSrcToTarget)) {
     throw new Error('Security boundary violation: Target cannot be source or inside source.');
   }
 
@@ -371,11 +391,7 @@ export function validateSyncTargetBoundaries(target, root = repoRoot, src = defa
   }
 
   const relFromTargetToRepo = relative(realTarget, realRepo);
-  if (
-    relFromTargetToRepo !== '' &&
-    !relFromTargetToRepo.startsWith('..' + sep) &&
-    relFromTargetToRepo !== '..'
-  ) {
+  if (isPathInsideRelative(relFromTargetToRepo)) {
     throw new Error(
       'Security boundary violation: Target cannot be an ancestor/parent of repository root.',
     );
@@ -425,6 +441,61 @@ export function resolveSyncTarget(options = {}) {
   return null;
 }
 
+function siblingTempPath(targetDir, prefix) {
+  const parent = dirname(targetDir);
+  const base = `${prefix}-${process.pid}-${Date.now()}`;
+  let candidate = join(parent, base);
+  let suffix = 1;
+  while (existsSync(candidate)) {
+    candidate = join(parent, `${base}-${suffix++}`);
+  }
+  return candidate;
+}
+
+function assertSafeArtifactRelativePath(relPath) {
+  if (
+    isAbsolute(relPath) ||
+    win32.isAbsolute(relPath) ||
+    relPath.startsWith('/') ||
+    relPath.startsWith('\\') ||
+    relPath.split(/[\\/]/).includes('..')
+  ) {
+    throw new Error(`Invalid artifact path: ${relPath}`);
+  }
+}
+
+function verifyDirectoryArtifacts(dir, provenance, sourceProvFile, label) {
+  assertNoSymlinksInTree(dir);
+  const expected = new Set(Object.keys(provenance.artifacts));
+  const actualFiles = scanDirectoryFiles(dir).filter(
+    (file) => file.relPath !== 'browserpaw-build.json',
+  );
+  const actual = new Set(actualFiles.map((file) => file.relPath));
+
+  for (const relPath of expected) {
+    if (!actual.has(relPath)) throw new Error(`${label} is missing artifact: ${relPath}`);
+    const actualHash = sha256File(join(dir, relPath));
+    if (actualHash !== provenance.artifacts[relPath]) {
+      throw new Error(
+        `${label} artifact hash mismatch for ${relPath}: ${actualHash} !== ${provenance.artifacts[relPath]}`,
+      );
+    }
+  }
+  for (const relPath of actual) {
+    if (!expected.has(relPath)) {
+      throw new Error(`${label} has untracked extraneous artifact: ${relPath}`);
+    }
+  }
+
+  const provenanceFile = join(dir, 'browserpaw-build.json');
+  if (!existsSync(provenanceFile)) {
+    throw new Error(`${label} is missing browserpaw-build.json`);
+  }
+  if (sha256File(provenanceFile) !== sha256File(sourceProvFile)) {
+    throw new Error(`${label} browserpaw-build.json does not match source verbatim`);
+  }
+}
+
 export function deploy(options = {}) {
   const root = options.repoRoot || repoRoot;
   const outDir = options.outDir || defaultOutDir;
@@ -443,66 +514,72 @@ export function deploy(options = {}) {
   validateSyncTargetBoundaries(targetDir, root, outDir);
   assertNoSymlinksInTree(targetDir);
 
-  // 3. Clear target own namespaces (chunks, assets)
-  mkdirSync(targetDir, { recursive: true });
-  const previousMetadata = join(targetDir, 'browserpaw-build.json');
-  if (existsSync(previousMetadata)) {
-    const previous = JSON.parse(readFileSync(previousMetadata, 'utf-8'));
-    for (const oldPath of Object.keys(previous.artifacts || {})) {
-      if (
-        isAbsolute(oldPath) ||
-        oldPath.startsWith('\\') ||
-        oldPath.split(/[\\/]/).includes('..')
-      ) {
-        throw new Error(`Invalid previous artifact path: ${oldPath}`);
-      }
-      if (!(oldPath in provenance.artifacts)) rmSync(join(targetDir, oldPath), { force: true });
-    }
-  }
-  for (const sub of ['chunks', 'assets']) {
-    const subPath = join(targetDir, sub);
-    if (existsSync(subPath)) {
-      assertNoSymlink(subPath);
-      const realSub = resolveRealSafe(subPath);
-      const realTarget = resolveRealSafe(targetDir);
-      const relSub = relative(realTarget, realSub);
-      if (relSub.startsWith('..' + sep) || relSub === '..' || relSub === '') {
-        throw new Error('Security boundary violation: target outside sync root: ' + subPath);
-      }
-      rmSync(subPath, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
-    }
-  }
-
-  // 4. Copy build output
-  cpSync(outDir, targetDir, { recursive: true, force: true });
-
-  // 5. Target browserpaw-build.json must match source verbatim
+  // 3. Stage a complete copy in a sibling directory and verify every artifact
+  // before the live target is touched.
+  mkdirSync(dirname(targetDir), { recursive: true });
+  const stageDir = siblingTempPath(targetDir, '.browserpaw-stage');
+  const backupDir = siblingTempPath(targetDir, '.browserpaw-backup');
   const sourceProvFile = join(outDir, 'browserpaw-build.json');
-  const targetProvFile = join(targetDir, 'browserpaw-build.json');
-  if (!existsSync(targetProvFile)) {
-    throw new Error('Hash verification failed: target missing browserpaw-build.json');
-  }
-  if (sha256File(sourceProvFile) !== sha256File(targetProvFile)) {
-    throw new Error(
-      'Hash verification failed: target browserpaw-build.json does not match source verbatim',
-    );
-  }
-
-  // 6. Target artifacts hash verification
-  for (const [relPath, expectedHash] of Object.entries(provenance.artifacts)) {
-    const targetFile = join(targetDir, relPath);
-    if (!existsSync(targetFile)) {
-      throw new Error(`Hash verification failed: target missing artifact ${relPath}`);
+  let activeBackup = null;
+  let deployed = false;
+  try {
+    mkdirSync(stageDir, { recursive: true });
+    for (const relPath of Object.keys(provenance.artifacts).sort()) {
+      assertSafeArtifactRelativePath(relPath);
+      const destination = join(stageDir, relPath);
+      mkdirSync(dirname(destination), { recursive: true });
+      copyFileSync(join(outDir, relPath), destination);
     }
-    const targetHash = sha256File(targetFile);
-    if (targetHash !== expectedHash) {
+    copyFileSync(sourceProvFile, join(stageDir, 'browserpaw-build.json'));
+    verifyDirectoryArtifacts(stageDir, provenance, sourceProvFile, 'Staging directory');
+
+    // 4. Atomic swap: move the old directory aside first, then move the fully
+    // verified staging tree into place. A failure restores the backup.
+    const hadTarget = existsSync(targetDir);
+    if (hadTarget) {
+      renameSync(targetDir, backupDir);
+      activeBackup = backupDir;
+    }
+    try {
+      renameSync(stageDir, targetDir);
+    } catch (error) {
+      if (activeBackup && !existsSync(targetDir)) {
+        renameSync(activeBackup, targetDir);
+        activeBackup = null;
+      }
       throw new Error(
-        `Hash verification failed for ${relPath}: target hash ${targetHash} !== expected ${expectedHash}`,
+        `Deployment swap failed; previous extension directory restored: ${error.message}`,
       );
     }
+
+    try {
+      verifyDirectoryArtifacts(targetDir, provenance, sourceProvFile, 'Deployed directory');
+    } catch (error) {
+      rmSync(targetDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+      if (activeBackup) {
+        renameSync(activeBackup, targetDir);
+        activeBackup = null;
+      }
+      throw new Error(
+        `Deployment verification failed; previous extension directory restored: ${error.message}`,
+      );
+    }
+    deployed = true;
+  } finally {
+    if (existsSync(stageDir)) {
+      rmSync(stageDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+    }
+    if (deployed && activeBackup) {
+      rmSync(activeBackup, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+    }
   }
 
-  return { success: true, targetDir, buildId: provenance.buildId };
+  return {
+    success: true,
+    targetDir,
+    buildId: provenance.buildId,
+    artifactDigest: calculateExtensionArtifactDigest(provenance.artifacts),
+  };
 }
 
 export function checkDeployment(options = {}) {
@@ -617,6 +694,28 @@ export function checkDeployment(options = {}) {
   ) {
     throw new Error('Verification report must contain exactly the complete passed step set');
   }
+
+  const expectedArtifactDigest = calculateExtensionArtifactDigest(sourceProvenance.artifacts);
+  if (!report.extensionBuildId || typeof report.extensionBuildId !== 'string') {
+    throw new Error(
+      'Verification report is missing extensionBuildId evidence for the built extension',
+    );
+  }
+  if (report.extensionBuildId !== sourceProvenance.buildId) {
+    throw new Error(
+      `Verification report extensionBuildId mismatch: report has ${report.extensionBuildId}, built extension has ${sourceProvenance.buildId}`,
+    );
+  }
+  if (!report.extensionArtifactDigest || typeof report.extensionArtifactDigest !== 'string') {
+    throw new Error(
+      'Verification report is missing extensionArtifactDigest evidence for the built extension',
+    );
+  }
+  if (report.extensionArtifactDigest !== expectedArtifactDigest) {
+    throw new Error(
+      `Verification report extensionArtifactDigest mismatch: report has ${report.extensionArtifactDigest}, built extension has ${expectedArtifactDigest}`,
+    );
+  }
   {
     const currentGateFingerprint = sourceFingerprint(root);
     if (report.sourceFingerprint !== currentGateFingerprint) {
@@ -626,7 +725,12 @@ export function checkDeployment(options = {}) {
     }
   }
 
-  return { valid: true, targetDir, buildId: sourceProvenance.buildId };
+  return {
+    valid: true,
+    targetDir,
+    buildId: sourceProvenance.buildId,
+    artifactDigest: expectedArtifactDigest,
+  };
 }
 
 // CLI entrypoint

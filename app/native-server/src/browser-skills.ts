@@ -61,13 +61,26 @@ interface SkillVersion {
   hash: string;
   status: 'candidate' | 'active' | 'disabled' | 'verified';
   verifiedAt?: string;
+  userDisabled?: boolean;
+  degraded?: boolean;
+  lastError?: string;
+  failureCount?: number;
   evidence: Array<{ taskId: string; inputHash: string; outputHash: string; at: string }>;
 }
 interface SkillRecord {
   id: string;
   activeVersion?: number;
   autoUpdatePolicy?: 'disabled' | 'pinned';
+  userDisabled?: boolean;
   versions: SkillVersion[];
+}
+
+function isUserDisabledVersion(version: SkillVersion): boolean {
+  if (version.userDisabled === true) return true;
+  if (version.status !== 'disabled') return false;
+  // Records written before degraded markers existed treated every disabled
+  // version as an explicit user decision.
+  return version.degraded !== true && !version.lastError;
 }
 
 const allowedTools = new Set([
@@ -80,6 +93,7 @@ const allowedTools = new Set([
 ]);
 const hash = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const SKILL_RECORD_MAX_BYTES = 4 * 1024 * 1024;
 const stable = (value: unknown): string =>
   JSON.stringify(value, (_key, item) =>
     item && typeof item === 'object' && !Array.isArray(item)
@@ -117,6 +131,15 @@ function check(schema: JsonObject, value: unknown, label: string): void {
 function checkWithDefaults(schema: JsonObject, value: unknown, label: string): void {
   const result = validator.getDefaultingValidator(schema)(value);
   if (!result.valid) throw new SkillContractError(`${label}: ${result.errorMessage}`);
+}
+
+function resolvedInputs(schema: JsonObject, inputs: unknown): JsonObject {
+  const value =
+    inputs && typeof inputs === 'object' && !Array.isArray(inputs)
+      ? structuredClone(inputs)
+      : inputs;
+  checkWithDefaults(schema, value, 'input');
+  return value as JsonObject;
 }
 
 function assertNoCredentials(value: unknown): void {
@@ -341,6 +364,10 @@ export class BrowserSkillStore {
   private readonly publishedPrograms: Readonly<Record<string, string>>;
   private readonly previousPublishedPrograms: Readonly<Record<string, readonly string[]>>;
   private readonly bundledDefinitionHashes = new Map<string, string>();
+  private readonly bundledFileCache = new Map<
+    string,
+    { mtimeMs: number; size: number; definition: SkillDefinition }
+  >();
 
   constructor(options: {
     root?: string;
@@ -475,7 +502,8 @@ export class BrowserSkillStore {
 
   private read(id: string): SkillRecord {
     const filename = this.filename(id);
-    if (fs.statSync(filename).size > 4 * 1024 * 1024) throw new Error('Skill record too large');
+    if (fs.statSync(filename).size > SKILL_RECORD_MAX_BYTES)
+      throw new Error('Skill record too large');
     const record = JSON.parse(fs.readFileSync(filename, 'utf8')) as SkillRecord;
     if (record.id !== id || !Array.isArray(record.versions))
       throw new Error('Invalid skill record');
@@ -489,8 +517,15 @@ export class BrowserSkillStore {
   private write(record: SkillRecord): void {
     const destination = this.filename(record.id);
     const temporary = path.join(this.root, `.${record.id}-${randomUUID()}.tmp`);
+    const serialized = JSON.stringify(record, null, 2);
+    const bytes = Buffer.byteLength(serialized, 'utf8');
+    if (bytes > SKILL_RECORD_MAX_BYTES) {
+      throw new Error(
+        `Skill ${record.id} record serializes to ${bytes} bytes, above the ${SKILL_RECORD_MAX_BYTES}-byte readable limit (4 MiB). Remove old versions before writing.`,
+      );
+    }
     try {
-      fs.writeFileSync(temporary, JSON.stringify(record, null, 2), { flag: 'wx', mode: 0o600 });
+      fs.writeFileSync(temporary, serialized, { flag: 'wx', mode: 0o600 });
       fs.renameSync(temporary, destination);
     } finally {
       if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
@@ -509,6 +544,10 @@ export class BrowserSkillStore {
       keywords: def.keywords,
       verifiedAt: version.verifiedAt,
       hash: version.hash,
+      ...(version.degraded ? { degraded: true } : {}),
+      ...(version.lastError ? { lastError: version.lastError } : {}),
+      ...(version.failureCount ? { failureCount: version.failureCount } : {}),
+      ...(version.userDisabled ? { userDisabled: true } : {}),
     };
   }
 
@@ -616,7 +655,11 @@ export class BrowserSkillStore {
   ): { version: number; hash: string } | undefined {
     const bundledHash = this.bundledDefinitionHashes.get(record.id);
     if (!bundledHash) return undefined;
-    if (record.autoUpdatePolicy === 'disabled' || record.autoUpdatePolicy === 'pinned') {
+    if (
+      record.userDisabled === true ||
+      record.autoUpdatePolicy === 'disabled' ||
+      record.autoUpdatePolicy === 'pinned'
+    ) {
       return undefined;
     }
     const active = record.versions.find(
@@ -629,13 +672,13 @@ export class BrowserSkillStore {
         record.versions.some(
           (item) =>
             item.version > active.version &&
-            (item.status === 'verified' || item.status === 'disabled'),
+            (item.status === 'verified' || isUserDisabledVersion(item)),
         )
       ) {
         return undefined;
       }
     } else {
-      if (record.versions.some((item) => item.status === 'disabled')) return undefined;
+      if (record.versions.some(isUserDisabledVersion)) return undefined;
       if (record.versions.some((item) => item.definition.source.type !== 'builtin')) {
         return undefined;
       }
@@ -693,85 +736,124 @@ export class BrowserSkillStore {
     };
   }
 
+  private readBundledDefinition(filename: string): SkillDefinition {
+    const stat = fs.lstatSync(filename);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 128 * 1024) {
+      throw new Error('Invalid bundled skill file');
+    }
+    const cached = this.bundledFileCache.get(filename);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.definition;
+    }
+    const definition = JSON.parse(fs.readFileSync(filename, 'utf8')) as SkillDefinition;
+    this.bundledFileCache.set(filename, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      definition,
+    });
+    return definition;
+  }
+
+  private assertBundledDefinition(definition: SkillDefinition, approved: Set<string>): void {
+    if (!Array.isArray(definition.steps) || !definition.steps.length) {
+      unsupported(`Unsupported bundled skill ${definition.id}: executable steps are required`);
+    }
+    for (const step of definition.steps) {
+      if (!step || !step.args || typeof step.args !== 'object' || Array.isArray(step.args)) {
+        continue;
+      }
+      if (step.tool !== 'chrome_javascript') continue;
+      const hasCode = Object.prototype.hasOwnProperty.call(step.args, 'code');
+      const hasProgram = Object.prototype.hasOwnProperty.call(step.args, 'program');
+      if (hasCode && hasProgram) continue;
+      if (hasProgram) {
+        if (step.args.program !== DOM_EXTRACTION_PROGRAM_ALIAS) {
+          unsupported(
+            `Unsupported bundled skill ${definition.id}: unknown program alias ${String(step.args.program)}`,
+          );
+        }
+        continue;
+      }
+      if (typeof step.args.code !== 'string') continue;
+      const digest = programHash(step.args.code);
+      if (digest === DOM_EXTRACTION_PROGRAM_HASH) {
+        approved.add(digest);
+        continue;
+      }
+      const publishedHash = this.publishedPrograms[definition.id];
+      if (publishedHash !== digest) {
+        unsupported(
+          `Unsupported bundled skill ${definition.id}: JavaScript is not a locally reviewed published program`,
+        );
+      }
+      approved.add(digest);
+    }
+    this.assertSupportedDefinition(definition, approved);
+  }
+
+  private async materializeBundledDefinition(definition: SkillDefinition): Promise<void> {
+    const digest = hash(definition);
+    const target = this.filename(definition.id);
+    if (fs.existsSync(target)) {
+      const existing = this.read(definition.id);
+      const active = existing.versions.find(
+        (item) => item.version === existing.activeVersion && item.status === 'active',
+      );
+      const isUserOwned =
+        active?.definition.source.type === 'agent' ||
+        (existing.versions.length > 0 &&
+          existing.versions.every((item) => item.definition.source.type !== 'builtin'));
+      if (isUserOwned) return;
+      if (existing.versions.some((item) => item.hash === digest)) return;
+    }
+    await this.propose(definition);
+  }
+
   async loadBundledSkills(directory: string): Promise<void> {
     if (!fs.existsSync(directory)) return;
     if (fs.lstatSync(directory).isSymbolicLink())
       throw new Error('Bundled skill directory cannot be a symbolic link');
-    const definitions: SkillDefinition[] = [];
-    for (const name of fs
+    const definitions = fs
       .readdirSync(directory)
-      .filter((item) => /^[a-z][a-z0-9-]*\.json$/.test(item))) {
-      const filename = path.join(directory, name);
-      if (fs.lstatSync(filename).isSymbolicLink() || fs.statSync(filename).size > 128 * 1024) {
-        throw new Error('Invalid bundled skill file');
-      }
-      definitions.push(JSON.parse(fs.readFileSync(filename, 'utf8')) as SkillDefinition);
-    }
+      .filter((item) => /^[a-z][a-z0-9-]*\.json$/.test(item))
+      .sort()
+      .map((name) => this.readBundledDefinition(path.join(directory, name)));
 
     const approved = new Set(this.approvedPrograms);
-    for (const definition of definitions) {
-      if (!Array.isArray(definition.steps) || !definition.steps.length) {
-        unsupported(`Unsupported bundled skill ${definition.id}: executable steps are required`);
-      }
-      for (const step of definition.steps) {
-        if (!step || !step.args || typeof step.args !== 'object' || Array.isArray(step.args)) {
-          continue;
-        }
-        if (step.tool !== 'chrome_javascript') continue;
-        const hasCode = Object.prototype.hasOwnProperty.call(step.args, 'code');
-        const hasProgram = Object.prototype.hasOwnProperty.call(step.args, 'program');
-        if (hasCode && hasProgram) continue;
-        if (hasProgram) {
-          if (step.args.program !== DOM_EXTRACTION_PROGRAM_ALIAS) {
-            unsupported(
-              `Unsupported bundled skill ${definition.id}: unknown program alias ${String(step.args.program)}`,
-            );
-          }
-          continue;
-        }
-        if (typeof step.args.code !== 'string') continue;
-        const digest = programHash(step.args.code);
-        if (digest === DOM_EXTRACTION_PROGRAM_HASH) {
-          approved.add(digest);
-          continue;
-        }
-        const publishedHash = this.publishedPrograms[definition.id];
-        if (publishedHash !== digest) {
-          unsupported(
-            `Unsupported bundled skill ${definition.id}: JavaScript is not a locally reviewed published program`,
-          );
-        }
-        approved.add(digest);
-      }
-      this.assertSupportedDefinition(definition, approved);
-    }
+    for (const definition of definitions) this.assertBundledDefinition(definition, approved);
     for (const digest of approved) this.approvedPrograms.add(digest);
 
     const nextBundledHashes = new Map<string, string>();
     for (const definition of definitions) {
-      const digest = hash(definition);
       if (definition.source?.type === 'builtin') {
-        nextBundledHashes.set(definition.id, digest);
+        nextBundledHashes.set(definition.id, hash(definition));
       }
-      const target = this.filename(definition.id);
-      if (fs.existsSync(target)) {
-        const existing = this.read(definition.id);
-        const active = existing.versions.find(
-          (item) => item.version === existing.activeVersion && item.status === 'active',
-        );
-        const isUserOwned =
-          active?.definition.source.type === 'agent' ||
-          (existing.versions.length > 0 &&
-            existing.versions.every((item) => item.definition.source.type !== 'builtin'));
-        if (isUserOwned) continue;
-        if (existing.versions.some((item) => item.hash === digest)) continue;
-      }
-      await this.propose(definition);
+      await this.materializeBundledDefinition(definition);
     }
     this.bundledDefinitionHashes.clear();
     for (const [id, digest] of nextBundledHashes) {
       this.bundledDefinitionHashes.set(id, digest);
     }
+  }
+
+  async loadBundledSkill(directory: string, id: string): Promise<boolean> {
+    if (!/^[a-z][a-z0-9-]{0,63}$/.test(id)) return false;
+    if (!fs.existsSync(directory)) return false;
+    if (fs.lstatSync(directory).isSymbolicLink()) {
+      throw new Error('Bundled skill directory cannot be a symbolic link');
+    }
+    const filename = path.join(directory, `${id}.json`);
+    if (!fs.existsSync(filename) || fs.lstatSync(filename).isSymbolicLink()) return false;
+    const definition = this.readBundledDefinition(filename);
+    if (definition.id !== id) throw new Error('Bundled skill id does not match its filename');
+    const approved = new Set(this.approvedPrograms);
+    this.assertBundledDefinition(definition, approved);
+    for (const digest of approved) this.approvedPrograms.add(digest);
+    if (definition.source?.type === 'builtin') {
+      this.bundledDefinitionHashes.set(id, hash(definition));
+    }
+    await this.materializeBundledDefinition(definition);
+    return true;
   }
 
   async propose(definition: SkillDefinition) {
@@ -803,11 +885,27 @@ export class BrowserSkillStore {
         'Skill requires name, description, domains, keywords and 1–20 executable steps',
       );
     }
-    if (
-      !Array.isArray(definition.tests) ||
-      definition.tests.length < 2 ||
-      new Set(definition.tests.map((test) => stable(test.inputs))).size < 2
-    ) {
+    const inputProperties =
+      definition.inputSchema &&
+      typeof definition.inputSchema === 'object' &&
+      !Array.isArray(definition.inputSchema) &&
+      definition.inputSchema.properties &&
+      typeof definition.inputSchema.properties === 'object' &&
+      !Array.isArray(definition.inputSchema.properties)
+        ? Object.keys(definition.inputSchema.properties).length
+        : 0;
+    const minimumTests = inputProperties > 0 ? 2 : 1;
+    if (!Array.isArray(definition.tests) || definition.tests.length < minimumTests) {
+      throw new Error(
+        minimumTests === 1
+          ? 'Verification requires at least one input'
+          : 'Verification requires at least two different inputs',
+      );
+    }
+    const effectiveInputs = definition.tests.map((test) =>
+      stable(resolvedInputs(definition.inputSchema, test.inputs)),
+    );
+    if (new Set(effectiveInputs).size < minimumTests) {
       throw new Error('Verification requires at least two different inputs');
     }
     const verifications = Array.isArray(definition.verification)
@@ -1082,6 +1180,7 @@ export class BrowserSkillStore {
         version.verifiedAt = new Date().toISOString();
         record.activeVersion = version.version;
         delete record.autoUpdatePolicy;
+        delete record.userDisabled;
         this.write(record);
         return this.summary(record, version);
       } finally {
@@ -1155,7 +1254,12 @@ export class BrowserSkillStore {
       if (error instanceof SkillContractError && !error.message.startsWith('input:')) {
         const current = this.read(id);
         const failedVersion = current.versions.find((item) => item.version === version.version);
-        if (failedVersion) failedVersion.status = 'disabled';
+        if (failedVersion) {
+          failedVersion.status = 'disabled';
+          failedVersion.degraded = true;
+          failedVersion.lastError = error.message.slice(0, 1000);
+          failedVersion.failureCount = (failedVersion.failureCount ?? 0) + 1;
+        }
         if (current.activeVersion === version.version) current.activeVersion = undefined;
         this.write(current);
       }
@@ -1171,9 +1275,13 @@ export class BrowserSkillStore {
     if (this.running.has(id) || this.executions.has(id)) throw new Error('Skill is running');
     const record = this.read(id);
     const version = record.versions.find((item) => item.version === record.activeVersion);
-    if (version) version.status = 'disabled';
+    if (version) {
+      version.status = 'disabled';
+      version.userDisabled = true;
+    }
     record.activeVersion = undefined;
     record.autoUpdatePolicy = 'disabled';
+    record.userDisabled = true;
     this.write(record);
     return { id, status: 'disabled' };
   }
@@ -1194,6 +1302,7 @@ export class BrowserSkillStore {
     target.status = 'active';
     record.activeVersion = target.version;
     record.autoUpdatePolicy = 'pinned';
+    delete record.userDisabled;
     this.write(record);
     return this.summary(record, target);
   }

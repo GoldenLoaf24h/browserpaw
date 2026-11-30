@@ -71,6 +71,34 @@ function matchesRequestUrlPattern(url: string, pattern?: string): boolean {
     .includes(trimmed.toLowerCase());
 }
 
+/**
+ * Match the default ad/analytics list against the parsed URL, never the raw
+ * string. A query value such as `?provider=google-analytics.com` must not make
+ * an otherwise valid API request look like an analytics beacon.
+ */
+function matchesExcludedNetworkUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+  for (const pattern of AD_ANALYTICS_DOMAINS) {
+    const normalizedPattern = pattern.toLowerCase();
+    const slash = normalizedPattern.indexOf('/');
+    const domain = slash === -1 ? normalizedPattern : normalizedPattern.slice(0, slash);
+    const pathPattern = slash === -1 ? undefined : normalizedPattern.slice(slash);
+    if (hostname !== domain && !hostname.endsWith(`.${domain}`)) continue;
+    if (pathPattern) {
+      if (pathname !== pathPattern && !pathname.startsWith(`${pathPattern}/`)) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 interface NetworkCaptureStartToolParams {
   url?: string; // URL to navigate to or focus. If not provided, uses active tab.
   tabId?: number; // Explicit target tab ID
@@ -113,6 +141,9 @@ interface CaptureInfo {
   includeStatic: boolean;
   requestUrlPattern?: string;
   limitReached?: boolean; // Whether request count limit is reached
+  capturedCount: number;
+  filteredOutCount: number;
+  limitDroppedCount: number;
 }
 
 // One listener set per captured tab. webRequest listeners are not tab-scoped by themselves, so
@@ -278,12 +309,16 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
    * Determine whether a request should be filtered (based on URL)
    * Uses full URL substring match to support patterns like 'facebook.com/tr'
    */
-  private shouldFilterRequest(url: string, includeStatic: boolean): boolean {
-    const normalizedUrl = String(url || '').toLowerCase();
-    if (!normalizedUrl) return false;
+  private shouldFilterRequest(
+    url: string,
+    includeStatic: boolean,
+    skipAdAnalyticsExclusion = false,
+  ): boolean {
+    if (!String(url || '').trim()) return false;
 
-    // Check if it's an ad or analytics domain (full URL substring match)
-    if (AD_ANALYTICS_DOMAINS.some((pattern) => normalizedUrl.includes(pattern))) {
+    // An explicit positive URL filter is the user's intent and takes
+    // precedence over the default ad/analytics denylist.
+    if (!skipAdAnalyticsExclusion && matchesExcludedNetworkUrl(url)) {
       return true;
     }
 
@@ -437,10 +472,16 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
       const captureInfo = this.captureData.get(details.tabId);
       if (!captureInfo) return;
 
-      if (!matchesRequestUrlPattern(details.url, captureInfo.requestUrlPattern)) {
+      const hasPositiveFilter = Boolean(captureInfo.requestUrlPattern?.trim());
+      if (
+        hasPositiveFilter &&
+        !matchesRequestUrlPattern(details.url, captureInfo.requestUrlPattern)
+      ) {
+        captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
         return;
       }
-      if (this.shouldFilterRequest(details.url, captureInfo.includeStatic)) {
+      if (this.shouldFilterRequest(details.url, captureInfo.includeStatic, hasPositiveFilter)) {
+        captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
         return;
       }
 
@@ -450,6 +491,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
           `NetworkCaptureV2: Request limit (${NetworkCaptureStartTool.MAX_REQUESTS_PER_CAPTURE}) reached for tab ${details.tabId}, ignoring new request: ${details.url}`,
         );
         captureInfo.limitReached = true;
+        captureInfo.limitDroppedCount = (captureInfo.limitDroppedCount ?? 0) + 1;
         return;
       }
 
@@ -471,6 +513,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
             captureInfo.requests[details.requestId].requestBody = requestBody;
           }
         }
+        captureInfo.capturedCount = (captureInfo.capturedCount ?? 0) + 1;
 
         console.log(
           `NetworkCaptureV2: Captured request ${currentCount + 1}/${NetworkCaptureStartTool.MAX_REQUESTS_PER_CAPTURE} for tab ${details.tabId}: ${details.method} ${details.url}`,
@@ -512,6 +555,7 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
         this.shouldFilterByMimeType(requestInfo.mimeType, captureInfo.includeStatic)
       ) {
         delete captureInfo.requests[details.requestId];
+        captureInfo.filteredOutCount = (captureInfo.filteredOutCount ?? 0) + 1;
 
         const currentCount = this.requestCounters.get(details.tabId) || 0;
         if (currentCount > 0) {
@@ -653,6 +697,9 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
         includeStatic,
         requestUrlPattern,
         limitReached: false,
+        capturedCount: 0,
+        filteredOutCount: 0,
+        limitDroppedCount: 0,
       });
 
       // Initialize request counter
@@ -760,6 +807,9 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
         commonResponseHeaders,
         requests: processedRequests,
         requestCount: processedRequests.length,
+        capturedCount: processedRequests.length,
+        filteredOutCount: captureInfo.filteredOutCount ?? 0,
+        limitDroppedCount: captureInfo.limitDroppedCount ?? 0,
         totalRequestsReceived: this.requestCounters.get(tabId) || 0,
         requestLimitReached: captureInfo.limitReached || false,
         tabUrl: captureInfo.tabUrl,

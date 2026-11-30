@@ -4,6 +4,7 @@ import {
   getIsolatedIndexMap,
   indexElement,
   querySelectorDeep,
+  querySelectorAllDeep,
   findIndexedElement,
   getDeepActiveElement,
   parseElementIndex,
@@ -21,6 +22,318 @@ export function cleanAndNormalizeText(str: string): string {
     .replace(/\r\n|\r/g, '\n') // newline normalization
     .replace(/[ \t]+/g, ' ') // collapse horizontal spaces
     .trim();
+}
+
+export function parseStrictBoolean(value: string): boolean | null {
+  const normalized = String(value ?? '')
+    .trim()
+    .toLowerCase();
+  if (['true', '1', 'yes', 'on', 'checked'].includes(normalized)) return true;
+  if (['false', '0', 'no', 'off', 'unchecked'].includes(normalized)) return false;
+  return null;
+}
+
+const COMBOBOX_OPTION_SELECTOR = [
+  '[role="option"]',
+  '[role="menuitem"]',
+  '[role="treemenuitem"]',
+  '[role="treeitem"]',
+  '[data-radix-collection-item]',
+  '[data-combobox-option]',
+  '.ant-select-item-option',
+  '.el-select-dropdown__item',
+  '.MuiMenuItem-root',
+  '.v-list-item',
+  'li[data-value]',
+  '[class*="select-item" i]',
+].join(', ');
+
+const COMBOBOX_POPUP_SELECTOR = [
+  '[role="listbox"]',
+  '[role="menu"]',
+  '[data-radix-popper-content-wrapper]',
+  '[data-floating-ui-portal]',
+  '.ant-select-dropdown',
+  '.el-select-dropdown',
+  '.MuiMenu-paper',
+  '[class*="select-dropdown" i]',
+  '[class*="dropdown-menu" i]',
+].join(', ');
+
+function isComboboxElementVisible(el: Element | null): boolean {
+  if (!el || !el.isConnected) return false;
+  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+
+  let current: Element | null = el;
+  for (let depth = 0; current && depth < 32; depth++) {
+    if (current.hasAttribute('hidden') || current.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+    let style: CSSStyleDeclaration | null = null;
+    try {
+      style = window.getComputedStyle?.(current) || null;
+    } catch {}
+    if (style) {
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      if (style.opacity && Number.parseFloat(style.opacity) <= 0) return false;
+    }
+    if (current === document.body || current === document.documentElement) break;
+    const parent: Element | null =
+      current.parentElement ||
+      ((current.getRootNode() as ShadowRoot | null)?.host as Element | null) ||
+      null;
+    if (!parent) break;
+    current = parent;
+  }
+
+  const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+  if (rect && rect.width > 0 && rect.height > 0) return true;
+  return rect !== null;
+}
+
+function getOwnedComboboxIds(element: Element): string[] {
+  return `${element.getAttribute('aria-controls') || ''} ${element.getAttribute('aria-owns') || ''}`
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function resolveOwnedComboboxRoots(element: Element, ids: string[]): Element[] {
+  const roots: Element[] = [];
+  const seen = new Set<Element>();
+  const rootNode = typeof element.getRootNode === 'function' ? element.getRootNode() : null;
+  for (const id of ids) {
+    let candidate: Element | null = null;
+    try {
+      candidate =
+        (rootNode as ShadowRoot | Document | null)?.getElementById?.(id) ||
+        document.getElementById(id);
+    } catch {
+      candidate = document.getElementById(id);
+    }
+    if (candidate && !seen.has(candidate)) {
+      seen.add(candidate);
+      roots.push(candidate);
+    }
+  }
+  return roots;
+}
+
+function findVisibleComboboxPopups(): Element[] {
+  return querySelectorAllDeep(COMBOBOX_POPUP_SELECTOR, document)
+    .filter((el) => !el.matches(COMBOBOX_OPTION_SELECTOR))
+    .filter(isComboboxElementVisible);
+}
+
+function comboboxPopupHasOptions(popup: Element): boolean {
+  return (
+    popup.matches(COMBOBOX_OPTION_SELECTOR) ||
+    popup.querySelector(COMBOBOX_OPTION_SELECTOR) !== null
+  );
+}
+
+function collectComboboxOptions(root: Element): Element[] {
+  const seen = new Set<Element>();
+  const options: Element[] = [];
+  if (root.matches(COMBOBOX_OPTION_SELECTOR)) {
+    seen.add(root);
+    options.push(root);
+  }
+  for (const option of Array.from(root.querySelectorAll(COMBOBOX_OPTION_SELECTOR))) {
+    if (!seen.has(option)) {
+      seen.add(option);
+      options.push(option);
+    }
+  }
+  return options.filter(isComboboxElementVisible);
+}
+
+function clickComboboxTriggerOnce(element: Element): void {
+  const htmlEl = element as HTMLElement;
+  try {
+    htmlEl.focus?.({ preventScroll: true });
+  } catch {}
+  if (typeof htmlEl.click === 'function') {
+    htmlEl.click();
+    return;
+  }
+  element.dispatchEvent(
+    new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }),
+  );
+}
+
+function clickComboboxOptionOnce(option: Element): void {
+  const htmlEl = option as HTMLElement;
+  try {
+    htmlEl.focus?.({ preventScroll: true });
+  } catch {}
+  try {
+    option.dispatchEvent(
+      new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true }),
+    );
+  } catch {}
+  option.dispatchEvent(
+    new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true }),
+  );
+  option.dispatchEvent(
+    new MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true }),
+  );
+  if (typeof htmlEl.click === 'function') {
+    htmlEl.click();
+  } else {
+    option.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }),
+    );
+  }
+}
+
+async function waitForComboboxPopup(
+  element: Element,
+  ownedIds: string[],
+  popupsBefore: Set<Element>,
+  timeoutMs = 1200,
+): Promise<Element | null> {
+  const deadline = Date.now() + timeoutMs;
+
+  const find = (): Element | null => {
+    const owned = resolveOwnedComboboxRoots(element, ownedIds).filter(
+      (root) => isComboboxElementVisible(root) && comboboxPopupHasOptions(root),
+    );
+    if (owned.length === 1) return owned[0];
+    if (owned.length > 1) return null;
+
+    const fresh = findVisibleComboboxPopups().filter(
+      (popup) => !popupsBefore.has(popup) && comboboxPopupHasOptions(popup),
+    );
+    if (fresh.length === 1) return fresh[0];
+    return null;
+  };
+
+  const immediate = find();
+  if (immediate) return immediate;
+
+  return new Promise<Element | null>((resolve) => {
+    let done = false;
+    let observer: MutationObserver | null = null;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (observer) {
+        try {
+          observer.disconnect();
+        } catch {}
+        observer = null;
+      }
+      if (pollTimer) clearTimeout(pollTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+    };
+
+    const finish = (popup: Element | null) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve(popup);
+    };
+
+    const check = () => {
+      if (done) return;
+      const popup = find();
+      if (popup) {
+        finish(popup);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        finish(null);
+        return;
+      }
+      pollTimer = setTimeout(check, 25);
+    };
+
+    try {
+      observer = new MutationObserver(() => check());
+      observer.observe(document.documentElement || document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['aria-expanded', 'aria-hidden', 'hidden', 'style', 'class'],
+      });
+    } catch {}
+
+    deadlineTimer = setTimeout(() => finish(find()), Math.max(0, deadline - Date.now()));
+    check();
+  });
+}
+
+function readComboboxDisplay(element: Element): { text: string; value: string } {
+  const innerInput = element.querySelector('input, textarea') as
+    HTMLInputElement | HTMLTextAreaElement | null;
+  const text =
+    cleanAndNormalizeText(
+      element.getAttribute('aria-valuetext') ||
+        element.getAttribute('data-selected-label') ||
+        (element.querySelector(COMBOBOX_OPTION_SELECTOR) ? '' : element.textContent) ||
+        '',
+    ) || '';
+  const value =
+    cleanAndNormalizeText(
+      innerInput?.value ||
+        element.getAttribute('aria-valuenow') ||
+        element.getAttribute('data-value') ||
+        element.getAttribute('value') ||
+        '',
+    ) || '';
+  return { text, value };
+}
+
+function comboboxOptionSelected(option: Element): boolean {
+  if (option instanceof HTMLOptionElement && option.selected) return true;
+  if (option instanceof HTMLInputElement && option.checked) return true;
+  return (
+    option.getAttribute('aria-selected') === 'true' ||
+    option.getAttribute('aria-checked') === 'true' ||
+    option.getAttribute('data-selected') === 'true'
+  );
+}
+
+async function waitForComboboxCommitment(
+  element: Element,
+  optionRoot: Element,
+  option: Element,
+  expectedText: string,
+  expectedValue: string,
+  timeoutMs = 600,
+): Promise<{ committed: boolean; observed: string }> {
+  const deadline = Date.now() + timeoutMs;
+  const expected = new Set(
+    [expectedText, expectedValue]
+      .map((value) => cleanAndNormalizeText(value).toLowerCase())
+      .filter(Boolean),
+  );
+  const attached = () => element.isConnected && element.ownerDocument === document;
+  const check = () => {
+    if (!attached()) return { committed: false, observed: 'the control was replaced or detached' };
+    const display = readComboboxDisplay(element);
+    if (expected.has(display.text.toLowerCase()) || expected.has(display.value.toLowerCase())) {
+      return { committed: true, observed: 'control displays the requested option' };
+    }
+    if (
+      option.isConnected &&
+      composedContains(optionRoot, option) &&
+      comboboxOptionSelected(option)
+    ) {
+      return { committed: true, observed: 'the requested option is selected' };
+    }
+    return { committed: false, observed: 'the control did not retain the requested option' };
+  };
+
+  // Event handlers can roll back the edit in microtasks. Read in the next task.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  let latest = check();
+  while (!latest.committed && attached() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    latest = check();
+  }
+  return latest;
 }
 
 /**
@@ -192,11 +505,10 @@ export function inPageGetActiveElementSummary(): InputValuePreview & {
 }
 
 /**
- * Selects an option on custom div[role="combobox"] / [role="listbox"] elements:
- * 1. Clicks trigger to open dropdown if closed (aria-expanded != true).
- * 2. Locates candidate options via aria-controls, aria-owns, dropdown portals, or child elements.
- * 3. Matches option by exact text/value, word boundary, prefix, or substring.
- * 4. Clicks the matching option and dispatches input/change events.
+ * Selects an option on custom div[role="combobox"] / [role="listbox"] elements.
+ * The option list is bound to the control by aria-controls/aria-owns or by being
+ * newly mounted after a single trigger click. Selection is reported committed
+ * only after the control or option state is observed to change.
  */
 export async function inPageSelectCustomCombobox(
   refOrIndex?: number | string,
@@ -207,13 +519,22 @@ export async function inPageSelectCustomCombobox(
   committed: boolean;
   selectedText?: string;
   selectedValue?: string;
+  status?: 'unknown';
   diagnostics?: string;
   error?: string;
 }> {
   let element: Element | null = null;
   if (selector) {
     try {
-      element = document.querySelector(selector);
+      const matches = querySelectorAllDeep(selector, document);
+      if (matches.length > 1) {
+        return {
+          success: false,
+          committed: false,
+          error: `Combobox selector "${selector}" matched ${matches.length} elements; an unambiguous target is required`,
+        };
+      }
+      element = matches[0] || document.querySelector(selector);
     } catch {}
   }
   if (!element && refOrIndex !== undefined && refOrIndex !== null && refOrIndex !== '') {
@@ -234,6 +555,13 @@ export async function inPageSelectCustomCombobox(
   }
 
   const targetVal = String(valueToSelect ?? '').trim();
+  if (!targetVal) {
+    return {
+      success: false,
+      committed: false,
+      error: 'A non-empty option label or value is required',
+    };
+  }
 
   // 1. Native <select> or container wrapping a <select>
   const selectEl =
@@ -241,187 +569,176 @@ export async function inPageSelectCustomCombobox(
       ? (element as HTMLSelectElement)
       : element.querySelector('select');
   if (selectEl) {
-    let matched = false;
-    let matchedText = '';
-    let matchedValue = '';
-    const normTarget = targetVal.toLowerCase();
+    const options = Array.from(selectEl.options);
+    const exactValue = options.filter((opt) => opt.value.trim() === targetVal);
+    const exactText = options.filter(
+      (opt) => opt.label.trim() === targetVal || opt.text.trim() === targetVal,
+    );
+    const matches = exactValue.length > 0 ? exactValue : exactText;
+    if (matches.length === 0) {
+      const available = options
+        .map((opt) => opt.text.trim())
+        .filter(Boolean)
+        .slice(0, 8)
+        .join(', ');
+      return {
+        success: false,
+        committed: false,
+        error: `No select option exactly matches "${targetVal}". Available options: [${available}]`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        success: false,
+        committed: false,
+        error: `Ambiguous select option "${targetVal}" matches ${matches.length} options; no option was changed`,
+      };
+    }
 
-    for (const opt of Array.from(selectEl.options)) {
-      const oText = opt.text.trim().toLowerCase();
-      const oVal = opt.value.trim().toLowerCase();
-      if (oText === normTarget || oVal === normTarget) {
-        matched = true;
-        matchedText = opt.text.trim();
-        matchedValue = opt.value;
-        break;
-      }
-    }
-    if (!matched) {
-      for (const opt of Array.from(selectEl.options)) {
-        const oText = opt.text.trim().toLowerCase();
-        if (oText.startsWith(normTarget) || oText.includes(normTarget)) {
-          matched = true;
-          matchedText = opt.text.trim();
-          matchedValue = opt.value;
-          break;
-        }
-      }
-    }
-    if (!matched) {
-      matchedText = targetVal;
-      matchedValue = targetVal;
-      matched = true;
+    const option = matches[0];
+    if (!isComboboxElementVisible(selectEl)) {
+      return {
+        success: false,
+        committed: false,
+        error: 'Select is not visible or actionable',
+      };
     }
 
     const nativeSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
     if (nativeSetter) {
-      nativeSetter.call(selectEl, matchedValue);
+      nativeSetter.call(selectEl, option.value);
     } else {
-      selectEl.value = matchedValue;
+      selectEl.value = option.value;
     }
-
     selectEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     selectEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
 
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const committed =
+      selectEl.isConnected &&
+      selectEl.ownerDocument === document &&
+      selectEl.selectedOptions.length === 1 &&
+      selectEl.selectedOptions[0] === option;
     return {
-      success: true,
-      committed: true,
-      selectedText: matchedText,
-      selectedValue: matchedValue,
+      success: committed,
+      committed,
+      selectedText: option.text.trim(),
+      selectedValue: option.value,
+      ...(committed
+        ? {}
+        : {
+            status: 'unknown',
+            error: 'Select did not retain the requested option after dispatch',
+          }),
     };
   }
 
-  // 2. Custom ARIA Combobox / Listbox
-  // Click combobox to open dropdown if not expanded
-  const isExpanded = element.getAttribute('aria-expanded') === 'true';
-  if (!isExpanded) {
-    try {
-      if (typeof (element as HTMLElement).focus === 'function') {
-        (element as HTMLElement).focus({ preventScroll: true });
-      }
-      try {
-        element.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
-      } catch {}
-      element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-      element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
-      element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-      (element as HTMLElement).click?.();
-      // Allow framework portal / dropdown menu to mount
-      await new Promise((r) => setTimeout(r, 80));
-    } catch {}
-  }
+  // 2. Custom ARIA combobox / listbox.
+  const ownedIds = getOwnedComboboxIds(element);
+  let optionRoot: Element | null = null;
 
-  // Search candidate options in:
-  // a) aria-controls or aria-owns container (with ShadowRoot support)
-  const ariaControls = element.getAttribute('aria-controls') || element.getAttribute('aria-owns');
-  const searchRoots: Element[] = [element];
-  if (ariaControls) {
-    const rootNode = typeof element.getRootNode === 'function' ? element.getRootNode() : null;
-    const controlled =
-      (rootNode as ShadowRoot | Document)?.getElementById?.(ariaControls) ||
-      document.getElementById(ariaControls);
-    if (controlled) searchRoots.push(controlled);
-  }
-
-  // b) Document portals / overlays
-  const portalSelector =
-    '[role="listbox"], [role="menu"], [data-radix-popper-content-wrapper], [data-floating-ui-portal], .ant-select-dropdown, .el-select-dropdown, .MuiMenu-paper, [class*="select-dropdown" i], [class*="dropdown-menu" i]';
-  const portals = Array.from(document.querySelectorAll(portalSelector));
-  searchRoots.push(...portals);
-
-  // Collect option elements
-  const optionSelector =
-    '[role="option"], [role="menuitem"], [role="treeitem"], [data-radix-collection-item], [data-combobox-option], .ant-select-item-option, .el-select-dropdown__item, .MuiMenuItem-root, .v-list-item, li[data-value], [class*="option" i], [class*="select-item" i]';
-
-  const candidates: Element[] = [];
-  for (const root of searchRoots) {
-    const found = Array.from(root.querySelectorAll(optionSelector));
-    for (const f of found) {
-      if (!candidates.includes(f)) candidates.push(f);
-    }
-  }
-
-  // Fallback: document-wide option query if none found in candidate roots
-  if (candidates.length === 0) {
-    const docOptions = Array.from(document.querySelectorAll(optionSelector));
-    candidates.push(...docOptions);
-  }
-
-  // Filter out hidden options (e.g. in closed submenus or offscreen inactive portals)
-  const visibleCandidates = candidates.filter((el) => {
-    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
-    if (
-      typeof el.closest === 'function' &&
-      el.closest('[hidden], [aria-hidden="true"], [style*="display: none"]')
-    ) {
-      return false;
-    }
-    return true;
-  });
-  const activeCandidates = visibleCandidates.length > 0 ? visibleCandidates : candidates;
-
-  if (activeCandidates.length === 0) {
+  const ownedRoots = resolveOwnedComboboxRoots(element, ownedIds).filter(
+    (root) => isComboboxElementVisible(root) && comboboxPopupHasOptions(root),
+  );
+  if (ownedRoots.length === 1) {
+    optionRoot = ownedRoots[0];
+  } else if (ownedRoots.length > 1) {
     return {
       success: false,
       committed: false,
-      error: `Custom combobox opened, but no [role="option"] elements found in DOM or portals.`,
+      error: `Combobox owns ${ownedRoots.length} option lists; refusing to guess`,
     };
   }
 
-  // Match best candidate option
-  const normTarget = targetVal.toLowerCase();
-  let matchedOption: Element | null = null;
-
-  // Pass 1: exact text or value
-  for (const opt of activeCandidates) {
-    const text = (opt.textContent || '').trim().toLowerCase();
-    const val = (opt.getAttribute('data-value') || opt.getAttribute('value') || '')
-      .trim()
-      .toLowerCase();
-    if (text === normTarget || (val && val === normTarget)) {
-      matchedOption = opt;
-      break;
-    }
+  if (!optionRoot) {
+    const descendantPopup = Array.from(
+      element.querySelectorAll('[role="listbox"], [role="menu"]'),
+    ).find((popup) => isComboboxElementVisible(popup) && comboboxPopupHasOptions(popup));
+    if (descendantPopup) optionRoot = descendantPopup;
   }
 
-  // Pass 2: exact word boundary match
+  if (!optionRoot && element.getAttribute('aria-expanded') !== 'true') {
+    const popupsBefore = new Set(findVisibleComboboxPopups());
+    clickComboboxTriggerOnce(element);
+    optionRoot = await waitForComboboxPopup(element, ownedIds, popupsBefore);
+  }
+
+  if (!optionRoot) {
+    return {
+      success: false,
+      committed: false,
+      error: 'Custom combobox opened, but no owned or newly mounted option list was found',
+    };
+  }
+
+  const candidates = collectComboboxOptions(optionRoot);
+  if (candidates.length === 0) {
+    return {
+      success: false,
+      committed: false,
+      error: 'Custom combobox option list is visible but contains no option elements',
+    };
+  }
+
+  const normTarget = targetVal.toLowerCase();
+  const textOf = (option: Element) => (option.textContent || '').trim();
+  const valueOf = (option: Element) =>
+    (option.getAttribute('data-value') || option.getAttribute('value') || textOf(option)).trim();
+
+  const exactMatches = candidates.filter(
+    (option) =>
+      textOf(option).toLowerCase() === normTarget || valueOf(option).toLowerCase() === normTarget,
+  );
+  if (exactMatches.length > 1) {
+    return {
+      success: false,
+      committed: false,
+      error: `Ambiguous exact option "${targetVal}" matches ${exactMatches.length} options; no option was clicked`,
+    };
+  }
+
+  let matchedOption: Element | null = exactMatches[0] || null;
+  let matchKind: 'exact' | 'word' | 'prefix' = 'exact';
+
   if (!matchedOption) {
     const safeWord = normTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const wordRegex = new RegExp(`(^|\\b|\\s)${safeWord}(\\b|\\s|$)`, 'i');
-    for (const opt of activeCandidates) {
-      const text = (opt.textContent || '').trim();
-      if (wordRegex.test(text)) {
-        matchedOption = opt;
-        break;
-      }
+    const wordMatches = candidates.filter((option) => wordRegex.test(textOf(option)));
+    if (wordMatches.length > 1) {
+      return {
+        success: false,
+        committed: false,
+        error: `Ambiguous option "${targetVal}" matches ${wordMatches.length} options by word boundary`,
+      };
     }
-  }
-
-  // Pass 3: startsWith
-  if (!matchedOption) {
-    for (const opt of activeCandidates) {
-      const text = (opt.textContent || '').trim().toLowerCase();
-      if (text.startsWith(normTarget)) {
-        matchedOption = opt;
-        break;
-      }
-    }
-  }
-
-  // Pass 4: includes
-  if (!matchedOption) {
-    for (const opt of activeCandidates) {
-      const text = (opt.textContent || '').trim().toLowerCase();
-      if (text.includes(normTarget)) {
-        matchedOption = opt;
-        break;
-      }
+    if (wordMatches.length === 1) {
+      matchedOption = wordMatches[0];
+      matchKind = 'word';
     }
   }
 
   if (!matchedOption) {
-    const availableTexts = activeCandidates
-      .map((c) => c.textContent?.trim())
+    const prefixMatches = candidates.filter(
+      (option) =>
+        textOf(option).toLowerCase().startsWith(normTarget) ||
+        valueOf(option).toLowerCase().startsWith(normTarget),
+    );
+    if (prefixMatches.length > 1) {
+      return {
+        success: false,
+        committed: false,
+        error: `Ambiguous option prefix "${targetVal}" matches ${prefixMatches.length} options`,
+      };
+    }
+    if (prefixMatches.length === 1) {
+      matchedOption = prefixMatches[0];
+      matchKind = 'prefix';
+    }
+  }
+
+  if (!matchedOption) {
+    const availableTexts = candidates
+      .map((candidate) => textOf(candidate))
       .filter(Boolean)
       .slice(0, 8)
       .join(', ');
@@ -432,38 +749,42 @@ export async function inPageSelectCustomCombobox(
     };
   }
 
-  // Click the matched option
-  try {
-    if (typeof (matchedOption as HTMLElement).focus === 'function') {
-      (matchedOption as HTMLElement).focus({ preventScroll: true });
-    }
-    try {
-      matchedOption.dispatchEvent(
-        new PointerEvent('pointerdown', { bubbles: true, cancelable: true }),
-      );
-    } catch {}
-    matchedOption.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-    matchedOption.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
-    matchedOption.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-    (matchedOption as HTMLElement).click?.();
-  } catch {}
+  const selectedText = textOf(matchedOption) || targetVal;
+  const selectedValue = valueOf(matchedOption) || selectedText;
+  if (!element.isConnected || !composedContains(optionRoot, matchedOption)) {
+    return { success: false, committed: false, error: 'Combobox target or option was replaced.' };
+  }
 
-  // Trigger input and change on the combobox trigger element as well
+  clickComboboxOptionOnce(matchedOption);
   element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
   element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
 
-  // Settle pause
-  await new Promise((r) => setTimeout(r, 50));
+  const verification = await waitForComboboxCommitment(
+    element,
+    optionRoot,
+    matchedOption,
+    selectedText,
+    selectedValue,
+  );
 
-  const selectedText = matchedOption.textContent?.trim() || targetVal;
-  const selectedValue =
-    matchedOption.getAttribute('data-value') || matchedOption.getAttribute('value') || selectedText;
+  if (!verification.committed) {
+    return {
+      success: false,
+      committed: false,
+      status: 'unknown',
+      selectedText,
+      selectedValue,
+      error: `Option "${selectedText}" was clicked once (${matchKind} match), but no post-click commitment was observed (${verification.observed})`,
+      diagnostics: verification.observed,
+    };
+  }
 
   return {
     success: true,
     committed: true,
     selectedText,
     selectedValue,
+    diagnostics: verification.observed,
   };
 }
 
@@ -474,6 +795,7 @@ export async function inPageSelectCustomCombobox(
 export function inPageVerifyInputCommitment(
   refOrIndex: number | string,
   expectedText: string,
+  expectedSelectedValues?: string[],
 ): {
   committed: boolean;
   currentValue: string;
@@ -604,15 +926,19 @@ export function inPageVerifyInputCommitment(
 
   // Checkbox and radio inputs
   if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
-    const isTruthy =
-      expectedText === 'true' ||
-      expectedText === '1' ||
-      expectedText === 'checked' ||
-      expectedText === 'on' ||
-      (expectedText !== 'false' &&
-        expectedText !== '0' &&
-        expectedText !== 'off' &&
-        Boolean(expectedText));
+    const isTruthy = parseStrictBoolean(expectedText);
+    if (isTruthy === null) {
+      return {
+        committed: false,
+        currentValue: String(el.checked),
+        expectedValue: expectedText,
+        length: String(el.checked).length,
+        tagName: el.tagName.toLowerCase(),
+        isComposer: false,
+        submitButtonState: submitButtonState.found ? submitButtonState : undefined,
+        diagnostics: `Invalid ${el.type} value "${expectedText}"; expected true/false, 1/0, yes/no, on/off, or checked/unchecked`,
+      };
+    }
     const isChecked = el.checked;
     const committed = isChecked === isTruthy;
     return {
@@ -632,10 +958,15 @@ export function inPageVerifyInputCommitment(
   // Select dropdowns
   if (el instanceof HTMLSelectElement) {
     const selectedText = el.selectedOptions?.[0]?.text?.trim() || '';
-    const committed =
-      el.value === expectedText ||
-      selectedText === expectedText.trim() ||
-      selectedText.includes(expectedText.trim());
+    const normExpected = cleanAndNormalizeText(expectedText).toLowerCase();
+    const normValue = cleanAndNormalizeText(el.value).toLowerCase();
+    const normText = cleanAndNormalizeText(selectedText).toLowerCase();
+    const currentSelection = Array.from(el.selectedOptions, (option) => option.value);
+    const committed = expectedSelectedValues
+      ? currentSelection.length === expectedSelectedValues.length &&
+        new Set(currentSelection).size === expectedSelectedValues.length &&
+        currentSelection.every((value) => expectedSelectedValues.includes(value))
+      : normExpected.length > 0 && (normValue === normExpected || normText === normExpected);
     return {
       committed,
       currentValue: el.value,
@@ -687,8 +1018,6 @@ export function inPageVerifyInputCommitment(
     }
 
     const normExp = cleanAndNormalizeText(expectedText).toLowerCase();
-    const safeWord = normExp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const wordRegex = new RegExp(`(^|\\b|\\s)${safeWord}(\\b|\\s|$)`, 'i');
 
     const committed = Boolean(
       (selectedOptionText && cleanAndNormalizeText(selectedOptionText).toLowerCase() === normExp) ||
@@ -696,8 +1025,7 @@ export function inPageVerifyInputCommitment(
       (ariaVal && cleanAndNormalizeText(ariaVal).toLowerCase() === normExp) ||
       (dataVal && cleanAndNormalizeText(dataVal).toLowerCase() === normExp) ||
       (innerVal && cleanAndNormalizeText(innerVal).toLowerCase() === normExp) ||
-      (currentText && cleanAndNormalizeText(currentText).toLowerCase() === normExp) ||
-      (currentText && wordRegex.test(cleanAndNormalizeText(currentText))),
+      (currentText && cleanAndNormalizeText(currentText).toLowerCase() === normExp),
     );
 
     const displayVal =
@@ -745,30 +1073,44 @@ export function inPageVerifyInputCommitment(
       (normCurrent === cappedExpected ||
         (maxLen > 0 && normCurrent === normExpected.slice(0, maxLen)));
 
-    // Clean replacement / exact prefix matching (Requirement 2)
-    // Supports phone number formatting (e.g. '(123) 456-7890' vs '1234567890'),
-    // stripped formatting (e.g. '1234567890' vs '123-456-7890'),
-    // and static currency/country formatting prefixes (e.g. '+1 ', '$ ', '¥ ')
+    // Formatted-value normalization is limited to controls that declare a
+    // phone/masked format. General text and number inputs compare exactly so
+    // "5" never satisfies "-5", "12" never satisfies "1.2", and "AB12" never
+    // satisfies "AB-12".
     let isCleanMatch = false;
     if (!isStrictMatch && normCurrent.length > 0 && normExpected.length > 0) {
-      const isPhoneOrNumber =
-        (el instanceof HTMLInputElement && (el.type === 'tel' || el.type === 'number')) ||
-        /phone|tel|mobile|zip|postal/i.test((el as HTMLInputElement).name || '') ||
-        /phone|tel|mobile|zip|postal/i.test((el as HTMLInputElement).id || '');
+      const isExplicitTel = el instanceof HTMLInputElement && el.type === 'tel';
+      const isMaskedInput =
+        el instanceof HTMLInputElement &&
+        !isExplicitTel &&
+        /^(tel|numeric)$/i.test(el.getAttribute('inputmode') || '') &&
+        /[-().\s]/.test(normCurrent);
+      const formattedCharsOnly =
+        /^[+\d\s().-]+$/.test(normCurrent) && /^[+\d\s().-]+$/.test(normExpected);
 
-      const digitsCurrent = normCurrent.replace(/\D/g, '');
-      const digitsExpected = normExpected.replace(/\D/g, '');
+      if ((isExplicitTel || isMaskedInput) && formattedCharsOnly) {
+        const signOf = (value: string) => {
+          const trimmed = value.trim();
+          if (trimmed.startsWith('-')) return '-';
+          if (trimmed.startsWith('+')) return '+';
+          return '';
+        };
+        const digitsCurrent = normCurrent.replace(/\D/g, '');
+        const digitsExpected = normExpected.replace(/\D/g, '');
+        if (
+          digitsCurrent.length >= 7 &&
+          digitsCurrent === digitsExpected &&
+          signOf(normCurrent) === signOf(normExpected)
+        ) {
+          isCleanMatch = true;
+        }
+      }
 
-      if (isPhoneOrNumber && digitsCurrent.length >= 7 && digitsCurrent === digitsExpected) {
-        // Formatted phone or postal code match
-        isCleanMatch = true;
-      } else if (normCurrent.replace(/[\s().-]/g, '') === normExpected.replace(/[\s().-]/g, '')) {
-        // Punctuation/spacing formatting difference
-        isCleanMatch = true;
-      } else if (normCurrent.endsWith(cappedExpected)) {
-        // Static prefix check: prefix must only be non-alphanumeric formatting symbols (e.g. '+1 ', '$', '¥', '#')
+      // A static currency symbol prefix is presentation, not a value change.
+      // Signs and decimal punctuation are deliberately not allowed here.
+      if (!isCleanMatch && normCurrent.endsWith(cappedExpected)) {
         const prefix = normCurrent.slice(0, normCurrent.length - cappedExpected.length);
-        if (prefix.length <= 4 && /^[$€£¥\s+#/:-]+$/.test(prefix)) {
+        if (/^[$€£¥]\s*$/.test(prefix)) {
           isCleanMatch = true;
         }
       }

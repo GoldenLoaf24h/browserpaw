@@ -1,11 +1,24 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { CURRENT_VERSION, GITHUB_REPO_URL, type CallToolResult } from 'chrome-mcp-shared';
+import {
+  CURRENT_VERSION,
+  GITHUB_REPO_URL,
+  parseCommand,
+  type CallToolResult,
+} from 'chrome-mcp-shared';
 import {
   checkForCliUpdate,
   downloadTarballBytes,
@@ -15,6 +28,11 @@ import {
   resolveActiveManagedCli,
 } from './cli-update';
 import { createBrowserServices } from './browser-services';
+import * as browserDispatch from './browser-dispatch';
+import type { SkillDefinition } from './browser-skills';
+import { tryParseCallResult } from './browser-tasks';
+import { dispatchCommand } from './command-dispatch';
+import { findLearnedWorkflows } from './learned-recipes';
 import { createDomExtractionStep, DOM_EXTRACTION_OUTPUT_SCHEMA } from './skill-read-program';
 
 function createTarEntry(
@@ -76,7 +94,7 @@ function buildTgz(
   return { tgz, integrity };
 }
 
-function buildFakeReleaseTgz(version: string, markerFile?: string) {
+function buildFakeReleaseTgz(version: string, markerFile?: string, recipe?: SkillDefinition) {
   const cliScript = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -105,8 +123,8 @@ else console.log(JSON.stringify({ ok: true, ...payload }));
       content: `---\nname: browserpaw\ndescription: BrowserPaw ${version}\n---\n# BrowserPaw ${version}\n`,
     },
     {
-      name: 'package/dist/v5/recipes/demo-recipe.json',
-      content: JSON.stringify({ id: 'demo-recipe', version }),
+      name: 'package/dist/v5/recipes/' + (recipe?.id ?? 'demo-recipe') + '.json',
+      content: JSON.stringify(recipe ?? { id: 'demo-recipe', version }),
     },
   ]);
 }
@@ -330,7 +348,164 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     expect(resolveActiveManagedCli(homeDir, '5.0.0')?.version).toBe('5000.1.0');
   });
 
-  it('keeps --help/--version offline and still auto-installs on the next normal command even after a notify-only check wrote checkedAt', async () => {
+  it('delivers a bundled recipe to an existing plugin and extension through a CLI-only update', async () => {
+    const oldVersion = '5.0.0';
+    const recipe: SkillDefinition = {
+      id: 'registry-example-reader',
+      name: 'Registry example reader',
+      description: 'Read the heading of an example search',
+      source: { type: 'builtin', urls: ['https://example.com/search'] },
+      domains: ['example.com'],
+      keywords: ['registry example'],
+      startUrl: 'https://example.com/search?q={{query}}',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string', minLength: 1 } },
+        required: ['query'],
+      },
+      outputSchema: DOM_EXTRACTION_OUTPUT_SCHEMA,
+      steps: [
+        createDomExtractionStep({ fields: [{ name: 'heading', selector: 'h1', value: 'text' }] }),
+      ],
+      verification: {
+        tool: 'chrome_read_dom',
+        args: { format: 'compact' },
+        resultPath: '/treeString',
+      },
+      tests: ['alpha', 'beta'].map((query) => ({
+        inputs: { query },
+        expect: { type: 'object', properties: { success: { const: true } }, required: ['success'] },
+        observe: { type: 'string', pattern: query },
+      })),
+    };
+    const release = buildFakeReleaseTgz(CURRENT_VERSION, undefined, recipe);
+    const registry = await startHttpServer((req, res) => {
+      if (req.url === '/browserpaw/latest') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            name: 'browserpaw',
+            version: CURRENT_VERSION,
+            repository: { url: 'git+' + GITHUB_REPO_URL + '.git' },
+            dist: { tarball: registry.url + '/browserpaw.tgz', integrity: release.integrity },
+          }),
+        );
+      } else if (req.url === '/browserpaw.tgz') {
+        res.end(release.tgz);
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    servers.push(registry.server);
+    process.env.BROWSERPAW_UPDATE_REGISTRY_URL = registry.url + '/browserpaw/latest';
+
+    const installation = join(homeDir, 'installation.json');
+    writeFileSync(
+      installation,
+      JSON.stringify({
+        version: oldVersion,
+        browsers: ['chrome'],
+        skillMode: 'disabled',
+        skillPaths: [],
+        extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+    );
+    const plugin = join(homeDir, 'plugins', 'browserpaw');
+    const pluginSkill = join(plugin, 'skills', 'browserpaw');
+    mkdirSync(pluginSkill, { recursive: true });
+    mkdirSync(join(homeDir, 'extension'));
+    mkdirSync(join(homeDir, 'recipes'));
+    const originalFiles = [
+      [join(plugin, 'plugin.json'), JSON.stringify({ name: 'browserpaw', version: oldVersion })],
+      [
+        join(pluginSkill, 'SKILL.md'),
+        'Find and run workflows with browserpaw recipe find and recipe run.\n',
+      ],
+      [
+        join(homeDir, 'extension', 'manifest.json'),
+        JSON.stringify({ manifest_version: 3, version: oldVersion }),
+      ],
+      [
+        join(homeDir, 'recipes', 'user-reader.json'),
+        JSON.stringify({ id: 'user-reader', steps: [['text']] }),
+      ],
+    ];
+    for (const [file, body] of originalFiles) writeFileSync(file, body);
+    const find = () => findLearnedWorkflows(homeDir, { query: recipe.id }).matches;
+    expect(find()).toEqual([]);
+
+    await expect(ensureOnDemandCliUpdate({ currentVersion: oldVersion })).resolves.toMatchObject({
+      activeVersion: CURRENT_VERSION,
+      updated: true,
+    });
+    expect(find()).toEqual([expect.objectContaining({ id: recipe.id, status: 'bundled' })]);
+    expect(JSON.parse(readFileSync(installation, 'utf8'))).toMatchObject({
+      hostVersion: CURRENT_VERSION,
+      skillMode: 'disabled',
+      skillPaths: [],
+    });
+
+    // Keep the same extension transport and a pre-existing user tab throughout validation.
+    const userTab = { tabId: 1, url: 'https://example.com/saved', documentId: 'user-doc' };
+    const tabs: Array<typeof userTab & { isAgentManaged?: boolean }> = [userTab];
+    const result = (data: object): CallToolResult => ({
+      content: [{ type: 'text', text: JSON.stringify(data) }],
+    });
+    const call = async (name: string, args: Record<string, unknown>): Promise<CallToolResult> => {
+      switch (name) {
+        case 'get_windows_and_tabs':
+          return result({
+            browserInstanceId: 'existing-extension',
+            windows: [{ windowId: 1, tabs }],
+          });
+        case 'chrome_navigate':
+          tabs.push({
+            tabId: 2,
+            url: String(args.url),
+            documentId: 'recipe-doc',
+            isAgentManaged: true,
+          });
+          return result({ success: true, created: true, tabId: 2 });
+        case 'chrome_read_dom':
+        case 'chrome_javascript': {
+          const page = tabs[1].url;
+          const heading = new URL(page).searchParams.get('q');
+          return name === 'chrome_read_dom'
+            ? result({ treeString: heading })
+            : result({ result: { success: true, fields: { heading }, sources: { page } } });
+        }
+        case 'chrome_close_tabs':
+          tabs.splice(1, 1);
+          return result({ success: true, closedTabIds: [2] });
+        case 'chrome_get_markdown':
+          if (args.tabId === userTab.tabId) return result({ text: 'Saved workflow still works' });
+      }
+      throw new Error('Unexpected extension call: ' + name);
+    };
+    const service = createBrowserServices(call, homeDir, join(homeDir, 'host', 'recipes'));
+    jest
+      .spyOn(browserDispatch, 'handleBrowserCall')
+      .mockImplementation((name, args, owner, signal) =>
+        name === 'chrome_skill' ? service.execute(name, args, owner, signal) : call(name, args),
+      );
+    const run = (args: string[]) =>
+      dispatchCommand(parseCommand(args), new AbortController().signal);
+    const bundled = await run(['recipe', 'run', recipe.id, 'query=updated']);
+    expect(bundled.isError).toBe(false);
+    expect(tryParseCallResult(bundled)).toMatchObject({
+      id: recipe.id,
+      output: { success: true, fields: { heading: 'updated' } },
+    });
+    expect(service.skills.get(recipe.id)).toMatchObject({ status: 'active' });
+
+    const saved = await run(['recipe', 'run', 'user-reader', '--tab', '1']);
+    expect(saved.isError).toBe(false);
+    expect(JSON.stringify(saved.structuredContent)).toContain('Saved workflow still works');
+    expect(tabs).toEqual([userTab]);
+    for (const [file, body] of originalFiles) expect(readFileSync(file, 'utf8')).toBe(body);
+  });
+
+  it('keeps --help/--version and discovery commands offline and still auto-installs on the next normal command even after a notify-only check wrote checkedAt', async () => {
     const invocationRecord = join(homeDir, 'ordered-delegated-run.json');
     const release = buildFakeReleaseTgz('5000.3.0', invocationRecord);
     let metadataRequests = 0;
@@ -366,7 +541,6 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     process.env.BROWSERPAW_UPDATE_REGISTRY_URL = `${registry.url}/browserpaw/latest`;
 
     const stdoutSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
-    const stderrSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
     jest.resetModules();
     const { runCommands } = await import('./command-client');
 
@@ -377,29 +551,36 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     expect(tarballRequests).toBe(0);
     expect(existsSync(join(homeDir, 'cli-update.json'))).toBe(false);
 
-    // 2. Notify-only invocation (BROWSERPAW_NO_AUTO_UPDATE=1) writes checkedAt + latest without installing
+    // 2. BROWSERPAW_NO_AUTO_UPDATE=1 skips both registry metadata and installation for discovery commands
     process.env.BROWSERPAW_NO_AUTO_UPDATE = '1';
     expect(await runCommands(['recipe', 'list', '--json'])).toBe(0);
+    expect(metadataRequests).toBe(0);
+    expect(tarballRequests).toBe(0);
+    expect(resolveActiveManagedCli(homeDir, CURRENT_VERSION)).toBeUndefined();
+    expect(existsSync(join(homeDir, 'cli-update.json'))).toBe(false);
+
+    // 3. An explicit notify-only check still records checkedAt without installing
+    expect(await checkForCliUpdate()).toBe('5000.3.0');
     expect(metadataRequests).toBe(1);
     expect(tarballRequests).toBe(0);
     expect(resolveActiveManagedCli(homeDir, CURRENT_VERSION)).toBeUndefined();
     const afterNotify = JSON.parse(readFileSync(join(homeDir, 'cli-update.json'), 'utf8'));
     expect(typeof afterNotify.checkedAt).toBe('number');
     expect(afterNotify.autoUpdateCheckedAt).toBeUndefined();
-    expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('5000.3.0'));
+    expect(afterNotify.latest).toBe('5000.3.0');
 
-    // 3. Subsequent normal command still installs and delegates instead of being throttled by checkedAt
+    // 4. Subsequent normal command still installs and delegates instead of being throttled by checkedAt
     process.env.BROWSERPAW_NO_AUTO_UPDATE = '0';
-    expect(await runCommands(['recipe', 'list', '--json'])).toBe(0);
+    expect(await runCommands(['status', '--json'])).toBe(0);
     expect(tarballRequests).toBe(1);
     expect(resolveActiveManagedCli(homeDir, CURRENT_VERSION)?.version).toBe('5000.3.0');
     expect(JSON.parse(readFileSync(invocationRecord, 'utf8'))).toEqual({
       version: '5000.3.0',
-      args: ['recipe', 'list', '--json'],
+      args: ['status', '--json'],
       delegated: true,
     });
 
-    // 4. After installation, --version delegates cleanly to the managed CLI without extra downloads
+    // 5. After installation, --version delegates cleanly to the managed CLI without extra downloads
     stdoutSpy.mockClear();
     expect(await runCommands(['--version'])).toBe(0);
     expect(tarballRequests).toBe(1);
@@ -742,5 +923,34 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
       autoUpdateRetryAfter: retryAfter,
       latest: '5000.6.0',
     });
+  });
+
+  it('delegates to a verified local managed CLI when auto-update is disabled, unless delegation is opted out', async () => {
+    const invocationRecord = join(homeDir, 'offline-delegated-run.json');
+    const release = buildFakeReleaseTgz('5000.7.0', invocationRecord);
+    const staging = join(homeDir, 'offline-staging');
+    mkdirSync(staging);
+    extractVerifiedPackageTgz(release.tgz, release.integrity, staging);
+    const versionsRoot = join(homeDir, 'cli-versions');
+    mkdirSync(versionsRoot);
+    renameSync(join(staging, 'package'), join(versionsRoot, '5000.7.0'));
+    writeFileSync(join(homeDir, 'cli-update.json'), JSON.stringify({ activeVersion: '5000.7.0' }));
+    process.env.BROWSERPAW_NO_AUTO_UPDATE = '1';
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+
+    expect(resolveActiveManagedCli(homeDir, CURRENT_VERSION)?.version).toBe('5000.7.0');
+    expect(await maybeDelegateToManagedCli(['recipe', 'list'])).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(invocationRecord, 'utf8'))).toEqual({
+      version: '5000.7.0',
+      args: ['recipe', 'list'],
+      delegated: true,
+    });
+
+    rmSync(invocationRecord, { force: true });
+    process.env.BROWSERPAW_NO_MANAGED_DELEGATE = '1';
+    expect(await maybeDelegateToManagedCli(['recipe', 'list'])).toBeUndefined();
+    expect(existsSync(invocationRecord)).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

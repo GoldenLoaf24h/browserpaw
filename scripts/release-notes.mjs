@@ -70,6 +70,12 @@ const PLACEHOLDER_PATTERNS = Object.freeze([
   /\[(?:REPLACE|INSERT)[^\]]*\]/i,
 ]);
 
+const MIGRATION_LINK_PATTERN = /\]\(\.\.\/MIGRATION\.md(?:[?#][^)]*)?\)/;
+
+function hasV4MigrationGuidance(overviewBody) {
+  return MIGRATION_LINK_PATTERN.test(overviewBody) && /\bv4\.x\b/i.test(overviewBody);
+}
+
 function inspectSections(content, errors) {
   const prose = content.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, '');
   const headings = [...prose.matchAll(/^## [^\r\n]+/gm)];
@@ -118,6 +124,11 @@ export function validateTemplate(filePath = templateFile) {
     if (!bodies.get('## Release Assets')?.includes(asset)) {
       errors.push(`Template missing stable asset mention: "${asset}"`);
     }
+  }
+  if (!hasV4MigrationGuidance(bodies.get('## Overview') || '')) {
+    errors.push(
+      'Template Overview must include the v4.x Agent migration callout linking ../MIGRATION.md',
+    );
   }
 
   return { valid: errors.length === 0, errors };
@@ -168,6 +179,30 @@ export function validateReleaseNote(content, filename = 'release-note.md') {
   for (const asset of REQUIRED_STABLE_ASSETS) {
     if (!releaseAssetsBody.includes('`' + asset + '`')) {
       errors.push(`${filename}: Missing required stable asset: "${asset}"`);
+    }
+  }
+
+  const versionLabel = titleMatch?.[1] || '';
+  const versionMajor = Number.parseInt(/^v(\d+)\./.exec(versionLabel)?.[1] || '0', 10);
+  if (versionMajor >= 5 && !hasV4MigrationGuidance(bodies.get('## Overview') || '')) {
+    errors.push(
+      `${filename}: Overview must include the v4.x Agent migration guidance with a ../MIGRATION.md link`,
+    );
+  }
+
+  const declaredArchives = [...releaseAssetsBody.matchAll(/`([^`\s]+\.zip)`/g)].map(
+    (match) => match[1],
+  );
+  for (const archive of declaredArchives) {
+    if (/extension/i.test(archive) && archive !== 'browserpaw-extension.zip') {
+      errors.push(
+        `${filename}: Extension release asset must be exactly "browserpaw-extension.zip", got "${archive}"`,
+      );
+    }
+    if (/skill/i.test(archive) && archive !== 'browserpaw-skill.zip') {
+      errors.push(
+        `${filename}: Skill release asset must be exactly "browserpaw-skill.zip", got "${archive}"`,
+      );
     }
   }
   if (/\bbrowserpaw-(?:extension|skill)-v?\d/i.test(releaseAssetsBody)) {

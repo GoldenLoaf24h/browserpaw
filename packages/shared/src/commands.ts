@@ -2,10 +2,40 @@ import { dataCommands } from './commands-extra-data';
 import { debugCommands } from './commands-extra-debug';
 import { pageCommands } from './commands-extra-page';
 
+export interface CommandContext {
+  task?: boolean;
+  tab?: boolean;
+  frame?: boolean;
+}
+
+export interface CommandOptionSpec {
+  name: string;
+  takesValue: boolean;
+  repeat?: boolean;
+}
+
 export interface CommandSpec {
   usage: string;
   summary: string;
   keywords?: readonly string[];
+  context?: CommandContext;
+  options?: readonly CommandOptionSpec[];
+}
+
+type OptionKind = 'value' | 'flag' | 'repeat';
+
+function metadata(
+  context: CommandContext,
+  options: Record<string, OptionKind>,
+): Pick<CommandSpec, 'context' | 'options'> {
+  return {
+    context,
+    options: Object.entries(options).map(([name, kind]) => ({
+      name,
+      takesValue: kind !== 'flag',
+      ...(kind === 'repeat' ? { repeat: true } : {}),
+    })),
+  };
 }
 
 export const COMMANDS = {
@@ -13,166 +43,243 @@ export const COMMANDS = {
     usage: 'setup [--browser BROWSER] [--skill-scope SCOPE] [--skill-dir DIR] [--no-skill]',
     summary:
       'Install or refresh the host and base Skill. Prepare the bundled extension on first setup only.',
+    ...metadata(
+      {},
+      {
+        browser: 'value',
+        'skill-scope': 'value',
+        'skill-dir': 'value',
+        'no-skill': 'flag',
+      },
+    ),
   },
   status: {
     usage: 'status',
     summary: 'Show local host and extension connection and build identity.',
+    ...metadata({}, {}),
   },
   doctor: {
     usage: 'doctor [--fix]',
     summary: 'Diagnose installation and connection. Use --fix to repair registration.',
+    ...metadata({}, { fix: 'flag' }),
   },
   uninstall: {
     usage: 'uninstall [--purge]',
     summary: 'Remove the managed installation. Purge also removes its user data.',
+    ...metadata({}, { purge: 'flag' }),
   },
   help: {
     usage: 'help [COMMAND|TOPIC]',
     summary: 'Show usage and examples without opening Chrome.',
+    ...metadata({}, {}),
   },
   search: {
     usage: 'search KEYWORD... [--limit N]',
     summary: 'Find CLI commands offline by name, purpose, option, or English and Chinese keywords.',
     keywords: ['tool search', 'command discovery', '查找命令', '搜索工具'],
+    ...metadata({}, { limit: 'value' }),
   },
   open: {
     usage: 'open URL [--foreground]',
     summary: 'Open a new tab. --foreground applies only to non-task opens.',
+    ...metadata({ task: true, tab: true }, { foreground: 'flag' }),
   },
-  nav: { usage: 'nav URL|back|forward|reload', summary: 'Navigate the selected page.' },
-  'tab focus': { usage: 'tab focus ID', summary: 'Bring the selected tab to the foreground.' },
-  'tab close': { usage: 'tab close ID...', summary: 'Close explicitly named tabs.' },
+  nav: {
+    usage: 'nav URL|back|forward|reload',
+    summary: 'Navigate the selected page.',
+    ...metadata({ task: true, tab: true }, {}),
+  },
+  'tab focus': {
+    usage: 'tab focus ID',
+    summary: 'Bring the selected tab to the foreground.',
+    ...metadata({}, {}),
+  },
+  'tab close': {
+    usage: 'tab close ID...',
+    summary: 'Close explicitly named tabs.',
+    ...metadata({}, {}),
+  },
   observe: {
     usage: 'observe [--scope CSS|--selector CSS] [--delta] [--max N]',
     summary:
       'Read page structure, frame IDs, and actionable refs. --selector is an alias for --scope.',
     keywords: ['DOM snapshot', 'inspect elements', '网页结构', '元素定位'],
+    ...metadata(
+      { task: true, tab: true },
+      { scope: 'value', selector: 'value', delta: 'flag', max: 'value' },
+    ),
   },
   find: {
     usage: 'find PATTERN [--regex] [--scroll]',
     summary: 'Find matching elements in the page.',
+    ...metadata({ task: true, tab: true }, { regex: 'flag', scroll: 'flag' }),
   },
   screenshot: {
     usage: 'screenshot [TARGET] [--full] [--out FILE]',
     summary: 'Save an image locally and return its capture ID.',
     keywords: ['screen capture', 'full page screenshot', '截图', '页面截图', '截屏'],
+    ...metadata({ task: true, tab: true }, { full: 'flag', out: 'value' }),
   },
   wait: {
     usage: 'wait [TARGET] [--text TEXT|--url URL] [--gone] [--timeout MS]',
     summary: 'Wait for a target, page text, or URL condition.',
+    ...metadata(
+      { task: true, tab: true, frame: true },
+      { text: 'value', url: 'value', gone: 'flag', timeout: 'value' },
+    ),
   },
   click: {
     usage: 'click TARGET [--double|--right] [--capture ID]',
     summary: 'Click the target from the current observation or capture.',
+    ...metadata(
+      { task: true, tab: true, frame: true },
+      { double: 'flag', right: 'flag', capture: 'value' },
+    ),
   },
   fill: {
     usage: 'fill TARGET TEXT [--append] [--input FILE|-]',
     summary: 'Replace or append text. Use -- before option-like text.',
     keywords: ['form input', 'type into a field'],
+    ...metadata({ task: true, tab: true, frame: true }, { append: 'flag', input: 'value' }),
   },
-  hover: { usage: 'hover TARGET [--capture ID]', summary: 'Move the pointer to a target.' },
+  hover: {
+    usage: 'hover TARGET [--capture ID]',
+    summary: 'Move the pointer to a target.',
+    ...metadata({ task: true, tab: true, frame: true }, { capture: 'value' }),
+  },
   press: {
     usage: 'press KEYS [TARGET]',
     summary: 'Send a key sequence, optionally to a strict target.',
     keywords: ['keyboard shortcut', 'hotkey'],
+    ...metadata({ task: true, tab: true, frame: true }, {}),
   },
   drag: {
     usage: 'drag FROM TO [--capture ID]',
     summary: 'Drag between two observed refs or capture coordinates.',
+    ...metadata({ task: true, tab: true, frame: true }, { capture: 'value' }),
   },
   upload: {
     usage: 'upload TARGET FILE...',
     summary: 'Choose local files for the specified input.',
+    ...metadata({ task: true, tab: true, frame: true }, {}),
   },
   dialog: {
     usage: 'dialog accept|dismiss [--id ID] [--text TEXT]',
     summary: 'Handle a dialog from the selected page.',
+    ...metadata({ task: true, tab: true }, { id: 'value', text: 'value' }),
   },
   download: {
     usage: 'download [TARGET] [--url URL] [--out DIR] [--timeout MS]',
     summary: 'Trigger and wait for a verified download from this page.',
+    ...metadata(
+      { task: true, tab: true, frame: true },
+      { url: 'value', out: 'value', timeout: 'value' },
+    ),
   },
   eval: {
     usage: 'eval [CODE] [--file FILE|-] [--timeout MS]',
     summary: 'Evaluate explicit JavaScript in the selected page.',
     keywords: ['execute JavaScript', 'run page script'],
+    ...metadata({ task: true, tab: true, frame: true }, { file: 'value', timeout: 'value' }),
   },
   fetch: {
     usage: 'fetch URL [--method METHOD] [--header KEY:VALUE]... [--body BODY]',
     summary: 'Send an explicit request from the selected page.',
+    ...metadata({ task: true, tab: true }, { method: 'value', header: 'repeat', body: 'value' }),
   },
   cdp: {
     usage: 'cdp METHOD [JSON]',
     summary: 'Call a supported DevTools command in the selected tab.',
     keywords: ['Chrome DevTools Protocol'],
+    ...metadata({ task: true, tab: true }, {}),
   },
   'ask-human': {
     usage: 'ask-human MESSAGE [--timeout MS]',
     summary: 'Pause at a page and ask the user to intervene.',
+    ...metadata({ task: true, tab: true }, { timeout: 'value' }),
   },
   'task start': {
     usage: 'task start NAME [--goal TEXT]',
     summary: 'Start a durable task and return its ID.',
+    ...metadata({}, { goal: 'value' }),
   },
-  'task list': { usage: 'task list', summary: 'List local tasks.' },
+  'task list': { usage: 'task list', summary: 'List local tasks.', ...metadata({}, {}) },
   'task status': {
     usage: 'task status [ID]',
     summary: 'Inspect task pages and known and uncertain outcomes.',
+    ...metadata({ task: true }, {}),
   },
   'task resume': {
     usage: 'task resume --task ID [--adopt]',
     summary:
       'Revalidate task pages. After inspecting the page, use --adopt to accept a recorded pending document.',
     keywords: ['recover task', 'pending navigation', 'document identity', '恢复任务', '文档身份'],
+    ...metadata({ task: true }, { adopt: 'flag' }),
   },
   'task finish': {
     usage: 'task finish [--keep ID]... [--keep-unknown]',
     summary: 'Close verified owned pages and preserve borrowed pages.',
+    ...metadata({ task: true }, { keep: 'repeat', 'keep-unknown': 'flag' }),
   },
   'task cancel': {
     usage: 'task cancel',
     summary: 'Stop the task without rolling back dispatched work.',
+    ...metadata({ task: true }, {}),
   },
   'task borrow': {
     usage: 'task borrow ID',
     summary: 'Associate an existing user tab with the task.',
+    ...metadata({ task: true }, {}),
   },
-  'task release': { usage: 'task release ID', summary: 'Hand an owned tab back to the user.' },
+  'task release': {
+    usage: 'task release ID',
+    summary: 'Hand an owned tab back to the user.',
+    ...metadata({ task: true }, {}),
+  },
   batch: {
     usage: 'batch FILE|-',
     summary: 'Run JSON argument arrays in order, stopping at the first failure.',
+    ...metadata({ task: true, tab: true }, {}),
   },
   'recipe list': {
     usage: 'recipe list [--url URL] [--query TEXT] [--all]',
     summary: 'List learned skills and saved workflows under ~/.browserpaw.',
+    ...metadata({}, { url: 'value', query: 'value', all: 'flag' }),
   },
   'recipe find': {
     usage: 'recipe find [QUERY...] [--url URL] [--all]',
     summary: 'Match learned skills and workflows by intent or URL.',
+    ...metadata({}, { url: 'value', all: 'flag' }),
   },
   'recipe show': {
     usage: 'recipe show ID',
     summary: 'Inspect a learned skill or saved workflow and its inputs.',
+    ...metadata({}, {}),
   },
   'recipe run': {
     usage: 'recipe run ID [KEY=VALUE...]',
     summary: 'Run a learned skill or saved workflow with typed inputs.',
+    ...metadata({ task: true, tab: true }, {}),
   },
   'recipe save': {
     usage: 'recipe save FILE|-',
     summary: 'Save a candidate learned workflow or propose a verified skill.',
+    ...metadata({}, {}),
   },
   'recipe patch': {
     usage: 'recipe patch ID --step INDEX -- ARGS...',
     summary: 'Replace one candidate recipe step after static validation.',
+    ...metadata({}, { step: 'value' }),
   },
   'recipe validate': {
     usage: 'recipe validate ID [KEY=VALUE...]',
     summary: 'Validate a candidate and activate only a verified read-only workflow.',
+    ...metadata({ task: true, tab: true }, {}),
   },
   'recipe rm': {
     usage: 'recipe rm ID',
     summary: 'Remove a saved workflow or disable a learned skill.',
+    ...metadata({}, {}),
   },
   ...pageCommands,
   ...dataCommands,
@@ -187,24 +294,238 @@ export interface ParsedCommand {
   options: CommandOptions;
 }
 
+const pageAndDataMetadata: Record<
+  string,
+  Pick<CommandSpec, 'context'> & { options: Record<string, OptionKind> }
+> = {
+  tabs: { context: {}, options: { content: 'flag', limit: 'value', windows: 'flag' } },
+  'window list': { context: {}, options: {} },
+  'window open': {
+    context: {},
+    options: { width: 'value', height: 'value', background: 'flag' },
+  },
+  'window focus': { context: {}, options: {} },
+  'window close': { context: {}, options: {} },
+  'group list': { context: {}, options: { window: 'value', title: 'value' } },
+  'group create': {
+    context: {},
+    options: {
+      group: 'value',
+      window: 'value',
+      title: 'value',
+      color: 'value',
+      collapsed: 'flag',
+    },
+  },
+  'group update': { context: {}, options: { title: 'value', color: 'value', collapsed: 'flag' } },
+  'group ungroup': { context: {}, options: {} },
+  'group close': { context: {}, options: {} },
+  'tab move': { context: {}, options: { window: 'value' } },
+  text: {
+    context: { task: true, tab: true, frame: true },
+    options: {
+      links: 'flag',
+      media: 'flag',
+      content: 'flag',
+      'max-chars': 'value',
+      limit: 'value',
+    },
+  },
+  select: { context: { task: true, tab: true, frame: true }, options: { list: 'flag' } },
+  scroll: {
+    context: { task: true, tab: true },
+    options: {
+      up: 'flag',
+      down: 'flag',
+      top: 'flag',
+      bottom: 'flag',
+      by: 'value',
+      until: 'value',
+      selector: 'value',
+      max: 'value',
+      step: 'value',
+      timeout: 'value',
+      regex: 'flag',
+    },
+  },
+  dismiss: { context: { task: true, tab: true }, options: { max: 'value' } },
+  'history search': { context: {}, options: { since: 'value', until: 'value', limit: 'value' } },
+  'history visits': { context: {}, options: { since: 'value', until: 'value', limit: 'value' } },
+  'history top': { context: {}, options: { since: 'value', until: 'value', limit: 'value' } },
+  'history rm': { context: {}, options: { since: 'value', until: 'value', yes: 'flag' } },
+  'bookmark tree': { context: {}, options: { folder: 'value' } },
+  'bookmark search': { context: {}, options: { limit: 'value' } },
+  'bookmark add': { context: {}, options: { title: 'value', folder: 'value' } },
+  'bookmark mkdir': { context: {}, options: { folder: 'value' } },
+  'bookmark mv': { context: {}, options: { folder: 'value', index: 'value' } },
+  'bookmark rename': { context: {}, options: {} },
+  'bookmark rm': { context: {}, options: { recursive: 'flag' } },
+  'bookmark dedupe': { context: {}, options: { folder: 'value', apply: 'flag' } },
+  'bookmark export': {
+    context: {},
+    options: { out: 'value', folder: 'value', format: 'value' },
+  },
+  'downloads list': { context: {}, options: { limit: 'value', state: 'value' } },
+  'downloads reveal': { context: {}, options: {} },
+  'downloads rm': { context: {}, options: { file: 'flag' } },
+  'storage get': { context: { task: true, tab: true }, options: { session: 'flag' } },
+  'storage set': { context: { task: true, tab: true }, options: { session: 'flag' } },
+  'storage rm': { context: { task: true, tab: true }, options: { session: 'flag' } },
+  'storage clear': { context: { task: true, tab: true }, options: { session: 'flag' } },
+  'cookies list': {
+    context: {},
+    options: { url: 'value', domain: 'value', values: 'flag', limit: 'value' },
+  },
+  'cookies set': {
+    context: {},
+    options: {
+      path: 'value',
+      secure: 'flag',
+      'http-only': 'flag',
+      'same-site': 'value',
+      expires: 'value',
+    },
+  },
+  'cookies rm': { context: {}, options: {} },
+  console: {
+    context: { task: true, tab: true },
+    options: {
+      level: 'value',
+      grep: 'value',
+      limit: 'value',
+      clear: 'flag',
+      'no-exceptions': 'flag',
+    },
+  },
+  'network start': {
+    context: { task: true, tab: true },
+    options: {
+      filter: 'value',
+      bodies: 'flag',
+      static: 'flag',
+      'max-time': 'value',
+      idle: 'value',
+    },
+  },
+  'network stop': { context: { task: true, tab: true }, options: { bodies: 'flag' } },
+  'network show': { context: { task: true, tab: true }, options: { out: 'value' } },
+  'network list': {
+    context: { task: true, tab: true },
+    options: {
+      filter: 'value',
+      method: 'value',
+      status: 'value',
+      type: 'value',
+      limit: 'value',
+    },
+  },
+  'network clear': { context: { task: true, tab: true }, options: {} },
+  'perf metrics': { context: { task: true, tab: true }, options: {} },
+  'perf trace': {
+    context: { task: true, tab: true },
+    options: { reload: 'flag', 'auto-stop': 'flag', duration: 'value', out: 'value' },
+  },
+  emulate: {
+    context: { task: true, tab: true },
+    options: {
+      viewport: 'value',
+      dpr: 'value',
+      mobile: 'flag',
+      'user-agent': 'value',
+      'color-scheme': 'value',
+      timezone: 'value',
+      locale: 'value',
+      'cpu-rate': 'value',
+      offline: 'flag',
+      latency: 'value',
+      'download-kbps': 'value',
+      'upload-kbps': 'value',
+    },
+  },
+  'emulate reset': { context: { task: true, tab: true }, options: {} },
+  pdf: {
+    context: { task: true, tab: true },
+    options: {
+      out: 'value',
+      landscape: 'flag',
+      'no-background': 'flag',
+      paper: 'value',
+      margin: 'value',
+      scale: 'value',
+      header: 'flag',
+      footer: 'flag',
+    },
+  },
+};
+
+for (const [name, spec] of Object.entries(pageAndDataMetadata)) {
+  const target = COMMANDS[name as CommandName] as CommandSpec;
+  if (!target.context && !target.options) {
+    Object.assign(target, metadata(spec.context ?? {}, spec.options));
+  }
+}
+
+function commandSpec(
+  name: CommandName,
+): Required<Pick<CommandSpec, 'context' | 'options'>> & CommandSpec {
+  const spec = COMMANDS[name] as CommandSpec;
+  return {
+    ...spec,
+    context: spec.context ?? {},
+    options: spec.options ?? [],
+  };
+}
+
+export function commandContext(name: string): CommandContext {
+  return Object.prototype.hasOwnProperty.call(COMMANDS, name)
+    ? commandSpec(name as CommandName).context
+    : {};
+}
+
 export function isProfileCommand(name: string): boolean {
   return /^(history|bookmark|downloads|cookies|window|group) /.test(name) || name === 'tab move';
+}
+
+function normalizeTabId(value: unknown): string | undefined {
+  const parsed = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : undefined;
+  if (parsed !== undefined && Number.isSafeInteger(parsed) && parsed > 0) return String(parsed);
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function explicitTabOperands(
+  name: string | undefined,
+  operands: readonly string[],
+): readonly string[] {
+  if (name === 'tab close' || name === 'tab focus') return operands;
+  if (name === 'tab move' && operands[0]) return [operands[0]];
+  return [];
+}
+
+export function commandLockKeys(
+  options: CommandOptions,
+  name?: string,
+  operands: readonly string[] = [],
+): string[] {
+  const keys = new Set<string>();
+  if (name && isProfileCommand(name)) keys.add('profile:' + name.split(' ')[0]);
+  if (options.task) keys.add(`task:${options.task}`);
+  const optionTab = normalizeTabId(options.tab);
+  if (optionTab) keys.add(`tab:${optionTab}`);
+  for (const operand of explicitTabOperands(name, operands)) {
+    const tabId = normalizeTabId(operand);
+    if (tabId) keys.add(`tab:${tabId}`);
+  }
+  return [...keys];
 }
 
 export function commandLockKey(options: CommandOptions, name?: string): string | undefined {
   if (name && isProfileCommand(name)) return 'profile:' + name.split(' ')[0];
   if (options.task) return `task:${options.task}`;
   const rawTab = options.tab;
-  const parsedTab = typeof rawTab === 'string' && /^\d+$/.test(rawTab) ? Number(rawTab) : undefined;
-  const normalizedTab =
-    parsedTab !== undefined && Number.isSafeInteger(parsedTab) && parsedTab > 0
-      ? String(parsedTab)
-      : rawTab;
+  const normalizedTab = normalizeTabId(rawTab);
   return normalizedTab ? `tab:${normalizedTab}` : undefined;
 }
 
-const globalOptions = '--task ID --tab ID --frame ID --json';
-const repeated = new Set(['header', 'keep']);
 const isCommand = (key: string): key is CommandName =>
   Object.prototype.hasOwnProperty.call(COMMANDS, key);
 
@@ -212,14 +533,21 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   const qualified = `${argv[0]} ${argv[1]}`;
   const name = isCommand(qualified) ? qualified : argv[0];
   if (!isCommand(name)) throw new Error('Unknown command. Run browserpaw help.');
-  const usage = COMMANDS[name].usage;
-  const spec = new Map(
-    [...(usage + ' ' + globalOptions).matchAll(/--([a-z-]+)(?: ([A-Z][A-Z:-]*))?/g)].map(
-      ([, key, value]) => [key, Boolean(value)],
-    ),
+  const command = commandSpec(name);
+  const contextual: CommandOptionSpec[] = [
+    ...(command.context.task ? [{ name: 'task', takesValue: true }] : []),
+    ...(command.context.tab ? [{ name: 'tab', takesValue: true }] : []),
+    ...(command.context.frame ? [{ name: 'frame', takesValue: true }] : []),
+  ];
+  const spec = new Map<string, CommandOptionSpec>(
+    [...command.options, ...contextual, { name: 'json', takesValue: false }].map((option) => [
+      option.name,
+      option,
+    ]),
   );
-  if (name === 'tabs') spec.set('windows', false);
-  if (name === 'select') spec.set('list', false);
+  const repeated = new Set(
+    command.options.filter((option) => option.repeat).map((option) => option.name),
+  );
   const options: CommandOptions = Object.create(null);
   const operands: string[] = [];
   const input = argv.slice(name.split(' ').length);
@@ -236,10 +564,15 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
     const separator = token.indexOf('=');
     const key = token.slice(2, separator === -1 ? undefined : separator);
     const inlineValue = separator === -1 ? undefined : token.slice(separator + 1);
-    if (!spec.has(key)) throw new Error(`Unknown option ${token} for ${name}.`);
+    const option = spec.get(key);
+    if (!option) {
+      if (key === 'task' || key === 'tab' || key === 'frame')
+        throw new Error(`${name} does not accept --${key}.`);
+      throw new Error(`Unknown option ${token} for ${name}.`);
+    }
     if (options[key] !== undefined && !repeated.has(key))
       throw new Error(`Repeated option ${token}.`);
-    if (!spec.get(key)) {
+    if (!option.takesValue) {
       if (inlineValue !== undefined) throw new Error(`Option --${key} does not take a value.`);
       options[key] = true;
       continue;
@@ -384,46 +717,142 @@ const commandTopics: Record<string, string[]> = {
 const exitHelp =
   'Exit codes: 0 success, 1 failure, 2 usage error, 3 disconnected, 4 outcome unknown. Observe before acting again after exit 4.';
 
-function searchWords(text: string): string[] {
+const englishStopWords = new Set([
+  'a',
+  'an',
+  'and',
+  'for',
+  'how',
+  'i',
+  'in',
+  'is',
+  'it',
+  'my',
+  'of',
+  'on',
+  'the',
+  'to',
+  'with',
+]);
+const cjkStopWords = [
+  '请问',
+  '帮我',
+  '如何',
+  '怎么',
+  '怎样',
+  '什么',
+  '可以',
+  '想要',
+  '我要',
+  '一下',
+];
+
+interface SearchToken {
+  text: string;
+  weight: number;
+}
+
+function latinWords(text: string): string[] {
   return (
     text
       .normalize('NFKC')
       .toLowerCase()
-      .match(/[\p{L}\p{N}]+/gu) ?? []
+      .match(/[\p{Script=Latin}\p{N}]+/gu) ?? []
+  ).filter((word) => !englishStopWords.has(word));
+}
+
+interface CjkGroup {
+  phrase: string;
+  tokens: SearchToken[];
+}
+
+function cjkGroups(text: string): CjkGroup[] {
+  const normalized = text.normalize('NFKC').toLowerCase();
+  const groups: CjkGroup[] = [];
+  for (const run of normalized.match(/[\p{Script=Han}]+/gu) ?? []) {
+    let phrase = run;
+    for (const stop of cjkStopWords) phrase = phrase.split(stop).join('');
+    if (!phrase) continue;
+    const tokens = new Map<string, number>();
+    if (phrase.length > 1) tokens.set(phrase, Math.max(tokens.get(phrase) ?? 0, 1));
+    for (let index = 0; index + 1 < phrase.length; index++) {
+      const bigram = phrase.slice(index, index + 2);
+      tokens.set(bigram, Math.max(tokens.get(bigram) ?? 0, 0.72));
+    }
+    if (phrase.length === 1) tokens.set(phrase, 1);
+    groups.push({ phrase, tokens: [...tokens].map(([text, weight]) => ({ text, weight })) });
+  }
+  return groups;
+}
+
+function indexWords(text: string): { words: Set<string>; joined: string } {
+  const normalized = text.normalize('NFKC').toLowerCase();
+  const words = new Set(
+    (normalized.match(/[\p{Script=Latin}\p{N}]+|[\p{Script=Han}]+/gu) ?? []).filter(
+      (word) => !englishStopWords.has(word),
+    ),
   );
+  for (const run of normalized.match(/[\p{Script=Han}]+/gu) ?? []) {
+    for (let index = 0; index + 1 < run.length; index++) words.add(run.slice(index, index + 2));
+  }
+  return { words, joined: normalized };
+}
+
+function tokenMatch(token: SearchToken, index: ReturnType<typeof indexWords>): number {
+  if (index.words.has(token.text)) return token.weight;
+  if (token.text.length < 2) return 0;
+  if (index.joined.includes(token.text)) return token.weight * 0.6;
+  if ([...index.words].some((word) => word.startsWith(token.text))) return token.weight * 0.8;
+  return 0;
 }
 
 export function searchCommands(query: string) {
-  const terms = [...new Set(searchWords(query))];
-  if (!terms.length) return [];
-  const phrase = terms.join(' ');
+  const terms = [...new Set(latinWords(query))].map((text) => ({ text, weight: 1 }));
+  const cjk = cjkGroups(query);
+  const conceptCount = terms.length + cjk.length;
+  if (!conceptCount) return [];
+  const phrase = [latinWords(query).join(' '), cjk[0]?.phrase].filter(Boolean).join(' ');
   return (Object.keys(COMMANDS) as CommandName[])
     .flatMap((name) => {
-      const spec: CommandSpec = COMMANDS[name];
-      const commandWords = searchWords(name);
+      const spec = commandSpec(name);
       const topic = Object.entries(commandTopics).find(([, members]) =>
         members.includes(name.split(' ')[0]),
       )?.[0];
       const fields = [
-        { words: commandWords, weight: 10 },
-        { words: searchWords(spec.keywords?.join(' ') ?? ''), weight: 6 },
-        { words: searchWords(spec.summary), weight: 4 },
-        { words: searchWords(spec.usage + ' ' + (topic ?? '')), weight: 2 },
+        { index: indexWords(name), weight: 10 },
+        { index: indexWords(spec.keywords?.join(' ') ?? ''), weight: 8 },
+        { index: indexWords(spec.summary), weight: 4 },
+        { index: indexWords(spec.usage + ' ' + (topic ?? '')), weight: 2 },
       ];
-      let score = commandWords.join(' ') === phrase ? 30 : 0;
+      let score = 0;
+      let matchedTokens = 0;
+      let totalTokens = terms.length;
       for (const term of terms) {
         const best = Math.max(
-          ...fields.map(({ words, weight }) =>
-            words.includes(term)
-              ? weight
-              : term.length >= 2 && words.some((word) => word.startsWith(term))
-                ? weight - 1
-                : 0,
-          ),
+          ...fields.map(({ index, weight }) => tokenMatch(term, index) * weight),
         );
-        if (!best) return [];
+        if (best <= 0) return [];
+        matchedTokens++;
         score += best;
       }
+      for (const group of cjk) {
+        totalTokens += group.tokens.length;
+        let groupMatched = false;
+        for (const token of group.tokens) {
+          const best = Math.max(
+            ...fields.map(({ index, weight }) => tokenMatch(token, index) * weight),
+          );
+          if (best > 0) {
+            groupMatched = true;
+            matchedTokens++;
+            score += best;
+          }
+        }
+        if (!groupMatched) return [];
+      }
+      score *= 1 + matchedTokens / Math.max(1, totalTokens);
+      if (fields[0].index.joined.trim() === phrase.trim()) score += 1000;
+      else if (fields[1].index.words.has(phrase.trim())) score += 500;
       return [
         {
           score,
@@ -436,7 +865,12 @@ export function searchCommands(query: string) {
         },
       ];
     })
-    .sort((a, b) => b.score - a.score)
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        a.item.name.length - b.item.name.length ||
+        a.item.name.localeCompare(b.item.name),
+    )
     .map(({ item }) => item);
 }
 
@@ -445,13 +879,19 @@ export function commandHelp(topic?: string): string {
   if (topic === 'recipes')
     return 'Learned skills and recipes live under ~/.browserpaw. Use recipe find to match by intent or URL, recipe show ID for inputs, recipe patch ID --step INDEX -- ARGS... to create a candidate revision, recipe run ID key=value to execute, recipe save FILE to save a candidate or propose a verified skill, and recipe validate ID key=value to activate only a verified read-only candidate.';
   if (topic && isCommand(topic)) {
-    const spec = COMMANDS[topic];
+    const spec = commandSpec(topic);
+    const common = [
+      ...(spec.context.task ? ['--task ID'] : []),
+      ...(spec.context.tab ? ['--tab ID'] : []),
+      ...(spec.context.frame ? ['--frame ID'] : []),
+      '--json',
+    ].join(' ');
     return [
       `browserpaw ${spec.usage}`,
       spec.summary,
       topic === 'search'
         ? 'Returns 8 matches by default. Use --limit 1–50 to change the count, --json for structured results, and -- before an option used as a keyword.'
-        : `Common options: ${topic === 'task resume' ? '--json' : globalOptions}`,
+        : `Common options: ${common}`,
       exitHelp,
       ...(examples[topic] ?? []).map((example) => `Example: browserpaw ${example}`),
     ].join('\n');

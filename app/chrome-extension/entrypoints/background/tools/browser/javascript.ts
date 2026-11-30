@@ -731,11 +731,13 @@ interface JavaScriptToolResult {
   outcome?: 'unknown';
   retry?: false;
   result?: string;
+  resultValue?: Record<string, unknown> | unknown[];
   truncated?: boolean;
   redacted?: boolean;
   warnings?: string[];
   error?: ExecutionError;
   metrics?: ExecutionMetrics;
+  refBridge?: RefBridgeDiagnostic;
 }
 
 interface ExecutionOptions {
@@ -748,6 +750,7 @@ type ExecutionSuccess = {
   ok: true;
   engine: ExecutionEngine;
   output: string;
+  resultValue?: JavaScriptToolResult['resultValue'];
   truncated: boolean;
   redacted: boolean;
 };
@@ -762,6 +765,29 @@ type ExecutionFailure = {
 };
 
 type ExecutionResult = ExecutionSuccess | ExecutionFailure;
+
+function formatEvaluationResult(
+  engine: ExecutionEngine,
+  value: unknown,
+  maxBytes: number,
+): ExecutionSuccess {
+  const sanitized = sanitizeAndLimitOutput(value, { maxBytes });
+  const { text, truncated, redacted } = sanitized;
+  // Only use the complete, sanitized JSON. A user string can itself look like JSON.
+  const hasStructuredValue =
+    !truncated &&
+    value !== null &&
+    typeof value === 'object' &&
+    (text.startsWith('{') || text.startsWith('['));
+  return {
+    ok: true,
+    engine,
+    output: text,
+    resultValue: hasStructuredValue ? JSON.parse(text) : undefined,
+    truncated,
+    redacted,
+  };
+}
 
 function markOutcomeUnknown(result: ExecutionFailure): ExecutionFailure {
   const message = result.error.message;
@@ -1079,17 +1105,11 @@ async function executeViaCdp(
       };
     }
 
-    // Extract and sanitize the result
-    const value = extractReturnValue(response?.result);
-    const sanitized = sanitizeAndLimitOutput(value, { maxBytes: options.maxOutputBytes });
-
-    return {
-      ok: true,
-      engine: 'cdp',
-      output: sanitized.text,
-      truncated: sanitized.truncated,
-      redacted: sanitized.redacted,
-    };
+    return formatEvaluationResult(
+      'cdp',
+      extractReturnValue(response?.result),
+      options.maxOutputBytes,
+    );
   } catch (error) {
     if (isTimeoutError(error)) {
       const failure: ExecutionFailure = {
@@ -1346,16 +1366,7 @@ async function executeViaScripting(
       };
     }
 
-    // Sanitize the successful result
-    const sanitized = sanitizeAndLimitOutput(result.value, { maxBytes: options.maxOutputBytes });
-
-    return {
-      ok: true,
-      engine: 'scripting',
-      output: sanitized.text,
-      truncated: sanitized.truncated,
-      redacted: sanitized.redacted,
-    };
+    return formatEvaluationResult('scripting', result.value, options.maxOutputBytes);
   };
 
   try {
@@ -1392,6 +1403,84 @@ async function executeViaScripting(
 // Snapshot Index Bridge
 // ============================================================================
 
+const JS_NUMBER_LITERAL_PATTERN =
+  /\b(?:0[xX][0-9a-fA-F][0-9a-fA-F_]*|0[bB][01][01_]*|0[oO][0-7][0-7_]*|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?n?)\b/g;
+
+function parseJsRefNumber(raw: string): number | null {
+  const normalized = raw.replace(/_/g, '').replace(/n$/i, '');
+  const value = Number(normalized);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Remove JS comments (and, when requested, string/template literals) so numeric
+ * data in prose or payload strings is not mistaken for a snapshot ref. String
+ * contents are kept when `stripStrings` is false so explicit `mcp.get("ref_123")`
+ * arguments can still be read.
+ */
+function stripJsCommentsAndStrings(code: string, stripStrings: boolean): string {
+  let output = '';
+  let index = 0;
+  while (index < code.length) {
+    const char = code[index];
+    const next = code[index + 1];
+    if (char === '/' && next === '/') {
+      index += 2;
+      while (index < code.length && code[index] !== '\n' && code[index] !== '\r') index++;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      index += 2;
+      while (index < code.length && !(code[index] === '*' && code[index + 1] === '/')) index++;
+      index = Math.min(code.length, index + 2);
+      continue;
+    }
+    if (char === '"' || char === "'" || char === '`') {
+      const quote = char;
+      const start = index;
+      index++;
+      while (index < code.length) {
+        if (code[index] === '\\') {
+          index += 2;
+          continue;
+        }
+        if (code[index] === quote) {
+          index++;
+          break;
+        }
+        index++;
+      }
+      output += stripStrings ? ' ' : code.slice(start, index);
+      continue;
+    }
+    output += char;
+    index++;
+  }
+  return output;
+}
+
+function extractExplicitRefArguments(code: string): number[] {
+  const refs: number[] = [];
+  const explicitRefPattern =
+    /\b(?:mcp\s*\.\s*(?:get|query|queryAll|isVisible|isConnected|isEnabled|click|type|scrollIntoView)\s*|getElement\s*)\(\s*(?:(["'`])(?:ref_|e)?(\d[\d_]*)\1|(\d[\d_]*))\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = explicitRefPattern.exec(code))) {
+    const raw = match[2] ?? match[3];
+    if (!raw) continue;
+    const parsed = parseJsRefNumber(raw);
+    if (parsed !== null) refs.push(parsed);
+  }
+  return refs;
+}
+
+interface RefBridgeDiagnostic {
+  explicitRefCount: number;
+  numericRefCount: number;
+  candidateCount: number;
+  capped: boolean;
+  droppedCount: number;
+}
+
 /**
  * Snapshot indexes live only in the extension's isolated world, but the helper
  * runs in the page's MAIN world (CDP Runtime.evaluate and the scripting fallback
@@ -1416,13 +1505,53 @@ async function bridgeSnapshotIndexes(
   code: string,
   deadline: number,
   frameId?: number,
-): Promise<{ refAttr: string; cleanup: () => Promise<void> }> {
+): Promise<{
+  refAttr: string;
+  cleanup: () => Promise<void>;
+  diagnostic: RefBridgeDiagnostic;
+}> {
   const noBridge = async () => {};
-  if (!/\bmcp\b/.test(code)) return { refAttr: '', cleanup: noBridge };
-  const indexes = [...new Set((code.match(/\d+/g) ?? []).map((raw) => Number.parseInt(raw, 10)))]
-    .filter((n) => Number.isSafeInteger(n) && n > 0)
-    .slice(0, REF_BRIDGE_MAX);
-  if (indexes.length === 0) return { refAttr: '', cleanup: noBridge };
+  const emptyDiagnostic: RefBridgeDiagnostic = {
+    explicitRefCount: 0,
+    numericRefCount: 0,
+    candidateCount: 0,
+    capped: false,
+    droppedCount: 0,
+  };
+  const codeWithoutComments = stripJsCommentsAndStrings(code, false);
+  const codeWithoutStrings = stripJsCommentsAndStrings(code, true);
+  if (!/\bmcp\b/.test(codeWithoutStrings) && !/\bgetElement\s*\(/.test(codeWithoutStrings)) {
+    return { refAttr: '', cleanup: noBridge, diagnostic: emptyDiagnostic };
+  }
+
+  // Explicit call arguments win over loose numeric literals: they express the
+  // intent to resolve a snapshot ref even when the value is formatted as a
+  // string such as "ref_123" or "e123".
+  const explicit = extractExplicitRefArguments(codeWithoutComments);
+  const numeric: number[] = [];
+  let numberMatch: RegExpExecArray | null;
+  JS_NUMBER_LITERAL_PATTERN.lastIndex = 0;
+  while ((numberMatch = JS_NUMBER_LITERAL_PATTERN.exec(codeWithoutStrings))) {
+    const parsed = parseJsRefNumber(numberMatch[0]);
+    if (parsed !== null) numeric.push(parsed);
+  }
+
+  const seen = new Set<number>();
+  const ordered: number[] = [];
+  for (const value of [...explicit, ...numeric]) {
+    if (seen.has(value)) continue;
+    seen.add(value);
+    ordered.push(value);
+  }
+  const diagnostic: RefBridgeDiagnostic = {
+    explicitRefCount: new Set(explicit).size,
+    numericRefCount: new Set(numeric).size,
+    candidateCount: ordered.length,
+    capped: ordered.length > REF_BRIDGE_MAX,
+    droppedCount: Math.max(0, ordered.length - REF_BRIDGE_MAX),
+  };
+  const indexes = ordered.slice(0, REF_BRIDGE_MAX);
+  if (indexes.length === 0) return { refAttr: '', cleanup: noBridge, diagnostic };
 
   const target: chrome.scripting.InjectionTarget =
     typeof frameId === 'number' && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
@@ -1504,9 +1633,9 @@ async function bridgeSnapshotIndexes(
     // Blocked renderer, restricted or closing tab: no bridge, and the evaluation
     // path reports its own timeout or error.
     await cleanup();
-    return { refAttr: '', cleanup: noBridge };
+    return { refAttr: '', cleanup: noBridge, diagnostic };
   }
-  return { refAttr: attr, cleanup };
+  return { refAttr: attr, cleanup, diagnostic };
 }
 
 // ============================================================================
@@ -1563,12 +1692,16 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
 
       // The helper runs in the page world, so snapshot refs need a DOM bridge for
       // the duration of the evaluation; it is removed on every exit path.
-      const { refAttr, cleanup: clearRefBridge } = await bridgeSnapshotIndexes(
-        tabId,
-        code,
-        deadline,
-        targetFrameId,
-      );
+      const {
+        refAttr,
+        cleanup: clearRefBridge,
+        diagnostic: refBridgeDiagnostic,
+      } = await bridgeSnapshotIndexes(tabId, code, deadline, targetFrameId);
+      if (refBridgeDiagnostic.capped) {
+        warnings.push(
+          `Snapshot ref bridge found ${refBridgeDiagnostic.candidateCount} candidate indexes and kept ${REF_BRIDGE_MAX}; ${refBridgeDiagnostic.droppedCount} were not stamped. Use explicit mcp.get(...) refs to stay within the cap.`,
+        );
+      }
       const remainingOptions = (): ExecutionOptions => ({
         ...options,
         timeoutMs: Math.max(1, Math.round(deadline - performance.now())),
@@ -1585,12 +1718,24 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         );
 
         if (cdpResult.ok) {
-          return this.buildSuccessResponse(tabId, cdpResult, startTime);
+          return this.buildSuccessResponse(
+            tabId,
+            cdpResult,
+            startTime,
+            undefined,
+            refBridgeDiagnostic,
+          );
         }
 
         // If not a debugger conflict, return the CDP error
         if (cdpResult.error.kind !== 'debugger_conflict') {
-          return this.buildErrorResponse(tabId, cdpResult, startTime);
+          return this.buildErrorResponse(
+            tabId,
+            cdpResult,
+            startTime,
+            undefined,
+            refBridgeDiagnostic,
+          );
         }
 
         // Debugger conflict - fallback to scripting API
@@ -1607,10 +1752,22 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         );
 
         if (scriptingResult.ok) {
-          return this.buildSuccessResponse(tabId, scriptingResult, startTime, warnings);
+          return this.buildSuccessResponse(
+            tabId,
+            scriptingResult,
+            startTime,
+            warnings,
+            refBridgeDiagnostic,
+          );
         }
 
-        return this.buildErrorResponse(tabId, scriptingResult, startTime, warnings);
+        return this.buildErrorResponse(
+          tabId,
+          scriptingResult,
+          startTime,
+          warnings,
+          refBridgeDiagnostic,
+        );
       } finally {
         await clearRefBridge();
       }
@@ -1638,16 +1795,20 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
     result: ExecutionSuccess,
     startTime: number,
     warnings?: string[],
+    refBridge?: RefBridgeDiagnostic,
   ): ToolResult {
     const payload: JavaScriptToolResult = {
       success: true,
       tabId,
       engine: result.engine,
       result: result.output,
+      resultValue: result.resultValue,
       truncated: result.truncated || undefined,
       redacted: result.redacted || undefined,
       warnings: warnings?.length ? warnings : undefined,
       metrics: { elapsedMs: Math.round(performance.now() - startTime) },
+      refBridge:
+        refBridge && (refBridge.candidateCount > 0 || refBridge.capped) ? refBridge : undefined,
     };
 
     return {
@@ -1661,6 +1822,7 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
     result: ExecutionFailure,
     startTime: number,
     warnings?: string[],
+    refBridge?: RefBridgeDiagnostic,
   ): ToolResult {
     const payload: JavaScriptToolResult = {
       success: false,
@@ -1672,6 +1834,8 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
       error: result.error,
       warnings: warnings?.length ? warnings : undefined,
       metrics: { elapsedMs: Math.round(performance.now() - startTime) },
+      refBridge:
+        refBridge && (refBridge.candidateCount > 0 || refBridge.capped) ? refBridge : undefined,
     };
 
     return {

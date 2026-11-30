@@ -10,9 +10,11 @@ import {
   findLearnedWorkflows,
   loadLearnedWorkflows,
   matchLearnedWorkflows,
+  serializeSavedRecipe,
   showLearnedWorkflow,
   syncLearnedRouting,
   validateSavedRecipe,
+  type LearnedWorkflowSummary,
 } from './learned-recipes';
 import { handleBrowserCall } from './browser-dispatch';
 import { dispatchCommand } from './command-dispatch';
@@ -229,6 +231,44 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
         { id: 'shared-workflow', steps: [['text', 'css:h1']] },
       ),
     ).rejects.toThrow(/already used by a built-in or active Skill.*distinct ID/);
+  });
+
+  it('forwards --tab routing to chrome_skill for verified skills', async () => {
+    writeActiveSkill(homeDir, 'tabbed-skill', {
+      id: 'tabbed-skill',
+      name: 'Tabbed skill',
+      domains: ['example.com'],
+      inputSchema: { type: 'object', properties: {} },
+    });
+    mockedBrowserCall
+      .mockResolvedValueOnce(
+        result({
+          id: 'tabbed-skill',
+          status: 'active',
+          definition: { inputSchema: { type: 'object', properties: {} } },
+        }),
+      )
+      .mockResolvedValueOnce(result({ success: true }));
+
+    await dispatchCommand(
+      parseCommand(['recipe', 'run', 'tabbed-skill', '--tab', '7']),
+      new AbortController().signal,
+    );
+
+    expect(mockedBrowserCall).toHaveBeenNthCalledWith(
+      1,
+      'chrome_skill',
+      expect.objectContaining({ action: 'get', id: 'tabbed-skill', tabId: 7 }),
+      'cli-tab:7',
+      expect.any(AbortSignal),
+    );
+    expect(mockedBrowserCall).toHaveBeenNthCalledWith(
+      2,
+      'chrome_skill',
+      expect.objectContaining({ action: 'run', id: 'tabbed-skill', tabId: 7 }),
+      'cli-tab:7',
+      expect.any(AbortSignal),
+    );
   });
 
   it('keeps caller context authoritative over legacy recipe step options', async () => {
@@ -588,10 +628,9 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
       fs.writeFileSync(candidatePath, JSON.stringify({ ...candidate, name: 'New draft' }));
       return result({ success: true });
     });
-    const validation = await dispatchCommand(
-      parseCommand(['recipe', 'validate', 'lookup', 'query=actual input', '--tab', '7']),
-      new AbortController().signal,
-    );
+    const validateCommand = parseCommand(['recipe', 'validate', 'lookup', 'query=actual input']);
+    validateCommand.options.tab = '7';
+    const validation = await dispatchCommand(validateCommand, new AbortController().signal);
     expect(validation.structuredContent).toMatchObject({ code: 'recipe_candidate_changed' });
     expect(fs.existsSync(path.join(directory, 'lookup.json'))).toBe(false);
     expect(JSON.parse(fs.readFileSync(candidatePath, 'utf8')).name).toBe('New draft');
@@ -614,6 +653,22 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
 
     const found = findLearnedWorkflows(homeDir, { query: '推特搜索' });
     expect(found.matches[0]).toMatchObject({ id: 'x-search-thread', status: 'bundled' });
+  });
+
+  it.each([
+    ['x-search-thread', 8, 20],
+    ['youtube-search-videos', 5, 15],
+    ['github-repo-search', 5, 10],
+    ['mdn-search', 5, 10],
+  ])('shows bounds for the bundled %s search limit', (id, defaultLimit, maximum) => {
+    const bundledDir = path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes');
+    expect(showLearnedWorkflow(id, homeDir, bundledDir)?.summary.inputs.limit).toMatchObject({
+      type: 'integer',
+      required: false,
+      default: defaultLimit,
+      minimum: 1,
+      maximum,
+    });
   });
 
   it('suppresses bundled entries when a skill is disabled, rolled back/pinned, or user-owned', () => {
@@ -772,5 +827,118 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     });
     expect(withCandidates).toHaveLength(2);
     expect(withCandidates.every((item) => item.status === 'candidate')).toBe(true);
+  });
+
+  it('uses word boundaries for short aliases so profile does not match pr', () => {
+    const summary = (id: string, keywords: string[]): LearnedWorkflowSummary => ({
+      id,
+      kind: 'skill',
+      status: 'bundled',
+      name: id,
+      description: id,
+      domains: ['x.com', 'github.com'],
+      keywords,
+      routes: [],
+      inputs: {},
+      command: `browserpaw recipe run ${id}`,
+      sourcePath: `/tmp/${id}.json`,
+    });
+    const ranked = matchLearnedWorkflows(
+      [
+        summary('github-issue-thread', ['issue', 'issues', 'pr', 'comments']),
+        summary('x-profile-posts', ['profile', 'user', 'posts']),
+      ],
+      { query: 'profile' },
+    );
+    expect(ranked[0]?.id).toBe('x-profile-posts');
+    expect(ranked.find((entry) => entry.id === 'github-issue-thread')).toBeUndefined();
+  });
+
+  it('scores structured URL paths and query keys above host-only matches', () => {
+    const summary = (
+      id: string,
+      routes: LearnedWorkflowSummary['routes'],
+    ): LearnedWorkflowSummary => ({
+      id,
+      kind: 'skill',
+      status: 'bundled',
+      name: id,
+      description: id,
+      domains: ['www.youtube.com'],
+      keywords: ['youtube', 'video'],
+      routes,
+      inputs: {},
+      command: `browserpaw recipe run ${id}`,
+      sourcePath: `/tmp/${id}.json`,
+    });
+    const entries = [
+      summary('youtube-video-read', [
+        { host: 'www.youtube.com', pathname: '/watch', queryKeys: ['v'] },
+      ]),
+      summary('youtube-search-videos', [
+        { host: 'www.youtube.com', pathname: '/results', queryKeys: ['search_query'] },
+      ]),
+      summary('youtube-host-only', []),
+    ];
+
+    const watch = matchLearnedWorkflows(entries, {
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    });
+    expect(watch.map((entry) => entry.id)).toEqual([
+      'youtube-video-read',
+      'youtube-search-videos',
+      'youtube-host-only',
+    ]);
+    expect(watch[0].urlMatch).toEqual({ specificity: 'query', matchedQueryKeys: ['v'] });
+    expect(watch[1].urlMatch?.specificity).toBe('host');
+    expect(watch[1].confidence).toBeLessThan(watch[0].confidence ?? 0);
+
+    const results = matchLearnedWorkflows(entries, {
+      url: 'https://www.youtube.com/results?search_query=typescript',
+    });
+    expect(results[0]?.id).toBe('youtube-search-videos');
+    expect(results[0].urlMatch?.specificity).toBe('query');
+  });
+
+  it('enforces declared required inputs and rejects empty numeric values', () => {
+    expect(() =>
+      coerceWorkflowInputs({}, { fixedPageId: { type: 'string', required: true } }),
+    ).toThrow(/required/i);
+    expect(() => coerceWorkflowInputs({ limit: '' }, { limit: { type: 'number' } })).toThrow(
+      /number/i,
+    );
+    expect(() => coerceWorkflowInputs({ limit: '   ' }, { limit: { type: 'number' } })).toThrow(
+      /number/i,
+    );
+    expect(coerceWorkflowInputs({}, { lang: { type: 'string', default: 'en' } })).toEqual({
+      lang: 'en',
+    });
+  });
+
+  it('allows public keyword and author params while rejecting credential params', () => {
+    expect(() =>
+      validateSavedRecipe({
+        id: 'public-params',
+        steps: [['open', 'https://example.com/search?keyword=books&author=ada']],
+      }),
+    ).not.toThrow();
+    for (const url of [
+      'https://example.com/?token=abc',
+      'https://example.com/?access_token=abc',
+      'https://example.com/?api_key=abc',
+      'https://example.com/?session_id=abc',
+    ]) {
+      expect(() => validateSavedRecipe({ id: 'credential-param', steps: [['open', url]] })).toThrow(
+        /credential/i,
+      );
+    }
+  });
+
+  it('rejects recipes that would exceed the readable 256 KiB budget', () => {
+    const oversized = validateSavedRecipe({
+      id: 'oversized-recipe',
+      steps: Array.from({ length: 100 }, () => ['text', `css:${'a'.repeat(3000)}`]),
+    });
+    expect(() => serializeSavedRecipe(oversized)).toThrow(/256 KiB/i);
   });
 });

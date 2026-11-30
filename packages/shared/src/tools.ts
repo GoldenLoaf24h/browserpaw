@@ -158,6 +158,8 @@ const schemas: Tool[] = [
         version: { type: 'integer', minimum: 1 },
         definitionHash: { type: 'string', pattern: '^[a-f0-9]{64}$' },
         taskId: { type: 'string' },
+        tabId: { type: 'integer', minimum: 1 },
+        frameId: { type: 'integer', minimum: 0 },
         inputs: { type: 'object', additionalProperties: true },
         definition: { type: 'object', additionalProperties: true },
       },
@@ -745,7 +747,8 @@ const schemas: Tool[] = [
       properties: {
         tabId: { type: 'number' },
         sessionId: { type: 'string' },
-        direction: { type: 'string', enum: ['down', 'up', 'left', 'right'] },
+        direction: { type: 'string', enum: ['down', 'up', 'left', 'right', 'top', 'bottom'] },
+        toEdge: { type: 'boolean' },
         amount: { type: 'string' },
         selector: { type: 'string' },
         ref: { type: 'number' },

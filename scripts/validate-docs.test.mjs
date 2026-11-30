@@ -7,6 +7,7 @@ import os from 'node:os';
 import {
   stripCodeBlocks,
   extractLocalLinks,
+  collectMarkdownAnchors,
   resolveLocalLink,
   checkPackageVersions,
   checkTagReleaseRecords,
@@ -56,6 +57,55 @@ test('stripCodeBlocks removes fenced code and inline code', () => {
   assert.ok(!stripped.includes('./also-fake.md'));
 });
 
+test('stripCodeBlocks removes tilde fences, longer fences, and nested examples', () => {
+  const md = [
+    '# Test',
+    '~~~markdown',
+    '[ignored tilde](./tilde-fake.md)',
+    '~~~',
+    '````markdown',
+    '[ignored long](./long-fake.md)',
+    '```',
+    '````',
+    '[active](./real.md)',
+  ].join('\n');
+
+  const stripped = stripCodeBlocks(md);
+  assert.ok(stripped.includes('[active](./real.md)'));
+  assert.ok(!stripped.includes('tilde-fake.md'));
+  assert.ok(!stripped.includes('long-fake.md'));
+});
+
+test('extractLocalLinks resolves reference-style links and reports undefined references', () => {
+  const content = ['See [quality][q] and [missing][nope].', '', '[q]: docs/QUALITY.md'].join('\n');
+  const links = extractLocalLinks(content);
+  assert.ok(links.some((item) => item.pathPart === 'docs/QUALITY.md'));
+  assert.ok(
+    links.some((item) => item.undefinedReference === 'nope' && item.raw.includes('[missing]')),
+  );
+});
+
+test('collectMarkdownAnchors normalizes headings and explicit HTML anchors', () => {
+  const anchors = collectMarkdownAnchors(
+    [
+      '```md',
+      '## Ignored heading',
+      '```',
+      '## Extension Build, Deploy, and Reload Rules',
+      '### `browserpaw` CLI & Flags',
+      '## Repeat',
+      '## Repeat',
+      '<a name="explicit-anchor"></a>',
+    ].join('\n'),
+  );
+  assert.ok(anchors.has('extension-build-deploy-and-reload-rules'));
+  assert.ok(anchors.has('browserpaw-cli--flags'));
+  assert.ok(anchors.has('repeat'));
+  assert.ok(anchors.has('repeat-1'));
+  assert.ok(anchors.has('explicit-anchor'));
+  assert.ok(!anchors.has('ignored-heading'));
+});
+
 test('extractLocalLinks extracts markdown and html links while ignoring external', () => {
   const content = [
     'Check [docs](docs/README.md) and <a href="docs/QUALITY.md">Quality</a>.',
@@ -65,9 +115,11 @@ test('extractLocalLinks extracts markdown and html links while ignoring external
   ].join('\n');
 
   const links = extractLocalLinks(content);
-  assert.equal(links.length, 2);
+  assert.equal(links.length, 3);
   assert.equal(links[0].pathPart, 'docs/README.md');
-  assert.equal(links[1].pathPart, 'docs/QUALITY.md');
+  assert.equal(links[1].pathPart, '');
+  assert.equal(links[1].hashPart, '#heading');
+  assert.equal(links[2].pathPart, 'docs/QUALITY.md');
 });
 
 test('resolveLocalLink detects existing files, handles hashes, and rejects missing', () => {

@@ -4,6 +4,7 @@ import { formatErrorForAgent, TOOL_NAMES, TOOL_SCHEMAS } from 'chrome-mcp-shared
 import * as browserTools from './browser';
 import { tabFaviconManager } from './browser/tab-favicon';
 import { logUnexpectedToolError } from '@/utils/restricted-url';
+import { getBrowserInstanceId } from '@/utils/browser-identity';
 
 const tools = { ...browserTools } as any;
 // Only schemas declared in TOOL_SCHEMAS are callable. Some modules export
@@ -25,6 +26,65 @@ export interface ToolCallParam {
   name: string;
   args: any;
   sessionId?: string;
+}
+
+type TaskExecutionGuard = NonNullable<ToolCallContext['taskExecutionGuard']>;
+
+/**
+ * Fail closed before a tool runs when a task-scoped call was verified against a
+ * different browser instance, tab, or main-frame document. Navigation is
+ * excluded because chrome_navigate validates taskNavigationTarget itself and
+ * must be allowed to replace the document.
+ */
+export async function assertTaskExecutionGuard(guard: TaskExecutionGuard): Promise<void> {
+  if (
+    !Number.isInteger(guard.tabId) ||
+    guard.tabId <= 0 ||
+    typeof guard.documentId !== 'string' ||
+    !guard.documentId ||
+    typeof guard.browserInstanceId !== 'string' ||
+    !guard.browserInstanceId
+  ) {
+    throw new Error('Task execution guard is malformed');
+  }
+
+  let currentBrowserInstanceId: string;
+  try {
+    currentBrowserInstanceId = await getBrowserInstanceId();
+  } catch {
+    throw new Error('Browser instance identity could not be verified');
+  }
+  if (currentBrowserInstanceId !== guard.browserInstanceId) {
+    throw new Error('Browser instance changed since task preflight');
+  }
+
+  if (typeof chrome === 'undefined') return;
+
+  const getFrame = chrome.webNavigation?.getFrame;
+  if (typeof getFrame === 'function') {
+    let frame: chrome.webNavigation.GetFrameResultDetails | null = null;
+    try {
+      frame = (await chrome.webNavigation.getFrame({ tabId: guard.tabId, frameId: 0 })) || null;
+    } catch {
+      throw new Error(`Tab ${guard.tabId} no longer exists or its main frame is unavailable`);
+    }
+    if (!frame?.documentId) {
+      throw new Error(`Main frame document identity is unavailable for tab ${guard.tabId}`);
+    }
+    if (frame.documentId !== guard.documentId) {
+      throw new Error('Main frame document changed since task preflight');
+    }
+    return;
+  }
+
+  if (typeof chrome.tabs?.get === 'function') {
+    try {
+      const tab = await chrome.tabs.get(guard.tabId);
+      if (!tab) throw new Error('missing');
+    } catch {
+      throw new Error(`Tab ${guard.tabId} no longer exists`);
+    }
+  }
 }
 
 /**
@@ -94,6 +154,23 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
     if (param.sessionId) {
       args.sessionId = param.sessionId;
       args.sessionContext = param.sessionId;
+    }
+
+    if (context?.taskExecutionGuard && param.name !== TOOL_NAMES.BROWSER.NAVIGATE) {
+      try {
+        await assertTaskExecutionGuard(context.taskExecutionGuard);
+      } catch (guardError) {
+        return createErrorResponse(
+          JSON.stringify({
+            success: false,
+            code: 'document_changed',
+            reason: `Refusing to execute ${param.name}: ${
+              guardError instanceof Error ? guardError.message : String(guardError)
+            }`,
+            tabId: context.taskExecutionGuard.tabId,
+          }),
+        );
+      }
     }
 
     const result = await tool.execute(args, context);

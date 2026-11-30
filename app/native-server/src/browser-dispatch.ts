@@ -1,4 +1,9 @@
-import { NativeMessageType, TOOL_NAMES, type CallToolResult } from 'chrome-mcp-shared';
+import {
+  NativeMessageType,
+  TOOL_NAMES,
+  type CallToolResult,
+  type TaskExecutionGuard,
+} from 'chrome-mcp-shared';
 import host from './native-messaging-host';
 import { createBrowserServices } from './browser-services';
 import { assertNotSensitivePath } from './file-handler';
@@ -16,6 +21,8 @@ async function extension(
   args: Fields,
   sessionId?: string,
   signal?: AbortSignal,
+  taskExecutionGuard?: TaskExecutionGuard,
+  taskAgentManaged?: boolean,
   timeoutMs = 120000,
 ): Promise<CallToolResult> {
   if (name === 'browserpaw_set_owned_viewport' || name === 'browserpaw_release_owned_page') {
@@ -43,7 +50,20 @@ async function extension(
   const transportTimeout =
     requestedTimeout === undefined ? timeoutMs : Math.max(timeoutMs, requestedTimeout + 30000);
   const response = await host.sendRequestToExtensionAndWait(
-    { name, args: { ...args, ...(sessionId ? { sessionId } : {}) }, sessionId },
+    {
+      name,
+      args: { ...args, ...(sessionId ? { sessionId } : {}) },
+      sessionId,
+      ...(taskExecutionGuard ? { taskExecutionGuard } : {}),
+      ...(taskExecutionGuard
+        ? {
+            taskNavigationTarget: {
+              ...taskExecutionGuard,
+              agentManaged: taskAgentManaged !== false,
+            },
+          }
+        : {}),
+    },
     NativeMessageType.CALL_TOOL,
     transportTimeout,
     signal,
@@ -74,7 +94,15 @@ export async function callToolInternal(
     !args.directUrl &&
     ['tabId', 'guid', 'clickTargetIndex', 'frameId'].some((key) => args[key] !== undefined);
   if (sourceDownload) {
-    const observation = await extension('get_windows_and_tabs', {}, sessionId, signal, timeoutMs);
+    const observation = await extension(
+      'get_windows_and_tabs',
+      {},
+      sessionId,
+      signal,
+      undefined,
+      undefined,
+      timeoutMs,
+    );
     if (observation.isError)
       throw Object.assign(new Error('Cannot verify download source capability'), {
         requestDispatched: false,
@@ -83,7 +111,7 @@ export async function callToolInternal(
     const capabilities = inventory?.capabilities as { sourceDownloads?: boolean } | undefined;
     assertSourceDownloadRequest(args, capabilities?.sourceDownloads === true);
   }
-  const result = await extension(name, args, sessionId, signal, timeoutMs);
+  const result = await extension(name, args, sessionId, signal, undefined, undefined, timeoutMs);
   return sourceDownload ? verifySourceDownloadResult(args, result) : result;
 }
 

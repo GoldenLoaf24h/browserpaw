@@ -189,6 +189,115 @@ const xEmptyStatePage = (text: string, href: string, hidden = false): FakePage =
   return page;
 };
 
+const searchQuery = 'browserpaw';
+const xSearchUrl = 'https://x.com/search?q=browserpaw&src=typed_query&f=live';
+const youtubeSearchUrl = 'https://www.youtube.com/results?search_query=browserpaw';
+const githubSearchUrl = 'https://github.com/search?q=browserpaw&type=repositories';
+const mdnSearchUrl = 'https://developer.mozilla.org/en-US/search?q=browserpaw';
+
+const youtubeSearchPage = (entries: JsonObject[], queryUrl = youtubeSearchUrl): FakePage => ({
+  location: pageLocation(youtubeSearchUrl),
+  fetch: async () => response('', ''),
+  globalThis: {
+    ytInitialData: {
+      currentUrl: queryUrl,
+      contents: {
+        twoColumnSearchResultsRenderer: {
+          primaryContents: {
+            sectionListRenderer: {
+              contents: [{ itemSectionRenderer: { contents: entries } }],
+            },
+          },
+        },
+      },
+    },
+  },
+  setTimeout: (callback) => {
+    callback();
+    return 1;
+  },
+});
+
+const apiSearchPage = (href: string, payload: unknown): FakePage => ({
+  location: pageLocation(href),
+  fetch: async (url) => response(url, payload),
+});
+
+const searchFixtures = [
+  {
+    id: 'x-search-thread',
+    resultKey: 'posts',
+    coverage: 'visible_only',
+    defaultLimit: 8,
+    maxLimit: 20,
+    page: (count: number) =>
+      xPage(
+        Array.from({ length: count }, (_, index) =>
+          xArticle('test', String(index), `Fixture post ${index}`),
+        ),
+        xSearchUrl,
+      ),
+  },
+  {
+    id: 'youtube-search-videos',
+    resultKey: 'videos',
+    coverage: 'loaded_results',
+    defaultLimit: 5,
+    maxLimit: 15,
+    page: (count: number) =>
+      youtubeSearchPage(
+        Array.from({ length: count }, (_, index) => ({
+          videoRenderer: {
+            videoId: String(index).padStart(11, '0'),
+            title: { simpleText: `Fixture video ${index}` },
+          },
+        })),
+      ),
+  },
+  {
+    id: 'github-repo-search',
+    resultKey: 'repositories',
+    coverage: 'api_page',
+    defaultLimit: 5,
+    maxLimit: 10,
+    page: (count: number) =>
+      apiSearchPage(githubSearchUrl, {
+        total_count: count,
+        items: Array.from({ length: count }, (_, index) => ({
+          full_name: `fixture/repo-${index}`,
+        })),
+      }),
+  },
+  {
+    id: 'mdn-search',
+    resultKey: 'documents',
+    coverage: 'api_page',
+    defaultLimit: 5,
+    maxLimit: 10,
+    page: (count: number) =>
+      apiSearchPage(mdnSearchUrl, {
+        metadata: { total: { value: count } },
+        documents: Array.from({ length: count }, (_, index) => ({
+          mdn_url: `/en-US/docs/Fixture_${index}`,
+          title: `Fixture document ${index}`,
+        })),
+      }),
+  },
+];
+
+const runSearchFixture = async (
+  definition: SkillDefinition,
+  page: FakePage,
+  limit?: number,
+): Promise<JsonObject> => {
+  const input = { query: searchQuery, ...(limit === undefined ? {} : { limit }) };
+  expect(validator.getDefaultingValidator(definition.inputSchema)(input).valid).toBe(true);
+  return runPageCode(
+    `const input = ${JSON.stringify(input)};\n${definition.steps[0].args.code}`,
+    page,
+  );
+};
+
 const validateWithFixture = async (
   definition: SkillDefinition,
   pageFor: (url: string) => FakePage,
@@ -242,6 +351,146 @@ const validateWithFixture = async (
 };
 
 describe('bundled recipe production contracts', () => {
+  it.each(searchFixtures)(
+    '$id applies the declared limit and reports results returned and coverage',
+    async ({ id, resultKey, coverage, defaultLimit, maxLimit, page }) => {
+      const definition = recipe(id);
+      const checkInput = validator.getDefaultingValidator(definition.inputSchema);
+      const checkOutput = validator.getValidator(definition.outputSchema);
+      for (const invalid of [0, maxLimit + 1, 1.5]) {
+        expect(checkInput({ query: searchQuery, limit: invalid }).valid).toBe(false);
+      }
+      for (const [inputLimit, available, limit, returnedCount] of [
+        [undefined, maxLimit + 1, defaultLimit, defaultLimit],
+        [1, maxLimit + 1, 1, 1],
+        [maxLimit, maxLimit + 1, maxLimit, maxLimit],
+        [maxLimit, 1, maxLimit, 1],
+      ] as const) {
+        const output = await runSearchFixture(definition, page(available), inputLimit);
+        expect(checkOutput(output).valid).toBe(true);
+        expect(output).toMatchObject({ status: 'ok', coverage, limit, returnedCount });
+        expect(output[resultKey]).toHaveLength(returnedCount);
+      }
+    },
+  );
+
+  it('returns zero API results only when the response confirms the result set is empty', async () => {
+    const github = recipe('github-repo-search');
+    const mdn = recipe('mdn-search');
+    const emptyGitHub = await runSearchFixture(
+      github,
+      apiSearchPage(githubSearchUrl, { items: [], total_count: 0 }),
+    );
+    const emptyMdn = await runSearchFixture(
+      mdn,
+      apiSearchPage(mdnSearchUrl, {
+        documents: [],
+        metadata: { total: { value: 0, relation: 'eq' } },
+      }),
+    );
+    expect(emptyGitHub).toMatchObject({
+      success: true,
+      status: 'empty',
+      coverage: 'api_page',
+      limit: 5,
+      returnedCount: 0,
+      repositories: [],
+    });
+    expect(emptyMdn).toMatchObject({
+      success: true,
+      status: 'empty',
+      coverage: 'api_page',
+      limit: 5,
+      returnedCount: 0,
+      documents: [],
+    });
+    expect(validator.getValidator(github.outputSchema)(emptyGitHub).valid).toBe(true);
+    expect(validator.getValidator(mdn.outputSchema)(emptyMdn).valid).toBe(true);
+
+    const incomplete = await runSearchFixture(
+      github,
+      apiSearchPage(githubSearchUrl, { items: [], total_count: 0, incomplete_results: true }),
+    );
+    expect(incomplete).toMatchObject({ success: false, status: 'incomplete_results', limit: 5 });
+    expect(incomplete).not.toHaveProperty('returnedCount');
+
+    const failures = [
+      await runSearchFixture(
+        github,
+        apiSearchPage(githubSearchUrl, { items: [], total_count: 10 }),
+      ),
+      await runSearchFixture(mdn, apiSearchPage(mdnSearchUrl, { documents: [] })),
+      await runSearchFixture(
+        mdn,
+        apiSearchPage(mdnSearchUrl, {
+          documents: [],
+          metadata: { total: { value: 0, relation: 'gte' } },
+        }),
+      ),
+      await runSearchFixture(
+        mdn,
+        apiSearchPage(mdnSearchUrl, {
+          documents: [{ mdn_url: '//invalid.example/test', title: 'Invalid evidence' }],
+          metadata: { total: { value: 1 } },
+        }),
+      ),
+    ];
+    for (const failure of failures) {
+      expect(failure).toMatchObject({ success: false, status: 'schema_changed', limit: 5 });
+      expect(failure).not.toHaveProperty('returnedCount');
+    }
+  });
+
+  it('distinguishes a query-bound YouTube empty state from promotions, stale data, and unreadable videos', async () => {
+    const definition = recipe('youtube-search-videos');
+    const emptyState = { backgroundPromoRenderer: { title: { simpleText: 'No results found' } } };
+    const empty = await runSearchFixture(definition, youtubeSearchPage([emptyState]));
+    expect(empty).toMatchObject({
+      success: true,
+      status: 'empty',
+      coverage: 'loaded_results',
+      returnedCount: 0,
+      videos: [],
+    });
+    expect(validator.getValidator(definition.outputSchema)(empty).valid).toBe(true);
+
+    for (const fixture of [
+      youtubeSearchPage([
+        { backgroundPromoRenderer: { title: { simpleText: 'Discover new videos' } } },
+      ]),
+      youtubeSearchPage([emptyState], 'https://www.youtube.com/results?search_query=previous'),
+    ]) {
+      const pending = await runSearchFixture(definition, fixture);
+      expect(pending).toMatchObject({ success: false, status: 'loading_timeout', limit: 5 });
+      expect(pending).not.toHaveProperty('returnedCount');
+    }
+    const unreadable = await runSearchFixture(
+      definition,
+      youtubeSearchPage([{ videoRenderer: { videoId: 'invalid' } }]),
+    );
+    expect(unreadable).toMatchObject({ success: false, status: 'unreadable', limit: 5 });
+    expect(unreadable).not.toHaveProperty('returnedCount');
+  });
+
+  it('keeps wrong-query X data and explicit login outside successful results', async () => {
+    const definition = recipe('x-search-thread');
+    const mismatched = await runSearchFixture(
+      definition,
+      xPage([xArticle('test', '42', 'Stale result')], 'https://x.com/search?q=previous'),
+    );
+    expect(mismatched).toMatchObject({ success: false, status: 'page_not_ready', limit: 8 });
+    expect(mismatched).not.toHaveProperty('returnedCount');
+
+    const login = await runSearchFixture(definition, xPage([], 'https://x.com/i/flow/login'));
+    expect(login).toMatchObject({
+      success: false,
+      status: 'requires_auth',
+      requiresLogin: true,
+      limit: 8,
+    });
+    expect(login).not.toHaveProperty('returnedCount');
+  });
+
   it('enforces meta-contract across all bundled recipes (published hash, test inputs, and required-only default expansion)', () => {
     const files = fs
       .readdirSync(recipeRoot)
@@ -767,7 +1016,10 @@ describe('bundled recipe production contracts', () => {
       expect(output).toEqual({
         success: true,
         status: 'empty',
+        coverage: 'visible_only',
         query: 'from:MDNWebDocs',
+        limit: 8,
+        returnedCount: 0,
         posts: [],
         sources: { page: href },
       });
@@ -846,15 +1098,11 @@ describe('bundled recipe production contracts', () => {
       url: 'https://x.com/example/status/123',
       publishedAt: '2026-10-27T00:00:00.000Z',
     };
-
-    expect(validate({ success: true, status: 'ok', query, posts: [post], sources }).valid).toBe(
-      true,
-    );
-    expect(validate({ success: true, status: 'empty', query, posts: [], sources }).valid).toBe(
-      true,
-    );
-    expect(validate({ success: true, status: 'ok', query, posts: [], sources }).valid).toBe(false);
-    expect(validate({ success: true, status: 'empty', query, posts: [post], sources }).valid).toBe(
+    const base = { success: true, query, sources, limit: 8, coverage: 'visible_only' };
+    expect(validate({ ...base, status: 'ok', posts: [post], returnedCount: 1 }).valid).toBe(true);
+    expect(validate({ ...base, status: 'empty', posts: [], returnedCount: 0 }).valid).toBe(true);
+    expect(validate({ ...base, status: 'ok', posts: [], returnedCount: 0 }).valid).toBe(false);
+    expect(validate({ ...base, status: 'empty', posts: [post], returnedCount: 1 }).valid).toBe(
       false,
     );
   });
@@ -1171,19 +1419,21 @@ describe('bundled recipe production contracts', () => {
       nodeDef,
       (url) => ({
         location: pageLocation(url),
-        fetch: async (target) =>
-          response(target, [
+        fetch: async (target) => {
+          const nodeName = new URL(target).searchParams.get('node_name') || 'python';
+          return response(target, [
             {
               id: 1001,
               title: 'Python 3.14 notes',
               url: 'https://www.v2ex.com/t/1001',
-              node: { name: 'python', title: 'Python' },
+              node: { name: nodeName, title: nodeName },
               member: { username: 'dev1' },
               replies: 12,
               created: 1700000000,
               content: 'Topic summary text',
             },
-          ]),
+          ]);
+        },
       }),
       () => [{ id: 1001, title: 'Python 3.14 notes' }],
     );
@@ -2183,21 +2433,28 @@ describe('bundled recipe production contracts', () => {
         location: pageLocation('https://www.bilibili.com/v/popular/all'),
         fetch: async (target) => response(target, { code: -412 }, false, 412),
         document: {
-          querySelectorAll: (selector: string) =>
-            selector.includes('.video-card')
-              ? [
-                  {
-                    querySelector: (sub: string) => {
-                      if (sub.includes('/video/BV')) {
-                        return { getAttribute: () => '/video/BV1Ab411c7mD' };
-                      }
-                      if (sub.includes('.video-name')) return { innerText: 'Fallback Video' };
-                      if (sub.includes('.up-name')) return { innerText: 'Creator' };
-                      return null;
-                    },
-                  },
-                ]
-              : [],
+          querySelectorAll: (selector: string) => {
+            const card = {
+              querySelector: (sub: string) => {
+                if (sub.includes('/video/BV')) {
+                  return { getAttribute: () => '/video/BV1Ab411c7mD' };
+                }
+                if (sub.includes('.video-name')) return { innerText: 'Fallback Video' };
+                if (sub.includes('.up-name')) return { innerText: 'Creator' };
+                return null;
+              },
+            };
+            if (selector.includes('.popular-video-list')) {
+              return [
+                {
+                  hidden: false,
+                  getAttribute: () => null,
+                  querySelectorAll: (sub: string) => (sub.includes('.video-card') ? [card] : []),
+                },
+              ];
+            }
+            return [];
+          },
         },
       },
     );
@@ -2225,5 +2482,112 @@ describe('bundled recipe production contracts', () => {
       },
     );
     expect(ytBot).toMatchObject({ success: false, status: 'bot_check', requiresLogin: true });
+  });
+
+  it('binds fallback results to the requested query, node, container, and response shape', async () => {
+    const ytSearchDef = recipe('youtube-search-videos');
+    const staleCard = {
+      closest: () => null,
+      getAttribute: () => null,
+      querySelector: (selector: string) =>
+        selector === 'a#video-title'
+          ? {
+              getAttribute: (name: string) => (name === 'href' ? '/watch?v=dQw4w9WgXcQ' : null),
+              innerText: 'Stale previous result',
+            }
+          : null,
+      querySelectorAll: () => [],
+    };
+    const youtubeDom = (href: string) =>
+      runPageCode(
+        `const input = ${JSON.stringify({ query: 'typescript tutorial', limit: 3 })};\n${ytSearchDef.steps[0].args.code}`,
+        {
+          location: pageLocation(href),
+          fetch: async () => response('', ''),
+          globalThis: {},
+          document: {
+            querySelector: () => null,
+            querySelectorAll: (selector: string) =>
+              selector === 'ytd-video-renderer' ? [staleCard] : [],
+          },
+          setTimeout: (callback) => {
+            callback();
+            return 1;
+          },
+          clearTimeout: () => {},
+        },
+      );
+
+    expect(
+      await youtubeDom('https://www.youtube.com/results?search_query=javascript+async'),
+    ).toMatchObject({ success: false, status: 'loading_timeout' });
+    expect(
+      await youtubeDom('https://www.youtube.com/results?search_query=typescript+tutorial'),
+    ).toMatchObject({
+      success: true,
+      status: 'ok',
+      coverage: 'visible_only',
+      limit: 3,
+      returnedCount: 1,
+      videos: [{ videoId: 'dQw4w9WgXcQ' }],
+    });
+
+    const mdnDef = recipe('mdn-search');
+    const mdnStructure = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'fetch', limit: 3 })};\n${mdnDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://developer.mozilla.org/en-US/search?q=fetch'),
+        fetch: async (target) => response(target, { metadata: { total: { value: 0 } } }),
+      },
+    );
+    expect(mdnStructure).toMatchObject({ success: false, status: 'schema_changed' });
+
+    const biliDef = recipe('bilibili-popular-videos');
+    const unrelatedLink = {
+      matches: (selector: string) => selector === 'a[href]',
+      getAttribute: (name: string) =>
+        name === 'href' ? '/video/BV1xx411c7mD' : name === 'title' ? 'Unrelated link' : null,
+      innerText: 'Unrelated link',
+    };
+    const biliWholePage = await runPageCode(
+      `const input = ${JSON.stringify({ limit: 3, page: 1 })};\n${biliDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.bilibili.com/v/popular/all'),
+        fetch: async () => {
+          throw new Error('network down');
+        },
+        document: {
+          querySelectorAll: (selector: string) =>
+            selector.includes('a[href*="/video/BV"]') ? [unrelatedLink] : [],
+        },
+      },
+    );
+    expect(biliWholePage).toMatchObject({ success: false, status: 'fetch_error' });
+
+    const v2exDef = recipe('v2ex-node-topics');
+    const topic = (nodeName: string) => ({
+      id: 1001,
+      title: 'Topic',
+      url: 'https://www.v2ex.com/t/1001',
+      node: { name: nodeName },
+      member: { username: 'dev' },
+      replies: 1,
+      created: 1700000000,
+      content: 'Body',
+    });
+    const v2ex = (nodeName: string) =>
+      runPageCode(
+        `const input = ${JSON.stringify({ node: 'python', limit: 3 })};\n${v2exDef.steps[0].args.code}`,
+        {
+          location: pageLocation('https://www.v2ex.com/go/python'),
+          fetch: async (target) => response(target, [topic(nodeName)]),
+        },
+      );
+    expect(await v2ex('share')).toMatchObject({ success: false, status: 'schema_changed' });
+    expect(await v2ex('python')).toMatchObject({
+      success: true,
+      status: 'ok',
+      node: 'python',
+    });
   });
 });

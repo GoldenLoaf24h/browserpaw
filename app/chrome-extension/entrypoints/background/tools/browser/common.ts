@@ -1,7 +1,7 @@
 import { isCloudMetadataUrl, restrictedUrlErrorMessage } from '@/utils/restricted-url';
 import { tabGroupManager } from './tab-group-manager';
 import { tabFaviconManager } from './tab-favicon';
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
@@ -69,8 +69,24 @@ class NavigateTool extends BaseBrowserToolExecutor {
   private async navigateAndWait(
     tabId: number,
     action: () => Promise<any>,
+    context?: ToolCallContext,
     timeoutMs = 15000,
   ): Promise<void> {
+    const target = context?.taskNavigationTarget;
+    if (target) {
+      if ((await getBrowserInstanceId()) !== target.browserInstanceId) {
+        throw new Error(`Refusing to navigate tab ${tabId}: browser identity changed`);
+      }
+      await tabGroupManager.ensureStorageLoaded();
+      if (tabGroupManager.isAgentTab(tabId) !== target.agentManaged) {
+        throw new Error(`Refusing to navigate tab ${tabId}: tab ownership changed`);
+      }
+      const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+      if (!frame?.documentId || frame.documentId !== target.documentId) {
+        throw new Error(`Refusing to navigate tab ${tabId}: document identity changed`);
+      }
+    }
+    context?.signal?.throwIfAborted();
     if (typeof chrome === 'undefined' || !chrome.tabs?.onUpdated?.addListener) {
       await action();
       return;
@@ -166,8 +182,22 @@ class NavigateTool extends BaseBrowserToolExecutor {
     return created;
   }
 
-  async execute(args: NavigateToolParams): Promise<ToolResult> {
+  async execute(args: NavigateToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const { newWindow = false, width, height, refresh = false, tabId, background, windowId } = args;
+    const taskNavigation = context?.taskNavigationTarget;
+    if (
+      taskNavigation &&
+      (typeof tabId !== 'number' ||
+        !Number.isInteger(tabId) ||
+        tabId <= 0 ||
+        taskNavigation.tabId !== tabId ||
+        newWindow ||
+        args.newTab === true)
+    ) {
+      return createErrorResponse('Task navigation requires the exact existing task tab');
+    }
+    // A user's borrowed page stays outside the agent tab group.
+    const autoGroup = args.autoGroup !== false && taskNavigation?.agentManaged !== false;
     const url =
       args.url || (args.action === 'back' || args.action === 'forward' ? args.action : undefined);
 
@@ -183,12 +213,14 @@ class NavigateTool extends BaseBrowserToolExecutor {
       if (refresh) {
         console.log('Refreshing current active tab');
         const targetTab = await this.resolveAffinityTab({ tabId, windowId, sessionId });
-        if (!targetTab.id) return createErrorResponse('No target tab found to refresh');
+        if (!targetTab.id || (taskNavigation && targetTab.id !== tabId)) {
+          return createErrorResponse('No target tab found to refresh');
+        }
         const targetTabId = targetTab.id;
 
-        await this.navigateAndWait(targetTabId, () => chrome.tabs.reload(targetTabId));
+        await this.navigateAndWait(targetTabId, () => chrome.tabs.reload(targetTabId), context);
 
-        if (args.autoGroup !== false && typeof targetTab.windowId === 'number') {
+        if (autoGroup && typeof targetTab.windowId === 'number') {
           await tabGroupManager
             .ensureAgentTabGroup(targetTabId, {
               title: args.groupTitle,
@@ -288,17 +320,22 @@ class NavigateTool extends BaseBrowserToolExecutor {
       // Handle history navigation: url="back" or url="forward"
       if (url === 'back' || url === 'forward') {
         const targetTab = await this.resolveAffinityTab({ tabId, windowId, sessionId });
-        if (!targetTab.id) {
+        const targetTabId = targetTab.id;
+        if (!targetTabId || (taskNavigation && targetTabId !== tabId)) {
           return createErrorResponse('No target tab found for history navigation');
         }
 
         try {
           if (url === 'forward') {
-            await this.navigateAndWait(targetTab.id, () => chrome.tabs.goForward(targetTab.id!));
-            console.log(`Navigated forward in tab ID: ${targetTab.id}`);
+            await this.navigateAndWait(
+              targetTabId,
+              () => chrome.tabs.goForward(targetTabId),
+              context,
+            );
+            console.log(`Navigated forward in tab ID: ${targetTabId}`);
           } else {
-            await this.navigateAndWait(targetTab.id, () => chrome.tabs.goBack(targetTab.id!));
-            console.log(`Navigated back in tab ID: ${targetTab.id}`);
+            await this.navigateAndWait(targetTabId, () => chrome.tabs.goBack(targetTabId), context);
+            console.log(`Navigated back in tab ID: ${targetTabId}`);
           }
         } catch (historyErr: any) {
           const errMsg = historyErr instanceof Error ? historyErr.message : String(historyErr);
@@ -310,7 +347,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
           return createErrorResponse(`History navigation failed: ${errMsg}`);
         }
 
-        const updatedTab = await chrome.tabs.get(targetTab.id);
+        const updatedTab = await chrome.tabs.get(targetTabId);
 
         return {
           content: [
@@ -372,7 +409,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
       };
 
       let candidateTabs: chrome.tabs.Tab[] = [];
-      if (hasIpOrCustomPort(url) || url.startsWith('file://')) {
+      if (!taskNavigation && (hasIpOrCustomPort(url) || url.startsWith('file://'))) {
         const allTabs = await chrome.tabs.query({});
         try {
           const targetUrl = new URL(url);
@@ -393,7 +430,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
         console.log(
           `Found ${candidateTabs.length} matching tabs via memory filter for IP/port URL: ${url}`,
         );
-      } else {
+      } else if (!taskNavigation) {
         const urlPatterns = buildUrlPatterns(url);
         try {
           candidateTabs = (await chrome.tabs.query({ url: urlPatterns })) || [];
@@ -473,13 +510,16 @@ class NavigateTool extends BaseBrowserToolExecutor {
       };
 
       const explicitTab = await this.tryGetTab(tabId, sessionId);
+      if (taskNavigation && explicitTab?.id !== taskNavigation.tabId) {
+        return createErrorResponse(`Task tab ${taskNavigation.tabId} was not found`);
+      }
 
       // Active Tab Protection Guard (P0 Non-Intrusive Human-First Coexistence):
       // If the caller specified a tabId that is currently active (user is actively looking at it)
       // AND that tab does NOT belong to an Agent-managed tab group,
       // it is a protected personal user tab! Never hijack or overwrite it in place.
       let protectedPersonalTab = false;
-      if (explicitTab && explicitTab.active && background !== false) {
+      if (!taskNavigation && explicitTab && explicitTab.active && background !== false) {
         const isManaged =
           typeof explicitTab.groupId === 'number' && explicitTab.groupId > 0
             ? await tabGroupManager.isManagedGroup(explicitTab.groupId)
@@ -505,13 +545,16 @@ class NavigateTool extends BaseBrowserToolExecutor {
         );
         // Update URL when explicit tab specified or when existingTab URL differs from requested url
         if (typeof existingTab.id === 'number' && (explicitTab || existingTab.url !== url)) {
-          await this.navigateAndWait(existingTab.id, () =>
-            chrome.tabs.update(existingTab.id!, { url }),
+          const existingTabId = existingTab.id;
+          await this.navigateAndWait(
+            existingTabId,
+            () => chrome.tabs.update(existingTabId, { url }),
+            context,
           );
         }
 
         if (typeof existingTab.id === 'number') {
-          if (args.autoGroup !== false) {
+          if (autoGroup) {
             await tabGroupManager
               .ensureAgentTabGroup(existingTab.id, {
                 title: args.groupTitle,

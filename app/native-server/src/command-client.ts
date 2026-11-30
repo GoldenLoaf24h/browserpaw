@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   commandHelp,
+  commandContext,
   searchCommands,
   isProfileCommand,
   parseCommand,
@@ -26,6 +27,12 @@ import { pruneOutput } from './output-retention';
 type Fields = Record<string, unknown>;
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
 type BackendResult = { content?: Block[]; structuredContent?: Fields; isError?: boolean };
+const disconnectedCodes = new Set([
+  'extension_disconnected',
+  'extension_not_connected',
+  'bridge_disconnected',
+  'host_unavailable',
+]);
 const outputRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'), 'out');
 
@@ -101,7 +108,8 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     atomicWrite(rawPath, raw);
     return rawPath;
   };
-  let resultPath = raw.length > 8000 || command.name === 'screenshot' ? saveRaw() : undefined;
+  let resultPath =
+    Buffer.byteLength(raw, 'utf8') > 8000 || command.name === 'screenshot' ? saveRaw() : undefined;
   let artifactNumber = 0;
   const references = new Map<string, Fields>();
   function save(block: Block, bytes: Buffer, stamp: string, extension: string) {
@@ -120,37 +128,38 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     references.set(stamp, reference);
     return reference;
   }
-  function discover(value: unknown) {
-    if (Array.isArray(value)) {
-      value.forEach(discover);
-      return;
-    }
-    if (!value || typeof value !== 'object') return;
-    const item = value as Block & { resource?: { mimeType?: string; blob?: string } };
-    const data =
-      item.type === 'image' || item.type === 'audio'
-        ? item.data
-        : item.type === 'resource'
-          ? item.resource?.blob
-          : undefined;
-    if (typeof data === 'string') {
-      const mimeType = item.mimeType ?? item.resource?.mimeType;
+  function discover(blocks: readonly Block[] | undefined) {
+    for (const block of blocks ?? []) {
+      const resource = block as Block & { resource?: { mimeType?: string; blob?: string } };
+      const data =
+        block.type === 'image' || block.type === 'audio'
+          ? block.data
+          : block.type === 'resource'
+            ? resource.resource?.blob
+            : undefined;
+      if (typeof data !== 'string') continue;
+      const mimeType = block.mimeType ?? resource.resource?.mimeType;
+      if (typeof mimeType !== 'string') continue;
+      const mediaType = mimeType.split(';', 1)[0].trim().toLowerCase();
+      const isJsonResource = block.type === 'resource' && mediaType === 'application/json';
+      if (!isJsonResource && !/^(?:image|audio|text)\//.test(mediaType)) continue;
       const extension =
-        mimeType === 'image/png'
+        mediaType === 'image/png'
           ? '.png'
-          : mimeType === 'image/jpeg'
+          : mediaType === 'image/jpeg'
             ? '.jpg'
-            : mimeType === 'image/webp'
+            : mediaType === 'image/webp'
               ? '.webp'
-              : mimeType?.startsWith('text/')
+              : mediaType.startsWith('text/')
                 ? '.txt'
-                : '.bin';
+                : isJsonResource
+                  ? '.json'
+                  : '.bin';
       const bytes = Buffer.from(data, 'base64');
-      if (bytes.toString('base64') !== data) throw new Error('Invalid media in browser receipt.');
-      save({ ...item, mimeType }, bytes, data, extension);
-      return;
+      if (!data.length || bytes.toString('base64') !== data)
+        throw new Error('Invalid media in browser receipt.');
+      save({ ...block, mimeType }, bytes, data, extension);
     }
-    Object.values(value).forEach(discover);
   }
   if (
     command.name === 'bookmark export' &&
@@ -167,7 +176,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     await copyFile(temp, target, constants.COPYFILE_EXCL);
     return { ...resultData(result), outputPath: target, bytes: Buffer.byteLength(body) };
   }
-  discover(result);
+  discover(result.content as Block[] | undefined);
   function compact(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(compact);
     if (value && typeof value === 'object') {
@@ -239,15 +248,28 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     await copyFile(source, target, constants.COPYFILE_EXCL);
     view.outputPath = target;
   }
-  if (artifactNumber || JSON.stringify(view).length > 30000) {
+  if (artifactNumber || Buffer.byteLength(JSON.stringify(view), 'utf8') > 30000) {
     resultPath ??= saveRaw();
-    if (JSON.stringify(view).length > 30000) {
+    if (Buffer.byteLength(JSON.stringify(view), 'utf8') > 30000) {
+      const control: Fields = {};
+      for (const key of [
+        'receipt',
+        'navigation',
+        'task',
+        'tabId',
+        'documentId',
+        'url',
+        'outcome',
+        'outputPath',
+        'captureId',
+      ]) {
+        if (view[key] !== undefined) control[key] = view[key];
+      }
       return {
         resultPath,
+        truncated: true,
         artifacts: [...references.values()].slice(0, 12),
-        ...(view.outputPath ? { outputPath: view.outputPath } : {}),
-        ...(view.captureId ? { captureId: view.captureId } : {}),
-        ...(view.task ? { task: view.task } : {}),
+        ...control,
       };
     }
   }
@@ -284,18 +306,50 @@ async function readStdin() {
   return text;
 }
 
+async function fileFingerprint(path: string): Promise<string | undefined> {
+  return readFile(path)
+    .then((bytes) => createHash('sha256').update(bytes).digest('hex').slice(0, 16))
+    .catch(() => undefined);
+}
+
 async function ensureHostMatchesCliVersion(): Promise<void> {
   const root = resolve(outputRoot(), '..');
   const hostInfo: Fields | undefined = await readFile(join(root, 'host.json'), 'utf8')
     .then((value) => JSON.parse(value) as Fields)
     .catch(() => undefined);
-  if (typeof hostInfo?.version !== 'string' || !isNewerVersion(CURRENT_VERSION, hostInfo.version)) {
+  if (typeof hostInfo?.version !== 'string') return;
+  const expectedFingerprint = await fileFingerprint(join(__dirname, 'host.cjs'));
+  const olderHost = isNewerVersion(CURRENT_VERSION, hostInfo.version);
+  const rebuiltHost =
+    hostInfo.version === CURRENT_VERSION &&
+    expectedFingerprint !== undefined &&
+    hostInfo.buildFingerprint !== expectedFingerprint;
+  const installation = await readFile(join(root, 'installation.json'), 'utf8')
+    .then((value) => JSON.parse(value) as Fields)
+    .catch(() => undefined);
+  const skillStale = installation?.skillStale === true;
+  if (!olderHost && !rebuiltHost && !skillStale) {
     return;
   }
-  const stagedMatches = async (): Promise<boolean> =>
-    readFile(join(root, 'host', 'host-version.txt'), 'utf8')
-      .then((value) => value.trim() === CURRENT_VERSION)
-      .catch(() => false);
+  if (skillStale) {
+    try {
+      const { syncInstalledHostFromDist } = await import('./cli-setup.js');
+      syncInstalledHostFromDist(root, __dirname, CURRENT_VERSION);
+    } catch {
+      return;
+    }
+    if (!olderHost && !rebuiltHost) return;
+  }
+  const stagedMatches = async (): Promise<boolean> => {
+    const [version, fingerprint] = await Promise.all([
+      readFile(join(root, 'host', 'host-version.txt'), 'utf8').catch(() => ''),
+      readFile(join(root, 'host', 'host-fingerprint.txt'), 'utf8').catch(() => ''),
+    ]);
+    return (
+      version.trim() === CURRENT_VERSION &&
+      (expectedFingerprint === undefined || fingerprint.trim() === expectedFingerprint)
+    );
+  };
   let readyToRestart = await stagedMatches();
   if (!readyToRestart) {
     try {
@@ -317,7 +371,10 @@ async function ensureHostMatchesCliVersion(): Promise<void> {
     const refreshed: Fields | undefined = await readFile(join(root, 'host.json'), 'utf8')
       .then((value) => JSON.parse(value) as Fields)
       .catch(() => undefined);
-    if (refreshed?.version === CURRENT_VERSION) {
+    if (
+      refreshed?.version === CURRENT_VERSION &&
+      (expectedFingerprint === undefined || refreshed.buildFingerprint === expectedFingerprint)
+    ) {
       const ready = await requestHost('status', undefined, 1000)
         .then((res) => res.ok)
         .catch(() => false);
@@ -459,9 +516,14 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       }
       return 0;
     }
-    if (command.name !== 'setup' && command.name !== 'uninstall') update = checkForCliUpdate();
+    const allowNetworkUpdateCheck =
+      process.env.BROWSERPAW_NO_AUTO_UPDATE !== '1' &&
+      !['recipe list', 'recipe find', 'recipe show'].includes(command.name);
+    if (command.name !== 'setup' && command.name !== 'uninstall')
+      update = checkForCliUpdate({ allowNetwork: allowNetworkUpdateCheck });
     if (
       !command.options.task &&
+      commandContext(command.name).task &&
       !command.options.tab &&
       !(command.name === 'task status' && command.operands.length) &&
       process.env.BROWSERPAW_TASK &&
@@ -689,9 +751,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       return failure(4, 'outcome_unknown', errorText.slice(0, 500), view);
     if (result.isError || data?.ok === false || data?.success === false)
       return failure(
-        data?.code === 'extension_disconnected' || /extension is not connected/i.test(errorText)
-          ? 3
-          : 1,
+        typeof data?.code === 'string' && disconnectedCodes.has(data.code) ? 3 : 1,
         String(data?.code ?? data?.status ?? 'command_failed'),
         errorText.slice(0, 500),
         view,

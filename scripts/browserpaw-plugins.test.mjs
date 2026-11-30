@@ -12,13 +12,16 @@ import {
   name as dshPluginName,
   inject as dshPluginInject,
   readLearnedWorkflows as readDshLearnedWorkflows,
+  readLearnedWorkflowState as readDshLearnedWorkflowState,
 } from '../plugins/browserpaw-dsh/index.js';
 import { buildSessionContext } from '../plugins/browserpaw-claude/scripts/session-start.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('dsh-browserpaw manifest declares bundle patch, browserpaw dependency, and pack files', () => {
-  const rootVersion = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).version;
+  const rootVersion = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'),
+  ).version;
   const dshDir = path.join(repoRoot, 'plugins/browserpaw-dsh');
   const pkg = JSON.parse(fs.readFileSync(path.join(dshDir, 'package.json'), 'utf8'));
 
@@ -129,7 +132,10 @@ test('claude plugin has SessionStart hook without top-level bin/ and emits valid
     const homeDir = path.join(tempRoot, 'home');
     fs.mkdirSync(binDir, { recursive: true });
     fs.mkdirSync(homeDir, { recursive: true });
-    const fakeBin = path.join(binDir, process.platform === 'win32' ? 'browserpaw.cmd' : 'browserpaw');
+    const fakeBin = path.join(
+      binDir,
+      process.platform === 'win32' ? 'browserpaw.cmd' : 'browserpaw',
+    );
     fs.writeFileSync(fakeBin, '');
     fs.writeFileSync(
       path.join(homeDir, 'learned-index.json'),
@@ -169,6 +175,62 @@ test('claude plugin has SessionStart hook without top-level bin/ and emits valid
     assert.match(missing.hookSpecificOutput.additionalContext, /npm install -g browserpaw/);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Claude and DSH bounded workflow indexes point to recipe find instead of silently dropping hints', () => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-index-bounded-'));
+  try {
+    const workflows = Array.from({ length: 35 }, (_, index) => ({
+      id: `workflow-${index}`,
+      status: 'active',
+      domains: ['example.com'],
+    }));
+    fs.writeFileSync(
+      path.join(tempHome, 'learned-index.json'),
+      JSON.stringify({ version: 1, workflows }),
+    );
+
+    const context = buildSessionContext({ PATH: '', BROWSERPAW_HOME: tempHome });
+    assert.match(context.hookSpecificOutput.additionalContext, /showing 30 of 35/);
+    assert.match(context.hookSpecificOutput.additionalContext, /5 more available/);
+
+    const dshState = readDshLearnedWorkflowState(tempHome);
+    assert.equal(dshState.workflows.length, 30);
+    assert.equal(dshState.total, 35);
+    assert.equal(dshState.remaining, 5);
+    const section = buildLearnedWorkflowsSection(dshState.workflows, dshState);
+    assert.match(section, /showing 30 of 35/);
+    assert.match(section, /browserpaw recipe find <query>/);
+
+    const note = buildRuntimeNote({
+      bundledCliPath: '/opt/dsh/node_modules/browserpaw/dist/v5/cli.cjs',
+      homeDir: tempHome,
+    });
+    assert.doesNotMatch(note, /--profile web/);
+    assert.match(note, /--profile <name>/);
+  } finally {
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('oversized learned-index.json emits a graceful discovery note', () => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-index-oversized-'));
+  try {
+    fs.writeFileSync(path.join(tempHome, 'learned-index.json'), 'x'.repeat(1024 * 1024 + 32));
+
+    const context = buildSessionContext({ PATH: '', BROWSERPAW_HOME: tempHome });
+    assert.match(context.hookSpecificOutput.additionalContext, /larger than 1 MiB/);
+    assert.match(context.hookSpecificOutput.additionalContext, /browserpaw recipe find <query>/);
+
+    const state = readDshLearnedWorkflowState(tempHome);
+    assert.equal(state.oversized, true);
+    assert.match(
+      buildLearnedWorkflowsSection(state.workflows, state),
+      /browserpaw recipe find <query>/,
+    );
+  } finally {
+    fs.rmSync(tempHome, { recursive: true, force: true });
   }
 });
 

@@ -121,21 +121,30 @@ export function createBrowserServices(
         isError: !(value as { ok: boolean }).ok,
       };
     }
-    const bundledDir = bundledRecipesDir ?? resolveBundledRecipesDir();
-    const signature = `${bundledDir}|${bundledRecipesSignature(bundledDir)}`;
-    const versionMatches = bundledRecipesVersionMatchesHost(bundledDir);
-    if (!ready || (versionMatches && readySignature !== signature)) {
-      if (versionMatches) {
-        readySignature = signature;
-        ready = skills.loadBundledSkills(bundledDir).catch((error) => {
-          ready = undefined;
-          readySignature = undefined;
-          throw error;
-        });
+    const id = typeof args.id === 'string' ? args.id : '';
+    const action = String(args.action ?? '');
+    const needsFullIndex = action === 'find' || action === 'list' || !id;
+    if (needsFullIndex) {
+      const bundledDir = bundledRecipesDir ?? resolveBundledRecipesDir();
+      const signature = `${bundledDir}|${bundledRecipesSignature(bundledDir)}`;
+      const versionMatches = bundledRecipesVersionMatchesHost(bundledDir);
+      if (!ready || (versionMatches && readySignature !== signature)) {
+        if (versionMatches) {
+          readySignature = signature;
+          ready = skills.loadBundledSkills(bundledDir).catch((error) => {
+            ready = undefined;
+            readySignature = undefined;
+            throw error;
+          });
+        }
+      }
+      if (ready) await ready;
+    } else if (action !== 'propose') {
+      const bundledDir = bundledRecipesDir ?? resolveBundledRecipesDir();
+      if (bundledRecipesVersionMatchesHost(bundledDir)) {
+        await skills.loadBundledSkill(bundledDir, id);
       }
     }
-    if (ready) await ready;
-    const id = typeof args.id === 'string' ? args.id : '';
     const version = typeof args.version === 'number' ? args.version : undefined;
     try {
       switch (args.action) {

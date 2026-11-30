@@ -1,144 +1,230 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dismissOverlayTool } from '../entrypoints/background/tools/browser/dismiss-overlay';
+import { inPageDismissOverlays } from '../entrypoints/background/tools/browser/dom-indexer';
 import * as inPageEngine from '../entrypoints/background/tools/browser/in-page-engine';
 import { cdpSessionManager } from '../utils/cdp-session-manager';
 import * as raceCdpModule from '../utils/race-cdp';
 
-function mockTab(id: number) {
-  return { id, url: 'https://example.com', windowId: 1 };
-}
+const tab = { id: 801, url: 'https://example.com', windowId: 1 };
+const originalHitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
 
-function installChrome(tab: ReturnType<typeof mockTab>) {
-  (globalThis as any).chrome = {
-    tabs: {
-      query: vi.fn(async () => [tab]),
-      get: vi.fn(async () => tab),
-    },
-    storage: {
-      session: { get: vi.fn(async () => ({})), set: vi.fn(async () => ({})) },
+function createDialogFixture({ withClose = true } = {}) {
+  const dialog = document.createElement('div');
+  dialog.setAttribute('role', 'dialog');
+  dialog.style.position = 'fixed';
+  dialog.style.zIndex = '1001';
+  dialog.id = 'palette-dialog';
+  dialog.getBoundingClientRect = () => new DOMRect(0, 0, 400, 300);
+  document.body.append(dialog);
+
+  let left = 100;
+  const close = document.createElement('button');
+  close.textContent = 'Close';
+  close.getBoundingClientRect = () => new DOMRect(left, 80, 40, 20);
+  if (withClose) dialog.append(close);
+  const hit = vi.fn((): Element | null => (withClose ? close : dialog));
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: hit });
+  return {
+    dialog,
+    close,
+    hit,
+    moveClose: (x: number) => {
+      left = x;
     },
   };
 }
 
-function withSessionPassthrough() {
-  return vi
-    .spyOn(cdpSessionManager, 'withSession')
-    .mockImplementation(async (_tabId, _caller, fn) => fn({} as any));
-}
-
-describe('A-08: dismissedCount only reflects real CDP click success', () => {
+describe('chrome_dismiss_overlay verifies the original target', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    installChrome(mockTab(801));
+    document.body.replaceChildren();
+    (globalThis as any).chrome = {
+      tabs: {
+        query: vi.fn(async () => [tab]),
+        get: vi.fn(async () => tab),
+      },
+      storage: {
+        session: { get: vi.fn(async () => ({})), set: vi.fn(async () => ({})) },
+      },
+    };
+    vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(async (_target, name, args) => {
+      expect(name).toBe('inPageDismissOverlays');
+      const options = args[0] as
+        Parameters<typeof inPageDismissOverlays>[0] | { targetId: number; dispatch?: boolean };
+      const result =
+        options && 'targetId' in options
+          ? inPageDismissOverlays(options)
+          : inPageDismissOverlays(options);
+      return [{ frameId: 0, documentId: 'current-document', result }] as any;
+    });
+    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, callback) =>
+      callback(),
+    );
   });
 
-  it('does not count a rejected CDP click and reports success: false with the recorded error', async () => {
-    vi.spyOn(inPageEngine, 'executeInPage').mockResolvedValue([
-      {
-        result: {
-          dismissedCount: 0,
-          overlays: [
-            {
-              title: 'Stubborn Modal',
-              buttonText: 'Close',
-              action: 'clicked_close_button',
-              x: 120,
-              y: 240,
-            },
-          ],
-        },
-      },
-    ] as any);
-    withSessionPassthrough();
-    const raceCdpSpy = vi
+  afterEach(() => {
+    if (originalHitTest) Object.defineProperty(document, 'elementFromPoint', originalHitTest);
+    else Reflect.deleteProperty(document, 'elementFromPoint');
+  });
+
+  async function dismiss() {
+    const response = await dismissOverlayTool.execute({ tabId: tab.id, waitForSettle: false });
+    return { response, data: JSON.parse((response.content[0] as any).text) };
+  }
+
+  it('revalidates against the same document and uses the live control coordinates', async () => {
+    const { dialog, close, moveClose } = createDialogFixture();
+    const syntheticClick = vi.fn();
+    close.addEventListener('click', syntheticClick);
+    vi.mocked(cdpSessionManager.withSession).mockImplementation(async (_tab, _owner, callback) => {
+      moveClose(200);
+      return callback();
+    });
+    const raceCdp = vi
       .spyOn(raceCdpModule, 'raceCdp')
-      .mockRejectedValue(new Error('renderer did not acknowledge'));
+      .mockImplementation(async (_tab, _method, params) => {
+        if (params?.type === 'mouseReleased') dialog.remove();
+        return {} as any;
+      });
 
-    const res = await dismissOverlayTool.execute({ tabId: 801, waitForSettle: false });
+    const { response, data } = await dismiss();
 
-    expect(raceCdpSpy).toHaveBeenCalled();
-    const parsed = JSON.parse((res.content[0] as any).text);
-    expect(parsed.dismissedCount).toBe(0);
-    expect(parsed.success).toBe(false);
-    expect(parsed.errors.length).toBeGreaterThan(0);
-    expect(parsed.errors[0]).toContain('renderer did not acknowledge');
-    // A confirmed dismissal failure must surface through the MCP error flag.
-    expect(res.isError).toBe(true);
+    expect(response.isError).toBe(false);
+    expect(data).toMatchObject({
+      dismissedCount: 1,
+      overlays: [{ action: 'clicked_close_button', dismissed: true, isTrusted: true }],
+    });
+    expect(syntheticClick).not.toHaveBeenCalled();
+    expect(raceCdp.mock.calls.map((call) => call[2])).toMatchObject([
+      { type: 'mousePressed', x: 220, y: 90 },
+      { type: 'mouseReleased', x: 220, y: 90 },
+    ]);
+    expect(inPageEngine.executeInPage).toHaveBeenCalledWith(
+      { tabId: tab.id, documentIds: ['current-document'] },
+      'inPageDismissOverlays',
+      [expect.objectContaining({ targetId: expect.any(Number) })],
+    );
   });
 
-  it('counts a click only after the CDP click resolves', async () => {
-    vi.spyOn(inPageEngine, 'executeInPage').mockResolvedValue([
-      {
-        result: {
-          dismissedCount: 0,
-          overlays: [
-            {
-              title: 'React Modal',
-              buttonText: 'Close',
-              action: 'clicked_close_button',
-              x: 10,
-              y: 20,
-            },
-          ],
-        },
-      },
-    ] as any);
-    withSessionPassthrough();
-    const raceCdpSpy = vi.spyOn(raceCdpModule, 'raceCdp').mockResolvedValue({} as any);
+  it('never clicks a visually identical replacement at the old point', async () => {
+    const { dialog, hit } = createDialogFixture();
+    vi.mocked(cdpSessionManager.withSession).mockImplementation(async (_tab, _owner, callback) => {
+      const replacement = dialog.cloneNode(true) as HTMLElement;
+      dialog.replaceWith(replacement);
+      hit.mockReturnValue(replacement.querySelector('button'));
+      return callback();
+    });
+    const raceCdp = vi.spyOn(raceCdpModule, 'raceCdp');
 
-    const res = await dismissOverlayTool.execute({ tabId: 801, waitForSettle: false });
+    const { response, data } = await dismiss();
 
-    expect(raceCdpSpy).toHaveBeenCalled();
-    const parsed = JSON.parse((res.content[0] as any).text);
-    expect(parsed.dismissedCount).toBe(1);
-    expect(parsed.success).toBe(true);
-    expect(parsed.overlays[0].dismissed).toBe(true);
-    expect(res.isError).toBe(false);
+    expect(raceCdp).not.toHaveBeenCalled();
+    expect(response.isError).toBe(true);
+    expect(data).toMatchObject({
+      dismissedCount: 0,
+      overlays: [{ action: 'close_control_not_actionable', dismissed: false }],
+    });
   });
 
-  it('keeps the pre-click dismissedCount and reports the error when the press dispatch fails', async () => {
-    vi.spyOn(inPageEngine, 'executeInPage').mockResolvedValue([
-      {
-        result: {
-          dismissedCount: 1,
-          overlays: [
-            {
-              title: 'Layer 2',
-              buttonText: 'Close',
-              action: 'clicked_close_button',
-              needsPhysicalFallback: true,
-              x: 33,
-              y: 44,
-            },
-          ],
-        },
-      },
-    ] as any);
-    withSessionPassthrough();
-    vi.spyOn(raceCdpModule, 'raceCdp').mockRejectedValue(new Error('dispatch timeout'));
+  it('does not dispatch input when the same control has been repurposed', async () => {
+    const { close } = createDialogFixture();
+    vi.mocked(cdpSessionManager.withSession).mockImplementation(async (_tab, _owner, callback) => {
+      close.textContent = 'Confirm';
+      return callback();
+    });
+    const raceCdp = vi.spyOn(raceCdpModule, 'raceCdp');
 
-    const res = await dismissOverlayTool.execute({ tabId: 801, waitForSettle: false });
+    const { response, data } = await dismiss();
 
-    const parsed = JSON.parse((res.content[0] as any).text);
-    // The in-page dismissal already succeeded, so its count survives...
-    expect(parsed.dismissedCount).toBe(1);
-    // ...but the failed physical fallback must be visible instead of silently swallowed.
-    expect(parsed.success).toBe(false);
-    expect(parsed.errors[0]).toContain('dispatch timeout');
-    expect(res.isError).toBe(true);
+    expect(raceCdp).not.toHaveBeenCalled();
+    expect(response.isError).toBe(true);
+    expect(data).toMatchObject({
+      dismissedCount: 0,
+      overlays: [{ action: 'close_control_not_actionable', dismissed: false }],
+    });
+  });
+
+  it('does not report dismissal when another layer covers the original after an acknowledged click', async () => {
+    const { hit } = createDialogFixture();
+    const replacementHit = document.createElement('aside');
+    document.body.append(replacementHit);
+    vi.spyOn(raceCdpModule, 'raceCdp').mockImplementation(async (_tab, _method, params) => {
+      if (params?.type === 'mouseReleased') hit.mockReturnValue(replacementHit);
+      return {} as any;
+    });
+
+    const { response, data } = await dismiss();
+
+    expect(response.isError).toBe(true);
+    expect(data).toMatchObject({
+      dismissedCount: 0,
+      overlays: [{ action: 'physical_attempted_still_present', dismissed: false }],
+    });
+  });
+
+  it('preserves an uncertain CDP error without sending a second click', async () => {
+    const { close } = createDialogFixture();
+    const syntheticClick = vi.fn();
+    close.addEventListener('click', syntheticClick);
+    const raceCdp = vi
+      .spyOn(raceCdpModule, 'raceCdp')
+      .mockImplementation(async (_tab, _method, params) => {
+        if (params?.type === 'mousePressed') {
+          throw new raceCdpModule.CdpDispatchTimeoutError('Input.dispatchMouseEvent');
+        }
+        return {} as any;
+      });
+
+    const { response, data } = await dismiss();
+
+    expect(response.isError).toBe(true);
+    expect(data).toMatchObject({ dismissedCount: 0, outcome: 'unknown', retry: false });
+    expect(data.errors).toEqual([expect.stringContaining('CDP_DISPATCH_TIMEOUT')]);
+    expect(raceCdp.mock.calls.map((call) => call[2]?.type)).toEqual([
+      'mousePressed',
+      'mouseReleased',
+    ]);
+    expect(syntheticClick).not.toHaveBeenCalled();
+  });
+
+  it('uses one synthetic close only when the debugger could not attach', async () => {
+    const { dialog, close } = createDialogFixture();
+    const click = vi.fn(() => {
+      dialog.remove();
+    });
+    close.addEventListener('click', click);
+    vi.mocked(cdpSessionManager.withSession).mockRejectedValue(new Error('Debugger unavailable'));
+
+    const { response, data } = await dismiss();
+
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(response.isError).toBe(false);
+    expect(data.dismissedCount).toBe(1);
+  });
+
+  it('plans Escape without acting, then dispatches one Escape and verifies the target', async () => {
+    const { dialog } = createDialogFixture({ withClose: false });
+    const escapeReceived = vi.fn();
+    dialog.addEventListener('keydown', escapeReceived);
+    const scan = inPageDismissOverlays({ collectClickTargets: true });
+    expect(scan.overlays[0].action).toBe('escape_ready');
+    expect(escapeReceived).not.toHaveBeenCalled();
+
+    const { response, data } = await dismiss();
+
+    expect(cdpSessionManager.withSession).not.toHaveBeenCalled();
+    expect(escapeReceived).toHaveBeenCalledTimes(1);
+    expect(response.isError).toBe(true);
+    expect(data).toMatchObject({
+      dismissedCount: 0,
+      overlays: [{ action: 'dispatched_escape', dismissed: false }],
+    });
   });
 
   it('keeps a no-overlay page a non-error result', async () => {
-    vi.spyOn(inPageEngine, 'executeInPage').mockResolvedValue([
-      { result: { dismissedCount: 0, overlays: [] } },
-    ] as any);
-
-    const res = await dismissOverlayTool.execute({ tabId: 801, waitForSettle: false });
-
-    const parsed = JSON.parse((res.content[0] as any).text);
-    expect(parsed.success).toBe(true);
-    expect(parsed.dismissedCount).toBe(0);
-    expect(parsed.message).toContain('No active marketing popups');
-    expect(res.isError).toBe(false);
+    const { response, data } = await dismiss();
+    expect(response.isError).toBe(false);
+    expect(data).toMatchObject({ success: true, dismissedCount: 0, overlays: [] });
+    expect(data.message).toContain('No active marketing popups');
   });
 });

@@ -5,7 +5,12 @@ import { executeInPage } from './in-page-engine';
 import { waitForPageSettle } from '@/utils/action-watchdog';
 import { tabFaviconManager } from './tab-favicon';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
-import { raceCdp, createMousePressGuard } from '@/utils/race-cdp';
+import { dispatchMousePressRelease, isCdpOutcomeUncertainError, raceCdp } from '@/utils/race-cdp';
+import type {
+  DismissedOverlayInfo,
+  DismissOverlaysResult,
+  DismissOverlayTargetState,
+} from './dom-indexer/dismiss-overlays';
 
 export interface DismissOverlayToolParams {
   tabId?: number;
@@ -36,87 +41,139 @@ export class DismissOverlayTool extends BaseBrowserToolExecutor {
       const maxDismissals =
         typeof args.maxOverlays === 'number' && args.maxOverlays > 0 ? args.maxOverlays : 5;
 
-      const inPageRes = (
-        await executeInPage({ tabId: targetTabId }, 'inPageDismissOverlays', [{ maxDismissals }])
-      )?.[0]?.result;
-
-      // Native CDP physical click fallback for React/Vue frameworks requiring isTrusted === true.
-      // Punch-Through prevention: evaluate each overlay individually. Only fallback to CDP click
-      // if the specific overlay did NOT dismiss from synthetic click AND its coordinates still
-      // point to an active overlay, preventing punch-through to underlying page elements while
-      // ensuring second-layer overlays are not skipped.
+      const [scan] = await executeInPage<DismissOverlaysResult>(
+        { tabId: targetTabId },
+        'inPageDismissOverlays',
+        [{ maxDismissals, collectClickTargets: true }],
+      );
+      if (!scan?.result) throw new Error('Could not inspect overlays in the target document');
+      const { overlays } = scan.result;
+      let { dismissedCount } = scan.result;
       const clickErrors: string[] = [];
-      if (Array.isArray(inPageRes?.overlays) && inPageRes.overlays.length > 0) {
-        const clickableOverlays = inPageRes.overlays.filter(
-          (ov: any) =>
-            (ov.needsPhysicalFallback === true ||
-              (ov.dismissed !== true && (inPageRes?.dismissedCount ?? 0) === 0)) &&
-            typeof ov.x === 'number' &&
-            typeof ov.y === 'number',
+      let outcomeUnknown = false;
+      const needsVerification: Array<{ overlay: DismissedOverlayInfo; targetId: number }> = [];
+      const targets = overlays.flatMap((overlay) => {
+        const targetId = overlay.targetId;
+        delete overlay.targetId;
+        return targetId === undefined ? [] : [{ overlay, targetId }];
+      });
+
+      const probe = async (targetId: number, dispatch = false) => {
+        const documentId = scan.documentId;
+        if (!documentId) throw new Error('Could not identify the overlay document');
+        const [response] = await executeInPage<DismissOverlayTargetState>(
+          { tabId: targetTabId, documentIds: [documentId] },
+          'inPageDismissOverlays',
+          [{ targetId, dispatch }],
         );
-        if (clickableOverlays.length > 0) {
+        return response?.result;
+      };
+
+      const closeTargets = async (canClickPhysically: boolean) => {
+        for (const { overlay, targetId } of targets) {
+          const escape = overlay.action === 'escape_ready';
+          const physical = canClickPhysically && !escape;
+          let state: DismissOverlayTargetState | undefined;
           try {
-            await cdpSessionManager.withSession(targetTabId, 'dismiss-overlay', async () => {
-              for (const ov of clickableOverlays) {
-                const guard = createMousePressGuard(
-                  (eventParams) => raceCdp(targetTabId, 'Input.dispatchMouseEvent', eventParams),
-                  {
-                    type: 'mouseReleased',
-                    x: ov.x,
-                    y: ov.y,
-                    button: 'left',
-                    buttons: 0,
-                    clickCount: 1,
-                  },
-                );
-                try {
-                  await guard.press({
-                    type: 'mousePressed',
-                    x: ov.x,
-                    y: ov.y,
-                    button: 'left',
-                    buttons: 1,
-                    clickCount: 1,
-                  });
-                  await new Promise((r) => setTimeout(r, 25));
-                  await guard.release();
-                } finally {
-                  await guard.compensate();
-                }
-                (ov as any).isTrusted = true;
-                (ov as any).dismissed = true;
-                inPageRes.dismissedCount = (inPageRes.dismissedCount ?? 0) + 1;
-              }
-            });
+            state = await probe(targetId, !physical);
           } catch (error) {
-            // Surface the failure instead of reporting a dismissal that never happened.
-            clickErrors.push(error instanceof Error ? error.message : String(error));
+            if (!physical) outcomeUnknown = true;
+            throw error;
           }
+          if (!state?.point) {
+            overlay.action = 'close_control_not_actionable';
+            continue;
+          }
+
+          if (!escape) Object.assign(overlay, state.point);
+          if (physical) {
+            overlay.action = 'physical_attempted_still_present';
+            await dispatchMousePressRelease(
+              (params) => raceCdp(targetTabId, 'Input.dispatchMouseEvent', params),
+              {
+                ...state.point,
+                type: 'mousePressed',
+                button: 'left',
+                buttons: 1,
+                clickCount: 1,
+              },
+            );
+            overlay.isTrusted = true;
+          } else {
+            overlay.action = escape ? 'dispatched_escape' : 'synthetic_attempted_still_present';
+            if (state.dismissed === true) {
+              if (!escape) overlay.action = 'clicked_close_button';
+              overlay.dismissed = true;
+              dismissedCount++;
+              continue;
+            }
+          }
+          needsVerification.push({ overlay, targetId });
+        }
+      };
+
+      if (targets.length > 0) {
+        let attached = false;
+        try {
+          if (targets.some(({ overlay }) => overlay.action === 'close_control_ready')) {
+            try {
+              await cdpSessionManager.withSession(targetTabId, 'dismiss-overlay', async () => {
+                attached = true;
+                await closeTargets(true);
+              });
+            } catch (error) {
+              // Once the session starts, a failed input may already have reached the page.
+              if (attached) throw error;
+              await closeTargets(false);
+            }
+          } else {
+            await closeTargets(false);
+          }
+        } catch (error) {
+          outcomeUnknown ||= isCdpOutcomeUncertainError(error);
+          clickErrors.push(error instanceof Error ? error.message : String(error));
         }
       }
 
-      if (args.waitForSettle !== false && (inPageRes?.dismissedCount ?? 0) > 0) {
+      if (args.waitForSettle !== false && (dismissedCount > 0 || needsVerification.length > 0)) {
         await waitForPageSettle(targetTabId, {
           timeoutMs: args.settleTimeoutMs ?? 800,
         });
       }
 
-      const dismissedCount = inPageRes?.dismissedCount ?? 0;
-      const success = clickErrors.length === 0;
+      for (const { overlay, targetId } of needsVerification) {
+        try {
+          const state = await probe(targetId);
+          if (state?.dismissed === true) {
+            if (overlay.action !== 'dispatched_escape') overlay.action = 'clicked_close_button';
+            overlay.dismissed = true;
+            dismissedCount++;
+          } else if (state?.dismissed !== false) {
+            throw new Error('Could not verify the overlay after clicking its close control');
+          }
+        } catch (error) {
+          outcomeUnknown = true;
+          clickErrors.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+
+      const remaining = overlays.filter((overlay) => overlay.dismissed === false).length;
+      const success = clickErrors.length === 0 && remaining === 0;
       const outcome = {
         success,
         tabId: targetTabId,
         dismissedCount,
-        overlays: inPageRes?.overlays ?? [],
+        overlays,
+        ...(outcomeUnknown ? { outcome: 'unknown', retry: false } : {}),
         ...(clickErrors.length > 0 ? { errors: clickErrors } : {}),
         message:
           success && dismissedCount > 0
             ? `Successfully dismissed ${dismissedCount} overlay(s)/popup(s)`
             : success
               ? 'No active marketing popups or overlays detected on the page'
-              : dismissedCount > 0
-                ? `Dismissed ${dismissedCount} overlay(s), but ${clickErrors.length} physical click fallback(s) failed: ${clickErrors.join('; ')}`
-                : `No overlay was dismissed: physical click fallback failed (${clickErrors.join('; ')})`,
+              : `Dismissed ${dismissedCount} overlay(s). ${remaining} dismissal(s) unverified.${
+                  clickErrors.length > 0 ? ` ${clickErrors.join('; ')}` : ''
+                }`,
       };
 
       return {

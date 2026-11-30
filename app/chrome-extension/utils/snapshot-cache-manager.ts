@@ -99,22 +99,63 @@ export interface DiffOptions {
   observationKey?: string;
 }
 
-const COUNTDOWN_TIMER_REGEX =
-  /^((\d{1,2}:)?\d{1,2}:\d{2}(\.\d+)?|\d+\s*(s|秒|ms|分|min|小时|h)|(\d+\s*天)?\s*(\d+\s*(小时|h))?\s*(\d+\s*(分|min))?\s*\d+\s*(s|秒)|(\d+\s*天)?\s*(\d+\s*(小时|h))\s*\d+\s*(分|min))$/i;
 const COUNTDOWN_PREFIX_REGEX =
-  /^(倒计时|距结束|剩余|秒杀|限时|抢购|ends?\s*in|expires?\s*in)\s*[:：]?\s*((\d+\s*天)?\s*(\d{1,2}:)?\d{1,2}:\d{2}(\.\d+)?|(\d+\s*天)?.*?\d+\s*(s|秒|分|min|小时|h))/i;
+  /^(倒计时|距结束|剩余|秒杀|限时|抢购|ends?\s*in|expires?\s*in)\s*[:：]?\s*(.+)$/i;
+const COLON_DURATION_REGEX = /^(?:(\d+)\s*天\s*)?(?:(\d{1,3}):)?(\d{1,2}):(\d{2})(?:\.(\d+))?$/;
+const UNIT_DURATION_REGEX =
+  /^(?:(\d+)\s*天\s*)?(?:(\d+)\s*(?:小时|h)\s*)?(?:(\d+)\s*(?:分|min)\s*)?(?:(\d+)\s*(?:秒|s|sec)\s*)?(?:(\d+)\s*(?:ms|毫秒)\s*)?$/i;
+
+function parseDurationSeconds(raw: string): number | undefined {
+  const text = raw.trim();
+  if (!text) return undefined;
+
+  const colon = COLON_DURATION_REGEX.exec(text);
+  if (colon) {
+    const days = colon[1] ? Number(colon[1]) : 0;
+    const hours = colon[2] ? Number(colon[2]) : 0;
+    const minutes = Number(colon[3]);
+    const seconds = Number(colon[4]);
+    const fraction = colon[5] ? Number(`0.${colon[5]}`) : 0;
+    if (minutes >= 60 || seconds >= 60) return undefined;
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds + fraction;
+  }
+
+  const units = UNIT_DURATION_REGEX.exec(text);
+  if (!units) return undefined;
+  const days = units[1] ? Number(units[1]) : 0;
+  const hours = units[2] ? Number(units[2]) : 0;
+  const minutes = units[3] ? Number(units[3]) : 0;
+  const seconds = units[4] ? Number(units[4]) : 0;
+  const milliseconds = units[5] ? Number(units[5]) : 0;
+  if (minutes >= 60 || seconds >= 60) return undefined;
+  return days * 86400 + hours * 3600 + minutes * 60 + seconds + milliseconds / 1000;
+}
+
+function splitCountdownText(text: string): { prefix?: string; duration: number } | undefined {
+  const trimmed = text.trim();
+  const prefixed = COUNTDOWN_PREFIX_REGEX.exec(trimmed);
+  const durationText = prefixed ? prefixed[2] : trimmed;
+  const duration = parseDurationSeconds(durationText);
+  if (duration === undefined) return undefined;
+  return { prefix: prefixed?.[1].toLowerCase(), duration };
+}
 
 export function isClockOrTimerNoise(oldText?: string, newText?: string): boolean {
   if (!oldText || !newText || oldText === newText) return false;
-  const t1 = oldText.trim();
-  const t2 = newText.trim();
-  if (COUNTDOWN_TIMER_REGEX.test(t1) && COUNTDOWN_TIMER_REGEX.test(t2)) return true;
-  if (COUNTDOWN_PREFIX_REGEX.test(t1) && COUNTDOWN_PREFIX_REGEX.test(t2)) return true;
-  return false;
+  const previous = splitCountdownText(oldText);
+  const current = splitCountdownText(newText);
+  if (!previous || !current) return false;
+  if (previous.prefix !== current.prefix) return false;
+
+  return Math.abs(previous.duration - current.duration - 1) < 1e-9;
 }
 
 const NOISE_ATTR_REGEX =
-  /(adsbygoogle|google[-_]?ads?|ad[-_]?banner|taboola|outbrain|sponsored|recommend|guess[-_]?you[-_]?like|feed[-_]?item|elevator|shortcut)/i;
+  /(adsbygoogle|google[-_]?ads?|ad[-_]?banner|taboola|outbrain|sponsored|recommend|guess[-_]?you[-_]?like|feed[-_]?item|elevator)/i;
+
+export function normalizeDisplayTextWhitespace(text?: string): string {
+  return (text || '').replace(/[ \t\r\n]+/g, ' ').trim();
+}
 
 const DELTA_STATE_ATTRIBUTE_KEYS = [
   'focused',
@@ -139,6 +180,7 @@ const DELTA_STATE_ATTRIBUTE_KEYS = [
   'aria-expanded',
   'aria-disabled',
   'aria-pressed',
+  'aria-current',
   'aria-invalid',
   'aria-required',
   'required',
@@ -393,7 +435,8 @@ export class SnapshotCacheManager {
       if (!old) {
         added.push(el);
       } else {
-        const textChanged = (el.text || '') !== (old.text || '');
+        const textChanged =
+          normalizeDisplayTextWhitespace(el.text) !== normalizeDisplayTextWhitespace(old.text);
         const roleChanged = (el.role || '') !== (old.role || '');
         const interactiveChanged = Boolean(el.isInteractive) !== old.isInteractive;
         const valChanged = (el.value || '') !== (old.value || '');
@@ -404,6 +447,8 @@ export class SnapshotCacheManager {
         const isTimerNoise =
           filterNoise &&
           textChanged &&
+          el.role === 'timer' &&
+          !el.isInteractive &&
           !roleChanged &&
           !interactiveChanged &&
           !valChanged &&

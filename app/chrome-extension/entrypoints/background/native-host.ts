@@ -43,18 +43,41 @@ function clearHandshakeTimer(): void {
   }
 }
 
-async function verifyServerViaHttp(port: number): Promise<boolean> {
+const verifiedServerInstanceIds = new Map<number, string>();
+
+function normalizeInstanceId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/**
+ * Probe /ping and require the BrowserPaw Native Host identity.
+ *
+ * A healthy HTTP service on the port is not enough: another local process may
+ * occupy it (or a non-JSON reply may look like a 200). The handshake only
+ * becomes confirmed for a JSON reply that names both the service and a matching
+ * instance id when one was already learned from SERVER_STARTED.
+ */
+export async function verifyServerViaHttp(
+  port: number,
+  expectedInstanceId?: string,
+): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1200);
     const res = await fetch(`http://127.0.0.1:${port}/ping`, { signal: controller.signal });
     clearTimeout(timer);
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      return data.status === 'ok' || data.message === 'pong' || res.status === 200;
-    }
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => null);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    if ((data as any).status !== 'ok') return false;
+    if ((data as any).service !== 'browserpaw-native-host') return false;
+    const expected = expectedInstanceId ?? verifiedServerInstanceIds.get(port);
+    const actual = normalizeInstanceId((data as any).instanceId);
+    if (expected && actual !== expected) return false;
+    if (actual) verifiedServerInstanceIds.set(port, actual);
+    return true;
   } catch {
-    // Ignore error
+    clearTimeout(timer);
   }
   return false;
 }
@@ -452,6 +475,8 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
           try {
             const result = await handleCallTool(message.payload, {
               signal: controller.signal,
+              taskNavigationTarget: message.payload?.taskNavigationTarget,
+              taskExecutionGuard: message.payload?.taskExecutionGuard,
               taskId:
                 typeof message.payload?.args?._taskId === 'string'
                   ? message.payload.args._taskId
@@ -547,6 +572,11 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
           clearHandshakeTimer();
           const port = message.payload?.port;
           const token = message.payload?.token;
+          const reportedPort = normalizePort(port);
+          const reportedInstanceId = normalizeInstanceId(message.payload?.instanceId);
+          if (reportedPort && reportedInstanceId) {
+            verifiedServerInstanceIds.set(reportedPort, reportedInstanceId);
+          }
           const nextStatus = {
             isRunning: true,
             port: port,
@@ -567,6 +597,11 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
           console.log(`${SUCCESS_MESSAGES.SERVER_STARTED} on port ${port}`);
         } else if (message.type === 'server_info_response') {
           if (message.payload) {
+            const infoPort = normalizePort(message.payload.port);
+            const infoInstanceId = normalizeInstanceId(message.payload.instanceId);
+            if (infoPort && infoInstanceId) {
+              verifiedServerInstanceIds.set(infoPort, infoInstanceId);
+            }
             const nextStatus = {
               isRunning: message.payload.isRunning ?? currentServerStatus.isRunning,
               port: message.payload.port ?? currentServerStatus.port,

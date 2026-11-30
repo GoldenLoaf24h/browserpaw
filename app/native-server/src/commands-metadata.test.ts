@@ -1,0 +1,68 @@
+import { describe, expect, it } from '@jest/globals';
+import {
+  commandContext,
+  commandHelp,
+  commandLockKeys,
+  parseCommand,
+  searchCommands,
+} from 'chrome-mcp-shared';
+
+describe('structured command metadata', () => {
+  it('rejects context flags that a command does not consume', () => {
+    expect(() => parseCommand(['setup', '--task', 'abc'])).toThrow('does not accept --task');
+    expect(() => parseCommand(['search', 'alpha', '--tab', '12'])).toThrow('does not accept --tab');
+    expect(() => parseCommand(['recipe', 'find', '--tab', '12'])).toThrow('does not accept --tab');
+    expect(commandContext('setup')).toEqual({});
+    expect(commandContext('click')).toMatchObject({ task: true, tab: true, frame: true });
+  });
+
+  it('allows saved recipe validation to use the task or tab it verifies', () => {
+    expect(parseCommand(['recipe', 'validate', 'example', '--task', 'abc']).options.task).toBe(
+      'abc',
+    );
+    expect(parseCommand(['recipe', 'validate', 'example', '--tab', '12']).options.tab).toBe('12');
+  });
+
+  it('declares tabs --windows and select --list as real options', () => {
+    expect(parseCommand(['tabs', '--windows']).name).toBe('window list');
+    expect(parseCommand(['select', '12', '--list'])).toMatchObject({
+      name: 'select',
+      operands: ['12'],
+    });
+  });
+
+  it('shows accurate common options in command help', () => {
+    const setup = commandHelp('setup');
+    expect(setup).toContain('Common options: --json');
+    expect(setup).not.toContain('--task');
+    const click = commandHelp('click');
+    expect(click).toContain('--task ID');
+    expect(click).toContain('--tab ID');
+    expect(click).toContain('--frame ID');
+  });
+
+  it('returns every explicit tab resource for lock resolution', () => {
+    expect(commandLockKeys(parseCommand(['click', '4', '--tab', '01']).options)).toEqual(['tab:1']);
+    expect(
+      commandLockKeys(
+        parseCommand(['tab', 'move', '42', '0']).options,
+        'tab move',
+        parseCommand(['tab', 'move', '42', '0']).operands,
+      ),
+    ).toEqual(['profile:tab', 'tab:42']);
+    expect(
+      commandLockKeys(
+        parseCommand(['tab', 'close', '42', '43']).options,
+        'tab close',
+        parseCommand(['tab', 'close', '42', '43']).operands,
+      ),
+    ).toEqual(['tab:42', 'tab:43']);
+  });
+
+  it('ranks screenshot first for English and Chinese intent queries', () => {
+    expect(searchCommands('如何截图')[0]?.name).toBe('screenshot');
+    expect(searchCommands('how to capture a screenshot')[0]?.name).toBe('screenshot');
+    expect(searchCommands('截图')[0]?.name).toBe('screenshot');
+    expect(searchCommands('screenshot')[0]?.name).toBe('screenshot');
+  });
+});

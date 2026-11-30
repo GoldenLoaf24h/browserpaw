@@ -13,6 +13,7 @@ import { waitForPageSettle } from '@/utils/action-watchdog';
 import { executeInPage } from './in-page-engine';
 import { scrollUntilFoundTool, type ScrollUntilFoundParams } from './scroll-until-found';
 import type { SmartScrollTargetInfo } from './dom-indexer';
+import type { SmartScrollDirection } from './dom-indexer/smart-scroll';
 import { parseUnifiedCoordinate, type PolymorphicCoordinate } from '@/utils/coordinate-parser';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { animateAgentCursor } from './agent-cursor';
@@ -27,7 +28,8 @@ export interface SmartScrollParams {
   tabId?: number;
   windowId?: number;
   sessionId?: string;
-  direction?: 'down' | 'up' | 'left' | 'right';
+  direction?: SmartScrollDirection;
+  toEdge?: boolean;
   amount?: string | number;
   selector?: string;
   ref?: number;
@@ -94,7 +96,10 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
       const tabId = tab.id;
 
       return await sessionTabAffinity.runSerialized(tabId, async () => {
-        const direction = args.direction || 'down';
+        const direction: SmartScrollDirection = args.direction || 'down';
+        const edgeScroll = Boolean(args.toEdge) || direction === 'top' || direction === 'bottom';
+        const axisDirection: 'down' | 'up' | 'left' | 'right' =
+          direction === 'top' ? 'up' : direction === 'bottom' ? 'down' : direction;
 
         let resolvedCoordinate = args.coordinate;
         if (args.coordinate) {
@@ -108,7 +113,13 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
 
         // Targeted scroll: if an indexed element is specified without explicit direction/amount,
         // bring it into safe view respecting sticky margins and safe viewport margin
-        if (typeof refIndex === 'number' && refIndex > 0 && !args.direction && !args.amount) {
+        if (
+          typeof refIndex === 'number' &&
+          refIndex > 0 &&
+          !args.direction &&
+          !args.amount &&
+          !args.toEdge
+        ) {
           await executeInPage({ tabId }, 'inPageScrollToIndex', [refIndex]);
         }
 
@@ -144,29 +155,48 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
         }
 
         // 2. Compute pixel distance
+        const parsedAmount = args.amount !== undefined ? Number(args.amount) : NaN;
+        const hasExplicitAmount =
+          args.amount === 'half_page' ||
+          args.amount === 'page' ||
+          (Number.isFinite(parsedAmount) && parsedAmount > 0);
+        const performEdgeJump = edgeScroll && (!hasExplicitAmount || args.toEdge === true);
+
         let pixelDistance: number;
         const refHeight = target.isWindow ? target.height : target.clientHeight;
         const refWidth = target.isWindow ? target.width : target.clientWidth;
 
-        if (args.amount === 'half_page') {
+        if (performEdgeJump) {
+          pixelDistance =
+            axisDirection === 'up'
+              ? Math.max(0, Math.round(target.scrollTop))
+              : Math.max(
+                  0,
+                  Math.round(target.scrollHeight - target.clientHeight - target.scrollTop),
+                );
+        } else if (args.amount === 'half_page') {
           pixelDistance = Math.round(
-            (direction === 'left' || direction === 'right' ? refWidth : refHeight) * 0.5,
+            (axisDirection === 'left' || axisDirection === 'right' ? refWidth : refHeight) * 0.5,
           );
         } else if (args.amount === 'page' || args.amount === undefined) {
           pixelDistance = Math.round(
-            (direction === 'left' || direction === 'right' ? refWidth : refHeight) * 0.85,
+            (axisDirection === 'left' || axisDirection === 'right' ? refWidth : refHeight) * 0.85,
           );
         } else {
-          const parsed = Number(args.amount);
-          pixelDistance = !isNaN(parsed) && parsed > 0 ? parsed : Math.round(refHeight * 0.85);
+          pixelDistance =
+            Number.isFinite(parsedAmount) && parsedAmount > 0
+              ? parsedAmount
+              : Math.round(refHeight * 0.85);
         }
 
         let deltaX = 0;
         let deltaY = 0;
-        if (direction === 'down') deltaY = pixelDistance;
-        else if (direction === 'up') deltaY = -pixelDistance;
-        else if (direction === 'right') deltaX = pixelDistance;
-        else if (direction === 'left') deltaX = -pixelDistance;
+        if (performEdgeJump) {
+          deltaY = axisDirection === 'up' ? -1_000_000_000 : 1_000_000_000;
+        } else if (axisDirection === 'down') deltaY = pixelDistance;
+        else if (axisDirection === 'up') deltaY = -pixelDistance;
+        else if (axisDirection === 'right') deltaX = pixelDistance;
+        else if (axisDirection === 'left') deltaX = -pixelDistance;
 
         let isBackground = false;
         try {
@@ -177,13 +207,17 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
         const scrollLabel =
           args.note ||
           args.actionNote ||
-          (direction === 'down'
-            ? 'Scrolling down timeline'
-            : direction === 'up'
-              ? 'Scrolling back up'
-              : direction === 'right'
-                ? 'Scrolling right'
-                : 'Scrolling left');
+          (direction === 'top'
+            ? 'Scrolling to top'
+            : direction === 'bottom'
+              ? 'Scrolling to bottom'
+              : axisDirection === 'down'
+                ? 'Scrolling down timeline'
+                : axisDirection === 'up'
+                  ? 'Scrolling back up'
+                  : axisDirection === 'right'
+                    ? 'Scrolling right'
+                    : 'Scrolling left');
 
         // Animate virtual agent cursor smoothly to target container before physical scrolling
         if (!isBackground) {
@@ -196,10 +230,10 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
           } catch {}
         }
 
-        // 3. Attempt physical CDP mouseWheel scroll
+        // 3. Attempt physical CDP mouseWheel scroll (edge jumps use direct in-page bounds scroll)
         let cdpSuccess = false;
         const skipUntil = smartScrollWheelSkipUntil.get(tabId) || 0;
-        if (!isBackground && skipUntil < Date.now()) {
+        if (!performEdgeJump && !isBackground && skipUntil < Date.now()) {
           try {
             throwIfAborted(context?.signal, 'before physical scroll dispatch');
             scrollDispatched = true;
@@ -267,17 +301,40 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
           }
         }
 
-        // 4. In-page scroll fallback if CDP wheel failed
+        // 4. In-page scroll (edge jump or CDP wheel fallback)
+        let inPageScrollResult:
+          | {
+              success?: boolean;
+              error?: string;
+              newScrollTop?: number;
+              newScrollLeft?: number;
+              scrollDeltaX?: number;
+              scrollDeltaY?: number;
+              scrolledPixels?: number;
+              canScrollDown?: boolean;
+              canScrollUp?: boolean;
+              atEdge?: boolean;
+            }
+          | undefined;
         if (!cdpSuccess) {
           throwIfAborted(context?.signal, 'before in-page scroll dispatch');
           scrollDispatched = true;
-          await executeInPage({ tabId }, 'inPagePerformSmartScroll', [
+          const inPageRes = await executeInPage({ tabId }, 'inPagePerformSmartScroll', [
             target.isWindow,
             target.selector,
             deltaX,
             deltaY,
             args.smooth !== false,
           ]);
+          inPageScrollResult = inPageRes?.[0]?.result as typeof inPageScrollResult;
+          if (inPageScrollResult && inPageScrollResult.success === false) {
+            return attachScrollError(
+              inPageScrollResult.error || 'In-page scroll failed to locate the target container',
+              'blocked',
+              false,
+              'scroll_target_missing',
+            );
+          }
         }
 
         // 5. Wait for page settle
@@ -300,29 +357,68 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
           updatedStatus = updateCheck?.[0]?.result as SmartScrollTargetInfo;
         } catch {}
 
+        const hasObservedPostScroll =
+          Boolean(updatedStatus) ||
+          typeof inPageScrollResult?.newScrollTop === 'number' ||
+          typeof inPageScrollResult?.newScrollLeft === 'number';
         const currentScrollTop = updatedStatus
           ? updatedStatus.scrollTop
-          : target.scrollTop + deltaY;
+          : typeof inPageScrollResult?.newScrollTop === 'number'
+            ? inPageScrollResult.newScrollTop
+            : target.scrollTop;
         const currentScrollLeft = updatedStatus
           ? updatedStatus.scrollLeft
-          : target.scrollLeft + deltaX;
-        const maxScrollY = Math.max(
-          1,
-          (updatedStatus?.scrollHeight || target.scrollHeight) -
-            (updatedStatus?.clientHeight || target.clientHeight),
-        );
+          : typeof inPageScrollResult?.newScrollLeft === 'number'
+            ? inPageScrollResult.newScrollLeft
+            : target.scrollLeft;
+        const effectiveScrollHeight = updatedStatus?.scrollHeight ?? target.scrollHeight;
+        const effectiveClientHeight = updatedStatus?.clientHeight ?? target.clientHeight;
+        const maxScrollY = Math.max(1, effectiveScrollHeight - effectiveClientHeight);
         const scrollProgress = Math.round(
           Math.min(100, Math.max(0, (currentScrollTop / maxScrollY) * 100)),
         );
+        const scrollDeltaY = Math.round(currentScrollTop - target.scrollTop);
+        const scrollDeltaX = Math.round(currentScrollLeft - target.scrollLeft);
+        const observedScrolledPixels = hasObservedPostScroll
+          ? Math.round(
+              Math.abs(
+                axisDirection === 'left' || axisDirection === 'right' ? scrollDeltaX : scrollDeltaY,
+              ),
+            )
+          : typeof inPageScrollResult?.scrolledPixels === 'number'
+            ? inPageScrollResult.scrolledPixels
+            : 0;
+        const canScrollDown = updatedStatus
+          ? updatedStatus.canScrollDown
+          : typeof inPageScrollResult?.canScrollDown === 'boolean'
+            ? inPageScrollResult.canScrollDown
+            : currentScrollTop + effectiveClientHeight < effectiveScrollHeight - 0.5;
+        const canScrollUp = updatedStatus
+          ? updatedStatus.canScrollUp
+          : typeof inPageScrollResult?.canScrollUp === 'boolean'
+            ? inPageScrollResult.canScrollUp
+            : currentScrollTop > 0.5;
+        const atEdge =
+          updatedStatus?.atEdge ??
+          inPageScrollResult?.atEdge ??
+          (axisDirection === 'down'
+            ? !canScrollDown
+            : axisDirection === 'up'
+              ? !canScrollUp
+              : false);
         const moved =
-          direction === 'down'
+          axisDirection === 'down'
             ? currentScrollTop > target.scrollTop
-            : direction === 'up'
+            : axisDirection === 'up'
               ? currentScrollTop < target.scrollTop
-              : direction === 'right'
+              : axisDirection === 'right'
                 ? currentScrollLeft > target.scrollLeft
                 : currentScrollLeft < target.scrollLeft;
-        const verification = !updatedStatus ? 'not_requested' : moved ? 'verified' : 'failed';
+        const verification = !hasObservedPostScroll
+          ? 'not_requested'
+          : moved
+            ? 'verified'
+            : 'failed';
 
         return {
           content: [
@@ -332,7 +428,11 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
                 {
                   success: true,
                   direction,
-                  scrolledPixels: pixelDistance,
+                  ...(performEdgeJump ? { toEdge: true } : { requestedPixels: pixelDistance }),
+                  scrolledPixels: observedScrolledPixels,
+                  scrollDeltaX,
+                  scrollDeltaY,
+                  atEdge,
                   scrollProgress: `${scrollProgress}%`,
                   target: {
                     isWindow: target.isWindow,
@@ -343,13 +443,11 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
                   container: {
                     scrollTop: currentScrollTop,
                     scrollLeft: currentScrollLeft,
-                    scrollHeight: updatedStatus?.scrollHeight ?? target.scrollHeight,
-                    clientHeight: updatedStatus?.clientHeight ?? target.clientHeight,
+                    scrollHeight: effectiveScrollHeight,
+                    clientHeight: effectiveClientHeight,
                   },
-                  canScrollDown: updatedStatus
-                    ? updatedStatus.canScrollDown
-                    : currentScrollTop < maxScrollY,
-                  canScrollUp: updatedStatus ? updatedStatus.canScrollUp : currentScrollTop > 0,
+                  canScrollDown,
+                  canScrollUp,
                   settle: settleResult,
                   requestDispatched: scrollDispatched,
                   interaction: makeInteractionOutcome(

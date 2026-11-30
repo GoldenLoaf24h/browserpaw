@@ -149,6 +149,19 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
         };
       }
       let entries = Object.values(requests) as Array<Record<string, any>>;
+      const captureCounters = recording
+        ? {
+            capturedCount: Object.keys(recording.requests || {}).length,
+            filteredOutCount: recording.filteredOutCount ?? 0,
+            limitDroppedCount: recording.limitDroppedCount ?? 0,
+            requestLimitReached: recording.limitReached === true,
+          }
+        : {
+            capturedCount: retained?.capturedCount ?? retained?.requestCount ?? entries.length,
+            filteredOutCount: retained?.filteredOutCount ?? 0,
+            limitDroppedCount: retained?.limitDroppedCount ?? 0,
+            requestLimitReached: retained?.requestLimitReached === true,
+          };
       if (action === 'show') {
         const requestId = args.requestId;
         if (!requestId)
@@ -193,6 +206,9 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
         tabId: tab.id,
         recording: Boolean(recording),
         requestCount: entries.length,
+        ...captureCounters,
+        listedCount: Math.min(entries.length, limit),
+        truncated: entries.length > limit,
         requests: entries.slice(0, limit).map((entry) => ({
           id: String(entry.requestId),
           method: entry.method,

@@ -3,7 +3,11 @@ import {
   getSameRootReference,
   extractElementLocationDetails,
 } from '../dom-indexer';
-import { composedParent } from './composed-dom';
+import {
+  composedParent,
+  extractComposedVisibleText,
+  isElementHiddenInComposedTree,
+} from './composed-dom';
 import { querySelectorAllDeep } from './deep-query';
 import {
   createDomQueryCache,
@@ -11,6 +15,12 @@ import {
   getCachedComputedStyle,
   type DomQueryCache,
 } from './dom-cache';
+import {
+  STANDARD_ARIA_ROLES,
+  isValidAriaRoleToken,
+  parseExplicitRole,
+  resolveAriaRole,
+} from './aria-roles';
 
 export function isLocatorCandidateVisible(el: Element, cache?: DomQueryCache): boolean {
   const view = el.ownerDocument?.defaultView || window;
@@ -195,25 +205,14 @@ export function inPageLocateBySelector(
   }
 }
 
-const LOCATOR_ROLE_SET = new Set([
-  'button',
-  'link',
-  'textbox',
-  'combobox',
-  'searchbox',
-  'checkbox',
-  'radio',
-  'heading',
-  'option',
-  'tab',
-  'menuitem',
-  'switch',
-]);
-
 function normalizeLocatorText(value: string): string {
   return String(value || '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function getLocatorVisibleText(el: Element, cache?: DomQueryCache): string {
+  return normalizeLocatorText(extractComposedVisibleText(el, { cache }));
 }
 
 export function getAriaLabelledByText(el: Element): string {
@@ -222,7 +221,7 @@ export function getAriaLabelledByText(el: Element): string {
   const parts: string[] = [];
   for (const id of ariaLabelledBy.split(/\s+/).filter(Boolean)) {
     const labelEl = getSameRootReference(el, id);
-    const text = normalizeLocatorText(labelEl?.textContent || '');
+    const text = labelEl ? getLocatorVisibleText(labelEl) : '';
     if (text) parts.push(text);
   }
   return normalizeLocatorText(parts.join(' '));
@@ -233,7 +232,7 @@ export function getNativeLabelText(el: Element): string {
   if (labels && labels.length > 0) {
     return normalizeLocatorText(
       Array.from(labels)
-        .map((label) => label.textContent || '')
+        .map((label) => getLocatorVisibleText(label))
         .join(' '),
     );
   }
@@ -244,10 +243,31 @@ export function getNativeLabelText(el: Element): string {
       (el.getRootNode() as ParentNode).querySelectorAll('label[for]'),
     ).filter((label) => label.getAttribute('for') === id);
     if (explicitLabels.length > 0) {
-      return normalizeLocatorText(explicitLabels.map((label) => label.textContent || '').join(' '));
+      return normalizeLocatorText(
+        explicitLabels.map((label) => getLocatorVisibleText(label)).join(' '),
+      );
     }
   }
-  return normalizeLocatorText(el.closest?.('label')?.textContent || '');
+  const wrappingLabel = el.closest?.('label');
+  return wrappingLabel ? getLocatorVisibleText(wrappingLabel) : '';
+}
+
+export function getReferencedSvgName(
+  use: Element | null | undefined,
+  cache?: DomQueryCache,
+): string {
+  if (use?.namespaceURI !== 'http://www.w3.org/2000/svg') return '';
+  const href = use.getAttribute('href') ?? use.getAttribute('xlink:href');
+  if (!href?.startsWith('#') || href.length === 1) return '';
+  const symbol = getSameRootReference(use, href.slice(1));
+  if (symbol?.localName !== 'symbol' || symbol.namespaceURI !== use.namespaceURI) return '';
+  if (isElementHiddenInComposedTree(use, use.ownerDocument.defaultView, { cache })) return '';
+  return normalizeLocatorText(
+    getAriaLabelledByText(symbol) ||
+      symbol.getAttribute('aria-label') ||
+      symbol.querySelector(':scope > title, :scope > desc')?.textContent ||
+      '',
+  );
 }
 
 export function getLocatorAccessibleName(el: Element): string {
@@ -273,7 +293,7 @@ export function getLocatorAccessibleName(el: Element): string {
   }
 
   const contentNameRoles = new Set(['button', 'link', 'heading', 'option', 'tab', 'menuitem']);
-  const role = el.getAttribute?.('role')?.toLowerCase();
+  const role = parseExplicitRole(el.getAttribute?.('role')) ?? resolveAriaRole(el);
   if (
     contentNameRoles.has(role || '') ||
     tag === 'button' ||
@@ -282,7 +302,7 @@ export function getLocatorAccessibleName(el: Element): string {
     tag === 'summary' ||
     /^h[1-6]$/.test(tag)
   ) {
-    const contentName = normalizeLocatorText((el as HTMLElement).innerText || el.textContent || '');
+    const contentName = getLocatorVisibleText(el);
     if (contentName) return contentName;
   }
 
@@ -292,7 +312,8 @@ export function getLocatorAccessibleName(el: Element): string {
       el.querySelector?.('[role="img"][aria-label], [aria-label]')?.getAttribute('aria-label') ||
         '',
     ) ||
-    normalizeLocatorText(el.querySelector?.('svg title, svg desc')?.textContent || '');
+    normalizeLocatorText(el.querySelector?.('svg title, svg desc')?.textContent || '') ||
+    getReferencedSvgName(el.querySelector?.('svg use'));
   if (innerName) return innerName;
 
   return normalizeLocatorText(el.getAttribute?.('title') || '');
@@ -306,43 +327,12 @@ function getLocatorLabelText(el: Element): string {
   );
 }
 
-function getLocatorRole(el: Element): string | undefined {
-  const explicit = el.getAttribute?.('role')?.trim().toLowerCase();
-  if (explicit) return explicit;
-
-  const tag = el.tagName.toLowerCase();
-  if (tag === 'button') return 'button';
-  if (tag === 'a' && el.hasAttribute('href')) return 'link';
-  if (tag === 'textarea') return 'textbox';
-  if (tag === 'select') return 'combobox';
-  if (/^h[1-6]$/.test(tag)) return 'heading';
-  if (tag === 'option') return 'option';
-  if (tag === 'input') {
-    const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
-    if (type === 'button' || type === 'submit' || type === 'reset') return 'button';
-    if (type === 'checkbox') return 'checkbox';
-    if (type === 'radio') return 'radio';
-    if (type === 'search') return 'searchbox';
-    if (!['hidden', 'file', 'image', 'range', 'color'].includes(type)) {
-      return 'textbox';
-    }
-  }
-  if (
-    (el as HTMLElement).isContentEditable ||
-    el.getAttribute('contenteditable') === 'true' ||
-    el.getAttribute('contenteditable') === ''
-  ) {
-    return 'textbox';
-  }
-  return undefined;
-}
-
 function locatorIsInteractive(el: Element): boolean {
   const tag = el.tagName.toLowerCase();
   if (tag === 'body' || tag === 'html') return false;
   if (['button', 'select', 'textarea', 'summary', 'option', 'a'].includes(tag)) return true;
   if (tag === 'input' && (el as HTMLInputElement).type !== 'hidden') return true;
-  const role = getLocatorRole(el);
+  const role = resolveAriaRole(el);
   if (
     role &&
     [
@@ -438,24 +428,66 @@ export interface LocateByRoleOptions {
   exact?: boolean;
 }
 
+const ROLE_LOCATOR_CANDIDATE_SELECTOR = [
+  'button',
+  'a',
+  'area',
+  'input',
+  'textarea',
+  'select',
+  'option',
+  'optgroup',
+  'summary',
+  'details',
+  'dialog',
+  'progress',
+  'output',
+  'table',
+  'tbody',
+  'thead',
+  'tfoot',
+  'tr',
+  'td',
+  'th',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'img',
+  'ul',
+  'ol',
+  'li',
+  'nav',
+  'main',
+  'header',
+  'footer',
+  'aside',
+  'form',
+  'section',
+  'article',
+  'fieldset',
+  'hr',
+  '[role]',
+  '[contenteditable]',
+].join(',');
+
 export function inPageLocateByRole(role: string, options: LocateByRoleOptions = {}) {
   const targetRole = normalizeLocatorText(role).toLowerCase();
-  if (!LOCATOR_ROLE_SET.has(targetRole)) {
+  if (!isValidAriaRoleToken(targetRole)) {
     return {
       success: false,
-      error: `Unsupported role locator "${role}". Supported roles: ${Array.from(LOCATOR_ROLE_SET).join(', ')}`,
+      error: `Unsupported role locator "${role}". ${STANDARD_ARIA_ROLES.length} standard non-abstract ARIA 1.2 roles are accepted (for example: button, link, textbox, checkbox, radio, combobox, listbox, slider, switch, tab, menuitem, treeitem). Pseudo-roles composer/editor are reserved for text locators.`,
     };
   }
   const targetName = normalizeLocatorText(options.name || '');
   const targetNameLower = targetName.toLowerCase();
-  const candidates = querySelectorAllDeep(
-    'button, a, input, textarea, select, option, h1, h2, h3, h4, h5, h6, [role], [contenteditable]',
-    document,
-  );
+  const candidates = querySelectorAllDeep(ROLE_LOCATOR_CANDIDATE_SELECTOR, document);
   const visibilityCache = createDomQueryCache();
   const matches = candidates.filter((el) => {
     if (!isLocatorCandidateVisible(el, visibilityCache)) return false;
-    if (getLocatorRole(el) !== targetRole) return false;
+    if (resolveAriaRole(el) !== targetRole) return false;
     if (!targetName) return true;
     const accessibleName = getLocatorAccessibleName(el);
     return options.exact
@@ -530,18 +562,8 @@ export function inPageLocateByText(
       if (isSeekingComposer) {
         selector =
           '[role="textbox"], textarea, [contenteditable], [data-testid*="composer" i], [data-testid*="editor" i], [data-testid*="post" i], [data-testid*="tweet" i], [data-testid*="comment" i], [data-testid*="chat" i], [data-testid*="message" i], .DraftEditor-root, .ProseMirror, .ql-editor, .monaco-editor, .cm-editor, .tiptap, div, span, [role]';
-      } else if (role.toLowerCase() === 'textbox') {
-        selector =
-          '[role="textbox"], textarea, input:not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="image"]):not([type="file"]), [contenteditable="true"], [contenteditable=""]';
-      } else if (role.toLowerCase() === 'button') {
-        selector =
-          '[role="button"], button, input[type="button"], input[type="submit"], input[type="reset"]';
-      } else if (role.toLowerCase() === 'link') {
-        selector = '[role="link"], a[href], a';
-      } else if (role.toLowerCase() === 'combobox') {
-        selector = '[role="combobox"], select';
       } else {
-        selector = `[role="${role}"], ${role}`;
+        selector = ROLE_LOCATOR_CANDIDATE_SELECTOR;
       }
     } else {
       selector = 'button, a, input, textarea, select, span, p, div, h1, h2, h3, h4, [role]';
@@ -559,63 +581,6 @@ export function inPageLocateByText(
     const substringMatches: Element[] = [];
     const roleOnlyMatches: Element[] = [];
 
-    function matchRole(element: Element, targetRole: string): boolean {
-      const explicitRole = element.getAttribute('role')?.toLowerCase();
-      if (explicitRole) {
-        return explicitRole === targetRole.toLowerCase();
-      }
-      const tag = element.tagName.toLowerCase();
-      const normTarget = targetRole.toLowerCase();
-      if (normTarget === 'textbox') {
-        if (tag === 'textarea') return true;
-        if (tag === 'input') {
-          const inputType = ((element as HTMLInputElement).type || 'text').toLowerCase();
-          const nonTextTypes = new Set([
-            'button',
-            'submit',
-            'reset',
-            'checkbox',
-            'radio',
-            'hidden',
-            'image',
-            'file',
-            'range',
-            'color',
-          ]);
-          return !nonTextTypes.has(inputType);
-        }
-        if (
-          (element as HTMLElement).isContentEditable ||
-          element.getAttribute('contenteditable') === 'true' ||
-          element.getAttribute('contenteditable') === ''
-        ) {
-          return true;
-        }
-        return false;
-      }
-      if (normTarget === 'button') {
-        if (tag === 'button') return true;
-        if (tag === 'input') {
-          const inputType = ((element as HTMLInputElement).type || '').toLowerCase();
-          return inputType === 'button' || inputType === 'submit' || inputType === 'reset';
-        }
-        return false;
-      }
-      if (normTarget === 'link') {
-        return (
-          tag === 'a' &&
-          (element.hasAttribute('href') || Boolean((element as HTMLAnchorElement).href))
-        );
-      }
-      if (normTarget === 'combobox') {
-        return tag === 'select';
-      }
-      if (normTarget === 'checkbox' || normTarget === 'radio') {
-        return tag === 'input' && (element as HTMLInputElement).type?.toLowerCase() === normTarget;
-      }
-      return tag === normTarget;
-    }
-
     const visibilityCache = createDomQueryCache();
     for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i];
@@ -627,11 +592,11 @@ export function inPageLocateByText(
       } else if (role === 'editor') {
         if (!semantics.isEditor && !semantics.isComposer) continue;
       } else if (typeof role === 'string' && role.length > 0) {
-        if (!matchRole(el, role)) continue;
+        if (resolveAriaRole(el) !== role.toLowerCase()) continue;
       }
 
       if (normalizedTarget) {
-        const displayText = normalizeLocatorText(el.textContent || '');
+        const displayText = getLocatorVisibleText(el, visibilityCache);
         const elText = displayText.toLowerCase();
         const ariaLabel = (el.getAttribute('aria-label') || '').trim().toLowerCase();
         const placeholder = (el.getAttribute('placeholder') || '').trim().toLowerCase();

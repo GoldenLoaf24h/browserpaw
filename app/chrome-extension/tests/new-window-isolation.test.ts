@@ -1,9 +1,10 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { closeTabsTool, navigateTool } from '../entrypoints/background/tools/browser/common';
 import { getMarkdownTool } from '../entrypoints/background/tools/browser/get-markdown';
 import * as inPageEngine from '../entrypoints/background/tools/browser/in-page-engine';
 import { tabFaviconManager } from '../entrypoints/background/tools/browser/tab-favicon';
 import { tabGroupManager } from '../entrypoints/background/tools/browser/tab-group-manager';
+import * as browserIdentity from '../utils/browser-identity';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -111,6 +112,79 @@ it('reports pending navigation instead of returning the previous page as the des
   expect(result.url).toBe(destination);
   expect(result.navigationPending).toBe(true);
   expect(result.status).toBe('loading');
+});
+
+describe('navigation scoped to an exact task tab', () => {
+  const taskNavigationTarget = {
+    tabId: 51,
+    documentId: 'doc-51',
+    browserInstanceId: 'browser-1',
+    agentManaged: false,
+  };
+  const url = 'https://example.org/destination';
+
+  function setup() {
+    const tab = { id: 51, windowId: 12, url, active: true, groupId: -1 };
+    const tabs = {
+      get: vi.fn(async () => tab),
+      query: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      reload: vi.fn(),
+      goBack: vi.fn(),
+      goForward: vi.fn(),
+    };
+    const getFrame = vi.fn(async () => ({ documentId: 'doc-51' }));
+    vi.stubGlobal('chrome', { tabs, webNavigation: { getFrame } });
+    vi.spyOn(browserIdentity, 'getBrowserInstanceId').mockResolvedValue('browser-1');
+    vi.spyOn(tabGroupManager, 'ensureStorageLoaded').mockResolvedValue(undefined);
+    vi.spyOn(tabGroupManager, 'isAgentTab').mockReturnValue(false);
+    vi.spyOn(tabGroupManager, 'ensureAgentTabGroup').mockResolvedValue(undefined);
+    vi.spyOn(tabFaviconManager, 'setAgentFavicon').mockResolvedValue(undefined);
+    return { tabs, getFrame };
+  }
+
+  it.each([
+    [{ url }, 'update', [51, { url }]],
+    [{ refresh: true }, 'reload', [51]],
+    [{ action: 'back' }, 'goBack', [51]],
+    [{ action: 'forward' }, 'goForward', [51]],
+  ] as const)('verifies the active borrowed tab before %s', async (args, method, call) => {
+    const { tabs, getFrame } = setup();
+    const target = { tabId: 51, ...args };
+
+    const response = await navigateTool.execute(target, { taskNavigationTarget });
+
+    expect(response.isError).toBe(false);
+    expect(JSON.parse(response.content[0].text as string)).toMatchObject({
+      tabId: 51,
+      success: true,
+      created: false,
+    });
+    expect(getFrame).toHaveBeenCalledWith({ tabId: 51, frameId: 0 });
+    expect(tabs[method]).toHaveBeenCalledWith(...call);
+    expect(tabs.query).not.toHaveBeenCalled();
+    expect(tabs.create).not.toHaveBeenCalled();
+    expect(tabGroupManager.ensureAgentTabGroup).not.toHaveBeenCalled();
+
+    getFrame.mockResolvedValue({ documentId: 'replacement' });
+    const stale = await navigateTool.execute(target, { taskNavigationTarget });
+    expect(stale.isError).toBe(true);
+    expect(stale.content[0].text).toContain('document identity changed');
+    expect(tabs[method]).toHaveBeenCalledTimes(1);
+  });
+
+  it('never substitutes an existing or new tab when the exact navigation target is missing', async () => {
+    const { tabs } = setup();
+    tabs.get.mockRejectedValue(new Error('Task tab closed'));
+
+    const response = await navigateTool.execute({ tabId: 51, url }, { taskNavigationTarget });
+
+    expect(response.isError).toBe(true);
+    expect(tabs.query).not.toHaveBeenCalled();
+    expect(tabs.update).not.toHaveBeenCalled();
+    expect(tabs.create).not.toHaveBeenCalled();
+  });
 });
 
 it('restores focus to an active Chrome window when creating a background window', async () => {

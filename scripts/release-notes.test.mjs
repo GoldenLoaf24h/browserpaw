@@ -81,6 +81,23 @@ test('validateTemplate detects missing sections and missing stable assets', () =
   }
 });
 
+test('validateTemplate requires the v4.x Agent migration callout', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-test-tmpl-migration-'));
+  try {
+    const template = fs.readFileSync(templateFile, 'utf8');
+    const badTemplate = path.join(tempDir, 'TEMPLATE.md');
+    fs.writeFileSync(
+      badTemplate,
+      template.replace('[Migration Guide](../MIGRATION.md)', 'Migration guide'),
+    );
+    const result = validateTemplate(badTemplate);
+    assert.equal(result.valid, false);
+    assert.ok(result.errors.some((e) => e.includes('v4.x Agent migration callout')));
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test('validateReleaseNote succeeds on valid release note content', () => {
   const result = validateReleaseNote(VALID_RELEASE_CONTENT, 'v4.2.0.md');
   assert.equal(result.valid, true, `Validation errors: ${result.errors.join(', ')}`);
@@ -173,13 +190,44 @@ test('validateReleaseNote rejects missing required stable skill asset', () => {
 });
 
 test('validateReleaseNote allows omitting browserpaw-extension.zip when extension is unchanged', () => {
-  const cliOnlyRelease = VALID_RELEASE_CONTENT.replace(
-    /\| `browserpaw-extension\.zip`[^\n]*\r?\n/,
-    '',
-  );
-  const result = validateReleaseNote(cliOnlyRelease, 'v4.2.0.md');
+  const cliOnlyRelease = VALID_RELEASE_CONTENT.replaceAll('v4.2.0', 'v5.0.2')
+    .replace(
+      '## Overview\n',
+      '## Overview\n\n> **Upgrading from BrowserPaw v4.x?** Ask your Agent to read the [Migration Guide](../MIGRATION.md).\n',
+    )
+    .replace(/\| `browserpaw-extension\.zip`[^\n]*\r?\n/, '');
+  const result = validateReleaseNote(cliOnlyRelease, 'v5.0.2.md');
   assert.equal(result.valid, true, `Validation errors: ${result.errors.join(', ')}`);
   assert.equal(result.errors.length, 0);
+});
+
+test('v5 release notes require v4.x Agent migration guidance in Overview', () => {
+  const v5Note = VALID_RELEASE_CONTENT.replaceAll('v4.2.0', 'v5.0.2');
+  const missingMigration = validateReleaseNote(v5Note, 'v5.0.2.md');
+  assert.equal(missingMigration.valid, false);
+  assert.ok(missingMigration.errors.some((e) => e.includes('v4.x Agent migration guidance')));
+
+  const withMigration = v5Note.replace(
+    '## Overview\n',
+    '## Overview\n\n> ⚠️ **Upgrading from BrowserPaw v4.x?** Read the [Migration Guide](../MIGRATION.md) before upgrading.\n',
+  );
+  const valid = validateReleaseNote(withMigration, 'v5.0.2.md');
+  assert.equal(valid.valid, true, valid.errors.join(', '));
+});
+
+test('declared extension archive must use the exact stable asset name', () => {
+  const renamed = VALID_RELEASE_CONTENT.replace(
+    '`browserpaw-extension.zip`',
+    '`browserpaw-extension-final.zip`',
+  );
+  const result = validateReleaseNote(renamed, 'v4.2.0.md');
+  assert.equal(result.valid, false);
+  assert.ok(
+    result.errors.some(
+      (e) =>
+        e.includes('must be exactly "browserpaw-extension.zip"') || e.includes('stable filenames'),
+    ),
+  );
 });
 
 test('validateReleaseNote rejects versioned extension or skill archive filenames', () => {
@@ -245,7 +293,10 @@ test('runCheck requires the root package version and its release ledger entry', 
     fs.writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ version: '5.0.0' }));
     fs.writeFileSync(
       path.join(releasesDir, 'v5.0.0.md'),
-      VALID_RELEASE_CONTENT.replaceAll('v4.2.0', 'v5.0.0'),
+      VALID_RELEASE_CONTENT.replaceAll('v4.2.0', 'v5.0.0').replace(
+        '## Overview\n',
+        '## Overview\n\n> ⚠️ **Upgrading from BrowserPaw v4.x?** Read the [Migration Guide](../MIGRATION.md) first.\n',
+      ),
     );
     fs.writeFileSync(path.join(releasesDir, 'README.md'), '# Release Ledger\n');
 

@@ -455,6 +455,20 @@ describe('Live Taobao Session Fixes: Tab Grouping, Search Bar Autocomplete & Ove
   // Problem C: Overlay & Marketing Popup Fast Dismissal
   // =========================================================================
   describe('Problem C: Overlay & Marketing Popup Fast Dismissal (inPageDismissOverlays & chrome_dismiss_overlay)', () => {
+    const originalHitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+
+    beforeEach(() => {
+      Object.defineProperty(document, 'elementFromPoint', {
+        configurable: true,
+        value: () => document.querySelector('button') ?? document.querySelector('[role="dialog"]'),
+      });
+    });
+
+    afterEach(() => {
+      if (originalHitTest) Object.defineProperty(document, 'elementFromPoint', originalHitTest);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+    });
+
     it('detects and dismisses visible marketing popup with "关闭" close button', () => {
       document.body.innerHTML = `
         <div id="page-content">
@@ -544,10 +558,10 @@ describe('Live Taobao Session Fixes: Tab Grouping, Search Bar Autocomplete & Ove
 
       let escapeReceived = false;
       modal.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') escapeReceived = true;
-      });
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') escapeReceived = true;
+        if (e.key === 'Escape') {
+          escapeReceived = true;
+          modal.remove();
+        }
       });
 
       const result = inPageDismissOverlays();

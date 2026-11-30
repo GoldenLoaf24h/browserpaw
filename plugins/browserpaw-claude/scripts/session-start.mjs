@@ -38,37 +38,58 @@ export function findBrowserPawCli(env = process.env, platform = process.platform
 }
 
 export function readLearnedWorkflows(homeDir = resolveBrowserPawHome()) {
+  return readLearnedWorkflowState(homeDir).workflows;
+}
+
+export function readLearnedWorkflowState(homeDir = resolveBrowserPawHome()) {
   const indexPath = path.join(homeDir, 'learned-index.json');
+  const empty = {
+    workflows: [],
+    total: 0,
+    remaining: 0,
+    truncated: false,
+    oversized: false,
+    sizeBytes: 0,
+    indexPath,
+  };
   try {
     const stat = fs.lstatSync(indexPath);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_INDEX_BYTES) return [];
+    if (stat.isSymbolicLink() || !stat.isFile()) return empty;
+    if (stat.size > MAX_INDEX_BYTES) {
+      return { ...empty, oversized: true, sizeBytes: stat.size };
+    }
     const parsed = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
-    if (!parsed || !Array.isArray(parsed.workflows)) return [];
-    return parsed.workflows
-      .filter(
-        (item) =>
-          item &&
-          typeof item.id === 'string' &&
-          (!item.status || item.status === 'active' || item.status === 'bundled'),
-      )
-      .slice(0, MAX_WORKFLOWS)
-      .map((item) => ({
-        id: item.id,
-        domains: Array.isArray(item.domains)
-          ? item.domains.filter((d) => typeof d === 'string')
-          : [],
-        command:
-          typeof item.command === 'string' ? item.command : `browserpaw recipe run ${item.id}`,
-      }));
+    if (!parsed || !Array.isArray(parsed.workflows)) return empty;
+    const eligible = parsed.workflows.filter(
+      (item) =>
+        item &&
+        typeof item.id === 'string' &&
+        (!item.status || item.status === 'active' || item.status === 'bundled'),
+    );
+    const workflows = eligible.slice(0, MAX_WORKFLOWS).map((item) => ({
+      id: item.id,
+      domains: Array.isArray(item.domains) ? item.domains.filter((d) => typeof d === 'string') : [],
+      command: typeof item.command === 'string' ? item.command : `browserpaw recipe run ${item.id}`,
+    }));
+    return {
+      workflows,
+      total: eligible.length,
+      remaining: Math.max(0, eligible.length - workflows.length),
+      truncated: eligible.length > workflows.length,
+      oversized: false,
+      sizeBytes: stat.size,
+      indexPath,
+    };
   } catch {
-    return [];
+    return empty;
   }
 }
 
 export function buildSessionContext(env = process.env, platform = process.platform) {
   const homeDir = resolveBrowserPawHome(env);
   const cliPath = findBrowserPawCli(env, platform);
-  const workflows = readLearnedWorkflows(homeDir);
+  const state = readLearnedWorkflowState(homeDir);
+  const { workflows } = state;
   const lines = [];
 
   if (cliPath) {
@@ -79,14 +100,21 @@ export function buildSessionContext(env = process.env, platform = process.platfo
     );
   }
 
-  if (workflows.length > 0) {
+  if (state.oversized) {
+    lines.push(
+      `BrowserPaw learned-index.json at ${state.indexPath} is larger than 1 MiB (${state.sizeBytes} bytes), so static workflow hints were skipped. Use \`browserpaw recipe find <query>\` for live discovery.`,
+    );
+  } else if (workflows.length > 0) {
     const summary = workflows
       .map((wf) => {
         const domainTag = wf.domains.length ? ` [${wf.domains.join(', ')}]` : '';
         return `- ${wf.id}${domainTag}: \`${wf.command}\``;
       })
       .join('\n');
-    lines.push(`Active BrowserPaw learned workflows in ${homeDir}:\n${summary}`);
+    const bounded = state.truncated
+      ? ` (showing ${workflows.length} of ${state.total}; ${state.remaining} more available via \`browserpaw recipe find <query>\`)`
+      : '';
+    lines.push(`Active BrowserPaw learned workflows in ${homeDir}${bounded}:\n${summary}`);
   }
 
   return {

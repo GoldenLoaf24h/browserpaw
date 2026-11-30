@@ -24,7 +24,7 @@ describe('W8 Contract & Screenshot Regression Tests', () => {
   });
 
   describe('QUAL-05 & TOOL-01 (Part 2): chrome_scroll_until_found maxSteps clamp, role filter, actionOnFound', () => {
-    it('QUAL-05: clamps maxSteps to 30 when user specifies 40 in scrolling container', async () => {
+    it('QUAL-05: honors caller-supplied maxSteps up to the safe bound in a scrolling container', async () => {
       const container = document.createElement('div');
       container.id = 'bounded-scroll';
       let curScrollTop = 0;
@@ -48,8 +48,8 @@ describe('W8 Contract & Screenshot Regression Tests', () => {
         timeoutMs: 10000,
       });
 
-      expect(res.stepsTaken).toBe(30);
-      expect(res.scrolledPx).toBe(3000);
+      expect(res.stepsTaken).toBe(40);
+      expect(res.scrolledPx).toBe(4000);
       container.remove();
     });
 

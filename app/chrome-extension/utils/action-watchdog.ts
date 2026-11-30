@@ -9,6 +9,8 @@ export interface ConfirmationTrapInfo {
 declare module 'chrome-mcp-shared' {
   interface PageSettleResult {
     trapCheckedInPage?: boolean;
+    unknown?: boolean;
+    error?: string;
   }
 }
 import type { executeInPage as ExecuteInPageFn } from '@/entrypoints/background/tools/browser/in-page-engine';
@@ -45,6 +47,8 @@ export function inPageWaitForDOMSettle(
   autocompleteSettled?: boolean;
   confirmationTrap?: ConfirmationTrapInfo;
   trapCheckedInPage?: boolean;
+  unknown?: boolean;
+  error?: string;
 }> {
   let timeoutMs = 1500;
   if (typeof timeoutMsOrOptions === 'object' && timeoutMsOrOptions !== null) {
@@ -80,7 +84,12 @@ export function inPageWaitForDOMSettle(
       }
     };
 
-    const done = (settled: boolean, autocompleteSettled = false) => {
+    const done = (
+      settled: boolean,
+      autocompleteSettled = false,
+      unknown = false,
+      error?: string,
+    ) => {
       if (isDone) return;
       isDone = true;
       cleanup();
@@ -108,6 +117,8 @@ export function inPageWaitForDOMSettle(
         autocompleteSettled,
         confirmationTrap,
         trapCheckedInPage,
+        ...(unknown ? { unknown: true } : {}),
+        ...(error ? { error } : {}),
       });
     };
 
@@ -161,37 +172,57 @@ export function inPageWaitForDOMSettle(
         : quietPeriodMs;
 
     timeoutTimer = setTimeout(() => {
-      done(false);
+      done(
+        false,
+        false,
+        true,
+        isAutocomplete
+          ? 'No option owned by or newly mounted for the active input appeared before the observation window expired'
+          : 'Observation window expired before the DOM settled',
+      );
     }, maxTimeout);
 
     // Combobox option discovery loop
     if (isAutocomplete && typeof requestAnimationFrame === 'function') {
+      const ownedIds = (
+        field?.getAttribute('aria-controls') ||
+        field?.getAttribute('aria-owns') ||
+        ''
+      )
+        .split(/\s+/)
+        .filter(Boolean);
+      const optionIsVisible = (element: Element): boolean => {
+        const rect = element.getBoundingClientRect();
+        return (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.bottom > 0 &&
+          rect.top < window.innerHeight &&
+          (typeof (element as any).checkVisibility !== 'function' ||
+            (element as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }))
+        );
+      };
+      const initialOptions = new Set(
+        Array.from(document.querySelectorAll('[role="option"], [role="listbox"] > *')).filter(
+          optionIsVisible,
+        ),
+      );
+
       const checkCandidateOptions = () => {
         if (isDone) return;
-        const ids = (field?.getAttribute('aria-controls') || field?.getAttribute('aria-owns') || '')
-          .split(/\s+/)
-          .filter(Boolean);
-
-        const roots = ids.length
-          ? (ids.map((id) => document.getElementById(id)).filter(Boolean) as Element[])
-          : [document.body || document.documentElement];
-
-        const options = roots.flatMap((root) => [
-          ...root.querySelectorAll('[role="option"], [role="listbox"] > *'),
-        ]);
+        const roots = ownedIds
+          .map((id) => document.getElementById(id))
+          .filter(Boolean) as Element[];
+        const options = roots.length
+          ? roots.flatMap((root) => [
+              ...root.querySelectorAll('[role="option"], [role="listbox"] > *'),
+            ])
+          : Array.from(document.querySelectorAll('[role="option"], [role="listbox"] > *')).filter(
+              (option) => !initialOptions.has(option),
+            );
 
         frames++;
-        const hasVisibleOption = options.some((e) => {
-          const r = e.getBoundingClientRect();
-          return (
-            r.width > 0 &&
-            r.height > 0 &&
-            r.bottom > 0 &&
-            r.top < window.innerHeight &&
-            (typeof (e as any).checkVisibility !== 'function' ||
-              (e as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }))
-          );
-        });
+        const hasVisibleOption = options.some(optionIsVisible);
 
         if (frames >= 2 && hasVisibleOption) {
           done(true, true);
@@ -216,22 +247,21 @@ export function inPageWaitForDOMSettle(
       rAFId = requestAnimationFrame(rafLoop);
     }
 
-    quietTimer = setTimeout(() => {
+    const settleFromQuietWindow = () => {
+      if (isAutocomplete) return;
       if (frames >= 2 || typeof requestAnimationFrame !== 'function') {
         done(true);
       }
-    }, initialQuietMs);
+    };
+
+    quietTimer = setTimeout(settleFromQuietWindow, initialQuietMs);
 
     try {
       observer = new MutationObserver((mutations) => {
         if (isDone) return;
         mutationCount += mutations.length;
         if (quietTimer) clearTimeout(quietTimer);
-        quietTimer = setTimeout(() => {
-          if (frames >= 2 || typeof requestAnimationFrame !== 'function') {
-            done(true);
-          }
-        }, quietPeriodMs);
+        quietTimer = setTimeout(settleFromQuietWindow, quietPeriodMs);
       });
 
       const root = document.documentElement || document.body;
@@ -243,10 +273,17 @@ export function inPageWaitForDOMSettle(
           characterData: true,
         });
       } else {
-        done(true);
+        done(false, false, true, 'No document root was available to observe');
       }
-    } catch {
-      quietTimer = setTimeout(() => done(true), initialQuietMs);
+    } catch (observerError) {
+      done(
+        false,
+        false,
+        true,
+        `MutationObserver could not be installed: ${
+          observerError instanceof Error ? observerError.message : String(observerError)
+        }`,
+      );
     }
   });
 }
@@ -308,11 +345,28 @@ export async function waitForPageSettle(
       hasActiveNet,
       options?.action,
     ]);
-    const settleRes = results?.[0]?.result ?? {
-      settled: true,
-      durationMs: 0,
-      mutationsObserved: 0,
-    };
+    const inPageResult = results?.[0]?.result;
+    if (!inPageResult) {
+      return {
+        settled: false,
+        unknown: true,
+        durationMs: 0,
+        mutationsObserved: 0,
+        networkSettled: !hasActiveNet,
+        error: 'DOM settle observation returned no result',
+      };
+    }
+    const settleRes = inPageResult;
+    if (typeof settleRes.settled !== 'boolean') {
+      return {
+        settled: false,
+        unknown: true,
+        durationMs: settleRes.durationMs ?? 0,
+        mutationsObserved: settleRes.mutationsObserved ?? 0,
+        networkSettled: !hasActiveNet,
+        error: 'DOM settle observation returned an invalid settled state',
+      };
+    }
     settleRes.networkSettled = !hasActiveNet;
 
     // Check for secondary confirmation traps (e.g. "Discard draft?", "Discard post?")
@@ -328,9 +382,20 @@ export async function waitForPageSettle(
     }
 
     return settleRes;
-  } catch {
-    // If navigation happened or scripting was blocked, return gracefully
-    return { settled: true, durationMs: 0, mutationsObserved: 0, networkSettled: true };
+  } catch (settleError) {
+    // A navigation, blocked scripting, or missing frame means stability was
+    // never observed. Report that uncertainty instead of claiming success.
+    return {
+      settled: false,
+      unknown: true,
+      durationMs: 0,
+      mutationsObserved: 0,
+      networkSettled: !hasActiveNet,
+      error:
+        settleError instanceof Error
+          ? settleError.message
+          : `DOM settle observation failed: ${String(settleError)}`,
+    };
   }
 }
 

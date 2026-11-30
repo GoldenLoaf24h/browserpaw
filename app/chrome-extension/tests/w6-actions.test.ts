@@ -61,7 +61,7 @@ describe('BUG-17: Punch-Through regression in chrome_dismiss_overlay', () => {
     expect(withSessionSpy).not.toHaveBeenCalled();
   });
 
-  it('dispatches CDP physical click fallback only when in-page synthetic dismissal did NOT succeed', async () => {
+  it('dispatches CDP input only after the initial plan is verified against the active document', async () => {
     const raceCdpSpy = vi.spyOn(raceCdpModule, 'raceCdp').mockResolvedValue({} as any);
     const withSessionSpy = vi
       .spyOn(cdpSessionManager, 'withSession')
@@ -69,24 +69,18 @@ describe('BUG-17: Punch-Through regression in chrome_dismiss_overlay', () => {
         return fn({} as any);
       });
 
-    // In-page engine simulated: dismissedCount = 0 (synthetic event failed to dismiss React modal),
-    // but clickable overlay was identified at x=100, y=200
-    vi.spyOn(inPageEngine, 'executeInPage').mockResolvedValue([
-      {
-        result: {
-          dismissedCount: 0,
-          overlays: [
-            {
-              title: 'React Stubborn Dialog',
-              buttonText: 'Close',
-              action: 'clicked_close_button',
-              x: 100,
-              y: 200,
-            },
-          ],
+    vi.spyOn(inPageEngine, 'executeInPage')
+      .mockResolvedValueOnce([
+        {
+          documentId: 'dialog-document',
+          result: {
+            dismissedCount: 0,
+            overlays: [{ action: 'close_control_ready', targetId: 1, dismissed: false }],
+          },
         },
-      },
-    ] as any);
+      ] as any)
+      .mockResolvedValueOnce([{ result: { dismissed: false, point: { x: 100, y: 200 } } }] as any)
+      .mockResolvedValueOnce([{ result: { dismissed: true } }] as any);
 
     const res = await dismissOverlayTool.execute({
       tabId: 701,

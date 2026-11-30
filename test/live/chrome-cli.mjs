@@ -3,16 +3,19 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, writeFile, mkdir, rm, cp } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, readFile, writeFile, mkdir, rm, cp } from 'node:fs/promises';
+import { dirname, join, relative, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { runChromeBenchmark, serveBenchmarkForm } from './chrome-benchmark.mjs';
 
 const exec = promisify(execFile);
 const chrome = process.env.BROWSERPAW_TEST_CHROME;
 if (!chrome) throw new Error('Point BROWSERPAW_TEST_CHROME at Chrome for Testing.');
+const benchmarkOnly = process.env.BROWSERPAW_TEST_BENCHMARK === 'only';
+const benchmarkEnabled = benchmarkOnly || process.env.BROWSERPAW_TEST_BENCHMARK === '1';
 let cli = resolve(process.env.BROWSERPAW_TEST_CLI ?? 'app/native-server/dist/v5/cli.cjs');
 const output = resolve(process.env.BROWSERPAW_TEST_RECEIPTS ?? '.artifacts/cli-live');
 await mkdir(output, { recursive: true });
@@ -33,6 +36,35 @@ const env = {
 const productionHost = 'com.browserpaw.nativehost';
 const registration = 'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\' + productionHost;
 const report = { status: 'failed', checks: [], startedAt: new Date().toISOString() };
+
+function digestArtifactMap(artifacts) {
+  const lines = Object.keys(artifacts)
+    .sort()
+    .map((relPath) => `${relPath}:${artifacts[relPath]}`);
+  return createHash('sha256').update(lines.join('\n')).digest('hex');
+}
+
+async function digestDirectory(dir) {
+  const files = [];
+  const walk = async (current) => {
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.isFile() && entry.name !== 'browserpaw-build.json') {
+        files.push(relative(dir, full).split('\\').join('/'));
+      }
+    }
+  };
+  await walk(dir);
+  const hash = createHash('sha256');
+  for (const relPath of files.sort()) {
+    hash.update(`path:${relPath}\0`);
+    hash.update(await readFile(join(dir, relPath)));
+    hash.update('\0');
+  }
+  return { digest: hash.digest('hex'), fileCount: files.length };
+}
 let browser;
 let registered = false;
 let dispatched = 0;
@@ -73,6 +105,7 @@ const fixture = createServer((request, response) => {
       '<!doctype html><meta charset="utf-8"><title>Recipe Target Page</title><h1>Recipe Target Heading</h1>',
     );
   }
+  if (benchmarkEnabled && serveBenchmarkForm(request, response)) return;
   if (request.url === '/slow-destination') {
     response.setHeader('content-type', 'text/html; charset=utf-8');
     setTimeout(() => {
@@ -109,30 +142,56 @@ const fixture = createServer((request, response) => {
   }
   response.end(`<!doctype html><meta charset="utf-8"><title>BrowserPaw test</title>
   <label>Public name<input id="name"></label>
+  <section id="time-samples"><span id="appointment">12:30</span> <span id="countdown" role="timer">12:30</span></section>
   <div id="editor" role="textbox" aria-label="Editor" contenteditable="true">Empty draft</div>
   <button id="reveal" onclick="document.body.append('Dynamic result')">Reveal</button>
   <label>Choice<select id="choice"><option value="one">One</option><option value="two">Two</option></select></label>
+  <label><input type="checkbox" id="updates"> Receive updates</label>
+  <svg hidden><symbol id="pin-symbol"><title>Pin item</title><path d="M0 0H10V10H0Z"/></symbol></svg>
+  <button id="pin" aria-pressed="false"><svg width="12" height="12"><use href="#pin-symbol"/></svg></button>
   <label>Colors<select id="colors" multiple><option value="blue">Blue</option><option value="red">Red</option></select></label>
   <label>Upload<input type="file" id="upload"></label><iframe src="/frame"></iframe>
   <p><button id="dialog" onclick="alert('fixture alert')">Alert fixture</button></p>
+  <dialog id="notice" aria-label="Notice"><button onclick="this.parentElement.close()">Close</button></dialog>
   <p><a href="/file">Download fixture</a></p><nav><a href="/main-link">Main link</a></nav>
-  <form method="post" action="/"><button type="submit">Submit fixture form</button></form>`);
+  <form method="post" action="/"><button type="submit">Submit fixture form</button></form>
+  <label>Controlled choice<select id="controlled-choice"><option value="old">Old</option><option value="new">New</option></select></label>
+  <script>
+    globalThis.widgetEvents = [];
+    globalThis.controlledChangeCount = 0;
+    document.getElementById('controlled-choice').addEventListener('change', (event) => {
+      controlledChangeCount++;
+      const control = event.target;
+      queueMicrotask(() => { control.value = 'old'; });
+    });
+    for (const type of ['input', 'change']) {
+      document.addEventListener(type, (event) => {
+        if (['choice', 'updates'].includes(event.target.id)) {
+          widgetEvents.push(event.target.id + ':' + type);
+        }
+      });
+    }
+  </script>`);
 });
 
-async function run(label, args, expected = 0) {
-  const expectedCodes = Array.isArray(expected) ? expected : [expected];
+function invokeCli(args) {
   const separator = args.indexOf('--');
   const jsonArgs =
     separator < 0
       ? [...args, '--json']
       : [...args.slice(0, separator), '--json', ...args.slice(separator)];
+  return exec(process.execPath, [cli, ...jsonArgs], {
+    env,
+    timeout: 40000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+}
+
+async function run(label, args, expected = 0) {
+  const expectedCodes = Array.isArray(expected) ? expected : [expected];
   let result;
   try {
-    result = await exec(process.execPath, [cli, ...jsonArgs], {
-      env,
-      timeout: 40000,
-      maxBuffer: 8 * 1024 * 1024,
-    });
+    result = await invokeCli(args);
     assert.ok(expectedCodes.includes(0));
   } catch (error) {
     if (typeof error.stdout === 'string')
@@ -283,6 +342,15 @@ try {
       `Missing packaged extension under ${join(dirname(cli), 'extension')}. Run node app/native-server/scripts/pack-assets.cjs or pass a packed CLI.`,
     );
   }
+  const sourceExtensionDir = join(dirname(cli), 'extension');
+  const sourceProvenancePath = join(sourceExtensionDir, 'browserpaw-build.json');
+  assert.ok(
+    existsSync(sourceProvenancePath),
+    `Packed CLI must include extension provenance at ${sourceProvenancePath}`,
+  );
+  const sourceProvenance = JSON.parse(await readFile(sourceProvenancePath, 'utf8'));
+  report.sourceBuildId = sourceProvenance.buildId;
+  report.sourceArtifactDigest = digestArtifactMap(sourceProvenance.artifacts || {});
   if (process.platform === 'win32') {
     const testHost = 'com.browserpaw.fixture_' + randomUUID().replaceAll('-', '');
     const portProbe = createServer();
@@ -310,6 +378,16 @@ try {
     env.BROWSERPAW_PORT = String(testPort);
     report.isolatedHostName = testHost;
     report.isolatedPort = testPort;
+    // Hash the whole isolated bundle (CLI, host, background, skill, recipes) so
+    // the variant digest covers every rewritten or copied test byte, not just
+    // the extension folder.
+    const isolatedVariant = await digestDirectory(isolated);
+    report.isolatedVariantDigest = isolatedVariant.digest;
+    report.isolatedVariantFileCount = isolatedVariant.fileCount;
+    report.isolatedRewriteApplied = true;
+  } else {
+    report.isolatedVariantDigest = report.sourceArtifactDigest;
+    report.isolatedRewriteApplied = false;
   }
   registered = true;
   const setup = await run('setup', ['setup']);
@@ -369,6 +447,16 @@ try {
   assert.equal(status.extension.buildId, build.buildId);
   report.buildId = status.extension.buildId;
   report.extensionVersion = status.extension.manifestVersion;
+  if (benchmarkOnly) report.mode = 'benchmark';
+  if (benchmarkEnabled)
+    await runChromeBenchmark(url, invokeCli, report, join(env.BROWSERPAW_HOME, 'out'));
+  if (!benchmarkOnly) await runAcceptance({ url, loaded, setup, build, firstHost });
+  report.status = 'passed';
+} finally {
+  await teardown();
+}
+
+async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   const windowModeBefore = await run('doctor-before-window-mode', ['doctor']);
   const windowModeWasEnabled = windowModeBefore.host.extension.checks.some(
     (check) => check.name === 'Window Isolation Mode' && /Mode: window/.test(check.detail),
@@ -554,10 +642,9 @@ try {
     '--out',
     join(root, 'response.json'),
   ]);
-  assert.equal(
-    JSON.parse(await readFile(responseBody.outputPath, 'utf8')).fixture,
-    'native-response',
-  );
+  const responseBodyBytes = await readFile(responseBody.outputPath);
+  assert.equal(JSON.parse(responseBodyBytes).fixture, 'native-response');
+  assert.equal(responseBody.file.bytes, responseBodyBytes.byteLength);
   await task('network-body-stop', ['network', 'stop']);
   await task('emulate-viewport', ['emulate', '--viewport', '420x700']);
   const viewport = await task('emulate-read-width', ['eval', 'innerWidth']);
@@ -566,7 +653,22 @@ try {
   const pdf = await task('print-pdf', ['pdf', '--out', join(root, 'page.pdf')]);
   assert.equal((await readFile(pdf.outputPath)).subarray(0, 4).toString(), '%PDF');
   const ownedTabId = opened.task.currentTabId;
+  const timeScope = ['--scope', '#time-samples > span'];
+  const timeBaseline = await task('observe-time-baseline', ['observe', ...timeScope, '--delta']);
+  assert.match(timeBaseline.treeString, /#appointment/);
+  assert.match(timeBaseline.treeString, /#countdown/);
+  await task('update-time-samples', [
+    'eval',
+    'document.querySelectorAll("#time-samples > span").forEach(el => el.textContent = "12:29")',
+  ]);
+  const timeDelta = await task('observe-time-delta', ['observe', ...timeScope, '--delta']);
+  assert.equal(timeDelta.isDelta, true);
+  assert.deepEqual(
+    timeDelta.modified.map((element) => [element.attributes?.id, element.text]),
+    [['appointment', '12:29']],
+  );
   let observed = await task('observe', ['observe']);
+  assert.match(observed.treeString, /"Pin item".*#pin.*pressed=false/);
   const lookup = (label) => {
     const rows = observed.treeString.split('\n').filter((line) => line.includes(label));
     const match = rows.map((line) => /^\s*\[(\d+)\]/.exec(line)).find(Boolean);
@@ -576,6 +678,33 @@ try {
   await task('fill-label', ['fill', 'label:Public name', '示例']);
   await task('fill-rich', ['fill', 'css:#editor', 'Line one\n第二行']);
   await task('select', ['select', 'css:#choice', 'two']);
+  await task('fill-checkbox', ['fill', 'css:#updates', 'true']);
+  await task('fill-checkbox-repeat', ['fill', 'css:#updates', 'true']);
+  const widgetEvents = await task('verify-widget-events', ['eval', 'widgetEvents']);
+  assert.deepEqual(widgetEvents.resultValue, [
+    'choice:input',
+    'choice:change',
+    'updates:input',
+    'updates:change',
+  ]);
+  assert.deepEqual(JSON.parse(widgetEvents.result), widgetEvents.resultValue);
+  const controlled = await task(
+    'select-controlled-rollback',
+    ['select', 'css:#controlled-choice', 'new'],
+    4,
+  );
+  assert.equal(controlled.outcome, 'unknown');
+  assert.equal(controlled.error.retry, false);
+  const controlledState = await task('verify-controlled-select-once', [
+    'eval',
+    '({value: document.getElementById("controlled-choice").value, changes: controlledChangeCount})',
+  ]);
+  assert.deepEqual(controlledState.resultValue, { value: 'old', changes: 1 });
+  await task('show-fixture-overlay', ['eval', 'document.querySelector("#notice").showModal()']);
+  const dismissed = await task('dismiss-fixture-overlay', ['dismiss', '--max', '1']);
+  assert.equal(dismissed.dismissedCount, 1);
+  const dismissAgain = await task('dismiss-closed-fixture-overlay', ['dismiss', '--max', '1']);
+  assert.equal(dismissAgain.dismissedCount, 0);
   observed = await task('observe-colors', ['observe']);
   await task('multi-select', ['select', lookup('#colors'), 'blue', 'red']);
   await task('click-ref', ['click', lookup('Reveal')]);
@@ -587,6 +716,7 @@ try {
   assert.match(JSON.stringify(values), /示例/);
   assert.match(JSON.stringify(values), /第二行/);
   assert.equal(JSON.parse(values.result).choice, 'two');
+  assert.equal(values.resultValue.choice, 'two');
   const frame = await task('frame-inventory', [
     'eval',
     'document.querySelector("iframe").contentDocument.querySelector("#inner").id',
@@ -686,7 +816,7 @@ try {
       steps: [['text', 'css:#reveal']],
     }),
   );
-  await task('recipe-save', ['recipe', 'save', recipe]);
+  await run('recipe-save', ['recipe', 'save', recipe]);
   await task('recipe-validate', ['recipe', 'validate', 'test-fixture']);
   const foundRecipe = await run('recipe-find', ['recipe', 'find', 'reveal']);
   assert.equal(foundRecipe.matches[0].id, 'test-fixture');
@@ -724,7 +854,7 @@ try {
     'css:#name',
   ]);
   await task('recipe-validate-repair', ['recipe', 'validate', 'test-fixture']);
-  await task('recipe-remove', ['recipe', 'rm', 'test-fixture']);
+  await run('recipe-remove', ['recipe', 'rm', 'test-fixture']);
   const clearedSkill = await readFile(join(setup.skillPath, 'SKILL.md'), 'utf8');
   assert.doesNotMatch(clearedSkill, /test-fixture/);
   const screenshot = join(output, `screenshot-${build.buildId}.png`);
@@ -754,6 +884,32 @@ try {
   ]);
   assert.equal(await readFile(downloaded.filePath, 'utf8'), 'browserpaw fixture download');
   await task('task-borrow', ['task', 'borrow', String(external.tabId)]);
+  const borrowed = ['--tab', String(external.tabId)];
+  const repeatBorrow = await task('task-borrow-again', ['task', 'borrow', String(external.tabId)]);
+  assert.equal(repeatBorrow.task.pages.filter((page) => page.tabId === external.tabId).length, 1);
+  const beforeBorrowedNav = await run('tabs-before-borrowed-nav', ['tabs']);
+  const fixtureTab = ({ windows }) =>
+    windows.flatMap(({ tabs }) => tabs).find(({ tabId }) => tabId === external.tabId);
+  assert.equal(fixtureTab(beforeBorrowedNav)?.active, true);
+  const borrowedNav = await task('nav-active-borrowed-tab', [
+    'nav',
+    url + '/borrowed-next',
+    ...borrowed,
+  ]);
+  assert.equal(borrowedNav.tabId, external.tabId);
+  const afterBorrowedNav = await run('tabs-after-borrowed-nav', ['tabs']);
+  const tabIds = ({ windows }) =>
+    windows.flatMap(({ tabs }) => tabs.map(({ tabId }) => tabId)).sort();
+  assert.deepEqual(tabIds(afterBorrowedNav), tabIds(beforeBorrowedNav));
+  assert.equal(fixtureTab(afterBorrowedNav)?.isAgentManaged, false);
+  const observedBorrowedNav = await task('observe-navigated-borrowed-tab', [
+    'observe',
+    ...borrowed,
+  ]);
+  assert.equal(observedBorrowedNav.tabUrl, url + '/borrowed-next');
+  await task('adopt-navigated-borrowed-tab', ['task', 'resume', '--adopt']);
+  await task('restore-borrowed-fixture-url', ['nav', url + '/borrowed', ...borrowed]);
+  await task('adopt-restored-borrowed-tab', ['task', 'resume', '--adopt']);
   const owned = ['--tab', String(ownedTabId)];
   const pageBefore = opened.task.pages.find((page) => page.tabId === ownedTabId);
   observed = await task('observe-before-submit', ['observe', ...owned]);
@@ -934,8 +1090,9 @@ try {
     url + '/cleanup-target',
   ]);
   await run('unowned-close', ['tab', 'close', String(unownedCloseTarget.tabId)]);
-  report.status = 'passed';
-} finally {
+}
+
+async function teardown() {
   fixture.close();
   fixture.closeAllConnections();
   const chromeRunning = () => browser && browser.exitCode === null && browser.signalCode === null;

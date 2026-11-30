@@ -104,7 +104,7 @@ export function dispatchPage(
   const [first, second] = command.operands;
 
   if (name === 'tabs') {
-    const limit = limitOption(command, 50);
+    const limit = options.limit === undefined ? undefined : limitOption(command, 50);
     if (options.content) {
       argumentCount(command, 1, Infinity);
       return run(
@@ -118,11 +118,33 @@ export function dispatchPage(
       );
     }
     return withInventory(run, (windows) => {
-      if (command.operands.length === 0)
+      if (command.operands.length === 0 && limit === undefined)
         return {
           content: [{ type: 'text', text: JSON.stringify({ windows }) }],
           structuredContent: { windows },
         };
+      if (command.operands.length === 0 && limit !== undefined) {
+        let remaining = limit;
+        let total = 0;
+        const limitedWindows = windows
+          .map((window) => {
+            const tabs = (Array.isArray(window.tabs) ? window.tabs : []).filter(
+              (tab): tab is Fields =>
+                Boolean(tab) && typeof tab === 'object' && !Array.isArray(tab),
+            );
+            total += tabs.length;
+            const visible = tabs.slice(0, remaining);
+            remaining -= visible.length;
+            return { ...window, tabs: visible };
+          })
+          .filter((window) => window.tabs.length > 0);
+        return json({
+          count: limit - Math.max(remaining, 0),
+          totalMatches: total,
+          truncated: total > limit,
+          windows: limitedWindows,
+        });
+      }
 
       const query = command.operands.join(' ').toLocaleLowerCase();
       const matches = windows.flatMap((window) =>
@@ -139,10 +161,10 @@ export function dispatchPage(
       );
       return json({
         query: command.operands.join(' '),
-        count: Math.min(matches.length, limit),
+        count: Math.min(matches.length, limit ?? 50),
         totalMatches: matches.length,
-        truncated: matches.length > limit,
-        tabs: matches.slice(0, limit),
+        truncated: matches.length > (limit ?? 50),
+        tabs: matches.slice(0, limit ?? 50),
       });
     });
   }
@@ -266,7 +288,10 @@ export function dispatchPage(
 
     if (options.content) {
       argumentCount(command, 0);
-      return;
+      return run('chrome_get_markdown', {
+        fit: true,
+        ...(options.limit === undefined ? {} : { limit: limitOption(command, 50) }),
+      });
     }
 
     if (options.links) {
@@ -292,13 +317,22 @@ export function dispatchPage(
     argumentCount(command, 0, 1);
     if (options.until !== undefined && options.selector !== undefined)
       throw new CommandError('Select either --until TEXT or --selector CSS.');
+    if (options.up && options.down)
+      throw new CommandError('Select either --up or --down for scroll.');
+    if (options.top && options.bottom)
+      throw new CommandError('Select either --top or --bottom for scroll.');
+    if ((options.up || options.top) && (options.down || options.bottom))
+      throw new CommandError('Select one scroll direction.');
     const target = first ? parseTarget(first) : {};
+    const edge = options.top ? 'top' : options.bottom ? 'bottom' : undefined;
     return run('chrome_smart_scroll', {
       until: {
         ...(typeof options.until === 'string' ? { query: options.until } : {}),
         ...(typeof options.selector === 'string' ? { selector: options.selector } : {}),
         ...(target.selector ? { containerSelector: target.selector } : {}),
-        direction: options.up ? 'up' : 'down',
+        ...(target.index ? { containerRef: target.index } : {}),
+        direction: options.up || options.top ? 'up' : 'down',
+        ...(edge ? { edge } : {}),
         ...(options.max === undefined
           ? {}
           : { maxSteps: integer(options.max, 'Maximum steps', 1, 1000) }),

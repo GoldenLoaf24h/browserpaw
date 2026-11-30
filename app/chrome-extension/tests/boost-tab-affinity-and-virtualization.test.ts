@@ -13,6 +13,17 @@ import { readDOMTool } from '../entrypoints/background/tools/browser/read-dom';
 import * as engine from '../entrypoints/background/tools/browser/in-page-engine';
 import { cdpSessionManager } from '../utils/cdp-session-manager';
 
+function dismissAt(target: HTMLElement) {
+  const original = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => target });
+  try {
+    return inPageDismissOverlays({ maxDismissals: 1 });
+  } finally {
+    if (original) Object.defineProperty(document, 'elementFromPoint', original);
+    else Reflect.deleteProperty(document, 'elementFromPoint');
+  }
+}
+
 describe('Auto Tab Affinity Handover, Viewport Virtualization & Universal Framework Support', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
@@ -1105,7 +1116,7 @@ describe('Auto Tab Affinity Handover, Viewport Virtualization & Universal Framew
       modal.appendChild(closeBtn);
       document.body.appendChild(modal);
 
-      const dismissRes = inPageDismissOverlays({ maxDismissals: 1 });
+      const dismissRes = dismissAt(closeBtn);
       expect(dismissRes.dismissedCount).toBe(1);
       expect(clicked).toBe(true);
       expect(dismissRes.overlays[0].action).toBe('clicked_close_button');
@@ -1180,7 +1191,7 @@ describe('Auto Tab Affinity Handover, Viewport Virtualization & Universal Framew
       elDialog.appendChild(headerBtn);
       document.body.appendChild(elDialog);
 
-      const dismissRes = inPageDismissOverlays({ maxDismissals: 1 });
+      const dismissRes = dismissAt(headerBtn);
       expect(dismissRes.dismissedCount).toBe(1);
       expect(elClicked).toBe(true);
       expect(dismissRes.overlays[0].buttonSelector).toContain('el-dialog__headerbtn');

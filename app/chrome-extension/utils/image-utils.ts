@@ -42,7 +42,27 @@ export async function stitchImages(
   totalWidthPx: number,
   totalHeightPx: number,
 ): Promise<OffscreenCanvas> {
-  let safeWidth = Math.max(1, Math.round(totalWidthPx));
+  // Callers may pass the document width while each vertical slice only covers
+  // the viewport width. Allocating the wider canvas leaves a blank strip on the
+  // right. Probe the first slice and stitch at the width that was actually
+  // captured; the caller reports the resulting coverage.
+  let contentWidthPx = Math.max(1, Math.round(totalWidthPx));
+  if (parts.length > 0) {
+    let probe: ImageBitmap | null = null;
+    try {
+      probe = await createImageBitmapFromUrl(parts[0].dataUrl);
+      const probeWidth = Number(probe.width);
+      if (Number.isFinite(probeWidth) && probeWidth > 0) {
+        contentWidthPx = Math.min(contentWidthPx, Math.round(probeWidth));
+      }
+    } catch {
+      // Keep the requested width; individual parts are still clipped to it.
+    } finally {
+      if (probe && typeof probe.close === 'function') probe.close();
+    }
+  }
+
+  let safeWidth = Math.max(1, contentWidthPx);
   let safeHeight = Math.max(1, Math.round(totalHeightPx));
   let scale = 1.0;
 
@@ -91,10 +111,11 @@ export async function stitchImages(
           sHeight = safeHeight - dy;
         }
         if (sHeight <= 0) continue;
-        ctx.drawImage(img, sx, sy, sWidth, sHeight, 0, dy, sWidth, sHeight);
+        const dw = Math.min(sWidth, safeWidth);
+        ctx.drawImage(img, sx, sy, dw, sHeight, 0, dy, dw, sHeight);
       } else {
         const dy = Math.round(part.y * scale);
-        const dw = Math.round(sWidth * scale);
+        const dw = Math.min(Math.round(sWidth * scale), safeWidth);
         let dh = Math.round(sHeight * scale);
         if (dy + dh > safeHeight) {
           dh = safeHeight - dy;

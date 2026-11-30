@@ -72,15 +72,21 @@ function filterNetworkShow(command: ParsedCommand, result: CallToolResult): Call
     );
     if (body !== undefined) compact.responseBody = { chars: body.length };
     const resource = result.content.find(
-      (block): block is Extract<CallToolResult['content'][number], { type: 'resource' }> =>
-        block.type === 'resource' && Boolean(block.resource?.blob),
+      (
+        block,
+      ): block is Extract<CallToolResult['content'][number], { type: 'resource' }> & {
+        resource: { blob: string };
+      } =>
+        block.type === 'resource' &&
+        typeof block.resource?.blob === 'string' &&
+        block.resource.blob.length > 0,
     );
     const file = resource
       ? {
           path: null,
           name: `network-${id}.txt`,
           mimeType: resource.resource.mimeType || 'text/plain',
-          bytes: Math.floor((String(resource.resource.blob).length * 3) / 4),
+          bytes: Buffer.byteLength(resource.resource.blob, 'base64'),
           outputPath: command.options.out,
           resourceUri: resource.resource.uri,
           source: 'resource' as const,

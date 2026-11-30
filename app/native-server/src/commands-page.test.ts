@@ -49,6 +49,36 @@ describe('page command dispatch', () => {
     });
   });
 
+  it('honors --limit for an unqueried tab inventory and forwards it to content extraction', async () => {
+    const run = jest.fn(async (name: string) =>
+      name === 'chrome_get_markdown'
+        ? result({ content: 'text' })
+        : result({
+            windows: [
+              {
+                windowId: 1,
+                tabs: [
+                  { tabId: 11, title: 'One', url: 'https://one.example/' },
+                  { tabId: 12, title: 'Two', url: 'https://two.example/' },
+                ],
+              },
+              { windowId: 2, tabs: [{ tabId: 21, title: 'Three', url: 'https://three.example/' }] },
+            ],
+          }),
+    ) as CommandRun;
+
+    const tabs = await dispatchPage(command('tabs', [], { limit: '1' }), run);
+    expect(tabs?.structuredContent).toMatchObject({
+      count: 1,
+      totalMatches: 3,
+      truncated: true,
+      windows: [{ windowId: 1, tabs: [{ tabId: 11 }] }],
+    });
+
+    await dispatchPage(command('text', [], { content: true, limit: '1' }), run);
+    expect(run).toHaveBeenLastCalledWith('chrome_get_markdown', { fit: true, limit: 1 });
+  });
+
   it('leaves plain text on the coordinator dispatcher', async () => {
     const run = jest.fn(async () => result({})) as CommandRun;
     expect(dispatchPage(command('text', ['css:main']), run)).toBeUndefined();
@@ -129,6 +159,40 @@ describe('page command dispatch', () => {
         maxSteps: 20,
         stepPx: 400,
         timeoutMs: 5000,
+      },
+    });
+  });
+
+  it('rejects conflicting scroll directions and preserves explicit until targets', async () => {
+    const run = jest.fn(async () => result({ found: true })) as CommandRun;
+    expect(() =>
+      dispatchPage(command('scroll', [], { until: 'Next', top: true, bottom: true }), run),
+    ).toThrow('--top or --bottom');
+    expect(() =>
+      dispatchPage(command('scroll', [], { until: 'Next', up: true, down: true }), run),
+    ).toThrow('--up or --down');
+
+    await dispatchPage(
+      command('scroll', ['css:#results'], { until: 'Next', top: true, regex: true }),
+      run,
+    );
+    expect(run).toHaveBeenCalledWith('chrome_smart_scroll', {
+      until: {
+        query: 'Next',
+        containerSelector: '#results',
+        direction: 'up',
+        edge: 'top',
+        isRegex: true,
+      },
+    });
+
+    await dispatchPage(command('scroll', ['12'], { selector: '#next', bottom: true }), run);
+    expect(run).toHaveBeenLastCalledWith('chrome_smart_scroll', {
+      until: {
+        selector: '#next',
+        containerRef: 12,
+        direction: 'down',
+        edge: 'bottom',
       },
     });
   });

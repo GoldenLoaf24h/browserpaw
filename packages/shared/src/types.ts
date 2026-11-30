@@ -30,6 +30,20 @@ export interface NativeMessage<P = any, E = any> {
   error?: E;
 }
 
+export interface TaskExecutionGuard {
+  tabId: number;
+  documentId: string;
+  browserInstanceId: string;
+}
+
+/**
+ * Compatibility shape consumed by extension builds that still verify exact
+ * task navigation through `taskNavigationTarget`.
+ */
+export interface TaskNavigationTarget extends TaskExecutionGuard {
+  agentManaged: boolean;
+}
+
 // ============================================================
 // browser-use DOM Engine & Batch Pipeline Types
 // ============================================================

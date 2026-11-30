@@ -417,10 +417,14 @@ describe('fully covered controls in standard observation', () => {
     const field = document.querySelector('input')!;
     const cover = document.querySelector('#cover') as HTMLElement;
     cover.style.position = mode === 'co-moving sibling' ? 'absolute' : 'fixed';
-    const isFullscreen = mode === 'classless fullscreen scrim';
+    const isFullscreen = mode === 'classless fullscreen scrim' || mode === 'backdrop';
     const top = isFullscreen ? 0 : innerHeight - 100;
     const height = isFullscreen ? innerHeight : 100;
-    if (mode === 'modal') cover.setAttribute('role', 'dialog');
+    if (mode === 'modal') {
+      cover.setAttribute('role', 'dialog');
+      cover.setAttribute('aria-modal', 'true');
+      document.body.setAttribute('inert', '');
+    }
     if (mode === 'backdrop') cover.className = 'modal-backdrop';
     if (mode === 'pinned field') field.style.position = 'fixed';
     if (mode === 'scroll-locked page') document.body.style.overflow = 'hidden';
@@ -462,7 +466,7 @@ describe('fully covered controls in standard observation', () => {
     expect(snapshot.indexedElements).toHaveLength(0);
   });
 
-  it('does not trigger unnecessary auto-scroll when covered only by a non-blocking low-opacity layer', () => {
+  it('treats a low-opacity external hit target as a real pointer blocker', () => {
     document.body.innerHTML = `
       <input id="clear-field" placeholder="Under watermark">
       <div id="watermark" style="position:fixed;opacity:0.1">Watermark</div>
@@ -476,6 +480,8 @@ describe('fully covered controls in standard observation', () => {
 
     const scrollBySpy = vi.spyOn(window, 'scrollBy').mockImplementation(() => {});
     extractElementLocationDetails(field, true);
-    expect(scrollBySpy).not.toHaveBeenCalled();
+    // Opacity is a paint property, not a click-through grant. The watermark
+    // receives the pointer, so the field is not proven reachable at that point.
+    expect(scrollBySpy).toHaveBeenCalled();
   });
 });

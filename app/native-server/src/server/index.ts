@@ -1,11 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { writeFile, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, writeFile, rename, rm } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { commandLockKey, parseCommand, CURRENT_VERSION } from 'chrome-mcp-shared';
+import { commandLockKeys, parseCommand, CURRENT_VERSION } from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
 import { CommandError, dispatchCommand } from '../command-dispatch';
 import { tryParseCallResult } from '../browser-tasks';
+import { readTaskLedger, taskLedgerFile } from '../browser-task-ledger';
 import { initializeBridgeToken, isValidBridgeToken, TOKEN_DIR } from './token';
 
 export { getBridgeToken, isValidBridgeToken } from './token';
@@ -37,8 +39,10 @@ async function body(request: IncomingMessage) {
 }
 
 export class Server {
+  private readonly instanceId = randomUUID();
   private host: NativeMessagingHost | null = null;
   private starting?: Promise<void>;
+  private buildFingerprint?: string;
   private readonly requests = new Map<string, AbortController>();
   private readonly context = new Set<string>();
   private readonly discoveryPath = join(TOKEN_DIR, 'host.json');
@@ -88,6 +92,7 @@ export class Server {
           throw error;
         }
       }
+      this.buildFingerprint ??= await this.computeBuildFingerprint();
       const temporary = this.discoveryPath + '.' + process.pid + '.tmp';
       try {
         await writeFile(
@@ -97,6 +102,9 @@ export class Server {
             pid: process.pid,
             version: CURRENT_VERSION,
             protocol: 1,
+            service: 'browserpaw-native-host',
+            instanceId: this.instanceId,
+            ...(this.buildFingerprint ? { buildFingerprint: this.buildFingerprint } : {}),
           }),
           { flag: 'wx', mode: 0o600 },
         );
@@ -124,12 +132,38 @@ export class Server {
     });
   }
 
+  private async computeBuildFingerprint(): Promise<string | undefined> {
+    const entry = process.argv[1];
+    const candidates = [
+      ...(entry && (basename(entry) === 'host.cjs' || basename(entry) === 'index.ts')
+        ? [entry]
+        : []),
+      join(__dirname, 'host.cjs'),
+    ];
+    for (const candidate of candidates) {
+      try {
+        const bytes = await readFile(candidate);
+        return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+      } catch {
+        // Try the next candidate; source tests do not ship a bundled host.cjs.
+      }
+    }
+    return undefined;
+  }
+
   private async dispatch(request: IncomingMessage, reply: ServerResponse) {
     const host = request.headers.host;
     if (host !== `127.0.0.1:${this.port}` || request.headers.origin)
       return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
     if (request.method === 'GET' && request.url === '/ping')
-      return send(reply, 200, { status: 'ok' });
+      return send(reply, 200, {
+        status: 'ok',
+        service: 'browserpaw-native-host',
+        version: CURRENT_VERSION,
+        protocol: 1,
+        instanceId: this.instanceId,
+        pid: process.pid,
+      });
     const token = request.headers['x-browserpaw-token'];
     if (typeof token !== 'string' || !isValidBridgeToken(token))
       return send(reply, 401, {
@@ -150,6 +184,9 @@ export class Server {
       return send(reply, 200, {
         protocol: 1,
         version: CURRENT_VERSION,
+        service: 'browserpaw-native-host',
+        instanceId: this.instanceId,
+        ...(this.buildFingerprint ? { buildFingerprint: this.buildFingerprint } : {}),
         connected,
         pid: process.pid,
         port: this.port,
@@ -193,9 +230,8 @@ export class Server {
     } catch (error) {
       throw new CommandError(error instanceof Error ? error.message : String(error));
     }
-    const key =
-      command.name === 'task cancel' ? undefined : commandLockKey(command.options, command.name);
-    if (this.requests.has(requestId) || (key && this.context.has(key)))
+    const keys = command.name === 'task cancel' ? [] : await this.resolveCommandLocks(command);
+    if (this.requests.has(requestId) || keys.some((key) => this.context.has(key)))
       return send(reply, 409, {
         code: 'busy',
         message: 'A command is already running for this page, task, or profile command group.',
@@ -203,7 +239,7 @@ export class Server {
     const controller = new AbortController();
     const abort = () => controller.abort();
     this.requests.set(requestId, controller);
-    if (key) this.context.add(key);
+    for (const key of keys) this.context.add(key);
     reply.once('close', abort);
     try {
       const result = await dispatchCommand(command, controller.signal, input);
@@ -211,8 +247,29 @@ export class Server {
     } finally {
       reply.removeListener('close', abort);
       this.requests.delete(requestId);
-      if (key) this.context.delete(key);
+      for (const key of keys) this.context.delete(key);
     }
+  }
+
+  private async resolveCommandLocks(command: ReturnType<typeof parseCommand>): Promise<string[]> {
+    const keys = new Set(commandLockKeys(command.options, command.name, command.operands));
+    if (typeof command.options.task !== 'string') return [...keys];
+    try {
+      const { ledger } = await readTaskLedger(taskLedgerFile());
+      const task = ledger.tasks[command.options.task];
+      if (!task) return [...keys];
+      for (const page of task.pages) {
+        if (page.state === 'active' && Number.isSafeInteger(page.tabId) && page.tabId > 0)
+          keys.add(`tab:${page.tabId}`);
+      }
+      for (const pending of task.pendingCreations) {
+        if (Number.isSafeInteger(pending.tabId) && (pending.tabId as number) > 0)
+          keys.add(`tab:${pending.tabId}`);
+      }
+    } catch {
+      // A missing or unreadable ledger still keeps the task-level lock.
+    }
+    return [...keys];
   }
 }
 

@@ -21,6 +21,7 @@ import {
   readFormObservationMetadata,
   withinObservationFocusScope,
 } from './dom-indexer';
+import { resolveAriaRole } from './dom-indexer/aria-roles';
 
 /**
  * BrowserPaw Ultrafast Atomic DOM Snapshot & Perception Engine
@@ -345,6 +346,8 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     'textbox',
     'searchbox',
     'spinbutton',
+    'slider',
+    'listbox',
   ];
 
   const selector =
@@ -358,21 +361,10 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
   const candidateSelector = actionSelector + ',' + liveSelector;
 
   const getRole = (e: Element): string | null => {
-    const explicit = e.getAttribute('role');
-    if (explicit && roles.includes(explicit)) return explicit;
-    if (e.tagName === 'BUTTON' || e.tagName === 'SUMMARY') return 'button';
-    if (e.tagName === 'A') return 'link';
-    if (e.tagName === 'SELECT') return 'combobox';
-    if (e.tagName === 'TEXTAREA' || (e as HTMLElement).isContentEditable) return 'textbox';
-    if (e.tagName === 'INPUT') {
-      const type = (e as HTMLInputElement).type;
-      if (['checkbox', 'radio'].includes(type)) return type;
-      if (['button', 'submit', 'reset', 'image'].includes(type)) return 'button';
-      if (type === 'search') return 'searchbox';
-      if (type === 'number') return 'spinbutton';
-      if (['text', 'email', 'url', 'tel'].includes(type)) return 'textbox';
-    }
-    return getTableObservationRole(e);
+    const tableRole = getTableObservationRole(e);
+    if (tableRole) return tableRole;
+    if (typeof e.matches === 'function' && e.matches(tableStructuralSelector)) return null;
+    return resolveAriaRole(e) ?? null;
   };
 
   const isLiveRegion = (element: Element): boolean => {

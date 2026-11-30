@@ -121,6 +121,9 @@ describe('Interaction URL Change Detection', () => {
           calledInPageFill = true;
           return [{ result: { success: true, index: args[0], value: 'true' } }] as any;
         }
+        if (fnName === 'inPageVerifyInputCommitment') {
+          return [{ result: { committed: true, currentValue: 'true' } }] as any;
+        }
         return [{ result: { success: true } }] as any;
       },
     );

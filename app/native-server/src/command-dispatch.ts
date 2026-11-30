@@ -32,6 +32,7 @@ import {
   savedRecipeFilePath,
   savedRecipeInputs,
   schemaToInputSpecs,
+  serializeSavedRecipe,
   showLearnedWorkflow,
   skillsDirectory,
   syncLearnedRouting,
@@ -63,6 +64,109 @@ function failed(result: BackendResult) {
     data?.ok === false ||
     ['unknown', 'blocked', 'cancelled', 'failed', 'unverified'].includes(String(data?.status))
   );
+}
+
+function emptyFindStepIndexes(result: BackendResult): number[] {
+  const data = tryParseCallResult(result);
+  const steps = Array.isArray(data?.steps) ? (data.steps as Fields[]) : [];
+  return steps.flatMap((step, index) => {
+    if (step.command !== 'find' || !step.result || typeof step.result !== 'object') return [];
+    const stepData = tryParseCallResult(step.result as BackendResult) ?? {};
+    const total =
+      typeof stepData.totalMatches === 'number'
+        ? stepData.totalMatches
+        : Array.isArray(stepData.matches)
+          ? stepData.matches.length
+          : undefined;
+    return total === 0 ? [index] : [];
+  });
+}
+
+export interface UrlExpectationMatch {
+  matched: boolean;
+  mode: 'full-url' | 'path' | 'search' | 'glob';
+}
+
+function normalizePathname(pathname: string): string {
+  if (pathname.length <= 1) return pathname;
+  return pathname.replace(/\/+$/, '') || '/';
+}
+
+function globPattern(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped.replace(/\*/g, '.*').replace(/\?/g, '.')}$`);
+}
+
+function pathnameMatches(expected: string, actual: string): boolean {
+  const normalizedExpected = normalizePathname(expected);
+  const normalizedActual = normalizePathname(actual);
+  if (normalizedExpected === '*') return true;
+  if (normalizedExpected === '/') return true;
+  if (normalizedExpected.includes('*') || normalizedExpected.includes('?')) {
+    return (
+      globPattern(normalizedExpected).test(normalizedActual) ||
+      globPattern(normalizedExpected).test(actual)
+    );
+  }
+  return (
+    normalizedActual === normalizedExpected || normalizedActual.startsWith(normalizedExpected + '/')
+  );
+}
+
+function queryParamsMatch(expected: URLSearchParams, actual: URLSearchParams): boolean {
+  for (const key of expected.keys()) {
+    if (actual.get(key) === null) return false;
+    for (const value of expected.getAll(key)) {
+      if (!actual.getAll(key).includes(value)) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Matches a wait URL expectation without inspecting unrelated query values.
+ * A full URL requires the same origin and a path prefix plus every declared
+ * query parameter; a path or glob is matched against pathname (and structured
+ * query parameters when the expectation contains "?").
+ */
+export function matchesUrlExpectation(expected: string, actualUrl: string): UrlExpectationMatch {
+  let actual: URL;
+  try {
+    actual = new URL(actualUrl);
+  } catch {
+    return { matched: false, mode: /^https?:\/\//i.test(expected) ? 'full-url' : 'path' };
+  }
+  if (/^https?:\/\//i.test(expected)) {
+    let target: URL;
+    try {
+      target = new URL(expected);
+    } catch {
+      return { matched: false, mode: 'full-url' };
+    }
+    if (actual.origin !== target.origin) return { matched: false, mode: 'full-url' };
+    if (!pathnameMatches(target.pathname, actual.pathname)) {
+      return { matched: false, mode: 'full-url' };
+    }
+    const hasExpectedQuery = [...target.searchParams.keys()].length > 0;
+    if (hasExpectedQuery && !queryParamsMatch(target.searchParams, actual.searchParams)) {
+      return { matched: false, mode: 'full-url' };
+    }
+    return { matched: true, mode: 'full-url' };
+  }
+
+  const queryOnly = expected.startsWith('?');
+  const parsed = new URL(queryOnly ? `/${expected}` : expected, 'https://wait.invalid');
+  const expectedQuery = [...parsed.searchParams.keys()];
+  const expectedPath = parsed.pathname;
+  const hasGlob = expectedPath.includes('*') || expectedPath.includes('?');
+  if (!queryOnly && expectedPath !== '/' && !pathnameMatches(expectedPath, actual.pathname)) {
+    return { matched: false, mode: hasGlob ? 'glob' : 'path' };
+  }
+  if (expectedQuery.length > 0 && !queryParamsMatch(parsed.searchParams, actual.searchParams)) {
+    return { matched: false, mode: 'search' };
+  }
+  if (queryOnly || expectedQuery.length > 0) return { matched: true, mode: 'search' };
+  return { matched: true, mode: hasGlob || expectedPath === '*' ? 'glob' : 'path' };
 }
 
 function truncateTextResult(
@@ -224,7 +328,15 @@ export async function dispatchCommand(
 
   const delegated =
     dispatchData(command, run) ?? dispatchDebug(command, run) ?? dispatchPage(command, run);
-  if (delegated) return delegated;
+  if (delegated) {
+    if (name === 'text' && options['max-chars'] !== undefined) {
+      const maxChars = integer(options['max-chars'], 'Character limit');
+      return Promise.resolve(delegated).then((value) =>
+        truncateTextResult(value, maxChars, first !== undefined),
+      );
+    }
+    return delegated;
+  }
 
   switch (name) {
     case 'tabs':
@@ -366,11 +478,15 @@ export async function dispatchCommand(
       const edge = options.top || options.bottom;
       if (edge && options.by)
         throw new CommandError('Use --by with a direction or select a page edge.');
+      const explicitPixels =
+        typeof options.pixels === 'string' ? integer(options.pixels, 'Scroll distance') : undefined;
       return run('chrome_smart_scroll', {
         ...(first ? indexOrSelector(first) : {}),
-        direction: options.top ? 'up' : options.bottom ? 'down' : (directions[0] ?? 'down'),
+        direction: options.top ? 'top' : options.bottom ? 'bottom' : (directions[0] ?? 'down'),
         ...(edge
-          ? { amount: 1000000000 }
+          ? explicitPixels === undefined
+            ? { toEdge: true }
+            : { amount: explicitPixels }
           : options.by
             ? { amount: integer(options.by, 'Scroll distance') }
             : {}),
@@ -532,23 +648,46 @@ export async function dispatchCommand(
           timeoutMs: timeoutMs ?? 10000,
         });
       }
-      const until = Date.now() + (timeoutMs ?? 10000);
-      do {
+      const expectedUrl = options.url === undefined ? undefined : String(options.url);
+      const expectedText = options.text === undefined ? undefined : String(options.text);
+      const deadlineAt = Date.now() + (timeoutMs ?? 10000);
+      for (;;) {
         signal.throwIfAborted();
-        const result = options.url
-          ? await run('chrome_javascript', { code: 'location.href', frameId })
-          : await run('chrome_get_markdown');
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) break;
+        const result =
+          expectedUrl !== undefined
+            ? await run('chrome_javascript', {
+                code: 'location.href',
+                ...(frameId === undefined ? {} : { frameId }),
+                timeoutMs: Math.max(100, remaining),
+              })
+            : await run('chrome_javascript', {
+                code: 'String((document.body && (document.body.innerText || document.body.textContent)) || "")',
+                ...(frameId === undefined ? {} : { frameId }),
+                timeoutMs: Math.max(100, remaining),
+              });
         if (failed(result)) return result;
-        const value = options.url
-          ? String(tryParseCallResult(result)?.result ?? '')
-          : (result.content ?? [])
-              .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-              .join('\n');
-        const matched = value.includes(String(options.url ?? options.text));
-        if (matched !== !!options.gone)
-          return { content: [], structuredContent: { matched, conditionMet: true } };
-        await new Promise((resolve) => setTimeout(resolve, 150));
-      } while (Date.now() < until);
+        const value = String(tryParseCallResult(result)?.result ?? '');
+        const urlMatch =
+          expectedUrl === undefined ? undefined : matchesUrlExpectation(expectedUrl, value);
+        const matched = urlMatch ? urlMatch.matched : value.includes(expectedText ?? '');
+        if (matched !== !!options.gone) {
+          return {
+            content: [],
+            structuredContent: {
+              matched,
+              conditionMet: true,
+              ...(urlMatch
+                ? { actualUrl: value, expectedUrl, matchMode: urlMatch.mode }
+                : { expectedText }),
+            },
+          };
+        }
+        const sleepMs = Math.min(150, deadlineAt - Date.now());
+        if (sleepMs <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, sleepMs));
+      }
       return { content: [{ type: 'text', text: 'Wait timed out.' }], isError: true };
     }
     case 'batch': {
@@ -678,9 +817,15 @@ export async function dispatchCommand(
           `Recipe ID ${validated.id} is already used by a built-in or active Skill. Choose a distinct ID such as ${validated.id}-recipe and save again.`,
           'recipe_id_conflict',
         );
+      let serialized: string;
+      try {
+        serialized = serializeSavedRecipe(validated);
+      } catch (error) {
+        throw new CommandError(error instanceof Error ? error.message : String(error));
+      }
       const { ensureDirectory, atomicWrite } = require('./cli-files.cjs');
       ensureDirectory(join(homeDir, 'recipes'));
-      atomicWrite(path, JSON.stringify(validated, null, 2) + '\n');
+      atomicWrite(path, serialized);
       const routing = syncLearnedRouting(homeDir);
       return {
         content: [],
@@ -775,12 +920,14 @@ export async function dispatchCommand(
       let definition: SavedRecipe;
       let rawInputs: Record<string, string>;
       let steps: string[][];
+      let templateSteps: string[][];
       try {
         definition = validateSavedRecipe(inspected.definition);
         rawInputs = parseRecipeKeyValues(command.operands.slice(1));
+        templateSteps = recipeSteps(definition.steps);
         steps = expandRecipeSteps(
-          recipeSteps(definition.steps),
-          coerceWorkflowInputs(rawInputs, definition.inputs),
+          templateSteps,
+          coerceWorkflowInputs(rawInputs, savedRecipeInputs(definition)),
         );
       } catch (error) {
         throw new CommandError(error instanceof Error ? error.message : String(error));
@@ -809,6 +956,22 @@ export async function dispatchCommand(
       }
       const result = await executeSavedRecipe(first, definition, rawInputs, options, signal);
       if (failed(result)) return result;
+      const emptyMatches = emptyFindStepIndexes(result);
+      if (emptyMatches.length) {
+        const failedStepIndex = emptyMatches[0];
+        return {
+          content: [],
+          structuredContent: {
+            success: false,
+            status: 'candidate',
+            code: 'recipe_verification_empty',
+            error: `Recipe ${first} was not activated: verification step ${failedStepIndex} (find) returned zero matches for ${JSON.stringify(templateSteps?.[failedStepIndex] ?? [])}.`,
+            failedStepIndex,
+            retry: false,
+          },
+          isError: true,
+        };
+      }
       const current = showLearnedWorkflow(first, homeDir)?.definition as SavedRecipe | undefined;
       if (
         !existsSync(candidatePath) ||
@@ -826,12 +989,15 @@ export async function dispatchCommand(
           isError: true,
         };
       }
+      let activeRecipe: string;
+      try {
+        activeRecipe = serializeSavedRecipe({ ...definition, status: 'active' });
+      } catch (error) {
+        throw new CommandError(error instanceof Error ? error.message : String(error));
+      }
       const { ensureDirectory, atomicWrite } = require('./cli-files.cjs');
       ensureDirectory(join(homeDir, 'recipes'));
-      atomicWrite(
-        savedRecipeFilePath(first, homeDir),
-        JSON.stringify({ ...definition, status: 'active' }, null, 2) + '\n',
-      );
+      atomicWrite(savedRecipeFilePath(first, homeDir), activeRecipe);
       rmSync(candidatePath, { force: true });
       const routing = syncLearnedRouting(homeDir);
       const data = tryParseCallResult(result) ?? {};
@@ -906,6 +1072,8 @@ function attachMatchedRecipes(result: BackendResult, url: string): BackendResult
           id: item.id,
           name: item.name,
           command: item.command,
+          ...(item.urlMatch ? { specificity: item.urlMatch.specificity } : {}),
+          ...(item.confidence === undefined ? {} : { confidence: item.confidence }),
         })),
       },
     };
@@ -1052,7 +1220,7 @@ async function executeSavedRecipe(
   let steps: string[][];
   const templateSteps = recipeSteps(definition.steps);
   try {
-    const coercedInputs = coerceWorkflowInputs(rawInputs, definition.inputs);
+    const coercedInputs = coerceWorkflowInputs(rawInputs, savedRecipeInputs(definition));
     steps = expandRecipeSteps(templateSteps, coercedInputs);
   } catch (error) {
     throw new CommandError(error instanceof Error ? error.message : String(error));

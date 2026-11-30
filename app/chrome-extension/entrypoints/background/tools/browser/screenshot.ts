@@ -1106,6 +1106,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           capturedDocWidth = fullCapture.originalCaptureWidth;
           capturedDocHeight = fullCapture.originalCaptureHeight;
           fullResolutionPngDataUrl = fullCapture.fullResolutionDataUrl;
+          Object.assign(results, fullCapture.coverage);
         } else if (selector || typeof args.targetIndex === 'number') {
           this.logInfo(`Capturing element (selector=${selector}, targetIndex=${args.targetIndex})`);
           const elementCapture = await this._captureElement(
@@ -1901,6 +1902,15 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     originalCaptureWidth: number;
     originalCaptureHeight: number;
     fullResolutionDataUrl?: string;
+    coverage: {
+      capturedWidth: number;
+      capturedHeight: number;
+      totalWidth: number;
+      totalHeight: number;
+      truncated: boolean;
+      truncationReason?: 'max_parts' | 'max_height' | 'viewport_width_only';
+      truncationReasons: Array<'max_parts' | 'max_height' | 'viewport_width_only'>;
+    };
   }> {
     // 1. Warmup page: quick down-and-up scroll to trigger lazy loading, IntersectionObserver & skeleton screens
     try {
@@ -1937,6 +1947,11 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     );
 
     const viewportHeightCss = initialPageDetails.viewportHeight;
+    const viewportWidthCss = initialPageDetails.viewportWidth;
+    // captureVisibleTab only covers the viewport. Allocating the document width
+    // here would leave an uncaptured blank strip on the right, so stitch at the
+    // width that is actually visible and report the shortfall as coverage.
+    const stitchWidthPx = Math.max(1, Math.min(totalWidthPx, Math.round(viewportWidthCss * dpr)));
 
     // Ensure initial scroll position is (0, 0) before slice 0
     await this.sendMessageToTab(tabId, {
@@ -2058,10 +2073,33 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       capturedHeightPx > 0 ? capturedHeightPx : totalHeightPx,
     );
     const capturedHeightCss = Math.max(1, Math.round(actualCapturedHeightPx / dpr));
-    const capturedWidthCss = Math.max(1, Math.round(initialPageDetails.totalWidth));
+    const capturedWidthCss = Math.max(1, Math.round(stitchWidthPx / dpr));
 
     this.logInfo('Stitching image with canvas boundary safety...');
-    const finalCanvas = await stitchImages(capturedParts, totalWidthPx, actualCapturedHeightPx);
+    const finalCanvas = await stitchImages(capturedParts, stitchWidthPx, actualCapturedHeightPx);
+
+    const truncationReasons: Array<'max_parts' | 'max_height' | 'viewport_width_only'> = [];
+    if (
+      partIndex >= SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS &&
+      capturedHeightPx < totalHeightPx - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE
+    ) {
+      truncationReasons.push('max_parts');
+    }
+    if (totalHeightCss > limitedHeightCss + SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) {
+      truncationReasons.push('max_height');
+    }
+    if (totalWidthCss > capturedWidthCss + SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) {
+      truncationReasons.push('viewport_width_only');
+    }
+    const coverage = {
+      capturedWidth: capturedWidthCss,
+      capturedHeight: capturedHeightCss,
+      totalWidth: Math.max(1, Math.round(totalWidthCss)),
+      totalHeight: Math.max(1, Math.round(totalHeightCss)),
+      truncated: truncationReasons.length > 0,
+      truncationReason: truncationReasons[0],
+      truncationReasons,
+    };
 
     // DPR 1:1 Normalization: enforce output dimensions to standard CSS pixels
     let targetWidthCss = capturedWidthCss;
@@ -2121,6 +2159,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       heightCss: targetHeightCss,
       originalCaptureWidth: capturedWidthCss,
       originalCaptureHeight: capturedHeightCss,
+      coverage,
       ...(fullResolutionDataUrl ? { fullResolutionDataUrl } : {}),
     };
   }

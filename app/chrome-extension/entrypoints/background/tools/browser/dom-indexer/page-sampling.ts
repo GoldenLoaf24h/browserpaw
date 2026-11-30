@@ -112,6 +112,100 @@ const FORM_CONTROL_TAGS = new Set(['input', 'select', 'textarea', 'button']);
 const FORM_WRAPPER_TAGS = new Set(['label', 'span', 'div']);
 const NATIVE_SHADOW_SKIP_TAGS = new Set(['input', 'textarea', 'select']);
 
+const INTERACTIVE_CONTROL_SELECTOR = [
+  'a[href]',
+  'button',
+  'input:not([type="hidden" i])',
+  'select',
+  'textarea',
+  'summary',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="menuitem"]',
+  '[role="menuitemcheckbox"]',
+  '[role="menuitemradio"]',
+  '[role="option"]',
+  '[role="tab"]',
+  '[role="switch"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="slider"]',
+  '[role="combobox"]',
+  '[role="textbox"]',
+  '[role="searchbox"]',
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  '[contenteditable="plaintext-only"]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+/** Normalize dynamic action labels so per-row numbering does not defeat virtualization. */
+function normalizeActionLabel(value: string | null | undefined): string {
+  return (value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/\d+/g, '#')
+    .replace(/#+/g, '#');
+}
+
+function controlSignature(element: Element): string {
+  const tag = (element.tagName || '').toLowerCase();
+  const role = (element.getAttribute('role') || '').toLowerCase();
+  const type = tag === 'input' ? ((element as HTMLInputElement).type || 'text').toLowerCase() : '';
+  const labels = [
+    element.getAttribute('aria-label'),
+    element.getAttribute('title'),
+    element.getAttribute('data-testid'),
+    element.getAttribute('data-action'),
+    element.getAttribute('name'),
+    element.getAttribute('placeholder'),
+    element.getAttribute('href'),
+    element.getAttribute('value'),
+    tag === 'input' &&
+    ((element as HTMLInputElement).type === 'button' ||
+      (element as HTMLInputElement).type === 'submit' ||
+      (element as HTMLInputElement).type === 'reset')
+      ? (element as HTMLInputElement).value
+      : element.textContent,
+  ]
+    .map(normalizeActionLabel)
+    .filter(Boolean);
+
+  return [tag, role, type, ...new Set(labels)].filter(Boolean).join(':');
+}
+
+/**
+ * Collect the interactive action set of a row, including open/closed shadow roots.
+ * Rows that expose different actions must stay in separate virtualization groups.
+ */
+function interactiveControlSignature(root: Element): string {
+  const signatures: string[] = [];
+  const seen = new Set<Element>();
+
+  const visit = (node: Element): void => {
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    if (
+      (node as HTMLElement).hidden ||
+      node.hasAttribute('hidden') ||
+      node.getAttribute('aria-hidden') === 'true' ||
+      node.hasAttribute('inert')
+    ) {
+      return;
+    }
+    try {
+      if (node.matches(INTERACTIVE_CONTROL_SELECTOR)) {
+        signatures.push(controlSignature(node));
+      }
+    } catch {}
+    for (const child of composedChildren(node)) visit(child);
+  };
+
+  visit(root);
+  return signatures.sort().join(';');
+}
+
 function isProtectedFromVirtualization(
   element: Element,
   focused: Element | null,
@@ -161,9 +255,11 @@ function childSignature(element: Element): string {
   const role = element.getAttribute('role');
   const testId = element.getAttribute('data-testid')?.replace(/[-_]\d+$/, '');
   const testIdPart = testId ? `[data-testid*="${testId}"]` : '';
-  return role
+  const structural = role
     ? `${tag}${classSignature}${testIdPart}[role="${role}"]`
     : `${tag}${classSignature}${testIdPart}`;
+  const actions = interactiveControlSignature(element);
+  return actions ? `${structural}|actions:${actions}` : structural;
 }
 
 export function samplePage(options: PageSamplingOptions): PageSamplingResult {

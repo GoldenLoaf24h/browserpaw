@@ -5,7 +5,7 @@ import {
   getCachedComputedStyle,
   type DomQueryCache,
 } from './dom-cache';
-import { deepElementFromPoint } from '../dom-indexer';
+import { deepElementFromPoint, getDeepActiveElement, getHitStackAt } from '../dom-indexer';
 import { isClippedOutOfView } from './inpage-interactions';
 
 export const OVERLAY_OCCLUDER_SELECTOR =
@@ -86,22 +86,13 @@ export function planScrollToReveal(
   const { innerWidth, innerHeight } = win;
   if (innerWidth <= 0 || innerHeight <= 0) return;
 
-  for (const hit of occluders) {
-    if (isModalOrOverlayBlocker(hit, el)) return;
-  }
-
   const elVisLeft = Math.max(0, target.left);
   const elVisRight = Math.min(innerWidth, target.right);
   const elVisTop = Math.max(0, target.top);
   const elVisBottom = Math.min(innerHeight, target.bottom);
   if (elVisRight <= elVisLeft || elVisBottom <= elVisTop) return;
 
-  const px = Math.max(0, Math.min(innerWidth - 1, elVisLeft + (elVisRight - elVisLeft) / 2));
   const trueCenterY = target.top + target.height / 2;
-  const currentSampleY = Math.max(
-    0,
-    Math.min(innerHeight - 1, elVisTop + (elVisBottom - elVisTop) / 2),
-  );
 
   const root = doc.scrollingElement || doc.documentElement;
   if (!root) return;
@@ -109,9 +100,9 @@ export function planScrollToReveal(
 
   const blockingOccluders: Element[] = [];
   for (const hit of occluders) {
-    if (isBlockingLayer(hit, styleOf(hit))) {
-      blockingOccluders.push(hit);
-    }
+    if (!isBlockingLayer(hit, styleOf(hit))) continue;
+    if (isVerifiedModalBlocker(hit, el, win, styleOf)) return;
+    blockingOccluders.push(hit);
   }
   if (blockingOccluders.length === 0) return;
 
@@ -143,24 +134,21 @@ export function planScrollToReveal(
     if (!movesWithContainer(el)) continue;
 
     // If every current occluder co-moves with this container, scrolling cannot separate them.
+    // A pinned sticky layer stays stationary even though its containing block scrolls.
     let hasStationaryOccluder = false;
     for (const hit of blockingOccluders) {
-      if (!movesWithContainer(hit)) {
+      if (
+        !movesWithContainer(hit) ||
+        isStickyPinnedWithin(hit, container, root, doc, win, styleOf)
+      ) {
         hasStationaryOccluder = true;
         break;
       }
     }
     if (!hasStationaryOccluder) continue;
 
-    // Reject if a co-moving blocking layer already sits between the stationary occluder and `el`.
-    if (
-      hasCoMovingCenterOccluder(el, px, currentSampleY, doc, styleOf, hitTest, movesWithContainer)
-    ) {
-      continue;
-    }
-
     const clip = visibleClipBox(container, root, doc, win, cache, styleOf);
-    if (clip.right <= clip.left || clip.bottom <= clip.top || px <= clip.left || px >= clip.right) {
+    if (clip.right <= clip.left || clip.bottom <= clip.top) {
       continue;
     }
 
@@ -180,56 +168,78 @@ export function planScrollToReveal(
     // bounded by scrollport height for controls taller than the viewport.
     const sampleOffset = Math.min(effHeight * 0.35, visHeight * 0.25);
 
-    const probe = (y: number): ProbeResult =>
-      probePoint(px, y, el, container, root, doc, cache, styleOf, hitTest, movesWithContainer);
+    let best: { chosen: DirectionalCandidate; span: number; absDelta: number } | undefined;
+    for (const px of candidateColumns(target, blockingOccluders, innerWidth)) {
+      if (px <= clip.left || px >= clip.right) continue;
 
-    const downCandidate =
-      roomDown > 0
-        ? searchDirection(
-            'down',
-            trueCenterY,
-            yMin,
-            yMax,
-            clip.top,
-            clip.bottom,
-            roomDown,
-            halfHeight,
-            effHeight,
-            sampleOffset,
-            probe,
-          )
-        : null;
-    const upCandidate =
-      roomUp > 0
-        ? searchDirection(
-            'up',
-            trueCenterY,
-            yMin,
-            yMax,
-            clip.top,
-            clip.bottom,
-            roomUp,
-            halfHeight,
-            effHeight,
-            sampleOffset,
-            probe,
-          )
-        : null;
+      // Reject a co-moving blocker only in this exact column, because other
+      // columns of a wide control may be open.
+      if (
+        hasCoMovingCenterOccluder(
+          el,
+          px,
+          Math.max(0, Math.min(innerHeight - 1, elVisTop + (elVisBottom - elVisTop) / 2)),
+          doc,
+          styleOf,
+          hitTest,
+          movesWithContainer,
+        )
+      ) {
+        continue;
+      }
 
-    const chosen = selectBestCandidate(
-      downCandidate,
-      upCandidate,
-      effHeight,
-      clip.top,
-      clip.bottom,
-      probe,
-    );
-    if (chosen) {
+      const probe = (y: number): ProbeResult =>
+        probePoint(px, y, el, container, root, doc, cache, styleOf, hitTest, movesWithContainer);
+
+      const downCandidate =
+        roomDown > 0
+          ? searchDirection(
+              'down',
+              trueCenterY,
+              yMin,
+              yMax,
+              clip.top,
+              clip.bottom,
+              roomDown,
+              halfHeight,
+              effHeight,
+              sampleOffset,
+              probe,
+            )
+          : null;
+      const upCandidate =
+        roomUp > 0
+          ? searchDirection(
+              'up',
+              trueCenterY,
+              yMin,
+              yMax,
+              clip.top,
+              clip.bottom,
+              roomUp,
+              halfHeight,
+              effHeight,
+              sampleOffset,
+              probe,
+            )
+          : null;
+
+      const chosen = selectBestCandidate(downCandidate, upCandidate, clip.top, clip.bottom, probe);
+      if (!chosen) continue;
+      const span =
+        chosen.boundedOpenSpan ??
+        measureOpenSpan(chosen.gapEdgeY, chosen.direction, clip.top, clip.bottom, probe);
+      const absDelta = Math.abs(chosen.deltaY);
+      if (!best || absDelta < best.absDelta || (absDelta === best.absDelta && span > best.span)) {
+        best = { chosen, span, absDelta };
+      }
+    }
+    if (best) {
       return {
-        direction: chosen.direction,
+        direction: best.chosen.direction,
         container,
-        deltaY: chosen.deltaY,
-        targetY: chosen.targetY,
+        deltaY: best.chosen.deltaY,
+        targetY: best.chosen.targetY,
       };
     }
   }
@@ -341,8 +351,9 @@ function searchDirection(
                   gapEdgeY,
                   boundedOpenSpan: gapHeight,
                 };
-                if (gapHeight >= effHeight) return bounded;
-                if (!fallback || bounded.tier > fallback.tier) fallback = bounded;
+                if (!fallback || Math.abs(bounded.deltaY) < Math.abs(fallback.deltaY)) {
+                  fallback = bounded;
+                }
               }
             }
           }
@@ -438,28 +449,24 @@ function searchDirection(
 function selectBestCandidate(
   down: DirectionalCandidate | null,
   up: DirectionalCandidate | null,
-  effHeight: number,
   visTop: number,
   visBottom: number,
   probe: (y: number) => ProbeResult,
 ): DirectionalCandidate | null {
   if (!down) return up;
   if (!up) return down;
-  if (down.tier !== up.tier) return down.tier > up.tier ? down : up;
 
   const downSpan =
     down.boundedOpenSpan ?? measureOpenSpan(down.gapEdgeY, 'down', visTop, visBottom, probe);
   const upSpan = up.boundedOpenSpan ?? measureOpenSpan(up.gapEdgeY, 'up', visTop, visBottom, probe);
 
-  const spaciousThreshold = effHeight * 3;
-  const downSpacious = downSpan >= spaciousThreshold;
-  const upSpacious = upSpan >= spaciousThreshold;
-  if (downSpacious !== upSpacious) return downSpacious ? down : up;
-
+  // Prefer the smallest verified movement. Only then prefer the placement with
+  // the larger open span; there is no arbitrary "spacious" height multiple.
   const downDist = Math.abs(down.deltaY);
   const upDist = Math.abs(up.deltaY);
   if (downDist !== upDist) return downDist < upDist ? down : up;
-  return downSpan >= upSpan ? down : up;
+  if (downSpan !== upSpan) return downSpan > upSpan ? down : up;
+  return down.tier >= up.tier ? down : up;
 }
 
 function measureOpenSpan(
@@ -610,6 +617,9 @@ function hasCoMovingCenterOccluder(
       const stack = doc.elementsFromPoint(px, py);
       if (Array.isArray(stack) && stack.length > 0) {
         for (const layer of stack) {
+          // Paint order stops resolving blockers once the target is reached:
+          // everything after it is painted behind the target.
+          if (layer === targetEl || composedContains(layer, targetEl)) break;
           if (
             !layer ||
             layer === doc.body ||
@@ -866,9 +876,189 @@ function visibleClipBox(
   return box;
 }
 
-function isModalOrOverlayBlocker(hit: Element, targetEl: Element): boolean {
-  const overlay = composedClosest(hit, OVERLAY_OCCLUDER_SELECTOR);
-  if (overlay && !composedContains(overlay, targetEl)) return true;
+function candidateColumns(
+  target: DOMRect,
+  blockers: ReadonlyArray<Element>,
+  vpWidth: number,
+): number[] {
+  const left = Math.max(0, target.left);
+  const right = Math.min(vpWidth, target.right);
+  const width = right - left;
+  if (width <= 0) return [];
+  const inset = Math.min(4, width * 0.08);
+  const values: number[] = [left + width / 2, left + inset, right - inset];
+  for (const blocker of blockers) {
+    try {
+      const rect = blocker.getBoundingClientRect();
+      if (rect.width <= 0 || rect.bottom <= target.top || rect.top >= target.bottom) continue;
+      values.push(rect.left - 2, rect.right + 2);
+    } catch {}
+  }
+  const seen = new Set<string>();
+  const columns: number[] = [];
+  for (const value of values) {
+    const x = Math.max(left + 0.5, Math.min(right - 0.5, value));
+    const key = Math.round(x);
+    if (seen.has(String(key))) continue;
+    seen.add(String(key));
+    columns.push(x);
+  }
+  return columns;
+}
+
+interface StickyClampInterval {
+  inset: number;
+  edge: 'top' | 'bottom';
+  containingBlock: Element;
+  clampStart: number;
+  clampEnd: number;
+}
+
+/**
+ * Resolve a sticky element's clamped interval in its containing block. The
+ * interval replaces the old "sticky => moves/does not move" boolean when
+ * deciding whether an occluder can be separated by scrolling.
+ */
+function stickyClampInterval(
+  node: Element,
+  container: Element,
+  root: Element,
+  doc: Document,
+  win: Window,
+  styleOf: (node: Element) => CSSStyleDeclaration | null,
+): StickyClampInterval | null {
+  const style = styleOf(node);
+  if (!style || style.position !== 'sticky') return null;
+  const topInset = parseStickyInset(style.top);
+  const bottomInset = parseStickyInset(style.bottom);
+  if (topInset === null && bottomInset === null) return null;
+
+  let containingBlock: Element | null = null;
+  for (let cur = composedParent(node); cur; cur = composedParent(cur)) {
+    if (cur === doc.body || cur === doc.documentElement) break;
+    if (isScrollBoundary(styleOf(cur))) {
+      containingBlock = cur;
+      break;
+    }
+    if (cur === container) break;
+  }
+  if (!containingBlock) containingBlock = container;
+
+  let cbRect: DOMRect;
+  let nodeRect: DOMRect;
+  try {
+    cbRect = containingBlock.getBoundingClientRect();
+    nodeRect = node.getBoundingClientRect();
+  } catch {
+    return null;
+  }
+  const edge: 'top' | 'bottom' = topInset !== null ? 'top' : 'bottom';
+  const inset = topInset ?? bottomInset ?? 0;
+  const vpHeight = win.innerHeight || doc.documentElement?.clientHeight || 0;
+  if (edge === 'top') {
+    const clampStart = Math.max(0, inset);
+    const clampEnd = Math.max(clampStart, cbRect.bottom - nodeRect.height);
+    return { inset, edge, containingBlock, clampStart, clampEnd };
+  }
+  const clampEnd = Math.min(vpHeight, vpHeight - inset);
+  const clampStart = Math.min(clampEnd, cbRect.top);
+  return { inset, edge, containingBlock, clampStart, clampEnd };
+}
+
+function parseStickyInset(value: string | undefined): number | null {
+  if (!value || value === 'auto') return null;
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function isStickyPinnedWithin(
+  node: Element,
+  container: Element,
+  root: Element,
+  doc: Document,
+  win: Window,
+  styleOf: (node: Element) => CSSStyleDeclaration | null,
+): boolean {
+  const interval = stickyClampInterval(node, container, root, doc, win, styleOf);
+  if (!interval) return false;
+  let rect: DOMRect;
+  try {
+    rect = node.getBoundingClientRect();
+  } catch {
+    return false;
+  }
+  if (interval.edge === 'top') {
+    return rect.top <= interval.clampStart + 1 && rect.top >= interval.clampStart - 1;
+  }
+  return rect.bottom >= interval.clampEnd - 1 && rect.bottom <= interval.clampEnd + 1;
+}
+
+function isVerifiedModalBlocker(
+  node: Element,
+  targetEl: Element,
+  win: Window,
+  styleOf: (node: Element) => CSSStyleDeclaration | null,
+): boolean {
+  if (composedContains(node, targetEl)) return false;
+  try {
+    if (node.matches(':modal')) return true;
+  } catch {}
+  const tag = node.tagName.toLowerCase();
+  if (tag === 'dialog' && (node as HTMLDialogElement).open) {
+    try {
+      if (node.matches(':modal')) return true;
+    } catch {}
+  }
+  try {
+    if (node.matches(':popover-open')) {
+      const role = (node.getAttribute('role') || '').toLowerCase();
+      if (
+        role === 'dialog' ||
+        role === 'alertdialog' ||
+        node.getAttribute('aria-modal') === 'true'
+      ) {
+        return true;
+      }
+    }
+  } catch {}
+
+  const role = (node.getAttribute('role') || '').toLowerCase();
+  const explicitModal =
+    role === 'dialog' || role === 'alertdialog' || node.getAttribute('aria-modal') === 'true';
+  let rect: DOMRect;
+  try {
+    rect = node.getBoundingClientRect();
+  } catch {
+    return false;
+  }
+  const vw = win.innerWidth || 0;
+  const vh = win.innerHeight || 0;
+  const coversViewport =
+    rect.width >= vw * 0.95 &&
+    rect.height >= vh * 0.95 &&
+    rect.left <= 1 &&
+    rect.top <= 1 &&
+    rect.right >= vw * 0.95 &&
+    rect.bottom >= vh * 0.95;
+
+  // A full-viewport interactive scrim blocks scrolling by construction.
+  if (coversViewport && isBlockingLayer(node, styleOf(node))) return true;
+  if (!explicitModal) return false;
+
+  // Semantic modal + real interaction blocking evidence. Paint order was already
+  // established by the caller's hit test.
+  const active = getDeepActiveElement();
+  if (active && composedContains(node, active)) return true;
+  for (let cur: Element | null = node; cur; cur = composedParent(cur)) {
+    if (cur.hasAttribute?.('inert') || cur.getAttribute?.('aria-hidden') === 'true') return true;
+  }
+  const siblings = node.parentElement?.children || [];
+  for (const sibling of Array.from(siblings)) {
+    if (sibling === node) continue;
+    if (sibling.hasAttribute('inert') || sibling.getAttribute('aria-hidden') === 'true') {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -882,10 +1072,6 @@ function isBlockingLayer(node: Element, style: CSSStyleDeclaration | null): bool
     return false;
   }
   if (style.pointerEvents === 'none') return false;
-  const opacity = Number.parseFloat(style.opacity || '1');
-  if (!Number.isNaN(opacity) && opacity < 0.35) {
-    return Boolean(composedClosest(node, OVERLAY_OCCLUDER_SELECTOR));
-  }
   return true;
 }
 

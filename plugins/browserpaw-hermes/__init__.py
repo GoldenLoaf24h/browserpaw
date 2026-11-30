@@ -9,6 +9,7 @@ and includes ``MEDIA:<path>`` lines for local screenshot files.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -23,6 +24,8 @@ SKILL_FILE = PLUGIN_ROOT / "skills" / "browserpaw" / "SKILL.md"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 MIN_TIMEOUT_SECONDS = 5.0
 MAX_TIMEOUT_SECONDS = 600.0
+TIMEOUT_GRACE_SECONDS = 15.0
+MAX_DERIVED_TIMEOUT_SECONDS = 315.0
 MAX_ARGS = 128
 MAX_JSON_INPUT_BYTES = 8 * 1024 * 1024
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
@@ -193,6 +196,7 @@ VALUE_OPTIONS = frozenset(
         "text",
         "timeout",
         "timezone",
+        "timeout-ms",
         "title",
         "type",
         "until",
@@ -366,6 +370,46 @@ def _clamp_timeout(value: Any, fallback: float = DEFAULT_TIMEOUT_SECONDS) -> flo
     if parsed != parsed:  # NaN
         return fallback
     return max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, parsed))
+
+
+def _cli_requested_timeout_seconds(argv: list[str]) -> float | None:
+    """Return the largest explicit CLI --timeout/--timeout-ms value in seconds.
+
+    BrowserPaw wait/download/eval/ask-human/scroll accept millisecond budgets. The
+    plugin must not kill the child process before the CLI's own operation budget
+    can expire, otherwise a dispatched write loses its execution status.
+    """
+    end = argv.index("--") if "--" in argv else len(argv)
+    requested: list[float] = []
+    index = 0
+    while index < end:
+        token = argv[index]
+        raw_value: str | None = None
+        if token in ("--timeout", "--timeout-ms"):
+            if index + 1 < end:
+                raw_value = argv[index + 1]
+                index += 1
+        elif token.startswith(("--timeout=", "--timeout-ms=")):
+            _, _, raw_value = token.partition("=")
+        if raw_value is not None:
+            try:
+                milliseconds = float(raw_value)
+            except (TypeError, ValueError):
+                milliseconds = float("nan")
+            if math.isfinite(milliseconds) and milliseconds > 0:
+                requested.append(milliseconds / 1000.0)
+        index += 1
+    return max(requested) if requested else None
+
+
+def _effective_subprocess_timeout(base_timeout: float, argv: list[str]) -> float:
+    requested = _cli_requested_timeout_seconds(argv)
+    if requested is None:
+        return base_timeout
+    return min(
+        MAX_DERIVED_TIMEOUT_SECONDS,
+        max(base_timeout, requested + TIMEOUT_GRACE_SECONDS),
+    )
 
 
 def _read_config(ctx: Any) -> tuple[str, float]:
@@ -593,10 +637,18 @@ def _validate_write_path(
 
 
 def _validate_read_path(
-    raw: str, *, label: str, allow_stdin_dash: bool = False
+    raw: str, *, label: str
 ) -> tuple[str | None, str | None]:
-    if allow_stdin_dash and raw == "-":
-        return "-", None
+    # Hermes always spawns BrowserPaw with stdin=DEVNULL. A literal "-" would
+    # therefore resolve to an empty stream and could clear a fill target or break
+    # batch JSON parsing, so stdin placeholders are rejected for every command.
+    if raw.strip() == "-":
+        return (
+            None,
+            f"Read path for {label} cannot be '-' (stdin): Hermes runs BrowserPaw "
+            "with stdin closed (DEVNULL), so piped input would be empty. "
+            "Pass a regular file path instead.",
+        )
     if "{{" in raw or "}}" in raw:
         return None, f"Read path for {label} cannot contain unresolved template placeholders."
     candidate, resolved, err = _expand_and_resolve(raw, label)
@@ -763,13 +815,9 @@ def _validate_and_sanitize_argv(
                     raw_val, option_name="--out", allow_out_root_dir=(cmd == "download")
                 )
             elif key == "input":
-                checked, err = _validate_read_path(
-                    raw_val, label="--input", allow_stdin_dash=(cmd == "fill")
-                )
+                checked, err = _validate_read_path(raw_val, label="--input")
             else:
-                checked, err = _validate_read_path(
-                    raw_val, label="--file", allow_stdin_dash=(cmd == "eval")
-                )
+                checked, err = _validate_read_path(raw_val, label="--file")
             if err or checked is None:
                 return None, None, err
             if has_inline:
@@ -802,45 +850,42 @@ def _validate_and_sanitize_argv(
 
     if cmd == "upload":
         for operand_idx, raw_file in operands[1:]:
-            checked, err = _validate_read_path(
-                raw_file, label="upload file", allow_stdin_dash=False
-            )
+            checked, err = _validate_read_path(raw_file, label="upload file")
             if err or checked is None:
                 return None, None, err
             sanitized[operand_idx] = checked
     elif cmd in ("batch", "recipe save"):
         label = "batch file" if cmd == "batch" else "recipe save file"
         for operand_idx, raw_file in operands:
-            checked, err = _validate_read_path(raw_file, label=label, allow_stdin_dash=True)
+            checked, err = _validate_read_path(raw_file, label=label)
             if err or checked is None:
                 return None, None, err
             sanitized[operand_idx] = checked
         if allow_nested and len(operands) == 1:
             target_file = sanitized[operands[0][0]]
-            if target_file != "-":
-                parsed_json, err = _load_json_input_file(target_file, label)
-                if err:
-                    return None, None, err
-                steps = (
-                    parsed_json
-                    if cmd == "batch"
-                    else parsed_json.get("steps") if isinstance(parsed_json, dict) else None
-                )
-                if cmd == "batch":
-                    if not isinstance(steps, list) or not steps:
-                        return None, None, "Batch file must be a non-empty JSON array of command arrays."
-                    for step in steps:
-                        if not isinstance(step, list) or not step or not all(isinstance(p, str) for p in step):
-                            return None, None, "Each batch step must be a non-empty array of strings."
+            parsed_json, err = _load_json_input_file(target_file, label)
+            if err:
+                return None, None, err
+            steps = (
+                parsed_json
+                if cmd == "batch"
+                else parsed_json.get("steps") if isinstance(parsed_json, dict) else None
+            )
+            if cmd == "batch":
+                if not isinstance(steps, list) or not steps:
+                    return None, None, "Batch file must be a non-empty JSON array of command arrays."
+                for step in steps:
+                    if not isinstance(step, list) or not step or not all(isinstance(p, str) for p in step):
+                        return None, None, "Each batch step must be a non-empty array of strings."
+                    _, _, step_err = _validate_and_sanitize_argv(step, allow_nested=False)
+                    if step_err:
+                        return None, None, f"Blocked batch step: {step_err}"
+            elif isinstance(steps, list):
+                for step in steps:
+                    if isinstance(step, list) and step and all(isinstance(p, str) for p in step):
                         _, _, step_err = _validate_and_sanitize_argv(step, allow_nested=False)
                         if step_err:
-                            return None, None, f"Blocked batch step: {step_err}"
-                elif isinstance(steps, list):
-                    for step in steps:
-                        if isinstance(step, list) and step and all(isinstance(p, str) for p in step):
-                            _, _, step_err = _validate_and_sanitize_argv(step, allow_nested=False)
-                            if step_err:
-                                return None, None, f"Blocked recipe step: {step_err}"
+                            return None, None, f"Blocked recipe step: {step_err}"
     elif cmd == "recipe patch" and allow_nested and len(operands) >= 2:
         step_tokens = [token for _, token in operands[1:]]
         sanitized_step, _, step_err = _validate_and_sanitize_argv(step_tokens, allow_nested=False)
@@ -950,6 +995,7 @@ def _make_handler(ctx: Any):
             if isinstance(args, dict) and args.get("timeout") is not None
             else default_timeout
         )
+        timeout = _effective_subprocess_timeout(timeout, argv)
 
         env = dict(os.environ)
         env["BROWSERPAW_NO_AUTO_UPDATE"] = "1"
@@ -969,7 +1015,20 @@ def _make_handler(ctx: Any):
             )
         except subprocess.TimeoutExpired:
             return json.dumps(
-                {"ok": False, "error": f"browserpaw command timed out after {timeout:.0f}s."},
+                {
+                    "ok": False,
+                    "outcome": "unknown",
+                    "timedOut": True,
+                    "unknownOutcome": True,
+                    "command": cmd,
+                    "timeoutSeconds": round(timeout, 3),
+                    "exitCode": None,
+                    "error": (
+                        f"browserpaw command timed out after {timeout:.0f}s. The request may "
+                        "already have been dispatched; run 'browserpaw task status' or a fresh "
+                        "observation before retrying non-idempotent work."
+                    ),
+                },
                 ensure_ascii=False,
             )
         except OSError as exc:

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -43,7 +43,15 @@ describe('CLI host transport', () => {
 
   it('requires the local token and exposes no MCP transport', async () => {
     const base = `http://127.0.0.1:${server.port}`;
-    expect((await fetch(base + '/ping')).status).toBe(200);
+    const ping = await fetch(base + '/ping');
+    expect(ping.status).toBe(200);
+    expect(await ping.json()).toMatchObject({
+      status: 'ok',
+      service: 'browserpaw-native-host',
+      protocol: 1,
+      pid: process.pid,
+      instanceId: expect.any(String),
+    });
     expect((await fetch(base + '/v1/status')).status).toBe(401);
     for (const route of ['/mcp', '/sse', '/messages', '/eval', '/call-tool']) {
       expect(
@@ -99,6 +107,62 @@ describe('CLI host transport', () => {
     try {
       await started;
       expect((await post(['click', '4', '--tab', '1'])).status).toBe(409);
+    } finally {
+      release();
+    }
+    expect((await first).status).toBe(200);
+  });
+
+  it('serializes a task command with a direct --tab command on the same active tab', async () => {
+    const taskId = randomUUID();
+    mkdirSync(join(directory, '.browserpaw'), { recursive: true });
+    writeFileSync(
+      join(directory, '.browserpaw', 'tasks.json'),
+      JSON.stringify({
+        version: 1,
+        tasks: {
+          [taskId]: {
+            id: taskId,
+            name: 'Lock task',
+            status: 'active',
+            maxPages: 8,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            pages: [
+              {
+                tabId: 9,
+                url: 'https://lock.example/',
+                documentId: 'doc-lock',
+                browserInstanceId: 'browser-1',
+                ownership: 'owned',
+                state: 'active',
+                openedAt: Date.now(),
+                lastVerifiedAt: Date.now(),
+              },
+            ],
+            pendingCreations: [],
+          },
+        },
+      }),
+    );
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockClear();
+    dispatch.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [] };
+    });
+    const first = post(['click', '4', '--task', taskId]);
+    try {
+      await started;
+      expect((await post(['click', '4', '--tab', '9'])).status).toBe(409);
     } finally {
       release();
     }

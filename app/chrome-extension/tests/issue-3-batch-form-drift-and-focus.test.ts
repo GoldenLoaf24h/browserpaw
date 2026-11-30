@@ -276,8 +276,13 @@ describe('GitHub Issue #3: Dynamic Index Drift, Active Element Focus Guard & Ant
 
       getIsolatedIndexMap().set(7, combo);
 
+      opt1.addEventListener('click', () => {
+        combo.setAttribute('aria-valuenow', 'Day 1');
+      });
+
       const res = await inPageSelectCustomCombobox(7, undefined, '1');
       expect(res.success).toBe(true);
+      expect(res.committed).toBe(true);
       expect(res.selectedText).toBe('Day 1');
     });
 

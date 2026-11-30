@@ -1,12 +1,13 @@
 import type { IndexedElement } from 'chrome-mcp-shared';
-import { composedParent } from './composed-dom';
 import { derefElement, getIsolatedIndexMap } from './index-state';
 import {
   extractCleanElementText,
   findIndexedElement,
-  getStickyOcclusionMargins,
   inPageRemoveHighlights,
+  probeElementPointerReachability,
 } from '../dom-indexer';
+import { planScrollToReveal } from './occlusion-scroll';
+import { createDomQueryCache } from './dom-cache';
 
 /**
  * Re-align existing Set-of-Mark visual highlights after dynamic scroll/resize events
@@ -61,37 +62,21 @@ export function inPageScrollToIndex(index: number): boolean {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
 
     const win = el.ownerDocument?.defaultView || window;
-    const vh = win.innerHeight || 800;
-    const margins = getStickyOcclusionMargins(win);
-    const elStyle = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
-    const scrollMarginTop = parseFloat(elStyle?.scrollMarginTop || '0') || 0;
-    const scrollMarginBottom = parseFloat(elStyle?.scrollMarginBottom || '0') || 0;
-    const safeTop = Math.min(Math.max(margins.top, scrollMarginTop, 80), Math.round(vh * 0.35));
-    const safeBottom = Math.min(
-      Math.max(margins.bottom, scrollMarginBottom, 80),
-      Math.round(vh * 0.35),
-    );
-
-    try {
-      const r = el.getBoundingClientRect();
-      if (r.top < safeTop + 10) {
-        const delta = r.top - safeTop - 20;
-        win.scrollBy?.({ top: delta, behavior: 'instant' as any });
-        let anc = composedParent(el);
-        while (anc && anc !== win.document.body && anc !== win.document.documentElement) {
-          anc.scrollBy?.({ top: delta, behavior: 'instant' as any });
-          anc = composedParent(anc);
-        }
-      } else if (r.bottom > vh - safeBottom - 10) {
-        const delta = r.bottom - (vh - safeBottom) + 20;
-        win.scrollBy?.({ top: delta, behavior: 'instant' as any });
-        let anc = composedParent(el);
-        while (anc && anc !== win.document.body && anc !== win.document.documentElement) {
-          anc.scrollBy?.({ top: delta, behavior: 'instant' as any });
-          anc = composedParent(anc);
+    const rect = el.getBoundingClientRect();
+    const probe = probeElementPointerReachability(el, rect, win);
+    if (probe.status !== 'reachable' && probe.blockers.size > 0) {
+      const plan = planScrollToReveal(el, rect, probe.blockers, createDomQueryCache());
+      if (plan && plan.deltaY !== 0) {
+        const root = el.ownerDocument.scrollingElement || el.ownerDocument.documentElement;
+        if (plan.container === root && typeof win.scrollBy === 'function') {
+          win.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
+        } else if (typeof plan.container.scrollBy === 'function') {
+          plan.container.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
+        } else {
+          plan.container.scrollTop += plan.deltaY;
         }
       }
-    } catch {}
+    }
 
     return true;
   } catch {
@@ -160,8 +145,10 @@ export function inPageRenderHighlights(indexedElements: IndexedElement[]): void 
     overlay.appendChild(box);
 
     const isSmall = el.rect.width < 60 || el.rect.height < 30;
-    let badgeTop = isSmall ? Math.max(0, el.rect.y - 14) : el.rect.y;
+    let badgeTop = isSmall ? el.rect.y - 14 : el.rect.y;
     const badgeLeft = el.rect.x;
+    const clampBadgeLeft = Math.max(0, Math.min(Math.max(0, vw - 24), badgeLeft));
+    badgeTop = Math.max(0, Math.min(Math.max(0, vh - 14), badgeTop));
 
     const isColliding = (bx: number, by: number): boolean => {
       for (const placed of placedBadges) {
@@ -174,23 +161,24 @@ export function inPageRenderHighlights(indexedElements: IndexedElement[]): void 
       return false;
     };
 
-    if (isColliding(badgeLeft + 10, badgeTop + 7)) {
+    if (isColliding(clampBadgeLeft + 10, badgeTop + 7)) {
       const altTop = el.rect.y + el.rect.height - 2;
-      if (!isColliding(badgeLeft + 10, altTop + 7) && altTop + 14 <= vh) {
+      if (!isColliding(clampBadgeLeft + 10, altTop + 7) && altTop + 14 <= vh) {
         badgeTop = altTop;
       } else {
         badgeTop = Math.max(0, badgeTop + 14);
       }
     }
+    badgeTop = Math.max(0, Math.min(Math.max(0, vh - 14), badgeTop));
 
-    placedBadges.push({ x: badgeLeft + 10, y: badgeTop + 7 });
+    placedBadges.push({ x: clampBadgeLeft + 10, y: badgeTop + 7 });
 
     const badge = document.createElement('div');
     badge.textContent = String(el.index);
     badge.style.cssText =
       [
         'position: fixed',
-        `left: ${badgeLeft}px`,
+        `left: ${clampBadgeLeft}px`,
         `top: ${badgeTop}px`,
         'background: rgba(250, 204, 21, 0.9)',
         'color: #000000',

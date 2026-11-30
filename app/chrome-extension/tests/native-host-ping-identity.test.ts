@@ -1,0 +1,70 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+/**
+ * Regression for heuristic rule 13: /ping must prove BrowserPaw Native Host
+ * identity, not merely that some HTTP server answered 200.
+ */
+describe('native host /ping identity', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const reply = (body: unknown, ok = true) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok,
+        status: ok ? 200 : 503,
+        json: async () => body,
+      })),
+    );
+  };
+
+  it('rejects a plain HTTP 200 with a non-JSON body', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new Error('not json');
+        },
+      })),
+    );
+    const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
+    expect(await verifyServerViaHttp(9101)).toBe(false);
+  });
+
+  it('rejects JSON that does not name the BrowserPaw native host service', async () => {
+    reply({ status: 'ok' });
+    const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
+    expect(await verifyServerViaHttp(9102)).toBe(false);
+  });
+
+  it('rejects a non-ok HTTP status even with a valid body', async () => {
+    reply({ status: 'ok', service: 'browserpaw-native-host' }, false);
+    const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
+    expect(await verifyServerViaHttp(9103)).toBe(false);
+  });
+
+  it('accepts a verified BrowserPaw identity', async () => {
+    reply({
+      status: 'ok',
+      service: 'browserpaw-native-host',
+      instanceId: 'instance-1',
+    });
+    const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
+    expect(await verifyServerViaHttp(9104)).toBe(true);
+  });
+
+  it('rejects a different instance id on the same port', async () => {
+    reply({
+      status: 'ok',
+      service: 'browserpaw-native-host',
+      instanceId: 'instance-2',
+    });
+    const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
+    expect(await verifyServerViaHttp(9105, 'instance-1')).toBe(false);
+  });
+});

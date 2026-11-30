@@ -6,6 +6,7 @@ import { isNewerVersion } from 'chrome-mcp-shared';
 
 export interface SkillInstallOptions {
   scope?: string;
+  scopeHint?: InstalledSkillScope;
   targetRoot?: string;
   cwd?: string;
   force?: boolean;
@@ -112,6 +113,15 @@ function escapeMarkdownCell(value: string): string {
   return cleanInlineText(value).replace(/\|/g, '\\|');
 }
 
+function truncateWords(value: string, max: number): string {
+  const text = cleanInlineText(value);
+  if (text.length <= max) return text;
+  const cut = text.slice(0, Math.max(1, max - 3));
+  const boundary = cut.lastIndexOf(' ');
+  const prefix = boundary > max / 2 ? cut.slice(0, boundary) : cut;
+  return `${prefix.replace(/[,\s;:]+$/, '')}...`;
+}
+
 function formatFrontmatterDescription(
   base: string,
   entries: readonly LearnedRoutingEntry[],
@@ -144,7 +154,7 @@ function renderLearnedSection(entries: readonly LearnedRoutingEntry[]): string {
           .map((d) => `\`${d}\``)
           .join(', ')
       : '-';
-    const summary = escapeMarkdownCell(entry.description || entry.name).slice(0, 110);
+    const summary = truncateWords(escapeMarkdownCell(entry.description || entry.name), 110);
     const cmd = escapeMarkdownCell(entry.command);
     return `| \`${entry.id}\` | ${entry.kind} | ${sites} | ${summary} | \`${cmd}\` |`;
   });
@@ -211,7 +221,7 @@ export function installSkill(options: SkillInstallOptions = {}): SkillInstallRes
   });
   const targetRoot = resolved.targetRoot;
   const destination = path.join(targetRoot, skillName);
-  let scope = resolved.scope;
+  let scope = options.scopeHint ?? resolved.scope;
   assertNoLinks(targetRoot);
   assertNoLinks(destination);
   assertSkillSource(sourceDir);

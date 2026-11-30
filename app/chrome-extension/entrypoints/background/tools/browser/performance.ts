@@ -15,7 +15,20 @@ interface StartTraceParams {
   sessionContext?: string;
 }
 
-type SavedTrace = { downloadId?: number; filename?: string; fullPath?: string; bytes?: number };
+export interface TraceTrimStats {
+  originalEventCount: number;
+  retainedEventCount: number;
+  truncated: boolean;
+  payloadPruned?: boolean;
+}
+
+type SavedTrace = {
+  downloadId?: number;
+  filename?: string;
+  fullPath?: string;
+  bytes?: number;
+  traceTrim?: TraceTrimStats;
+};
 
 interface TraceOutputFile {
   path: string;
@@ -38,6 +51,8 @@ export interface TraceStopReceipt {
   url: string;
   tracingCompleted: boolean;
   traceBytes: number;
+  traceBase64Bytes?: number;
+  traceTrim?: TraceTrimStats;
   file?: TraceOutputFile;
 }
 
@@ -197,20 +212,44 @@ async function saveTraceToDownloads(
  * 500KB raw JSON serializes to ~667KB base64, comfortably below the 1MB (1,048,576 bytes) limit.
  */
 export const MAX_SAFE_TRACE_JSON_BYTES = 500 * 1024;
+/** Base64 (4/3 expansion) ceiling for one trace payload inside a native message. */
+export const MAX_SAFE_TRACE_BASE64_BYTES = 700 * 1024;
 
-export function prepareSafeTraceForNative(events: any[]): string {
+function tracePayloadFitsBudget(json: string): boolean {
+  const utf8Bytes = new TextEncoder().encode(json).byteLength;
+  if (utf8Bytes > MAX_SAFE_TRACE_JSON_BYTES) return false;
+  return Math.ceil(utf8Bytes / 3) * 4 <= MAX_SAFE_TRACE_BASE64_BYTES;
+}
+
+export function prepareSafeTraceForNativeWithStats(events: any[]): {
+  json: string;
+  stats: TraceTrimStats;
+} {
   if (!events || !Array.isArray(events) || events.length === 0) {
-    return JSON.stringify({ traceEvents: [] });
+    return {
+      json: JSON.stringify({ traceEvents: [] }),
+      stats: { originalEventCount: 0, retainedEventCount: 0, truncated: false },
+    };
   }
 
   const initialJson = JSON.stringify({ traceEvents: events });
-  if (initialJson.length <= MAX_SAFE_TRACE_JSON_BYTES) {
-    return initialJson;
+  if (tracePayloadFitsBudget(initialJson)) {
+    return {
+      json: initialJson,
+      stats: {
+        originalEventCount: events.length,
+        retainedEventCount: events.length,
+        truncated: false,
+        payloadPruned: false,
+      },
+    };
   }
 
   // 1. Strip heavy payload data (e.g., base64 screenshot data in args.snapshot)
+  let payloadPruned = false;
   const prunedEvents = events.map((ev) => {
     if (ev?.name === 'Screenshot' && ev?.args?.snapshot) {
+      payloadPruned = true;
       const { snapshot, ...restArgs } = ev.args;
       return { ...ev, args: restArgs };
     }
@@ -218,8 +257,16 @@ export function prepareSafeTraceForNative(events: any[]): string {
   });
 
   const prunedJson = JSON.stringify({ traceEvents: prunedEvents });
-  if (prunedJson.length <= MAX_SAFE_TRACE_JSON_BYTES) {
-    return prunedJson;
+  if (tracePayloadFitsBudget(prunedJson)) {
+    return {
+      json: prunedJson,
+      stats: {
+        originalEventCount: events.length,
+        retainedEventCount: prunedEvents.length,
+        truncated: prunedEvents.length < events.length,
+        payloadPruned,
+      },
+    };
   }
 
   // 2. Prioritize key lifecycle, navigation, and performance mark events
@@ -262,27 +309,49 @@ export function prepareSafeTraceForNative(events: any[]): string {
   );
 
   const priorityJson = JSON.stringify({ traceEvents: priorityEvents });
-  if (priorityJson.length <= MAX_SAFE_TRACE_JSON_BYTES) {
-    return priorityJson;
+  if (tracePayloadFitsBudget(priorityJson)) {
+    return {
+      json: priorityJson,
+      stats: {
+        originalEventCount: events.length,
+        retainedEventCount: priorityEvents.length,
+        truncated: priorityEvents.length < events.length,
+        payloadPruned,
+      },
+    };
   }
 
   // 3. Binary search slice to strictly guarantee size under MAX_SAFE_TRACE_JSON_BYTES
   let low = 0;
   let high = priorityEvents.length;
   let best = JSON.stringify({ traceEvents: [] });
+  let bestCount = 0;
 
   while (low <= high) {
     const mid = Math.floor((low + high) / 2);
     const candidate = JSON.stringify({ traceEvents: priorityEvents.slice(0, mid) });
-    if (candidate.length <= MAX_SAFE_TRACE_JSON_BYTES) {
+    if (tracePayloadFitsBudget(candidate)) {
       best = candidate;
+      bestCount = mid;
       low = mid + 1;
     } else {
       high = mid - 1;
     }
   }
 
-  return best;
+  return {
+    json: best,
+    stats: {
+      originalEventCount: events.length,
+      retainedEventCount: bestCount,
+      truncated: bestCount < events.length,
+      payloadPruned,
+    },
+  };
+}
+
+export function prepareSafeTraceForNative(events: any[]): string {
+  return prepareSafeTraceForNativeWithStats(events).json;
 }
 
 async function saveTraceToNativeTemp(
@@ -292,7 +361,7 @@ async function saveTraceToNativeTemp(
   try {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `${filenamePrefix}_${timestamp}.json`;
-    const safeJson = prepareSafeTraceForNative(events);
+    const { json: safeJson, stats: traceTrim } = prepareSafeTraceForNativeWithStats(events);
 
     // Optimized string to base64 encoding without unescape/encodeURIComponent memory explosion
     const bytes = new TextEncoder().encode(safeJson);
@@ -335,7 +404,12 @@ async function saveTraceToNativeTemp(
     });
 
     if (resp && resp.success && resp.filePath) {
-      return { filename, fullPath: resp.filePath, bytes: bytes.byteLength };
+      return {
+        filename,
+        fullPath: resp.filePath,
+        bytes: bytes.byteLength,
+        traceTrim,
+      };
     }
   } catch {
     // ignore, fallback will apply
@@ -684,6 +758,8 @@ class PerformanceStopTraceTool extends BaseBrowserToolExecutor {
         url: trace.tabUrl,
         tracingCompleted: trace.tracingCompleted === true,
         traceBytes,
+        traceBase64Bytes: Math.ceil(traceBytes / 3) * 4,
+        traceTrim: trace.saved?.traceTrim,
         ...(trace.saved?.fullPath && args?.outputPath
           ? {
               file: {

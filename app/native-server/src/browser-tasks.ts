@@ -13,10 +13,10 @@ import {
   isUnknownPending,
   knownPendingTabId,
   lastActiveTabId,
-  pageIdentityVerified,
-  pageInventory,
-  pendingIdentityCanBeAdopted,
-  taskInventory,
+  pageIdentityVerified as basePageIdentityVerified,
+  pageInventory as basePageInventory,
+  pendingIdentityCanBeAdopted as basePendingIdentityCanBeAdopted,
+  taskInventory as baseTaskInventory,
   taskSummary,
 } from './browser-task-ownership';
 import type {
@@ -27,6 +27,7 @@ import type {
   BrowserTaskBudgetDiagnostic,
   BrowserTaskInventory,
   BrowserTaskManagerOptions,
+  BrowserTaskPageInventory,
   BrowserTaskPendingCreation,
   BrowserTaskResult,
   BrowserTaskViewport,
@@ -75,6 +76,55 @@ const OBSERVATION_TOOL_NAMES = new Set([
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function pageInventory(page: TaskPage): BrowserTaskPageInventory {
+  return {
+    ...basePageInventory(page),
+    ...(page.navigationPending ? { navigationPending: true } : {}),
+    ...(page.pendingUrl ? { pendingUrl: page.pendingUrl } : {}),
+  };
+}
+
+function taskInventory(task: BrowserTask): BrowserTaskInventory {
+  const inventory = baseTaskInventory(task);
+  return {
+    ...inventory,
+    pages: inventory.pages.map((page, index) => {
+      const source = task.pages[index];
+      return {
+        ...page,
+        ...(source?.navigationPending ? { navigationPending: true } : {}),
+        ...(source?.pendingUrl ? { pendingUrl: source.pendingUrl } : {}),
+      };
+    }),
+  };
+}
+
+function pageIdentityVerified(
+  task: BrowserTask,
+  page: TaskPage,
+  inventory: BrowserInventory,
+): boolean {
+  return !page.navigationPending && basePageIdentityVerified(task, page, inventory);
+}
+
+function pendingIdentityCanBeAdopted(
+  task: BrowserTask,
+  page: TaskPage,
+  inventory: BrowserInventory,
+): boolean {
+  if (!page.navigationPending) return basePendingIdentityCanBeAdopted(task, page, inventory);
+  const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
+  return Boolean(
+    task.browserInstanceId === inventory.browserInstanceId &&
+    page.browserInstanceId === inventory.browserInstanceId &&
+    observed?.browserInstanceId === inventory.browserInstanceId &&
+    observed.documentId &&
+    observed.documentId !== page.documentId &&
+    (page.ownership !== 'owned' || observed.isAgentManaged === true) &&
+    (!page.pendingUrl || observed.url === page.pendingUrl || observed.url !== 'about:blank'),
+  );
 }
 
 export function assertSourceDownloadRequest(
@@ -378,7 +428,10 @@ function postActionUnknownResult(
     name: string;
     tabId: number;
     reason:
-      'navigation_loading_timeout' | 'navigation_identity_lost' | 'post_action_verification_failed';
+      | 'navigation_loading_timeout'
+      | 'navigation_identity_lost'
+      | 'document_identity_changed'
+      | 'post_action_verification_failed';
     error?: unknown;
   },
 ): CallToolResult {
@@ -394,7 +447,9 @@ function postActionUnknownResult(
         ? `Tab ${options.tabId} remained loading after ${options.name}; inspect task status and the current receipt before any explicit retry`
         : options.reason === 'navigation_identity_lost'
           ? `Tab ${options.tabId} disappeared or changed browser identity after ${options.name}; inspect task status and the current receipt before any explicit recovery`
-          : `Post-action verification failed after ${options.name} was dispatched (${errorMessage(options.error)}); the action result and receipt were preserved, but task identity was not verified. Inspect task status and fresh browser inventory before any explicit recovery; it must not be replayed`,
+          : options.reason === 'document_identity_changed'
+            ? `Tab ${options.tabId} changed its main document during ${options.name}; the receipt was preserved, but it cannot be attributed to the verified task document. Inspect the page and adopt the pending document before acting again`
+            : `Post-action verification failed after ${options.name} was dispatched (${errorMessage(options.error)}); the action result and receipt were preserved, but task identity was not verified. Inspect task status and fresh browser inventory before any explicit recovery; it must not be replayed`,
     ...(options.error !== undefined ? { error: errorMessage(options.error) } : {}),
   };
   const payload = {
@@ -591,10 +646,9 @@ export class BrowserTaskManager {
       }
       callArgs.tabId = target.tabId;
 
-      if (name === 'chrome_navigate') {
-        if (callArgs.newTab === true || callArgs.newWindow === true) {
-          throw new Error('Task navigation cannot create a new tab; use task action "open"');
-        }
+      const taskNavigation = name === 'chrome_navigate';
+      if (taskNavigation && (callArgs.newTab === true || callArgs.newWindow === true)) {
+        throw new Error('Task navigation cannot create a new tab; use task action "open"');
       }
       if (name === 'chrome_close_tabs') {
         if (target.ownership !== 'owned') {
@@ -652,6 +706,9 @@ export class BrowserTaskManager {
         name === 'chrome_read_dom' && pendingIdentityCanBeAdopted(task, target, before);
       try {
         if (!observingPendingDocument) this.assertObservedPage(task, target, before);
+        if (taskNavigation && !before.exactTaskNavigation) {
+          throw new Error('Update and reload the BrowserPaw extension to navigate within a task');
+        }
         if (name === 'chrome_handle_download' && !callArgs.directUrl)
           assertSourceDownloadRequest(callArgs, before.sourceDownloads);
         await this.refreshDownloads(taskId, before);
@@ -685,7 +742,22 @@ export class BrowserTaskManager {
       try {
         if (cancellationReason()) return cancelledResult(undefined, false);
         requestDispatched = true;
-        result = await this.call(name, callArgs, sessionId, controller.signal);
+        const executionGuard =
+          !observingPendingDocument && target.documentId
+            ? {
+                tabId: target.tabId,
+                documentId: target.documentId,
+                browserInstanceId: target.browserInstanceId,
+              }
+            : undefined;
+        result = await this.call(
+          name,
+          callArgs,
+          sessionId,
+          controller.signal,
+          executionGuard,
+          target.ownership === 'owned',
+        );
         if (name === 'chrome_handle_download' && !callArgs.directUrl)
           result = verifySourceDownloadResult(callArgs, result);
       } catch (error) {
@@ -704,6 +776,16 @@ export class BrowserTaskManager {
         if (activeCalls.size === 0) this.activeTaskCalls.delete(taskId);
       }
       try {
+        if (taskNavigation && !result.isError) {
+          const navigation = tryParseCallResult(result);
+          if (
+            navigation?.success !== true ||
+            navigation.tabId !== target.tabId ||
+            navigation.created === true
+          ) {
+            throw new Error(`Browser did not confirm navigation in the task tab ${target.tabId}`);
+          }
+        }
         await this.refreshDownloads(taskId, before, result, target.tabId);
         let after = await this.readInventory(sessionId);
         if (observingPendingDocument && !pendingIdentityCanBeAdopted(task, target, after)) {
@@ -724,6 +806,29 @@ export class BrowserTaskManager {
             ...(result._meta || {}),
             budgetExceeded: popupSync.budgetExceeded,
           };
+        }
+        if (observationOnly && !result.isError && !observingPendingDocument) {
+          if (cancellationReason()) return cancelledResult(result, true);
+          try {
+            const identity = await this.persistObservedIdentity(taskId, target, after);
+            if (!identity.sameDocument) {
+              return postActionUnknownResult(result, {
+                taskId,
+                name,
+                tabId: target.tabId,
+                reason: 'document_identity_changed',
+              });
+            }
+          } catch (error) {
+            return postActionUnknownResult(result, {
+              taskId,
+              name,
+              tabId: target.tabId,
+              reason: 'post_action_verification_failed',
+              error,
+            });
+          }
+          return result;
         }
         if (name === 'chrome_close_tabs' && !result.isError) {
           const payload = parseCallResult(result);
@@ -748,7 +853,7 @@ export class BrowserTaskManager {
         }
 
         if (cancellationReason()) return cancelledResult(result, true);
-        if (result.isError || observationOnly) return result;
+        if (result.isError) return result;
         this.requireActiveTask(task);
         const navigation =
           name === 'chrome_interact_index' ? tryParseCallResult(result)?.navigation : undefined;
@@ -786,34 +891,7 @@ export class BrowserTaskManager {
             if (activeCalls.size === 0) this.activeTaskCalls.delete(taskId);
           }
         }
-        await this.withLedgerLock(async () => {
-          const current = this.requireTask(taskId);
-          this.requireActiveTask(current);
-          const page = this.resolvePage(current, target.tabId);
-          const observed = after.tabs.find((candidate) => candidate.tabId === page.tabId);
-          if (
-            !observed ||
-            after.browserInstanceId !== page.browserInstanceId ||
-            observed.browserInstanceId !== page.browserInstanceId ||
-            !observed.documentId ||
-            (page.ownership === 'owned' && observed.isAgentManaged !== true) ||
-            (observedNavigation?.status === 'committed' &&
-              observedNavigation.documentId !== observed.documentId)
-          ) {
-            throw new Error(
-              `${name} ran, but tab ${page.tabId} identity could not be recorded; the action was not rolled back`,
-            );
-          }
-          if (observed.documentId === page.documentId) {
-            page.url = observed.url || page.url;
-            page.lastVerifiedAt = Date.now();
-          } else {
-            page.pendingDocumentId = observed.documentId;
-            page.pendingUrl = observed.url || page.pendingUrl;
-          }
-          current.updatedAt = Date.now();
-          await this.persist();
-        });
+        await this.persistObservedIdentity(taskId, target, after, observedNavigation, name);
 
         if (cancellationReason()) return cancelledResult(result, true);
         return result;
@@ -927,24 +1005,22 @@ export class BrowserTaskManager {
           const sameStoredIdentity = Boolean(
             observed &&
             stillManaged &&
+            !page.navigationPending &&
             inventory.browserInstanceId === page.browserInstanceId &&
             observed.browserInstanceId === page.browserInstanceId &&
             observed.documentId === page.documentId,
           );
-          const adoptPendingIdentity = Boolean(
+          const adoptPendingIdentity =
             adopt &&
-            observed &&
             stillManaged &&
             inventory.browserInstanceId === page.browserInstanceId &&
-            observed.browserInstanceId === page.browserInstanceId &&
-            observed.documentId &&
-            page.pendingDocumentId === observed.documentId,
-          );
+            pendingIdentityCanBeAdopted(task, page, inventory);
           if (adoptPendingIdentity) {
             page.documentId = observed!.documentId!;
             page.url = observed!.url || page.url;
             delete page.pendingDocumentId;
             delete page.pendingUrl;
+            delete page.navigationPending;
           }
           const identityVerified = sameStoredIdentity || adoptPendingIdentity;
           if (identityVerified) {
@@ -1196,7 +1272,9 @@ export class BrowserTaskManager {
       }
       const created =
         payload.created === true ||
-        (payload.success === true && payload.message === CREATED_TAB_MESSAGE);
+        (payload.created === undefined &&
+          payload.success === true &&
+          payload.message === CREATED_TAB_MESSAGE);
       if (!created) {
         throw new Error(
           'chrome_navigate did not return native creation proof; refusing to own a reused page',
@@ -1255,6 +1333,7 @@ export class BrowserTaskManager {
         if (observed.isAgentManaged !== true) {
           throw new Error(`Created tab ${tabId} was not confirmed as agent-managed`);
         }
+        const navigationPending = this.isInitialOpenNavigationPending(observed);
 
         committed = await this.withLedgerLock(async () => {
           const current = this.requireTask(taskId);
@@ -1273,6 +1352,13 @@ export class BrowserTaskManager {
             url: observed.url || url,
             documentId: observed.documentId!,
             browserInstanceId: inventory.browserInstanceId,
+            ...(navigationPending
+              ? {
+                  pendingDocumentId: observed.documentId!,
+                  pendingUrl: observed.pendingUrl || url,
+                  navigationPending: true,
+                }
+              : {}),
             ownership: 'owned',
             state: 'active',
             openedAt: Date.now(),
@@ -1370,6 +1456,20 @@ export class BrowserTaskManager {
           dispatched: true,
           created: pageInventory(committed.page),
           budgetExceeded: committed.budgetExceeded,
+        };
+      }
+      if (committed.page.navigationPending) {
+        return {
+          ok: true,
+          action: 'open',
+          status: 'navigation_pending',
+          navigationPending: true,
+          tabId,
+          windowId,
+          url: committed.page.url,
+          message: `Created owned page ${tabId}; navigation to ${url} is still pending. Inspect the tab with observe --task and run task resume --task --adopt after the document commits.`,
+          task: committed.task,
+          created: pageInventory(committed.page),
         };
       }
 
@@ -1588,11 +1688,9 @@ export class BrowserTaskManager {
       const inventory = await this.readInventory(sessionId);
       const observed = inventory.tabs.find((tab) => tab.tabId === tabId);
       if (!observed) throw new Error(`Tab ${tabId} does not exist`);
-      if (!observed.documentId) {
+      const documentId = observed.documentId;
+      if (!documentId) {
         throw new Error(`Browser inventory did not provide documentId for tab ${tabId}`);
-      }
-      if (observed.isAgentManaged === true) {
-        throw new Error(`Tab ${tabId} is agent-managed and cannot be borrowed as a user page`);
       }
 
       return this.withLedgerLock(async () => {
@@ -1605,43 +1703,57 @@ export class BrowserTaskManager {
           }
         }
         if (
-          current.browserInstanceId &&
-          current.browserInstanceId !== inventory.browserInstanceId
+          observed.browserInstanceId !== inventory.browserInstanceId ||
+          (current.browserInstanceId && current.browserInstanceId !== inventory.browserInstanceId)
         ) {
           throw new Error('Browser instance changed; refusing to borrow in another browser');
         }
 
-        const page: TaskPage = {
+        const existing = current.pages.find(
+          (page) => page.tabId === tabId && page.state === 'active',
+        );
+        if (existing) {
+          this.assertObservedPage(current, existing, inventory);
+        }
+        if (observed.isAgentManaged === true && existing?.ownership !== 'owned') {
+          throw new Error(`Tab ${tabId} is agent-managed and cannot be borrowed as a user page`);
+        }
+
+        const page: TaskPage = existing ?? {
           tabId,
           ...(observed.windowId !== undefined ? { windowId: observed.windowId } : {}),
           url: observed.url,
-          documentId: observed.documentId!,
+          documentId,
           browserInstanceId: inventory.browserInstanceId,
           ownership: 'borrowed',
           state: 'active',
           openedAt: Date.now(),
           lastVerifiedAt: Date.now(),
         };
-        const previousCurrent = current.currentTabId;
-        const previousInstance = current.browserInstanceId;
-        current.browserInstanceId = inventory.browserInstanceId;
-        current.pages.push(page);
-        current.currentTabId = tabId;
-        current.updatedAt = Date.now();
-        try {
-          await this.persist();
-        } catch (error) {
-          current.pages = current.pages.filter((candidate) => candidate !== page);
-          current.currentTabId = previousCurrent;
-          current.browserInstanceId = previousInstance;
-          throw new Error(
-            `Page was borrowed, but task ledger persistence failed: ${errorMessage(error)}`,
-          );
+        if (!existing || current.currentTabId !== tabId) {
+          const previousCurrent = current.currentTabId;
+          const previousInstance = current.browserInstanceId;
+          const previousUpdatedAt = current.updatedAt;
+          current.browserInstanceId = inventory.browserInstanceId;
+          if (!existing) current.pages.push(page);
+          current.currentTabId = tabId;
+          current.updatedAt = Date.now();
+          try {
+            await this.persist();
+          } catch (error) {
+            if (!existing) current.pages = current.pages.filter((candidate) => candidate !== page);
+            current.currentTabId = previousCurrent;
+            current.browserInstanceId = previousInstance;
+            current.updatedAt = previousUpdatedAt;
+            throw new Error(`Task page selection could not be saved: ${errorMessage(error)}`);
+          }
         }
         return {
           ok: true,
           action: 'borrow',
-          message: `Borrowed user page ${tabId}; it will not be deleted`,
+          message: existing
+            ? `Tab ${tabId} is already ${existing.ownership} by this task`
+            : `Borrowed user page ${tabId}; it will not be deleted`,
           task: taskInventory(current),
         };
       });
@@ -1885,6 +1997,7 @@ export class BrowserTaskManager {
       const verifiedOwned = activeOwned.filter((page) => {
         const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
         return Boolean(
+          !page.navigationPending &&
           observed &&
           observed.isAgentManaged === true &&
           observed.browserInstanceId === refreshed.browserInstanceId &&
@@ -2056,13 +2169,13 @@ export class BrowserTaskManager {
   private isInitialOpenNavigationPending(
     observed: BrowserInventory['tabs'][number] | undefined,
   ): boolean {
-    return Boolean(
-      observed &&
-      observed.isAgentManaged === true &&
-      observed.status?.toLowerCase() === 'loading' &&
-      typeof observed.pendingUrl === 'string' &&
-      observed.pendingUrl.length > 0,
-    );
+    if (!observed || observed.isAgentManaged !== true) return false;
+    const pendingUrl =
+      typeof observed.pendingUrl === 'string' && observed.pendingUrl.length > 0
+        ? observed.pendingUrl
+        : undefined;
+    const blank = !observed.url || observed.url === 'about:blank';
+    return Boolean(pendingUrl || blank);
   }
 
   private async waitForInitialOpenNavigation(
@@ -2078,14 +2191,13 @@ export class BrowserTaskManager {
     if (signal?.aborted) controller.abort();
     const deadline = Date.now() + DELAYED_NAVIGATION_TIMEOUT_MS;
     let inventory = initial;
+    let pollDelay = 50;
     try {
       while (!isCancelled() && !controller.signal.aborted) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) return inventory;
-        await this.waitForDelayedNavigationPoll(
-          Math.min(DELAYED_NAVIGATION_POLL_MS, remaining),
-          controller.signal,
-        );
+        await this.waitForDelayedNavigationPoll(Math.min(pollDelay, remaining), controller.signal);
+        pollDelay = Math.min(pollDelay * 2, 400);
         if (isCancelled() || controller.signal.aborted) return inventory;
         const read = await this.readInventoryBeforeDeadline(sessionId, controller.signal, deadline);
         if (read.kind === 'stopped') return inventory;
@@ -2271,6 +2383,8 @@ export class BrowserTaskManager {
     return {
       browserInstanceId,
       tabs,
+      exactTaskNavigation:
+        isRecord(payload.capabilities) && payload.capabilities.exactTaskNavigation === true,
       sourceDownloads:
         isRecord(payload.capabilities) && payload.capabilities.sourceDownloads === true,
     };
@@ -2549,6 +2663,47 @@ export class BrowserTaskManager {
           ? `. Inspect the pending page with browserpaw observe --tab ${page.tabId} --task ${task.id}, then run browserpaw task resume --task ${task.id} --adopt to confirm it.`
           : ''),
     );
+  }
+
+  private async persistObservedIdentity(
+    taskId: string,
+    target: TaskPage,
+    inventory: BrowserInventory,
+    observedNavigation?: Record<string, unknown>,
+    actionName = 'observation',
+  ): Promise<{ sameDocument: boolean; documentId: string }> {
+    return this.withLedgerLock(async () => {
+      const current = this.requireTask(taskId);
+      this.requireActiveTask(current);
+      const page = this.resolvePage(current, target.tabId);
+      const observed = inventory.tabs.find((candidate) => candidate.tabId === page.tabId);
+      if (
+        !observed ||
+        inventory.browserInstanceId !== page.browserInstanceId ||
+        observed.browserInstanceId !== page.browserInstanceId ||
+        !observed.documentId ||
+        (page.ownership === 'owned' && observed.isAgentManaged !== true) ||
+        (observedNavigation?.status === 'committed' &&
+          observedNavigation.documentId !== observed.documentId)
+      ) {
+        throw new Error(
+          `${actionName} ran, but tab ${page.tabId} identity could not be recorded; the action was not rolled back`,
+        );
+      }
+      if (observed.documentId === page.documentId) {
+        page.url = observed.url || page.url;
+        page.lastVerifiedAt = Date.now();
+      } else {
+        page.pendingDocumentId = observed.documentId;
+        page.pendingUrl = observed.url || page.pendingUrl;
+      }
+      current.updatedAt = Date.now();
+      await this.persist();
+      return {
+        sameDocument: observed.documentId === page.documentId,
+        documentId: observed.documentId,
+      };
+    });
   }
 
   private async releaseOwnedPage(

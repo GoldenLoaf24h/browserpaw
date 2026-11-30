@@ -103,6 +103,7 @@ describe('delta semantic state', () => {
     ['disabled', { disabled: 'false' }, { disabled: 'true' }],
     ['aria-expanded', { 'aria-expanded': 'false' }, { 'aria-expanded': 'true' }],
     ['aria-selected', { 'aria-selected': 'false' }, { 'aria-selected': 'true' }],
+    ['aria-current', {}, { 'aria-current': 'page' }],
     ['required', {}, { required: 'true' }],
   ])('reports %s-only changes as modified', (_name, before, after) => {
     const manager = new SnapshotCacheManager();

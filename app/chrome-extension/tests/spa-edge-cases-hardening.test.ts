@@ -441,7 +441,7 @@ describe('SPA Twitter/X Edge Cases & Parity Hardening', () => {
       expect(margins.bottom).toBe(55);
     });
 
-    it('nudges scroll in inPageScrollToIndex when target element lands inside sticky margins', () => {
+    it('does not scroll in inPageScrollToIndex when the target is already reachable', () => {
       const targetEl = document.createElement('div');
       targetEl.id = 'reply-box';
       document.body.appendChild(targetEl);
@@ -469,9 +469,9 @@ describe('SPA Twitter/X Edge Cases & Parity Hardening', () => {
       const success = inPageScrollToIndex(9);
       expect(success).toBe(true);
       expect(targetEl.scrollIntoView).toHaveBeenCalled();
-      // Should have nudged scroll up because top: 30 < safeTop (80) + 10
-      expect(scrollBySpy).toHaveBeenCalled();
-      expect(scrollBySpy.mock.calls[0][0].top).toBeLessThan(0);
+      // y=30 is inside the old hardcoded 80px safe band but is a perfectly
+      // reachable viewport point; no scroll is warranted without an occluder.
+      expect(scrollBySpy).not.toHaveBeenCalled();
     });
   });
 
