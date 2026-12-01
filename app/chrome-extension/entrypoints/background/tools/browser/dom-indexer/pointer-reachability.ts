@@ -1,8 +1,10 @@
 import {
+  composedClosest,
   composedContains,
   composedParent,
   extractComposedVisibleText,
   getShadowRoot,
+  isElementHiddenInComposedTree,
 } from './composed-dom';
 import { querySelectorDeep } from './deep-query';
 import {
@@ -198,13 +200,75 @@ export function getHitStackAt(x: number, y: number, doc?: Document | null): Elem
   }
 }
 
-function isLabelControlFor(node: Element, target: Element): boolean {
-  if (node.tagName?.toLowerCase() !== 'label') return false;
-  return (node as HTMLLabelElement).control === target;
+export function isNativeCheckable(
+  element: Element,
+): element is HTMLInputElement & { type: 'checkbox' | 'radio' } {
+  return (
+    element instanceof HTMLInputElement &&
+    (element.type === 'checkbox' || element.type === 'radio')
+  );
+}
+
+const LABEL_ACTIVATION_BLOCKERS = [
+  'a[href],area[href],audio[controls],video[controls],button,input,select,textarea',
+  'details,summary,iframe,embed,meter,object,output,progress,[tabindex],[contenteditable]',
+  '[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="option"],[role="switch"],[role^="menuitem"]',
+].join(',');
+
+function isLabelControlFor(node: Element, target: Element, label?: HTMLLabelElement): boolean {
+  for (let current: Element | null = node; current; current = composedParent(current)) {
+    if (current.tagName.toLowerCase() === 'label') {
+      return (!label || current === label) && (current as HTMLLabelElement).control === target;
+    }
+    if (current.matches?.(LABEL_ACTIVATION_BLOCKERS)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function getNativeChoiceLabels(
+  element: Element,
+  win: Window,
+  cache?: DomQueryCache,
+): HTMLLabelElement[] {
+  if (
+    !isNativeCheckable(element) ||
+    !element.isConnected ||
+    getCachedComputedStyle(element, win, cache)?.opacity !== '0' ||
+    element.matches(':disabled') ||
+    composedClosest(element, '[aria-disabled="true"]') ||
+    isElementHiddenInComposedTree(element, win, { checkOpacity: false, cache }) ||
+    isElementHiddenInComposedTree(composedParent(element), win, { cache }) ||
+    element.checkVisibility?.({ checkVisibilityCSS: true }) === false
+  ) {
+    return [];
+  }
+
+  return Array.from(element.labels ?? []).filter((label) => {
+    if (
+      label.control !== element ||
+      !label.isConnected ||
+      label.ownerDocument !== element.ownerDocument ||
+      composedClosest(label, '[aria-disabled="true"]') ||
+      isElementHiddenInComposedTree(label, win, { cache }) ||
+      label.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false
+    ) {
+      return false;
+    }
+    const rect = getCachedBoundingClientRect(label, cache);
+    return rect.width > 0 && rect.height > 0;
+  });
 }
 
 function hitBelongsToTarget(hit: Element, target: Element): boolean {
-  if (hit === target || isLabelControlFor(hit, target)) return true;
+  if (hit === target) return true;
+  if (
+    (hit.tagName.toLowerCase() === 'label' || isNativeCheckable(target)) &&
+    isLabelControlFor(hit, target)
+  ) {
+    return true;
+  }
   return composedContains(target, hit);
 }
 
@@ -239,11 +303,14 @@ export function probeTargetPoint(
   win: Window,
   budget?: PointerProbeBudget,
   cache?: DomQueryCache,
+  label?: HTMLLabelElement,
 ): { status: 'reachable' | 'blocked' | 'unknown'; blockers: Element[]; top: Element | null } {
   const doc = target.ownerDocument;
   const hit = budget ? budget.hitAt(x, y) : deepElementFromPoint(x, y, doc);
   if (!hit) return { status: 'unknown', blockers: [], top: null };
-  if (hitBelongsToTarget(hit, target)) return { status: 'reachable', blockers: [], top: hit };
+  if (label ? isLabelControlFor(hit, target, label) : hitBelongsToTarget(hit, target)) {
+    return { status: 'reachable', blockers: [], top: hit };
+  }
 
   const blockers: Element[] = [];
   const stack = budget ? budget.stackAt(x, y) : getHitStackAt(x, y, doc);
@@ -277,7 +344,12 @@ export function probeElementPointerReachability(
   target: Element,
   rect: DOMRect,
   win: Window = target.ownerDocument?.defaultView || window,
-  options?: { maxProbes?: number; budget?: PointerProbeBudget; domCache?: DomQueryCache },
+  options?: {
+    maxProbes?: number;
+    budget?: PointerProbeBudget;
+    domCache?: DomQueryCache;
+    label?: HTMLLabelElement;
+  },
 ): PointerReachability {
   const result: PointerReachability = {
     status: 'unknown',
@@ -337,6 +409,7 @@ export function probeElementPointerReachability(
       win,
       options?.budget,
       options?.domCache,
+      options?.label,
     );
     if (probe.status === 'reachable') {
       result.status = 'reachable';
@@ -390,4 +463,54 @@ export function probeElementPointerReachability(
     result.status = 'unknown';
   }
   return result;
+}
+
+export function probeNativeChoiceLabel(
+  input: Element,
+  labels: readonly HTMLLabelElement[],
+  win: Window,
+  options?: {
+    point?: { x: number; y: number };
+    budget?: PointerProbeBudget;
+    domCache?: DomQueryCache;
+  },
+): { label: HTMLLabelElement; point: PointerPoint } | undefined {
+  const bounds = getCachedBoundingClientRect(input, options?.domCache);
+  for (const label of labels) {
+    const rect = getCachedBoundingClientRect(label, options?.domCache);
+    const point = options?.point;
+    if (point) {
+      if (
+        point.x >= rect.left &&
+        point.x < rect.right &&
+        point.y >= rect.top &&
+        point.y < rect.bottom &&
+        probeTargetPoint(input, point.x, point.y, win, undefined, undefined, label).status ===
+          'reachable'
+      ) {
+        return {
+          label,
+          point: {
+            ...point,
+            offsetX: point.x - bounds.left,
+            offsetY: point.y - bounds.top,
+          },
+        };
+      }
+    } else {
+      const hit = probeElementPointerReachability(input, rect, win, { ...options, label });
+      if (hit.point) {
+        return {
+          label,
+          point: {
+            x: hit.point.x,
+            y: hit.point.y,
+            offsetX: hit.point.x - bounds.left,
+            offsetY: hit.point.y - bounds.top,
+          },
+        };
+      }
+    }
+  }
+  return undefined;
 }

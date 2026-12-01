@@ -555,6 +555,10 @@ try {
   const status = await run('status', ['status']);
   assert.equal(status.pid, firstHost.pid);
   assert.equal(status.extension.buildId, build.buildId);
+  const strictStatus = await run('status-build-verified', [
+    'status', '--extension-dir', setup.extension, '--strict-build',
+  ]);
+  assert.equal(strictStatus.buildComparison, 'match');
   report.buildId = status.extension.buildId;
   report.extensionVersion = status.extension.manifestVersion;
   if (benchmarkOnly) report.mode = 'benchmark';
@@ -622,6 +626,100 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   assert.equal(blockedNavigation.error.code, 'domain_policy_blocked');
   const scopedPage = await run('task-domain-observe', ['observe', ...domainContext]);
   assert.equal(scopedPage.tabUrl, url + '/recipe-target');
+  const scopedEval = await run('eval-structured-read', [
+    'eval',
+    '({ title: document.title, items: [1, 2] })',
+    ...domainContext,
+  ]);
+  assert.deepEqual(scopedEval.resultValue, { title: 'Recipe Target Page', items: [1, 2] });
+  assert.equal(scopedEval.urlChanged, false);
+  assert.equal(scopedEval.chainedSnapshot, undefined);
+  const evalNavigation = await run('eval-task-same-origin-navigation', [
+    'eval',
+    '(() => { setTimeout(() => location.assign("/eval-target"), 25); return "scheduled"; })()',
+    '--allow-navigation',
+    ...domainContext,
+  ]);
+  assert.equal(evalNavigation.navigation?.status, 'committed');
+  assert.equal(evalNavigation.currentUrl, url + '/eval-target');
+  assert.equal(evalNavigation.urlChanged, true);
+  const afterEvalNavigation = await run('eval-after-task-renewal', [
+    'eval',
+    'location.pathname',
+    ...domainContext,
+  ]);
+  assert.equal(afterEvalNavigation.result, '/eval-target');
+  const effect = await run('eval-observe-visible-effects', [
+    'eval',
+    `(() => {
+      document.body.insertAdjacentHTML('afterbegin', '<label for="proxy-choice"><span>Proxy choice</span></label><input id="proxy-choice" type="checkbox" style="opacity:0">');
+      const choice = document.getElementById('proxy-choice');
+      globalThis.proxyEvents = [];
+      for (const name of ['input', 'change']) choice.addEventListener(name, () => proxyEvents.push(name));
+      return 'created';
+    })()`,
+    '--observe',
+    ...domainContext,
+  ]);
+  assert.equal(effect.result, 'created');
+  assert.equal(effect.urlChanged, false);
+  assert.ok(effect.chainedSnapshot?.deltaSummary.added > 0);
+  await run('click-associated-label', ['click', 'css:#proxy-choice', ...domainContext]);
+  await run('fill-associated-label', ['fill', 'css:#proxy-choice', 'false', ...domainContext]);
+  const proxyState = await run('verify-associated-label-events', [
+    'eval',
+    '({ checked: document.getElementById("proxy-choice").checked, events: proxyEvents })',
+    ...domainContext,
+  ]);
+  assert.deepEqual(proxyState.resultValue, {
+    checked: false,
+    events: ['input', 'change', 'input', 'change'],
+  });
+  await run('mount-observation-assets', [
+    'eval',
+    `(() => {
+      const list = document.createElement('section');
+      list.id = 'asset-observation';
+      const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><!--' + 'hidden-payload'.repeat(400) + '--></svg>');
+      for (const title of ['Asset one', 'Asset two']) {
+        const button = document.createElement('button');
+        button.textContent = title;
+        button.style.cssText = 'width: 80px; height: 80px; background-image: url("' + image + '")';
+        list.append(button);
+      }
+      document.body.prepend(list);
+      return 'mounted';
+    })()`,
+    ...domainContext,
+  ]);
+  const assetScope = ['observe', '--scope', '#asset-observation button', '--max', '1'];
+  const firstAssets = await run('observe-first-asset-page', [...assetScope, ...domainContext]);
+  assert.equal(firstAssets.hasMore, true);
+  assert.equal(firstAssets.nextCursor, 1);
+  assert.equal(firstAssets.assetsCount, 2);
+  assert.equal(firstAssets.assets[0].srcKind, 'data-uri');
+  assert.doesNotMatch(JSON.stringify(firstAssets.assets), /hidden-payload/);
+  const nextAssets = await run('observe-next-asset-page', [
+    ...assetScope, '--cursor', String(firstAssets.nextCursor), ...domainContext,
+  ]);
+  assert.match(nextAssets.treeString, /Asset two/);
+  assert.equal(nextAssets.hasMore, false);
+  await run(
+    'eval-navigation-requires-adoption',
+    ['eval', 'location.assign("/eval-pending"); "scheduled"', ...domainContext],
+    [0, 4],
+  );
+  const pendingEval = await run('eval-blocked-on-pending-document', [
+    'eval',
+    'location.pathname',
+    ...domainContext,
+  ], 1);
+  assert.match(pendingEval.error.message, /resume.*--adopt/);
+  const adoptedEval = await run('eval-adopt-and-observe', [
+    'task', 'resume', '--adopt', '--observe', ...domainContext,
+  ]);
+  assert.equal(adoptedEval.observation?.status, 'observed');
+  assert.equal(adoptedEval.observation.data?.tabUrl, url + '/eval-pending');
   await run('task-domain-finish', ['task', 'finish', ...domainContext]);
   const start = await run('task-start', ['task', 'start', 'CLI acceptance']);
   const taskId = start.task.id;

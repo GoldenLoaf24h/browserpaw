@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +37,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
       BROWSERPAW_HOME: homeDir,
       BROWSERPAW_NO_UPDATE_CHECK: '1',
       BROWSERPAW_NO_AUTO_UPDATE: '1',
+      BROWSERPAW_EXTENSION_SYNC_DIR: undefined,
     });
   });
 
@@ -230,6 +231,179 @@ describe('Extension version compatibility and CLI status reporting', () => {
     );
   });
 
+  it('separates build comparison from connection health and respects directory precedence', async () => {
+    const token = 'a'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    let runningBuild: string | undefined = 'paw-loaded';
+    let connected = true;
+    const fakeHost = await startHttpServer((req, res) => {
+      if (req.headers['x-browserpaw-token'] !== token) {
+        res.writeHead(401).end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          version: CURRENT_VERSION,
+          connected,
+          extension: { manifestVersion: CURRENT_VERSION, buildId: runningBuild, healthy: true },
+        }),
+      );
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const writeBuild = (directory: string, buildId: string) => {
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, 'manifest.json'), JSON.stringify({ version: CURRENT_VERSION }));
+      writeFileSync(join(directory, 'browserpaw-build.json'), JSON.stringify({ buildId }));
+    };
+    const managed = join(homeDir, 'extension');
+    const workspace = join(homeDir, 'checkout');
+    const workspaceBuild = join(workspace, 'staged extension');
+    const envBuild = join(homeDir, 'env extension');
+    const explicitBuild = join(homeDir, 'explicit extension');
+    writeBuild(managed, 'paw-loaded');
+    writeBuild(workspaceBuild, 'paw-staged');
+    writeBuild(envBuild, 'paw-loaded');
+    writeBuild(explicitBuild, 'paw-explicit');
+    const subdir = join(workspace, 'source');
+    mkdirSync(subdir, { recursive: true });
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+    jest.spyOn(process, 'cwd').mockReturnValue(subdir);
+    const status = async (...args: string[]) => {
+      stdout.mockClear();
+      const exit = await runCommands(['status', '--json', ...args]);
+      expect(stdout).toHaveBeenCalledTimes(1);
+      const receipt = JSON.parse(String(stdout.mock.calls[0]?.[0]));
+      expect(receipt.requestId).toEqual(expect.any(String));
+      return { exit, receipt };
+    };
+    expect(await status('--strict-build')).toMatchObject({
+      exit: 0,
+      receipt: { ok: true, data: { dirSource: 'managed', buildComparison: 'match' } },
+    });
+
+    mkdirSync(join(workspace, '.git'));
+    writeFileSync(
+      join(workspace, 'browserpaw.local.json'),
+      JSON.stringify({ extensionSyncDir: 'staged extension' }),
+    );
+    expect(await status()).toMatchObject({
+      exit: 0,
+      receipt: {
+        ok: true,
+        data: {
+          connected: true,
+          buildComparison: 'mismatch',
+          buildMismatch: true,
+          expectedBuildId: 'paw-staged',
+          actualBuildId: 'paw-loaded',
+          comparedDir: workspaceBuild,
+          dirSource: 'workspace',
+          buildWarning: expect.stringContaining('confirm the loaded directory'),
+        },
+      },
+    });
+    expect(await status('--strict-build')).toMatchObject({
+      exit: 1,
+      receipt: { ok: false, error: { code: 'build_mismatch' } },
+    });
+
+    process.env.BROWSERPAW_EXTENSION_SYNC_DIR = envBuild;
+    expect(await status('--strict-build')).toMatchObject({
+      exit: 0,
+      receipt: {
+        data: { dirSource: 'environment', buildComparison: 'match', comparedDir: envBuild },
+      },
+    });
+    expect(await status('--extension-dir', explicitBuild)).toMatchObject({
+      exit: 0,
+      receipt: { data: { dirSource: 'explicit', expectedBuildId: 'paw-explicit' } },
+    });
+
+    runningBuild = undefined;
+    expect(await status()).toMatchObject({
+      exit: 0,
+      receipt: { data: { buildComparison: 'unavailable', expectedBuildId: 'paw-loaded' } },
+    });
+    expect(await status('--strict-build')).toMatchObject({
+      exit: 1,
+      receipt: { error: { code: 'build_unavailable' } },
+    });
+    writeFileSync(join(explicitBuild, 'manifest.json'), '{');
+    expect(await status('--extension-dir', explicitBuild)).toMatchObject({
+      exit: 0,
+      receipt: { data: { buildComparison: 'unavailable', comparedDir: explicitBuild } },
+    });
+
+    connected = false;
+    const disconnected = await status();
+    expect(disconnected).toMatchObject({
+      exit: 3,
+      receipt: { error: { code: 'extension_disconnected' } },
+    });
+    expect(disconnected.receipt.error.hint).toBeUndefined();
+  });
+
+  it('renders tabs as safe table cells and preserves the JSON receipt', async () => {
+    const token = 'a'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const tab = {
+      tabId: 12,
+      title: 'Activity\tA\nFake row\u001b[31m',
+      url: 'https://example.test/activity',
+    };
+    let data: Record<string, unknown> = { windows: [{ windowId: 4, tabs: [{ ...tab, active: true }] }] };
+    const fakeHost = await startHttpServer((req, res) => {
+      if (req.headers['x-browserpaw-token'] !== token) {
+        res.writeHead(401).end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ result: { content: [], structuredContent: data } }));
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+    const runTabs = async (...args: string[]) => {
+      stdout.mockClear();
+      expect(await runCommands(['tabs', ...args])).toBe(0);
+      expect(stdout).toHaveBeenCalledTimes(1);
+      return String(stdout.mock.calls[0]?.[0]);
+    };
+
+    expect(await runTabs()).toBe(
+      'WINDOW\tTAB\tACTIVE\tTITLE\tURL\n4\t12\tyes\tActivity A Fake row [31m\thttps://example.test/activity',
+    );
+    expect(JSON.parse(await runTabs('--json'))).toMatchObject({
+      ok: true,
+      command: 'tabs',
+      requestId: expect.any(String),
+      outcome: 'done',
+      data,
+    });
+    data = { ...data, truncated: true, totalMatches: 2 };
+    expect(await runTabs('--limit', '1')).toContain('Showing 1 of 2 matching tabs.');
+    data = { tabs: [{ ...tab, windowId: 4, active: false }] };
+    expect(await runTabs('Activity')).toContain('4\t12\tno\tActivity');
+    data = { tabs: [{ ...tab, windowId: 4, snippet: 'matches' }] };
+    expect(await runTabs('Activity', '--content')).toContain('4\t12\t-\tActivity');
+    data = { windows: [] };
+    expect(await runTabs()).toBe('No matching tabs.');
+    data = {
+      tabs: Array.from({ length: 20 }, (_, tabId) => ({ ...tab, tabId, title: 'x'.repeat(1900) })),
+    };
+    expect(await runTabs()).toMatch(/^Tab results were saved to .*result\.json\.$/);
+  });
+
   it('does not treat nested image-shaped JSON from eval as transport media', async () => {
     const token = 'd'.repeat(64);
     writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
@@ -363,6 +537,18 @@ describe('Extension version compatibility and CLI status reporting', () => {
                   documentId: 'doc-12',
                   url: 'https://large.example/',
                   outcome: 'done',
+                  previousUrl: 'https://large.example/before',
+                  currentUrl: 'https://large.example/',
+                  urlChanged: true,
+                  resultMeta: { valueType: 'array', structuralTruncated: false },
+                  navigationAdoption: { status: 'adopted', documentId: 'doc-12' },
+                  observation: { status: 'observed', tabId: 12, documentId: 'doc-12', data: { detail: true } },
+                  hasMore: true,
+                  nextCursor: 250,
+                  totalElements: 400,
+                  omitted_elements: 150,
+                  selectorMatched: true,
+                  assetsCount: 6,
                   items: Array.from({ length: 20 }, () => 'x'.repeat(1900)),
                 }),
               },
@@ -402,8 +588,21 @@ describe('Extension version compatibility and CLI status reporting', () => {
       documentId: 'doc-12',
       url: 'https://large.example/',
       outcome: 'done',
+      previousUrl: 'https://large.example/before',
+      currentUrl: 'https://large.example/',
+      urlChanged: true,
+      resultMeta: { valueType: 'array', structuralTruncated: false },
+      navigationAdoption: { status: 'adopted', documentId: 'doc-12' },
+      observation: { status: 'observed', tabId: 12, documentId: 'doc-12' },
+      hasMore: true,
+      nextCursor: 250,
+      totalElements: 400,
+      omitted_elements: 150,
+      selectorMatched: true,
+      assetsCount: 6,
       resultPath: expect.any(String),
     });
     expect(receipt.data.items).toBeUndefined();
+    expect(receipt.data.observation).not.toHaveProperty('data');
   });
 });

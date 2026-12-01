@@ -13,10 +13,12 @@
  * - Detailed error classification
  */
 
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES } from 'chrome-mcp-shared';
+import { assertTaskDomainUrl, TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { TaskCancelledError, throwIfAborted } from '@/utils/action-abort';
+import { watchActionNavigation } from '@/utils/action-navigation';
 import {
   assertTabInjectable,
   ExpectedPageRestrictionError,
@@ -26,13 +28,21 @@ import {
 } from '@/utils/restricted-url';
 import { DEFAULT_MAX_OUTPUT_BYTES, sanitizeText } from '@/utils/output-sanitizer';
 import { detectSingleExpression, prepareUserCodeBody } from './js-code-analyzer';
+import {
+  captureEvaluationBaseline,
+  evaluationNavigation,
+  observeEvaluationEffects,
+  readEvaluationFrame,
+} from './javascript-effects';
 
 import { MCP_INPAGE_HELPERS } from './javascript-page-helpers';
+import { encodeEvaluationValue, type EvaluationResultMeta } from './javascript-value';
 import {
   buildJavaScriptErrorResponse,
   buildJavaScriptSuccessResponse,
   formatEvaluationResult,
   markOutcomeUnknown,
+  type EvaluationEffects,
   type ExecutionError,
   type ExecutionFailure,
   type ExecutionResult,
@@ -46,6 +56,7 @@ export { detectSingleExpression, MCP_INPAGE_HELPERS };
 // ============================================================================
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_OUTPUT_BYTES = 512 * 1024;
 const CDP_SESSION_KEY = 'javascript';
 // Upper bound on the elements one evaluation may stamp; fast snapshots cap at 250
 // actions and a standard index tree beyond a few hundred is not a ref target.
@@ -65,11 +76,15 @@ interface JavaScriptToolParams {
   contextId?: number;
   timeoutMs?: number;
   maxOutputBytes?: number;
+  observeEffects?: 'navigation' | 'snapshot';
+  allowNavigation?: boolean;
 }
 
 interface ExecutionOptions {
   timeoutMs: number;
   maxOutputBytes: number;
+  signal?: AbortSignal;
+  beforeDispatch?: () => Promise<void>;
 }
 
 // ============================================================================
@@ -94,17 +109,43 @@ function normalizePositiveInt(value: unknown, fallback: number): number {
   return Math.max(1, Math.floor(value));
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    };
+    const abort = () => {
+      cleanup();
+      reject(new TaskCancelledError('while evaluating JavaScript'));
+    };
     const timer = setTimeout(() => {
+      cleanup();
       reject(new TimeoutError(timeoutMs));
     }, timeoutMs);
 
-    promise
-      .then(resolve)
-      .catch(reject)
-      .finally(() => clearTimeout(timer));
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
   });
+}
+
+function timeRemaining(deadline: number): number {
+  return Math.max(0, Math.ceil(deadline - performance.now()));
+}
+
+function assertEvaluationReady(deadline: number, signal?: AbortSignal): void {
+  throwIfAborted(signal, 'before evaluating JavaScript');
+  if (timeRemaining(deadline) === 0) throw new TimeoutError(0);
 }
 
 function isTimeoutError(error: unknown): error is TimeoutError {
@@ -152,6 +193,7 @@ function wrapInScopedEvaluation(body: string, refAttr = ''): string {
 interface CDPRemoteObject {
   type?: string;
   subtype?: string;
+  className?: string;
   value?: unknown;
   unserializableValue?: string;
   description?: string;
@@ -182,6 +224,18 @@ function extractReturnValue(remoteObject?: CDPRemoteObject): unknown {
   if (typeof remoteObject.description === 'string') return remoteObject.description;
 
   return undefined;
+}
+
+function remoteEvaluationMeta(remoteObject?: CDPRemoteObject): EvaluationResultMeta | undefined {
+  if (remoteObject?.type === 'bigint') return { valueType: 'bigint', structuralTruncated: false };
+  const type = remoteObject?.subtype === 'node'
+    ? 'DOM node'
+    : remoteObject?.className ?? remoteObject?.subtype;
+  if (!type || ['Object', 'Array', 'array', 'null'].includes(type)) return undefined;
+  const known = ['Map', 'Set', 'Date', 'RegExp', 'Error', 'DOM node'].includes(type)
+    ? type
+    : 'non-plain object';
+  return { valueType: known, structuralTruncated: false, unsupportedType: known };
 }
 
 function parseExceptionDetails(details: CDPExceptionDetails): ExecutionError {
@@ -217,6 +271,7 @@ async function executeInFrameMainWorld(
   expression: string,
   deadline: number,
   execution: { dispatched: boolean },
+  options: ExecutionOptions,
 ): Promise<CDPEvaluateResult> {
   const frame = await chrome.webNavigation.getFrame({ tabId, frameId });
   if (!frame?.documentId) throw new Error(`Frame ${frameId} has no active document`);
@@ -278,10 +333,11 @@ async function executeInFrameMainWorld(
       }
     }
     if (!remote) throw new Error(`Frame ${frameId} is not in this tab's confirmed sessions`);
+    await options.beforeDispatch?.();
     const active = await chrome.webNavigation.getFrame({ tabId, frameId });
     if (active?.documentId !== frame.documentId)
       throw new Error('Frame navigated before JavaScript execution');
-    if (performance.now() >= deadline) throw new TimeoutError(0);
+    assertEvaluationReady(deadline, options.signal);
     // ResolveNode's default realm belongs to this document, preserving page globals in MAIN.
     execution.dispatched = true;
     const response = await cdpSessionManager.sendFrameCommand<CDPEvaluateResult>(
@@ -329,21 +385,24 @@ async function executeViaCdp(
     // Restricted pages (chrome://, web store, cloud metadata) are just as
     // reachable through Runtime.evaluate as through the scripting fallback,
     // so the guard has to run on the primary path too.
-    await assertTabInjectable(tabId);
+    await withTimeout(assertTabInjectable(tabId), options.timeoutMs, options.signal);
+    assertEvaluationReady(deadline, options.signal);
 
-    const expression = wrapUserCode(code, refAttr);
+    const expression = `(async () => (${encodeEvaluationValue.toString()})(await (${wrapUserCode(code, refAttr)})))()`;
 
     const response = await withTimeout(
       cdpSessionManager.withSession(tabId, CDP_SESSION_KEY, async () => {
         if (frameId !== undefined)
-          return executeInFrameMainWorld(tabId, frameId, expression, deadline, execution);
+          return executeInFrameMainWorld(tabId, frameId, expression, deadline, execution, options);
+        await options.beforeDispatch?.();
+        assertEvaluationReady(deadline, options.signal);
         const evalParams: Record<string, any> = {
           expression,
           returnByValue: true,
           awaitPromise: true,
           includeCommandLineAPI: true,
           // CDP internal timeout (ms), dual protection with outer withTimeout
-          timeout: options.timeoutMs,
+          timeout: timeRemaining(deadline),
         };
         if (typeof contextId === 'number') {
           evalParams.contextId = contextId;
@@ -355,8 +414,8 @@ async function executeViaCdp(
           evalParams,
         )) as CDPEvaluateResult;
       }),
-      // Outer timeout slightly longer to give CDP margin for timeout response
-      options.timeoutMs + 1000,
+      timeRemaining(deadline),
+      options.signal,
     );
 
     if (!response?.result && !response?.exceptionDetails) {
@@ -369,21 +428,26 @@ async function executeViaCdp(
         ok: false,
         engine: 'cdp',
         error: parseExceptionDetails(response.exceptionDetails),
+        dispatched: true,
       };
     }
 
+    const remoteMeta = remoteEvaluationMeta(response?.result);
     return formatEvaluationResult(
       'cdp',
-      extractReturnValue(response?.result),
+      remoteMeta?.unsupportedType
+        ? response?.result?.description ?? `[${remoteMeta.unsupportedType}]`
+        : extractReturnValue(response?.result),
       options.maxOutputBytes,
+      remoteMeta,
     );
   } catch (error) {
-    if (isTimeoutError(error)) {
+    if (isTimeoutError(error) || error instanceof TaskCancelledError) {
       const failure: ExecutionFailure = {
         ok: false,
         engine: 'cdp',
         error: {
-          kind: 'timeout',
+          kind: error instanceof TaskCancelledError ? 'cancelled' : 'timeout',
           message: error.message,
         },
       };
@@ -443,6 +507,7 @@ async function executeViaScripting(
   frameId?: number,
 ): Promise<ExecutionResult> {
   const execution = { dispatched: false };
+  const deadline = performance.now() + options.timeoutMs;
   const target: chrome.scripting.InjectionTarget =
     typeof frameId === 'number' && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
   let activeSlotKey: string | null = null;
@@ -471,6 +536,8 @@ async function executeViaScripting(
     await assertTabInjectable(tabId);
     const { body: preparedBody, needsAsync } = prepareUserCodeBody(code);
     const taggedBody = needsAsync ? `${SCRIPTING_ASYNC_MARKER}${preparedBody}` : preparedBody;
+    await options.beforeDispatch?.();
+    assertEvaluationReady(deadline, options.signal);
     execution.dispatched = true;
 
     // Chrome (verified on 150) does NOT await a Promise returned by an injected
@@ -484,6 +551,7 @@ async function executeViaScripting(
         codeBody: string,
         inpageHelpers?: string,
         refAttrName?: string,
+        resultEncoder?: string,
       ): ScriptingExecutionResult => {
         try {
           const asyncMarker = '/*__PAW_ASYNC__*/\n';
@@ -494,13 +562,14 @@ async function executeViaScripting(
             ? Object.getPrototypeOf(async function () {}).constructor
             : Function;
           const fn = new FnCtor(fullBody);
+          const encode = resultEncoder ? new Function(`return (${resultEncoder})`)() : (value: unknown) => value;
           const raw = fn();
           const isThenable =
             raw !== null &&
             (typeof raw === 'object' || typeof raw === 'function') &&
             typeof raw.then === 'function';
           if (!isThenable) {
-            return { ok: true, value: raw };
+            return { ok: true, value: encode(raw) };
           }
           const slotKey = `__pawEval_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
           const box: {
@@ -513,7 +582,7 @@ async function executeViaScripting(
           Promise.resolve(raw).then(
             (resolvedValue) => {
               box.ok = true;
-              box.value = resolvedValue;
+              box.value = encode(resolvedValue);
               box.settled = true;
             },
             (rejectedErr: unknown) => {
@@ -540,7 +609,7 @@ async function executeViaScripting(
           };
         }
       },
-      args: [taggedBody, MCP_INPAGE_HELPERS, refAttr],
+      args: [taggedBody, MCP_INPAGE_HELPERS, refAttr, encodeEvaluationValue.toString()],
     });
 
     // Extract the first result
@@ -626,6 +695,7 @@ async function executeViaScripting(
       return {
         ok: false,
         engine: 'scripting',
+        dispatched: true,
         error: {
           kind: isSyntaxError ? 'syntax_error' : 'runtime_error',
           message: sanitizedStack ? `${message}\n${sanitizedStack}` : message,
@@ -637,14 +707,14 @@ async function executeViaScripting(
   };
 
   try {
-    return await withTimeout(innerExecute(), options.timeoutMs);
+    return await withTimeout(innerExecute(), options.timeoutMs, options.signal);
   } catch (error) {
     cancelled = true;
-    if (isTimeoutError(error)) {
+    if (isTimeoutError(error) || error instanceof TaskCancelledError) {
       const failure: ExecutionFailure = {
         ok: false,
         engine: 'scripting',
-        error: { kind: 'timeout', message: error.message },
+        error: { kind: error instanceof TaskCancelledError ? 'cancelled' : 'timeout', message: error.message },
       };
       return execution.dispatched ? markOutcomeUnknown(failure) : failure;
     }
@@ -904,7 +974,7 @@ async function bridgeSnapshotIndexes(
 class JavaScriptTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.JAVASCRIPT;
 
-  async execute(args: JavaScriptToolParams): Promise<ToolResult> {
+  async execute(args: JavaScriptToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const startTime = performance.now();
 
     try {
@@ -921,9 +991,25 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
       if (args.frameId !== undefined && args.contextId !== undefined) {
         return createErrorResponse('Specify frameId or contextId, not both');
       }
+      if (args.allowNavigation && (args.frameId || args.contextId !== undefined)) {
+        return createErrorResponse('allowNavigation requires a main-frame evaluation');
+      }
+      if (
+        args.observeEffects !== undefined &&
+        args.observeEffects !== 'navigation' &&
+        args.observeEffects !== 'snapshot'
+      ) {
+        return createErrorResponse('observeEffects must be navigation or snapshot');
+      }
+
+      const timeoutMs = normalizePositiveInt(args.timeoutMs, DEFAULT_TIMEOUT_MS);
+      const deadline = startTime + timeoutMs;
+      const remainingMs = () => timeRemaining(deadline);
+      const signal = context?.signal;
+      assertEvaluationReady(deadline, signal);
 
       // Resolve target tab
-      const tab = await this.resolveTargetTab(args.tabId);
+      const tab = await withTimeout(this.resolveTargetTab(args.tabId), remainingMs(), signal);
       if (!tab) {
         return createErrorResponse(
           typeof args.tabId === 'number' ? `Tab not found: ${args.tabId}` : 'No active tab found',
@@ -934,20 +1020,28 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         return createErrorResponse('Tab has no ID');
       }
       const tabId = tab.id;
-
-      // Normalize options
-      const options: ExecutionOptions = {
-        timeoutMs: normalizePositiveInt(args.timeoutMs, DEFAULT_TIMEOUT_MS),
-        maxOutputBytes: normalizePositiveInt(args.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES),
-      };
-      // One deadline for the whole call: bridge setup and evaluation share it, so
-      // `timeoutMs` bounds the call even when the renderer blocks one of the steps.
-      const deadline = performance.now() + options.timeoutMs;
-
       const targetFrameId =
         typeof args.frameId === 'number' && args.frameId > 0 ? args.frameId : undefined;
-
+      const frameId = targetFrameId ?? 0;
       const warnings: string[] = [];
+      let previousUrl = frameId === 0 ? tab.url : undefined;
+      if (targetFrameId !== undefined) {
+        const frame = await withTimeout(readEvaluationFrame(tabId, frameId), remainingMs(), signal)
+          .catch(() => undefined);
+        previousUrl = frame?.url;
+      }
+      const snapshot =
+        args.observeEffects === 'snapshot' && args.contextId === undefined
+          ? await withTimeout(
+              captureEvaluationBaseline(tabId, frameId, remainingMs(), context),
+              remainingMs(),
+              signal,
+            ).catch(() => undefined)
+          : undefined;
+      if (args.observeEffects === 'snapshot' && !snapshot) {
+        warnings.push('JavaScript effects snapshot could not establish a baseline.');
+      }
+      assertEvaluationReady(deadline, signal);
 
       // The helper runs in the page world, so snapshot refs need a DOM bridge for
       // the duration of the evaluation; it is removed on every exit path.
@@ -961,13 +1055,38 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
           `Snapshot ref bridge found ${refBridgeDiagnostic.candidateCount} candidate indexes and kept ${REF_BRIDGE_MAX}; ${refBridgeDiagnostic.droppedCount} were not stamped. Use explicit mcp.get(...) refs to stay within the cap.`,
         );
       }
+      let watcher: ReturnType<typeof watchActionNavigation> | undefined;
       const remainingOptions = (): ExecutionOptions => ({
-        ...options,
-        timeoutMs: Math.max(1, Math.round(deadline - performance.now())),
+        timeoutMs: remainingMs(),
+        maxOutputBytes: Math.min(
+          MAX_OUTPUT_BYTES,
+          normalizePositiveInt(args.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES),
+        ),
+        signal,
+        beforeDispatch: async () => {
+          const guard = context?.taskExecutionGuard;
+          if (guard) {
+            const main = await readEvaluationFrame(tabId, 0);
+            if (guard.tabId !== tabId || main?.documentId !== guard.documentId) {
+              throw new Error('Main frame document changed before JavaScript execution');
+            }
+            if (guard.domainPolicy) {
+              assertTaskDomainUrl(guard.domainPolicy, main.url);
+              const current = await chrome.tabs.get(tabId);
+              assertTaskDomainUrl(guard.domainPolicy, current.url);
+              if (current.pendingUrl) assertTaskDomainUrl(guard.domainPolicy, current.pendingUrl);
+              if (targetFrameId !== undefined) {
+                const frame = await readEvaluationFrame(tabId, targetFrameId);
+                assertTaskDomainUrl(guard.domainPolicy, frame?.url);
+              }
+            }
+          }
+          assertEvaluationReady(deadline, signal);
+          if (args.contextId === undefined) watcher ??= watchActionNavigation(tabId, frameId);
+        },
       });
       try {
-        // Try CDP execution first
-        const cdpResult = await executeViaCdp(
+        let result = await executeViaCdp(
           tabId,
           code,
           remainingOptions(),
@@ -976,58 +1095,44 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
           targetFrameId,
         );
 
-        if (cdpResult.ok) {
-          return buildJavaScriptSuccessResponse(
+        if (!result.ok && result.error.kind === 'debugger_conflict' && !signal?.aborted && remainingMs()) {
+          warnings.push(
+            'Debugger is busy (DevTools or another extension attached). Falling back to chrome.scripting.executeScript (runs in MAIN world).',
+          );
+          result = await executeViaScripting(
             tabId,
-            cdpResult,
-            startTime,
-            undefined,
-            refBridgeDiagnostic,
+            code,
+            remainingOptions(),
+            refAttr,
+            targetFrameId,
           );
         }
-
-        // If not a debugger conflict, return the CDP error
-        if (cdpResult.error.kind !== 'debugger_conflict') {
-          return buildJavaScriptErrorResponse(
-            tabId,
-            cdpResult,
-            startTime,
-            undefined,
-            refBridgeDiagnostic,
-          );
+        let effects: EvaluationEffects | undefined;
+        if (watcher && (result.ok || result.dispatched)) {
+          const activeWatcher: ReturnType<typeof watchActionNavigation> = watcher;
+          const canWaitForStart = args.allowNavigation === true ||
+            (!result.ok && result.status === 'unknown' && /context|navigat/i.test(result.error.message));
+          try {
+            assertEvaluationReady(deadline, signal);
+            effects = await withTimeout(
+              observeEvaluationEffects(
+                tabId, frameId, previousUrl, activeWatcher, remainingMs, canWaitForStart, signal, snapshot,
+              ),
+              remainingMs(),
+              signal,
+            );
+          } catch {
+            effects = {
+              navigation: frameId === 0 ? evaluationNavigation(activeWatcher.state) : undefined,
+              observationWarning: 'JavaScript effects observation did not finish.',
+            };
+          }
         }
-
-        // Debugger conflict - fallback to scripting API
-        warnings.push(
-          'Debugger is busy (DevTools or another extension attached). Falling back to chrome.scripting.executeScript (runs in MAIN world).',
-        );
-
-        const scriptingResult = await executeViaScripting(
-          tabId,
-          code,
-          remainingOptions(),
-          refAttr,
-          targetFrameId,
-        );
-
-        if (scriptingResult.ok) {
-          return buildJavaScriptSuccessResponse(
-            tabId,
-            scriptingResult,
-            startTime,
-            warnings,
-            refBridgeDiagnostic,
-          );
-        }
-
-        return buildJavaScriptErrorResponse(
-          tabId,
-          scriptingResult,
-          startTime,
-          warnings,
-          refBridgeDiagnostic,
-        );
+        return result.ok
+          ? buildJavaScriptSuccessResponse(tabId, result, startTime, warnings, refBridgeDiagnostic, effects)
+          : buildJavaScriptErrorResponse(tabId, result, startTime, warnings, refBridgeDiagnostic, effects);
       } finally {
+        watcher?.stop();
         await clearRefBridge();
       }
     } catch (error) {

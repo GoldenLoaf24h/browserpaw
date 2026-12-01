@@ -97,7 +97,7 @@ test('scroll suggests the flag for a direction passed as its target', () => {
 test('help is available offline and contains supported command topics', () => {
   assert.match(commandHelp(), /task start.*observe/);
   assert.match(commandHelp('task'), /task finish/);
-  assert.match(commandHelp('task resume'), /task resume --task ID \[--adopt\]/);
+  assert.match(commandHelp('task resume'), /task resume --task ID \[--adopt \[--observe\]\]/);
   assert.doesNotMatch(commandHelp('task resume'), /--tab|--frame/);
   assert.match(commandHelp('click'), /--capture/);
   assert.match(commandHelp('setup'), /--skill-scope/);

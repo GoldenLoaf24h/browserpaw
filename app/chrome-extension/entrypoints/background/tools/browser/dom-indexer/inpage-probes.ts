@@ -1,3 +1,4 @@
+import { describeAssetSource } from './asset-source';
 import { findIndexedElement } from './index-state';
 import { describeHitTarget, interceptingElementAtPoint } from './pointer-reachability';
 
@@ -64,7 +65,7 @@ export async function inPageGetAssetImage(assetIndex: number): Promise<{
     frameOffsetX: Math.round(frameOffsetX),
     frameOffsetY: Math.round(frameOffsetY),
     kind: entry.kind,
-    src: entry.src,
+    src: entry.src ? describeAssetSource(entry.src).src : undefined,
     devicePixelRatio: (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1,
   };
   try {

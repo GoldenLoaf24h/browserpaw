@@ -60,13 +60,13 @@ browserpaw screenshot --task TASK_ID --out page.png
 browserpaw task finish --task TASK_ID
 ```
 
-先运行 `browserpaw status` 确认连接，随后运行 `browserpaw help` 查看命令。多步工作用 `task start` 获取任务 ID，并在后续命令传入 `--task ID`。在现有页面工作时可通过 `tabs` 取得标签页 ID，然后传入 `--tab ID`。观察页面后再用 ref 操作，核实业务结果后运行 `task finish`。
+先运行 `browserpaw status` 确认连接，随后运行 `browserpaw help` 查看命令。多步工作用 `task start` 获取任务 ID，并在后续命令传入 `--task ID`。在现有页面工作时可通过 `tabs` 取得标签页 ID，然后传入 `--tab ID`。脚本使用 `browserpaw tabs --json` 并读取 `data.windows`。观察页面后再用 ref 操作，核实业务结果后运行 `task finish`。
 
 自学习的站点技能与保存的 CLI 工作流统一保存在 `~/.browserpaw`（`skills/`、`recipes/` 与 `learned-index.json`）。受信任的内置只读配方默认可通过 `browserpaw recipe find <关键词>` 或 `browserpaw recipe list` 直接检索（状态为 `bundled`），并在首次执行 `browserpaw recipe run ID key=value...` 时自动完成校验与激活；自定义或修补后的候选工作流可通过 `browserpaw recipe list --all` 查看，使用 `browserpaw recipe save FILE` 创建候选、`browserpaw recipe patch ID --step INDEX -- ARGS...` 修补单个步骤，并用 `browserpaw recipe validate ID` 校验只读候选后激活。未校验的候选不会进入自动路由，只有成功激活后才会刷新已安装 `SKILL.md` 的路由表。
 
 ## 故障排查与维护
 
-- **核对桥接与构建版本**：运行 `browserpaw status`（或 `browserpaw status --json`）与 `browserpaw doctor`，并将 `data.extension.buildId` 与 Chrome 已加载扩展目录中的 `browserpaw-build.json` 对比。
+- **核对桥接与构建版本**：运行 `browserpaw status --json`，将 `data.extension.buildId` 与 Chrome 已加载扩展目录中的 `browserpaw-build.json` 对比。用 `browserpaw status --extension-dir DIR --strict-build` 强制检查指定目录中的构建是否匹配，用 `browserpaw doctor` 诊断安装问题。
 - **修复宿主注册**：运行 `browserpaw doctor --fix` 重新注册 `com.browserpaw.nativehost`。若从 v4 升级，请确认 Chrome 没有继续连接到已退役的 v4 `com.chromemcp.nativehost`（端口 `12306`）或旧版扩展目录。
 - **干净卸载**：`browserpaw uninstall` 会移除宿主注册与受管扩展目录，默认保留 `~/.browserpaw` 中的自学习工作流；传入 `--purge` 可一并清理 `~/.browserpaw` 内的数据。
 

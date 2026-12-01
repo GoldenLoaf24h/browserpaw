@@ -2,6 +2,33 @@ import { projectFramePoint } from '@/utils/frame-coordinates';
 import { executeInPage } from './in-page-engine';
 import type { InteractIndexParams } from './interact-index';
 
+export interface NativeChoiceExpectation {
+  type: 'checkbox' | 'radio';
+  expectedChecked: boolean;
+}
+
+export const unverifiedNativeChoice =
+  'The label click was dispatched but the checked state could not be verified. Observe the control before retrying.';
+
+export async function verifyNativeChoiceCommitment(
+  tabId: number,
+  index: number | string,
+  documentId: string | undefined,
+  choice: NativeChoiceExpectation,
+): Promise<boolean> {
+  if (!documentId) return false;
+  try {
+    const [read] = await executeInPage(
+      { tabId, documentIds: [documentId] },
+      'inPageVerifyInputCommitment',
+      [index, String(choice.expectedChecked)],
+    );
+    return read?.result?.inputType === choice.type && read.result.committed === true;
+  } catch {
+    return false;
+  }
+}
+
 export class PointerTargetError extends Error {
   constructor(
     readonly reason: string,
@@ -49,7 +76,7 @@ export function createPointerTargetVerifier(
     const hit = result?.result;
     if (hit === true && point) {
       targetDocumentId ??= result?.documentId;
-      return { ...point, pointToken };
+      return { ...point, pointToken, documentId: result?.documentId, nativeChoice: undefined };
     }
     if (
       hit &&
@@ -62,6 +89,8 @@ export function createPointerTargetVerifier(
         x: hit.x as number,
         y: hit.y as number,
         pointToken: typeof hit.pointToken === 'string' ? hit.pointToken : pointToken,
+        documentId: result?.documentId,
+        nativeChoice: hit.nativeChoice as NativeChoiceExpectation | undefined,
       };
     }
 

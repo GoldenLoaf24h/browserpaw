@@ -60,13 +60,13 @@ browserpaw screenshot --task TASK_ID --out page.png
 browserpaw task finish --task TASK_ID
 ```
 
-Replace `TASK_ID` with the returned task ID. To operate on an existing page, run `browserpaw tabs` and select it with `--tab ID`. Read [command reference](docs/COMMANDS.md) and the [Agent Skill](skills/browserpaw/SKILL.md) for refs, frames, recipes, and receipts.
+Replace `TASK_ID` with the returned task ID. To operate on an existing page, run `browserpaw tabs` and select it with `--tab ID`. In scripts, use `browserpaw tabs --json` and read `data.windows`. Read [command reference](docs/COMMANDS.md) and the [Agent Skill](skills/browserpaw/SKILL.md) for refs, frames, recipes, and receipts.
 
 Self-learned site skills and saved CLI recipes live under `~/.browserpaw` (`skills/`, `recipes/`, and `learned-index.json`). Trusted bundled read-only recipes are discoverable directly via `browserpaw recipe find <query>` or `browserpaw recipe list` (status `bundled`) and auto-validate on first `browserpaw recipe run ID key=value...`. For custom or repaired candidates shown in `browserpaw recipe list --all`, use `browserpaw recipe save FILE` to create a candidate, `browserpaw recipe patch ID --step INDEX -- ARGS...` to repair one step, and `browserpaw recipe validate ID` to verify and activate a read-only candidate. Unvalidated candidates remain outside automatic routing, and successful activation refreshes the installed Skill routing table.
 
 ## Troubleshooting & Maintenance
 
-- **Verify bridge & build match**: Run `browserpaw status` (or `browserpaw status --json`) and `browserpaw doctor`. Compare `data.extension.buildId` with `browserpaw-build.json` inside Chrome's loaded extension folder.
+- **Verify bridge & build match**: Run `browserpaw status --json` and compare `data.extension.buildId` with `browserpaw-build.json` inside Chrome's loaded extension folder. Use `browserpaw status --extension-dir DIR --strict-build` to require a matching build in a specific folder, and `browserpaw doctor` for installation diagnostics.
 - **Repair host registration**: Run `browserpaw doctor --fix` to re-register `com.browserpaw.nativehost`. If upgrading from v4, confirm Chrome is not pointing to the retired v4 `com.chromemcp.nativehost` (port `12306`) or an old unpacked extension copy.
 - **Uninstall cleanly**: `browserpaw uninstall` removes the managed host registration and extension copy while preserving learned workflows under `~/.browserpaw`; pass `--purge` to remove BrowserPaw data there as well.
 

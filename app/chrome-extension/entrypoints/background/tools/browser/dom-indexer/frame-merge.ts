@@ -78,7 +78,7 @@ export function mergeStandardFrames(
     compressionRatio: mainData.compressionRatio,
     indexMap: { ...mainData.indexMap },
     indexedElements: [...(mainData.indexedElements || [])],
-    assets: [...(mainData.assets || [])],
+    assets: (mainData.assets || []).map((asset) => ({ ...asset, frameId: mainFrame.frameId })),
     pages_up: mainData.pages_up,
     pages_down: mainData.pages_down,
     scrollInfo: mainData.scrollInfo,
@@ -159,7 +159,7 @@ export function mergeStandardFrames(
         mergedData.assets.push({
           ...asset,
           index: globalIndex,
-          src: asset.src ? `${asset.src}#@frame=${frame.frameId}` : undefined,
+          frameId: frame.frameId,
         });
         assetRoutes.set(globalIndex, {
           frameId: frame.frameId,

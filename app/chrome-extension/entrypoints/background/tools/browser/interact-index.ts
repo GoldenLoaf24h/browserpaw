@@ -54,8 +54,11 @@ import { dispatchIndexedDrag, type IndexedDragOutcome } from './interact-drag';
 import { computeModifierMask, dispatchMouseMovement, recordMousePosition } from './interact-mouse';
 import {
   createPointerTargetVerifier,
+  type NativeChoiceExpectation,
   PointerTargetError,
   resolveDragEndPoint,
+  unverifiedNativeChoice,
+  verifyNativeChoiceCommitment,
 } from './interact-pointer';
 import { blockedError, normalizeInteractionFailure, pointerFailure } from './interact-result';
 
@@ -509,6 +512,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         let coordWarning: string | undefined = undefined;
         let dragStartProjection: { x: number; y: number; isDocumentSpace?: boolean } | undefined;
         let dragPoints: Array<{ x: number; y: number }> | undefined;
+        const choiceVerification: { target?: { expected: NativeChoiceExpectation; documentId?: string } } = {};
 
         if (hasPath || (hasCoord && !hasIndex)) {
           const projected = projectCoord(hasPath ? args.path![0] : args.coordinate!);
@@ -694,7 +698,8 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         let coordinatePointToken: string | undefined;
         if (indexedPress) {
           try {
-            localPoint = await readVerifiedPoint();
+            const verified = await readVerifiedPoint();
+            localPoint = { x: verified.x, y: verified.y };
             ({ x, y } = targetFrameId
               ? await projectFramePoint(tabId, targetFrameId, localPoint)
               : localPoint);
@@ -926,7 +931,13 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   await assertObservedTarget(tabId, args.index, targetFrameId, args.expectedGuard);
                   if (args.captureId) await assertCaptureBinding();
                   if (indexedPress || coordinatePress) {
-                    await readVerifiedPoint(localPoint, coordinatePointToken);
+                    const verified = await readVerifiedPoint(localPoint, coordinatePointToken);
+                    if (action === 'click' && clickButton === 'left' && verified.nativeChoice) {
+                      choiceVerification.target = {
+                        expected: verified.nativeChoice,
+                        documentId: verified.documentId,
+                      };
+                    }
                   }
                   throwIfAborted(signal, 'after verifying mouse press target');
                   if (
@@ -1241,6 +1252,16 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           ? computePerceptiveDelta(preSignature, postSignature)
           : undefined;
         const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
+        const nativeChoice = choiceVerification.target;
+        const choiceCommitted =
+          nativeChoice && args.index !== undefined
+            ? await verifyNativeChoiceCommitment(
+                tabId,
+                args.index,
+                nativeChoice.documentId,
+                nativeChoice.expected,
+              )
+            : undefined;
 
         return {
           content: [
@@ -1248,8 +1269,25 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               type: 'text' as const,
               text: JSON.stringify(
                 {
-                  success: true,
-                  interaction: makeInteractionOutcome('dispatched'),
+                  success: choiceCommitted !== false,
+                  interaction: makeInteractionOutcome(
+                    'dispatched',
+                    choiceCommitted === undefined
+                      ? 'not_requested'
+                      : choiceCommitted
+                        ? 'verified'
+                        : 'failed',
+                    choiceCommitted === false ? 'checked_state_unverified' : undefined,
+                  ),
+                  ...(choiceCommitted === undefined ? {} : { committed: choiceCommitted }),
+                  ...(choiceCommitted === false
+                    ? {
+                        status: 'unknown',
+                        requestDispatched: true,
+                        retry: false,
+                        error: unverifiedNativeChoice,
+                      }
+                    : {}),
                   urlChanged,
                   previousUrl,
                   currentUrl,
@@ -1312,7 +1350,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               ),
             },
           ],
-          isError: false,
+          isError: choiceCommitted === false,
         };
       };
 

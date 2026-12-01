@@ -1,4 +1,5 @@
 import type { PageAsset } from 'chrome-mcp-shared';
+import { describeAssetSource } from './asset-source';
 import { composedChildren, composedClosest, extractComposedVisibleText } from './composed-dom';
 import {
   createDomQueryCache,
@@ -6,6 +7,7 @@ import {
   getCachedComputedStyle,
   type DomQueryCache,
 } from './dom-cache';
+import { getNativeChoiceLabels } from './pointer-reachability';
 
 export interface SamplingCandidate {
   node: Element;
@@ -301,7 +303,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
         width: Math.round(rect.width),
         height: Math.round(rect.height),
       },
-      ...(src ? { src } : {}),
+      ...(src ? describeAssetSource(src) : {}),
       ...(alt ? { alt } : {}),
     });
   };
@@ -358,11 +360,13 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
     if (!style) return;
 
     const isFile = tag === 'input' && (node as HTMLInputElement).type === 'file';
+    const hasVisibleChoiceLabel =
+      style.opacity === '0' && getNativeChoiceLabels(node, window, domCache).length > 0;
     const isSlot = tag === 'slot';
     const isContents = style.display === 'contents' || isSlot;
     if (!isFile) {
       if (style.display === 'none') return;
-      if (parseFloat(style.opacity || '1') <= 0) return;
+      if (parseFloat(style.opacity || '1') <= 0 && !hasVisibleChoiceLabel) return;
       if (!isSlot && (style.visibility === 'hidden' || style.visibility === 'collapse')) {
         // CSS visibility:hidden can be overridden by a visibility:visible descendant,
         // so skip indexing this element but continue traversing composed children.
@@ -376,7 +380,11 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
         }
         return;
       }
-      if (!isContents && typeof (node as any).checkVisibility === 'function') {
+      if (
+        !isContents &&
+        !hasVisibleChoiceLabel &&
+        typeof (node as any).checkVisibility === 'function'
+      ) {
         if (!(node as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
           return;
         }
@@ -419,8 +427,12 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
       } else if (assets.length < 40) {
         const background = style.backgroundImage;
         if (background && background !== 'none') {
-          const match = /url\(["']?([^"')]+)["']?\)/.exec(background);
-          if (match) pushAsset('bg-image', node, rect, match[1]);
+          const match =
+            /(?:^|[\s,(])url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^()"'\\\s])+))\s*\)/i.exec(
+              background,
+            );
+          const source = match?.[1] ?? match?.[2] ?? match?.[3];
+          if (source) pushAsset('bg-image', node, rect, source.replace(/\\(.)/g, '$1'));
         }
       }
     }

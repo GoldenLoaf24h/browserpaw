@@ -42,6 +42,11 @@ import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { startActionNetworkCapture } from '@/utils/action-network-capture';
 import { startActionNetworkObservation } from '@/utils/passive-network-observation';
 import { performPhysicalFill } from './fill-core';
+import {
+  type NativeChoiceExpectation,
+  unverifiedNativeChoice,
+  verifyNativeChoiceCommitment,
+} from './interact-pointer';
 import { withActionReceipt } from '@/utils/action-receipt';
 import { throwIfAborted, waitWithAbort } from '@/utils/action-abort';
 import { watchActionNavigation } from '@/utils/action-navigation';
@@ -482,6 +487,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                   const pointerRef = item.ref ?? targetIndex;
                   let pointerDocumentId: string | undefined;
                   let pointerPointToken: string | undefined;
+                  let nativeChoice: NativeChoiceExpectation | undefined;
                   const coordinatePressAction =
                     coordinateOnlyAction &&
                     (item.type === 'click' ||
@@ -517,6 +523,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                     const hit = match?.result;
                     if (hit === true && point) {
                       pointerDocumentId ??= match?.documentId;
+                      nativeChoice = undefined;
                       return { ...point };
                     }
                     if (
@@ -538,6 +545,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                       );
                     }
                     pointerDocumentId ??= match?.documentId;
+                    nativeChoice = hit.nativeChoice;
                     if (typeof hit.pointToken === 'string') pointerPointToken = hit.pointToken;
                     return { x: hit.x as number, y: hit.y as number };
                   };
@@ -713,11 +721,26 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                     }
                   });
 
+                  const choiceCommitted =
+                    item.type === 'click' && nativeChoice && pointerRef !== undefined
+                      ? await verifyNativeChoiceCommitment(
+                          tabId,
+                          pointerRef,
+                          pointerDocumentId,
+                          nativeChoice,
+                        )
+                      : undefined;
+                  if (choiceCommitted === false) {
+                    throw Object.assign(new Error(unverifiedNativeChoice), {
+                      status: 'unknown',
+                    });
+                  }
                   stepOutput = {
                     x: targetX,
                     y: targetY,
                     action: item.type,
                     [item.type]: true,
+                    ...(choiceCommitted === true ? { committed: true } : {}),
                     tagName: loc.tagName,
                     text: loc.text,
                     isTrusted: usedNativeCDP,

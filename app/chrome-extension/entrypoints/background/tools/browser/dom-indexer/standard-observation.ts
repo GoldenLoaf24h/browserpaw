@@ -39,8 +39,10 @@ import { createPointerProbeBudget } from './pointer-probe-budget';
 import {
   deepElementFromPoint,
   getHitStackAt,
+  getNativeChoiceLabels,
   type PointerPoint,
   probeElementPointerReachability,
+  probeNativeChoiceLabel,
 } from './pointer-reachability';
 import { computeElementScopeHash } from './scope-identity';
 import {
@@ -169,6 +171,19 @@ export function inPageDOMPruner(options?: {
   }
 
   function checkOcclusionGrid(el: Element, rect: DOMRect): OcclusionResult {
+    const labels = getNativeChoiceLabels(el, window, domCache);
+    if (labels.length > 0) {
+      const scopedLabels = interactionScope?.focusTrapped
+        ? labels.filter((label) =>
+            interactionScope?.roots.some((root) => composedContains(root, label)),
+          )
+        : labels;
+      const hit = probeNativeChoiceLabel(el, scopedLabels, window, {
+        budget: pointerBudget,
+        domCache,
+      });
+      return { isFullyOccluded: false, isOccluded: !hit, safeClickPoint: hit?.point };
+    }
     const probe = probeElementPointerReachability(el, rect, window, {
       budget: pointerBudget,
       domCache,

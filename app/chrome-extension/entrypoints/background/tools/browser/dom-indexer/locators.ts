@@ -14,6 +14,7 @@ import {
 } from './dom-cache';
 import { extractElementLocationDetails } from './element-location';
 import { detectEditorSemantics } from './element-semantics';
+import { getNativeChoiceLabels } from './pointer-reachability';
 
 export {
   getAriaLabelledByText,
@@ -27,6 +28,8 @@ export function isLocatorCandidateVisible(el: Element, cache?: DomQueryCache): b
   const ownStyle = getCachedComputedStyle(el, view, cache);
   const visibility = ownStyle?.visibility;
   if (visibility === 'hidden' || visibility === 'collapse') return false;
+  const hasVisibleChoiceLabel =
+    ownStyle?.opacity === '0' && getNativeChoiceLabels(el, view, cache).length > 0;
   const subtreeHiddenMap = cache?.locatorSubtreeHidden ?? null;
   const trail: Element[] = [];
   let hidden = false;
@@ -41,7 +44,11 @@ export function isLocatorCandidateVisible(el: Element, cache?: DomQueryCache): b
       break;
     }
     const style = current === el ? ownStyle : getCachedComputedStyle(current, view, cache);
-    if (style && (style.display === 'none' || parseFloat(style.opacity || '1') <= 0)) {
+    const canUseLabel = current === el && hasVisibleChoiceLabel;
+    if (
+      style &&
+      (style.display === 'none' || (!canUseLabel && parseFloat(style.opacity || '1') <= 0))
+    ) {
       hidden = true;
       break;
     }

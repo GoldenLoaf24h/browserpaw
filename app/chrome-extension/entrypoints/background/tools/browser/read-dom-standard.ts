@@ -270,7 +270,9 @@ export async function readStandardDOM(
 
   // Pagination cursor support (P1-6)
   // Decouple pagination from non-element banner and asset lines
-  const totalElements = (mergedData.indexedElements || []).length || mergedData.elementCount || 0;
+  const totalElements = mergedData.indexedElements?.length
+    ? fairStandardElements.length
+    : mergedData.elementCount || 0;
   const cursor = typeof args.cursor === 'number' ? Math.max(0, args.cursor) : 0;
   const limit = typeof args.limit === 'number' && args.limit > 0 ? args.limit : 250;
 
@@ -320,7 +322,7 @@ export async function readStandardDOM(
       ];
     });
     treeString = [...leadingLines, ...pageElementLines, ...trailingLines].join('\n');
-  } else {
+  } else if (totalElements !== 0 || cursor !== 0) {
     treeString = allTreeLines.slice(cursor, end).join('\n');
   }
   if (omittedCandidates || occlusionBudgetExhausted) {
@@ -369,6 +371,7 @@ export async function readStandardDOM(
     cursor,
     limit,
     totalElements,
+    assetsCount: mergedData.assets?.length ?? 0,
     omitted_elements: Math.max(0, totalElements - returnElements.length - cursor),
     hasMore,
     nextCursor,

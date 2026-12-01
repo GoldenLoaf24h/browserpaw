@@ -48,6 +48,14 @@ export interface BrowserTaskPendingCreation {
   retained?: boolean;
 }
 
+export interface EvalNavigationAdoption {
+  tabId: number;
+  previousDocumentId: string;
+  documentId: string;
+  origin: string;
+  adoptedAt: number;
+}
+
 export interface TaskPage {
   tabId: number;
   windowId?: number;
@@ -58,6 +66,7 @@ export interface TaskPage {
   pendingDocumentId?: string;
   pendingUrl?: string;
   navigationPending?: boolean;
+  lastEvalNavigationAdoption?: EvalNavigationAdoption;
   viewport?: BrowserTaskViewport;
   recovery?: BrowserTaskPageRecovery;
   ownership: PageOwnership;
@@ -131,6 +140,7 @@ export interface BrowserTaskPageInventory {
   pendingDocumentId?: string;
   pendingUrl?: string;
   navigationPending?: boolean;
+  lastEvalNavigationAdoption?: EvalNavigationAdoption;
   viewport?: BrowserTaskViewport;
   recovery?: BrowserTaskPageRecovery;
   exists?: boolean;
@@ -198,6 +208,9 @@ export interface BrowserTaskResult {
   handedOverUnknown?: BrowserTaskPendingCreation[];
   navigationPending?: boolean;
   committed?: boolean;
+  observation?:
+    | { status: 'observed'; tabId: number; documentId: string; data: Record<string, unknown> }
+    | { status: 'unavailable'; tabId?: number; error: string };
 }
 
 export interface BrowserTaskBudgetDiagnostic {

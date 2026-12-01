@@ -22,6 +22,7 @@ export interface SanitizedOutput {
   truncated: boolean;
   redacted: boolean;
   originalBytes: number;
+  capsHit?: string[];
 }
 
 const DEFAULT_MAX_DEPTH = 6;
@@ -73,7 +74,7 @@ export function sanitizeAndLimitOutput(
   const maxObjectKeys = normalizePositiveInt(options.maxObjectKeys, DEFAULT_MAX_OBJECT_KEYS);
   const maxStringLength = normalizePositiveInt(options.maxStringLength, DEFAULT_MAX_STRING_LENGTH);
 
-  const { value: sanitizedValue, redacted } = sanitizeValue(value, {
+  const { value: sanitizedValue, redacted, capsHit } = sanitizeValue(value, {
     maxDepth,
     maxArrayLength,
     maxObjectKeys,
@@ -88,6 +89,7 @@ export function sanitizeAndLimitOutput(
     truncated: truncated.truncated,
     redacted,
     originalBytes: truncated.originalBytes,
+    ...(capsHit ? { capsHit } : {}),
   };
 }
 
@@ -277,7 +279,7 @@ function isCompleteHttpUrlWithoutUserinfo(text: string): boolean {
 export function sanitizeValue(
   value: unknown,
   limits: OutputSanitizerOptions = {},
-): { value: unknown; redacted: boolean } {
+): { value: unknown; redacted: boolean; capsHit?: string[] } {
   const maxDepth = normalizePositiveInt(limits.maxDepth, DEFAULT_MAX_DEPTH);
   const maxArrayLength = normalizePositiveInt(limits.maxArrayLength, DEFAULT_MAX_ARRAY_LENGTH);
   const maxObjectKeys = normalizePositiveInt(limits.maxObjectKeys, DEFAULT_MAX_OBJECT_KEYS);
@@ -286,16 +288,21 @@ export function sanitizeValue(
   // A global "ever visited" map mislabels shared sibling references (a DAG)
   // as [Circular] and silently drops the second occurrence.
   const ancestors = new Set<object>();
+  const caps = new Set<string>();
   let redacted = false;
 
   const walk = (v: unknown, depth: number, publicRepositoryPath = false): unknown => {
-    if (depth < 0) return '[MaxDepth]';
+    if (depth < 0) {
+      caps.add('depth');
+      return '[MaxDepth]';
+    }
 
     if (typeof v === 'string') {
       const sanitized = publicRepositoryPath ? { text: v, redacted: false } : sanitizeText(v);
       if (sanitized.redacted) redacted = true;
       let s = sanitized.text;
       if (s.length > maxStringLength) {
+        caps.add('string');
         s = `${s.slice(0, maxStringLength)}... [truncated ${s.length - maxStringLength} chars]`;
       }
       return s;
@@ -327,7 +334,10 @@ export function sanitizeValue(
       for (let i = 0; i < len; i++) {
         out.push(walk(obj[i], depth - 1));
       }
-      if (obj.length > maxArrayLength) out.push('[...truncated]');
+      if (obj.length > maxArrayLength) {
+        caps.add('array');
+        out.push('[...truncated]');
+      }
       ancestors.delete(obj);
       return out;
     }
@@ -366,13 +376,17 @@ export function sanitizeValue(
       }
       out[key] = walk(obj[key], depth - 1, key === 'repository' && publicRepository !== undefined);
     }
-    if (keys.length > maxObjectKeys) out.__truncated__ = true;
+    if (keys.length > maxObjectKeys) {
+      caps.add('keys');
+      out.__truncated__ = true;
+    }
     ancestors.delete(obj);
 
     return out;
   };
 
-  return { value: walk(value, maxDepth), redacted };
+  const sanitized = walk(value, maxDepth);
+  return { value: sanitized, redacted, ...(caps.size ? { capsHit: [...caps] } : {}) };
 }
 
 function isSensitiveKey(key: string): boolean {

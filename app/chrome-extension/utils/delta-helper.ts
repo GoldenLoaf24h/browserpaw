@@ -239,7 +239,6 @@ export async function captureChainedSnapshot(
 
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   const currentUrl = tab?.url || previousUrl;
-  const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
 
   const delta = await captureDeltaIfRequested(tabId, true, delayMs);
 
@@ -255,6 +254,19 @@ export async function captureChainedSnapshot(
     }
   } catch {}
 
+  return {
+    summary: summarizeChainedSnapshot(previousUrl, currentUrl, delta, activeElInfo, maxItems),
+    delta,
+  };
+}
+
+export function summarizeChainedSnapshot(
+  previousUrl: string,
+  currentUrl: string,
+  delta?: DomDiffResult,
+  activeElInfo: any = {},
+  maxItems = 10,
+): ChainedSnapshotSummary {
   const added = delta?.added || [];
   const modified = delta?.modified || [];
   const removed = delta?.removed || [];
@@ -301,8 +313,8 @@ export async function captureChainedSnapshot(
     });
   }
 
-  const summary = {
-    urlChanged,
+  return {
+    urlChanged: Boolean(previousUrl && currentUrl && previousUrl !== currentUrl),
     currentUrl,
     activeElement: activeElInfo.tagName
       ? {
@@ -348,5 +360,4 @@ export async function captureChainedSnapshot(
       : {}),
     keyChanges,
   };
-  return { summary, delta };
 }

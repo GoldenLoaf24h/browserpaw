@@ -5,7 +5,7 @@ import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
 import { tryParseCallResult } from './browser-tasks';
 import type { CommandContext, Fields } from './command-context';
 import { commandFailed } from './command-result';
-import { argumentCount, CommandError } from './command-utils';
+import { argumentCount, CommandError, integer } from './command-utils';
 
 function object(value: string) {
   let parsed: unknown;
@@ -33,11 +33,25 @@ export function dispatchAdvanced(
       return run('chrome_doctor', { verbose: true }, false);
     case 'download':
       return download(command, context);
-    case 'eval':
+    case 'eval': {
       argumentCount(command, options.file ? 0 : 1);
       if (options.file && typeof input !== 'string')
         throw new CommandError('Expected JavaScript source.');
-      return run('chrome_javascript', { code: options.file ? input : first, frameId, timeoutMs });
+      const allowNavigation = options['allow-navigation'] === true;
+      if (allowNavigation && (!context.taskId || (frameId !== undefined && frameId !== 0)))
+        throw new CommandError('--allow-navigation requires a task and its main frame.');
+      const maxBytes = options['max-bytes'];
+      return run('chrome_javascript', {
+        code: options.file ? input : first,
+        frameId,
+        timeoutMs,
+        ...(maxBytes === undefined
+          ? {}
+          : { maxOutputBytes: integer(maxBytes, 'Output byte limit', 1, 512 * 1024) }),
+        ...(options.observe === true ? { observeEffects: 'snapshot' } : {}),
+        ...(allowNavigation ? { allowNavigation: true } : {}),
+      });
+    }
     case 'fetch': {
       argumentCount(command, 1);
       const headers = Object.fromEntries(

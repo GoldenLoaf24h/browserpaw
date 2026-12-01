@@ -191,6 +191,31 @@ describe('chrome_read_dom payload shape', () => {
     expect(payload.treeString).toContain('[asset 1]');
     expect(payload.treeString).toContain('[asset 2]');
     expect(payload.treeString).not.toContain('[asset 1] img 50x50');
+    expect(payload.totalElements).toBe(2);
+    expect(payload.assetsCount).toBe(2);
+    expect(payload.assets[1]).toMatchObject({
+      index: 2,
+      frameId: 99,
+      src: 'https://sub.example.com/b.png',
+    });
+  });
+
+  it('keeps asset lines in an observation without indexed elements', async () => {
+    const payload = await runReadDom(
+      {},
+      {
+        ...SAMPLE,
+        treeString: '',
+        elementCount: 0,
+        interactiveCount: 0,
+        indexedElements: [],
+        indexMap: {},
+        assets: [{ index: 1, kind: 'img', rect: { x: 0, y: 0, width: 24, height: 24 } }],
+      },
+    );
+
+    expect(payload.treeString).toContain('[asset 1] img 24x24');
+    expect(payload.assetsCount).toBe(1);
   });
 
   describe('D-04: read_dom pagination decouples element slicing from banner lines', () => {

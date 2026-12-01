@@ -1,9 +1,50 @@
 import type { BrowserInventory, TaskPage } from './browser-task-types';
+import { isRecord } from './browser-task-results';
 
 type ReadInventory = (sessionId?: string, signal?: AbortSignal) => Promise<BrowserInventory>;
 
 const DELAYED_NAVIGATION_TIMEOUT_MS = 10_000;
 const DELAYED_NAVIGATION_POLL_MS = 100;
+
+export type EvalNavigationEvidence =
+  | { status: 'committed'; documentId: string; url: string }
+  | { status: 'pending'; url: string };
+
+export function evalNavigationEvidence(
+  payload: Record<string, unknown> | null,
+  tabId: number,
+  frameId: unknown,
+): EvalNavigationEvidence | undefined {
+  if (payload?.tabId !== tabId || (frameId !== undefined && frameId !== 0)) return;
+  const { navigation } = payload;
+  if (!isRecord(navigation) || typeof navigation.url !== 'string' || !navigation.url) return;
+  if (navigation.status === 'pending' && !/[?&#][^=&#]+=REDACTED(?:[&#]|$)/.test(navigation.url)) {
+    return { status: 'pending', url: navigation.url };
+  }
+  if (
+    navigation.status === 'committed' &&
+    typeof navigation.documentId === 'string' &&
+    navigation.documentId
+  ) {
+    return { status: 'committed', url: navigation.url, documentId: navigation.documentId };
+  }
+}
+
+export function sameHttpOrigin(previousUrl: string, currentUrl: string): string | undefined {
+  try {
+    const previous = new URL(previousUrl);
+    const current = new URL(currentUrl);
+    if (
+      /^https?:$/.test(previous.protocol) &&
+      previous.protocol === current.protocol &&
+      previous.origin === current.origin
+    ) {
+      return previous.origin;
+    }
+  } catch {
+    return undefined;
+  }
+}
 
 export function isInitialOpenNavigationPending(
   observed: BrowserInventory['tabs'][number] | undefined,
@@ -84,6 +125,7 @@ export async function waitForDelayedNavigation(
   sessionId: string | undefined,
   isCancelled: () => boolean,
   signal: AbortSignal,
+  evidence?: EvalNavigationEvidence,
 ): Promise<{
   inventory: BrowserInventory;
   stopReason?: 'timeout' | 'identityLost';
@@ -109,7 +151,14 @@ export async function waitForDelayedNavigation(
     ) {
       return { inventory, stopReason: 'identityLost' };
     }
-    if (!isDelayedNavigationLoading(inventory, page)) return { inventory };
+    if (evidence) {
+      if (observed.documentId !== page.documentId) return { inventory };
+      if (observed.pendingUrl && observed.pendingUrl !== evidence.url) {
+        return { inventory, stopReason: 'identityLost' };
+      }
+    } else if (!isDelayedNavigationLoading(inventory, page)) {
+      return { inventory };
+    }
   }
   return { inventory };
 }

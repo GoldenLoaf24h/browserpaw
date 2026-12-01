@@ -1,6 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { access, readFile, copyFile, lstat } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, lstatSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
@@ -30,6 +30,7 @@ import type { CallToolResult } from 'chrome-mcp-shared';
 type Fields = Record<string, unknown>;
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
 type BackendResult = { content?: Block[]; structuredContent?: Fields; isError?: boolean };
+type BuildDirectorySource = 'explicit' | 'environment' | 'workspace' | 'managed';
 const disconnectedCodes = new Set([
   'extension_disconnected',
   'extension_not_connected',
@@ -38,6 +39,124 @@ const disconnectedCodes = new Set([
 ]);
 const outputRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'), 'out');
+
+function isFields(value: unknown): value is Fields {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function buildId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-z0-9._-]{1,128}$/i.test(value) ? value : undefined;
+}
+
+async function readBuildMetadata(path: string): Promise<Fields | undefined> {
+  if (
+    process.platform === 'win32' &&
+    path.startsWith('\\\\') &&
+    !/^\\\\\?\\[a-z]:\\/i.test(path)
+  )
+    throw new Error('Build metadata must be stored on a local drive.');
+  const { assertNoLinks } = require('./cli-files.cjs');
+  assertNoLinks(path);
+  const metadata = lstatSync(path, { throwIfNoEntry: false });
+  if (!metadata) return undefined;
+  if (!metadata.isFile() || metadata.size > 256 * 1024)
+    throw new Error('Invalid build metadata file.');
+  const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
+  if (!isFields(parsed)) throw new Error('Invalid build metadata object.');
+  return parsed;
+}
+
+async function resolveBuildDirectory(explicit?: string): Promise<{
+  comparedDir: string;
+  dirSource: BuildDirectorySource;
+  workspaceWarning?: string;
+}> {
+  if (explicit) return { comparedDir: resolve(explicit), dirSource: 'explicit' };
+  const environment = process.env.BROWSERPAW_EXTENSION_SYNC_DIR?.trim();
+  if (environment) return { comparedDir: resolve(environment), dirSource: 'environment' };
+
+  let workspaceWarning: string | undefined;
+  for (let current = process.cwd(); ; current = dirname(current)) {
+    let gitMarker;
+    try {
+      gitMarker = lstatSync(join(current, '.git'), { throwIfNoEntry: false });
+    } catch {
+      break;
+    }
+    if (gitMarker?.isFile() || gitMarker?.isDirectory()) {
+      try {
+        const config = await readBuildMetadata(join(current, 'browserpaw.local.json'));
+        const syncDirectory = config?.extensionSyncDir;
+        if (typeof syncDirectory === 'string' && syncDirectory.trim() && syncDirectory.length <= 4096)
+          return { comparedDir: resolve(current, syncDirectory.trim()), dirSource: 'workspace' };
+        if (config) throw new Error('Missing extensionSyncDir.');
+      } catch {
+        workspaceWarning = 'Could not read workspace extensionSyncDir. Pass --extension-dir DIR.';
+      }
+      break;
+    }
+    if (dirname(current) === current) break;
+  }
+  return {
+    comparedDir: resolve(outputRoot(), '..', 'extension'),
+    dirSource: 'managed',
+    workspaceWarning,
+  };
+}
+
+async function compareExtensionBuild(explicit: string | undefined, extension?: Fields) {
+  const { comparedDir, dirSource, workspaceWarning } = await resolveBuildDirectory(explicit);
+  const actualBuildId = buildId(extension?.buildId);
+  const diagnostics = { comparedDir, dirSource, ...(actualBuildId ? { actualBuildId } : {}) };
+  const unavailable = (buildWarning: string, expectedBuildId?: string) => ({
+    ...diagnostics,
+    buildComparison: 'unavailable' as const,
+    ...(expectedBuildId ? { expectedBuildId } : {}),
+    buildWarning: [workspaceWarning, buildWarning].filter(Boolean).join(' '),
+  });
+
+  try {
+    const manifest = await readBuildMetadata(join(comparedDir, 'manifest.json'));
+    if (!manifest)
+      return unavailable(
+        'No extension manifest in the comparison directory. Pass --extension-dir DIR.',
+      );
+    if (manifest.version !== extension?.manifestVersion)
+      return unavailable(
+        'Comparison directory has a different extension version. Pass --extension-dir DIR for the running build.',
+      );
+
+    const provenance = await readBuildMetadata(join(comparedDir, 'browserpaw-build.json'));
+    const expectedBuildId = buildId(provenance?.buildId);
+    if (!expectedBuildId)
+      return unavailable(
+        'Comparison directory does not have a valid build ID. Pass --extension-dir DIR with build metadata.',
+      );
+    if (!actualBuildId)
+      return unavailable(
+        'The running extension did not report a build ID. Check its build metadata in Chrome.',
+        expectedBuildId,
+      );
+
+    const buildMismatch = expectedBuildId !== actualBuildId;
+    const buildWarning = [
+      workspaceWarning,
+      buildMismatch &&
+        'In chrome://extensions, confirm the loaded directory matches comparedDir before reloading. Otherwise pass --extension-dir DIR for the loaded extension.',
+    ].filter(Boolean).join(' ');
+    return {
+      ...diagnostics,
+      expectedBuildId,
+      buildMismatch,
+      buildComparison: buildMismatch ? ('mismatch' as const) : ('match' as const),
+      ...(buildWarning ? { buildWarning } : {}),
+    };
+  } catch {
+    return unavailable(
+      'Could not read local extension build metadata. Check the comparison directory or pass --extension-dir DIR.',
+    );
+  }
+}
 
 export function resultData(result: BackendResult): Fields | undefined {
   if (result.structuredContent) return result.structuredContent;
@@ -91,9 +210,9 @@ function writeReceipt(result: Fields, json: boolean) {
   console.log(JSON.stringify(json ? result : result.data, null, json ? undefined : 2));
 }
 
-function writeRecipeList(command: string, data: Fields, json: boolean) {
+function writeRecipeList(command: string, data: Fields, json: boolean, requestId: string) {
   if (json) {
-    writeReceipt({ ok: true, command, outcome: 'done', data }, true);
+    writeReceipt({ ok: true, command, requestId, outcome: 'done', data }, true);
     return;
   }
   const entries = (data.workflows ?? data.matches) as Fields[];
@@ -105,6 +224,47 @@ function writeRecipeList(command: string, data: Fields, json: boolean) {
     'ID\tSTATUS\tINPUTS\tCOMMAND',
     ...entries.map((entry) => [entry.id, entry.status, Object.keys((entry.inputs as Fields) ?? {}).join(', ') || '-', entry.command].join('\t')),
   ].join('\n'));
+}
+
+function writeTabsTable(data: Fields) {
+  const windows = Array.isArray(data.windows) ? data.windows.filter(isFields) : undefined;
+  const tabs: Fields[] | undefined = Array.isArray(data.tabs)
+    ? data.tabs.filter(isFields)
+    : windows?.flatMap((window) =>
+        (Array.isArray(window.tabs) ? window.tabs : []).filter(isFields).map((tab) => ({
+          ...tab,
+          windowId: tab.windowId ?? window.windowId,
+        })),
+      );
+  if (!tabs?.length) {
+    console.log(
+      !tabs && typeof data.resultPath === 'string'
+        ? `Tab results were saved to ${data.resultPath}.`
+        : 'No matching tabs.',
+    );
+    return;
+  }
+  const cell = (value: unknown) =>
+    typeof value === 'string' || typeof value === 'number'
+      ? String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim() || '-'
+      : '-';
+  console.log(
+    [
+      'WINDOW\tTAB\tACTIVE\tTITLE\tURL',
+      ...tabs.map((tab): string =>
+        [
+          tab.windowId,
+          tab.tabId,
+          typeof tab.active === 'boolean' ? (tab.active ? 'yes' : 'no') : '-',
+          tab.title,
+          tab.url,
+        ].map(cell).join('\t'),
+      ),
+      ...(data.truncated && typeof data.totalMatches === 'number'
+        ? [`Showing ${tabs.length} of ${data.totalMatches} matching tabs.`]
+        : []),
+    ].join('\n'),
+  );
 }
 
 function receiptDirectory(command: ParsedCommand, requestId: string) {
@@ -291,9 +451,30 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
         'totalCandidates',
         'omittedCandidates',
         'coverage',
+        'hasMore',
+        'nextCursor',
+        'totalElements',
+        'omitted_elements',
+        'selectorMatched',
+        'assetsCount',
+        'urlChanged',
         'redacted',
       ]) {
         if (view[key] !== undefined) control[key] = view[key];
+      }
+      for (const key of ['previousUrl', 'currentUrl', 'resultMeta', 'navigationAdoption']) {
+        const value = view[key];
+        if (value !== undefined && Buffer.byteLength(JSON.stringify(value), 'utf8') <= 2048)
+          control[key] = value;
+      }
+      if (isFields(view.observation)) {
+        const { status, tabId, documentId, error } = view.observation;
+        control.observation = {
+          ...(typeof status === 'string' ? { status: status.slice(0, 64) } : {}),
+          ...(typeof tabId === 'number' ? { tabId } : {}),
+          ...(typeof documentId === 'string' ? { documentId: documentId.slice(0, 128) } : {}),
+          ...(typeof error === 'string' ? { error: error.slice(0, 500) } : {}),
+        };
       }
       return {
         resultPath,
@@ -475,7 +656,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           retry: false,
           ...(code === 4
             ? { hint: 'Observe the page or check task status before acting again.' }
-            : code === 3
+            : code === 3 && command?.name !== 'status'
               ? { hint: 'Run browserpaw status and check the BrowserPaw extension.' }
               : {}),
         },
@@ -526,6 +707,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           {
             ok: true,
             command: 'search',
+            requestId,
             outcome: 'done',
             data: { query, totalMatches: matches.length, items },
           },
@@ -591,7 +773,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       try {
         const stdin = command.name === 'recipe lint' && command.operands[0] === '-' ? await readStdin() : undefined;
         const data = runOfflineRecipeCommand(command, stdin);
-        writeReceipt({ ok: true, command: command.name, outcome: 'done', data }, json);
+        writeReceipt({ ok: true, command: command.name, requestId, outcome: 'done', data }, json);
         return 0;
       } catch (error) {
         const parsedError = error as Error & { code?: string };
@@ -620,6 +802,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
               query,
           }),
           json,
+          requestId,
         );
         return 0;
       }
@@ -634,6 +817,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
               query,
           }),
           json,
+          requestId,
         );
         return 0;
       }
@@ -650,6 +834,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         {
           ok: true,
           command: command.name,
+          requestId,
           outcome: 'done',
           data: {
             ...inspected.summary,
@@ -667,7 +852,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       const { UnmanagedSkillError } = await import('./skill-install.js');
       try {
         const data = await manageInstallation(command, requestHost);
-        writeReceipt({ ok: true, command: command.name, outcome: 'done', data }, json);
+        writeReceipt({ ok: true, command: command.name, requestId, outcome: 'done', data }, json);
       } catch (error) {
         if (!(error instanceof UnmanagedSkillError)) throw error;
         return failure(1, 'unmanaged_skill', error.message, {
@@ -679,7 +864,10 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     }
     if (command.name === 'status') {
       if (command.operands.length)
-        return failure(2, 'invalid_arguments', 'Usage: browserpaw status.');
+        return failure(2, 'invalid_arguments', 'Usage: browserpaw status [--extension-dir DIR] [--strict-build].');
+      const extensionDirectory = command.options['extension-dir'];
+      if (typeof extensionDirectory === 'string' && !extensionDirectory.trim())
+        return failure(2, 'invalid_arguments', '--extension-dir requires a non-empty directory.');
       await ensureHostMatchesCliVersion();
       const response = await requestHost('status', undefined, 4000);
       if (!response.ok) return failure(3, 'host_unavailable', 'Cannot read the local host status.');
@@ -707,40 +895,32 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           data,
         );
       }
-      const syncDir =
-        !process.env.BROWSERPAW_HOME && process.env.BROWSERPAW_EXTENSION_SYNC_DIR?.trim()
-          ? resolve(process.env.BROWSERPAW_EXTENSION_SYNC_DIR)
-          : undefined;
-      const extensionDir = syncDir ?? resolve(outputRoot(), '..', 'extension');
-      const readExtensionJson = (file: string) =>
-        readFile(join(extensionDir, file), 'utf8')
-          .then((value) => JSON.parse(value) as Fields)
-          .catch((error) => {
-            if (error.code !== 'ENOENT') throw error;
-            return undefined;
-          });
-      const localManifest = await readExtensionJson('manifest.json');
-      const localBuild =
-        localManifest?.version === extensionVersion
-          ? await readExtensionJson('browserpaw-build.json')
-          : undefined;
-      if (localBuild?.buildId && localBuild.buildId !== extension?.buildId)
-        return failure(
-          3,
-          'build_mismatch',
-          'Reload the installed BrowserPaw extension in chrome://extensions.',
-          data,
-        );
-      const statusData =
-        extensionVersion && isNewerVersion(LATEST_EXTENSION_VERSION, extensionVersion)
+      const comparison = await compareExtensionBuild(
+        typeof extensionDirectory === 'string' ? extensionDirectory.trim() : undefined,
+        extension,
+      );
+      const statusData = {
+        ...data,
+        ...comparison,
+        ...(extensionVersion && isNewerVersion(LATEST_EXTENSION_VERSION, extensionVersion)
           ? {
-              ...data,
               extensionUpdateAvailable: true,
               extensionLatestVersion: LATEST_EXTENSION_VERSION,
               extensionReleaseAsset: extensionReleaseAssetUrl(LATEST_EXTENSION_VERSION),
             }
-          : data;
-      writeReceipt({ ok: true, command: command.name, outcome: 'done', data: statusData }, json);
+          : {}),
+      };
+      if (command.options['strict-build'] === true && comparison.buildComparison !== 'match')
+        return failure(
+          1,
+          comparison.buildComparison === 'mismatch' ? 'build_mismatch' : 'build_unavailable',
+          comparison.buildWarning ?? 'Could not verify the loaded extension build.',
+          statusData,
+        );
+      writeReceipt(
+        { ok: true, command: command.name, requestId, outcome: 'done', data: statusData },
+        json,
+      );
       return 0;
     }
     if (command.name === 'upload') {
@@ -810,6 +990,10 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         errorText.slice(0, 500),
         view,
       );
+    if (command.name === 'tabs' && !json) {
+      writeTabsTable(view);
+      return 0;
+    }
     writeReceipt(
       {
         ok: true,

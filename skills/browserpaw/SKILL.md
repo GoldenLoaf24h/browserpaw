@@ -30,6 +30,8 @@ Use the returned task ID throughout. A task owns pages it opens and preserves bo
 
 Use current observed refs or strict CSS, text, role, and label targets. When a frame ID is known, pass `--frame ID` to a frame-aware action. Observe again after navigation, DOM replacement, or an ambiguous target. For multiline input, use `fill TARGET --input FILE` or pass the literal string after `--`.
 
+Find controls with `observe` or an exact role or label target. Use `wait --text TEXT` or `wait --url PATTERN` for a known page state. Reserve `eval` for explicit scripts. A successful evaluation reports script completion. Check its URL fields or request `eval --observe` for a page snapshot when available, then verify the business effect.
+
 For virtualized infinite lists such as X timelines or bookmarks, advance with incremental `scroll --down` steps instead of `--bottom` or large `--by` jumps, and collect and deduplicate visible items after each step so off-screen unmounted rows are not skipped.
 
 Read screenshots with the local image viewer using the returned file path. For coordinates, use `click @X,Y --capture ID` from the current screenshot and the same tab. Use a fresh capture after geometry or page changes.
@@ -38,7 +40,7 @@ Use `download REF` for a page-triggered download receipt. Use `download --url UR
 
 Check page state before completing the task. Verify the business effect after a write. Use `ask-human` for browser challenges, authentication prompts, or user confirmation. Use `task status` and a fresh observation after exit 4, which indicates an unknown outcome. Cancellation stops later work and keeps effects already dispatched.
 
-If a task records a pending document after navigation, inspect `task status` and `observe --tab ID`. After verifying the page, run `task resume --task TASK_ID --adopt`, then observe again under the task or finish it. Resume does not replay the previous action.
+If a task records a pending document after navigation, inspect `task status` and `observe --tab ID`. After verifying the page, run `task resume --task TASK_ID --adopt --observe` to adopt it and inspect the task's selected page. For an expected same-origin main-frame navigation initiated by a task script, `eval --allow-navigation` can renew identity when BrowserPaw verifies the commit and task policy permits it.
 
-For a one-off deterministic sequence, `batch FILE` accepts JSON arrays of command arguments and stops on the first failure. Use `--json` to read receipts and follow file references for large results.
+For a one-off deterministic sequence, `batch FILE` accepts JSON arrays of command arguments and stops on the first failure. For scripts, use `--json` and read `data`. Read `data.resultValue` for structured `eval` results when present. Follow `data.resultPath` or an artifact reference for large output. Use `observe --cursor N` with `data.nextCursor` and the same tab, scope, and page size to continue a full observation while the page is stable.
 See [commands](references/commands.md) and [recipes](references/recipe-contract.md).

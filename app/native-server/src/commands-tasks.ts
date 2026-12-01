@@ -29,7 +29,12 @@ export function dispatchTask(
       argumentCount(command, 0);
       if (tabId !== undefined || frameId !== undefined)
         throw new CommandError('Task resume applies to the whole task. Omit --tab and --frame.');
-      return task('resume', { adopt: options.adopt === true });
+      if (options.observe && !options.adopt)
+        throw new CommandError('Use task resume --adopt --observe to observe the verified page.');
+      return task('resume', {
+        adopt: options.adopt === true,
+        ...(options.observe ? { observe: true } : {}),
+      });
     case 'task cancel':
       argumentCount(command, 0);
       return task('cancel');

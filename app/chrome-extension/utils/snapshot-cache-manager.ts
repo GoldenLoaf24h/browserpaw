@@ -265,8 +265,8 @@ export class SnapshotCacheManager {
   private baselines = new Map<number, CachedSnapshot>();
   private tabRevisions = new Map<number, number>();
 
-  constructor() {
-    this.setupListeners();
+  constructor(observeNavigation = true) {
+    if (observeNavigation) this.setupListeners();
   }
 
   private setupListeners(): void {

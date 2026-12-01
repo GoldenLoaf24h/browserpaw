@@ -28,6 +28,9 @@ export function pageInventory(page: TaskPage): BrowserTaskPageInventory {
     documentId: page.documentId,
     browserInstanceId: page.browserInstanceId,
     ...(page.pendingDocumentId ? { pendingDocumentId: page.pendingDocumentId } : {}),
+    ...(page.lastEvalNavigationAdoption
+      ? { lastEvalNavigationAdoption: page.lastEvalNavigationAdoption }
+      : {}),
     ...(page.viewport ? { viewport: page.viewport } : {}),
     ...(page.recovery ? { recovery: page.recovery } : {}),
   };

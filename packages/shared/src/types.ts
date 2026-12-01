@@ -122,8 +122,14 @@ export interface PageAsset {
   kind: 'img' | 'canvas' | 'video' | 'bg-image';
   /** CSS-space viewport bbox (x,y relative to current scroll) */
   rect: { x: number; y: number; width: number; height: number };
-  /** Resource URL when the asset has one (img src / bg-image url). Empty for canvas/video */
+  /** Resource URL or a bounded source summary. Empty for canvas/video. */
   src?: string;
+  srcKind?: 'url' | 'data-uri';
+  mimeType?: string;
+  /** UTF-8 byte length of the original source URL, including the data URI header. */
+  byteLength?: number;
+  srcTruncated?: boolean;
+  frameId?: number;
   alt?: string;
 }
 

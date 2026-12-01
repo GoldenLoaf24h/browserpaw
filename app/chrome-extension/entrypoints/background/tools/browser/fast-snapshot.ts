@@ -24,7 +24,10 @@ import {
 import { buildScopedScrollInfo, computeInteractionScope } from './dom-indexer/modal-scope';
 import {
   deepElementFromPoint,
+  getNativeChoiceLabels,
+  isNativeCheckable,
   probeElementPointerReachability,
+  probeNativeChoiceLabel,
   probeTargetPoint,
 } from './dom-indexer/pointer-reachability';
 import {
@@ -265,6 +268,10 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
 
   const visible = (e: Element | null): boolean => {
     if (!e || hiddenByAncestor(e)) return false;
+    if (getNativeChoiceLabels(e, window).length > 0) {
+      const rect = getCachedBoundingRect(e);
+      return rect.width > 0 && rect.height > 0;
+    }
     if (options?.legacyVisibility || typeof (e as any).checkVisibility !== 'function') {
       const seen = new Set<Element>();
       for (
@@ -984,7 +991,13 @@ interface PointerTargetOptions {
   pointToken?: string;
 }
 
-type PointerTargetPoint = { x: number; y: number; pointToken?: string; tagName?: string };
+type PointerTargetPoint = {
+  x: number;
+  y: number;
+  pointToken?: string;
+  tagName?: string;
+  nativeChoice?: { type: 'checkbox' | 'radio'; expectedChecked: boolean };
+};
 type PointerTargetFailure = {
   reason:
     | 'detached'
@@ -1119,6 +1132,37 @@ function resolvePointerTarget(
     ((target as HTMLInputElement).readOnly || target.getAttribute('aria-readonly') === 'true')
   ) {
     return { reason: 'read_only' };
+  }
+  if ((action.kind === 'click' || action.kind === 'fill') && isNativeCheckable(target)) {
+    const labels = getNativeChoiceLabels(target, view);
+    if (labels.length > 0) {
+      const scopedLabels = interactionScope.focusTrapped
+        ? labels.filter((label) =>
+            interactionScope.roots.some((root) => composedContains(root, label)),
+          )
+        : labels;
+      if (scopedLabels.length === 0) return { reason: 'out_of_scope' };
+      const point = action.point;
+      if (
+        point &&
+        (point.x < 0 || point.y < 0 || point.x >= view.innerWidth || point.y >= view.innerHeight)
+      ) {
+        return { reason: 'out_of_viewport' };
+      }
+      const hit = probeNativeChoiceLabel(target, scopedLabels, view, { point });
+      if (!hit) return { reason: 'occluded' };
+      return {
+        x: hit.point.x,
+        y: hit.point.y,
+        nativeChoice: {
+          type: target.type,
+          expectedChecked: target.type === 'radio' || !target.checked,
+        },
+      };
+    }
+  }
+  if (isNativeCheckable(target) && view.getComputedStyle(target).opacity === '0') {
+    return { reason: 'hidden' };
   }
   if (
     typeof target.checkVisibility === 'function' &&

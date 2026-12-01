@@ -12,7 +12,13 @@ import {
 } from './index-state';
 import { DIAGNOSTIC_REFRESH_GUIDANCE } from './inpage-diagnostics';
 import { inPageVerifyInputCommitment, parseStrictBoolean } from './input-commitment';
-import { deepElementFromPoint } from './pointer-reachability';
+import { computeInteractionScope } from './modal-scope';
+import {
+  deepElementFromPoint,
+  getNativeChoiceLabels,
+  isNativeCheckable,
+  probeNativeChoiceLabel,
+} from './pointer-reachability';
 import { isClippedOutOfView } from './viewport-clipping';
 
 export { isClippedOutOfView } from './viewport-clipping';
@@ -962,6 +968,22 @@ export function inPageInteractIndex(
   const text = ((el as HTMLElement).innerText || el.textContent || '').trim().slice(0, 100);
 
   if (action === 'click') {
+    if (isNativeCheckable(el)) {
+      const target = nativeChoiceActivationTarget(el);
+      if (typeof target === 'string') {
+        return { success: false, index, error: `Input is not actionable (${target}).` };
+      }
+      const expected = el.type === 'radio' || !el.checked;
+      target.click();
+      const committed = el.isConnected && el.checked === expected;
+      return {
+        success: committed,
+        index,
+        tagName: 'input',
+        text,
+        ...(!committed && { error: 'The control did not retain the requested state.' }),
+      };
+    }
     // Task B4: Direct single-step selection for HTMLOptionElement
     if (el instanceof HTMLOptionElement || el.tagName.toLowerCase() === 'option') {
       const opt = el as HTMLOptionElement;
@@ -1116,13 +1138,28 @@ export function inPagePrepareAppend(refOrIndex: number | string): {
   };
 }
 
-function nativeChoiceBlockReason(el: HTMLInputElement | HTMLSelectElement): string | null {
+function nativeChoiceActivationTarget(
+  el: HTMLInputElement | HTMLSelectElement,
+): HTMLInputElement | HTMLSelectElement | HTMLLabelElement | string {
   const reason = getActionableBlockReason(el, 'fill');
   if (reason) return reason;
+  const view = el.ownerDocument.defaultView || window;
+  const labels = getNativeChoiceLabels(el, view);
+  if (labels.length > 0) {
+    const scope = computeInteractionScope(view);
+    const scopedLabels = scope.focusTrapped
+      ? labels.filter((label) =>
+          scope.roots.some((root) => composedContains(root, el) && composedContains(root, label)),
+        )
+      : labels;
+    if (scopedLabels.length === 0) return 'out_of_scope';
+    return probeNativeChoiceLabel(el, scopedLabels, view)?.label ?? 'occluded';
+  }
   if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true })) return 'hidden';
+  if (isNativeCheckable(el) && view.getComputedStyle(el).opacity === '0') return 'hidden';
 
   const doc = el.ownerDocument;
-  if (typeof doc.elementFromPoint !== 'function') return null;
+  if (typeof doc.elementFromPoint !== 'function') return el;
   const rect = el.getBoundingClientRect();
   const offset = safeClickPointWeakMap.get(el);
   const observedPoint = offset && { x: rect.left + offset.offsetX, y: rect.top + offset.offsetY };
@@ -1130,9 +1167,14 @@ function nativeChoiceBlockReason(el: HTMLInputElement | HTMLSelectElement): stri
     if (!point || point.x < rect.left || point.x >= rect.right) continue;
     if (point.y < rect.top || point.y >= rect.bottom) continue;
     const hit = deepElementFromPoint(point.x, point.y, doc);
-    if (hit && composedContains(el, hit)) return null;
+    if (hit && composedContains(el, hit)) return el;
   }
   return 'occluded';
+}
+
+function nativeChoiceBlockReason(el: HTMLInputElement | HTMLSelectElement): string | null {
+  const target = nativeChoiceActivationTarget(el);
+  return typeof target === 'string' ? target : null;
 }
 
 function focusNativeChoice(el: HTMLInputElement | HTMLSelectElement): string | null {
@@ -1233,8 +1275,7 @@ export function inPageFillIndex(
     };
   }
 
-  const isCheckable =
-    el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio');
+  const isCheckable = isNativeCheckable(el);
   if (!isCheckable && !(el instanceof HTMLSelectElement)) {
     try {
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
@@ -1283,17 +1324,30 @@ export function inPageFillIndex(
         error: `Invalid ${el.type} value "${textToFill}"; expected true/false, 1/0, yes/no, on/off, or checked/unchecked.`,
       };
     }
-    const reason = el.checked === isTruthy ? nativeChoiceBlockReason(el) : focusNativeChoice(el);
-    if (reason) return { success: false, index, error: `Input is not actionable (${reason}).` };
+    let target = nativeChoiceActivationTarget(el);
+    if (target === el && el.checked !== isTruthy) {
+      el.focus({ preventScroll: true });
+      target = nativeChoiceActivationTarget(el);
+    }
+    if (typeof target === 'string') {
+      return { success: false, index, error: `Input is not actionable (${target}).` };
+    }
     if (el.checked !== isTruthy) {
       if (el.type === 'radio' && !isTruthy) {
+        if (target !== el) {
+          return {
+            success: false,
+            index,
+            error: 'A radio cannot be cleared by activating its label. Select another option.',
+          };
+        }
         // Native activation can select a radio but cannot clear it.
         const setChecked = getNativeSetter(el, 'checked');
         if (setChecked) setChecked.call(el, false);
         else el.checked = false;
         dispatchChoiceChange(el);
       } else {
-        el.click();
+        target.click();
       }
     }
     nativeChoiceCommitted = el.isConnected && el.checked === isTruthy;

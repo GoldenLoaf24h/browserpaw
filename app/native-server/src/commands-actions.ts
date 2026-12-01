@@ -105,9 +105,12 @@ export function dispatchActions(
   switch (name) {
     case 'observe':
       argumentCount(command, 0);
+      if (options.delta && options.cursor !== undefined)
+        throw new CommandError('--cursor requires a full observation. Omit --delta.');
       return run('chrome_read_dom', {
         ...(options.scope ? { selector: String(options.scope).replace(/^css:/, '') } : {}),
         ...(options.max ? { limit: integer(options.max, 'Limit') } : {}),
+        ...(options.cursor === undefined ? {} : { cursor: integer(options.cursor, 'Cursor', 0) }),
         ...(options.delta ? { deltaOnly: true } : {}),
       });
     case 'text': {

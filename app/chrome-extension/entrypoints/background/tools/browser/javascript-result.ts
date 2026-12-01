@@ -1,11 +1,15 @@
 import type { ToolResult } from '@/common/tool-handler';
+import type { NavigationState } from '@/utils/action-navigation';
+import type { ChainedSnapshotSummary } from '@/utils/delta-helper';
 import { sanitizeAndLimitOutput } from '@/utils/output-sanitizer';
+import { decodeEvaluationValue, encodeEvaluationValue, type EvaluationResultMeta } from './javascript-value';
 
 type ExecutionEngine = 'cdp' | 'scripting';
 
 type ErrorKind =
   | 'debugger_conflict'
   | 'timeout'
+  | 'cancelled'
   | 'syntax_error'
   | 'runtime_error'
   | 'cdp_error'
@@ -33,7 +37,16 @@ interface ExecutionMetrics {
   elapsedMs: number;
 }
 
-interface JavaScriptToolResult {
+export interface EvaluationEffects {
+  previousUrl?: string;
+  currentUrl?: string;
+  urlChanged?: boolean;
+  navigation?: NavigationState;
+  chainedSnapshot?: ChainedSnapshotSummary;
+  observationWarning?: string;
+}
+
+interface JavaScriptToolResult extends Omit<EvaluationEffects, 'observationWarning'> {
   success: boolean;
   tabId: number;
   engine: ExecutionEngine;
@@ -42,6 +55,7 @@ interface JavaScriptToolResult {
   retry?: false;
   result?: string;
   resultValue?: Record<string, unknown> | unknown[];
+  resultMeta?: EvaluationResultMeta;
   truncated?: boolean;
   redacted?: boolean;
   warnings?: string[];
@@ -56,6 +70,7 @@ export type ExecutionSuccess = {
   engine: ExecutionEngine;
   output: string;
   resultValue?: JavaScriptToolResult['resultValue'];
+  resultMeta: EvaluationResultMeta;
   truncated: boolean;
   redacted: boolean;
 };
@@ -67,6 +82,7 @@ export type ExecutionFailure = {
   status?: 'unknown';
   outcome?: 'unknown';
   retry?: false;
+  dispatched?: true;
 };
 
 export type ExecutionResult = ExecutionSuccess | ExecutionFailure;
@@ -75,20 +91,29 @@ export function formatEvaluationResult(
   engine: ExecutionEngine,
   value: unknown,
   maxBytes: number,
+  remoteMeta?: EvaluationResultMeta,
 ): ExecutionSuccess {
-  const sanitized = sanitizeAndLimitOutput(value, { maxBytes });
+  const decoded = decodeEvaluationValue(value);
+  const encoded = decoded.meta || remoteMeta ? undefined : encodeEvaluationValue(decoded.value);
+  const meta = decoded.meta ?? remoteMeta ?? encoded!.resultMeta;
+  const sanitized = sanitizeAndLimitOutput(encoded ? encoded.value : decoded.value, { maxBytes });
   const { text, truncated, redacted } = sanitized;
+  const caps = [...new Set([...(meta.capsHit ?? []), ...(sanitized.capsHit ?? [])])];
   // Only use the complete, sanitized JSON. A user string can itself look like JSON.
   const hasStructuredValue =
     !truncated &&
-    value !== null &&
-    typeof value === 'object' &&
+    (meta.valueType === 'object' || meta.valueType === 'array') &&
     (text.startsWith('{') || text.startsWith('['));
   return {
     ok: true,
     engine,
     output: text,
     resultValue: hasStructuredValue ? JSON.parse(text) : undefined,
+    resultMeta: {
+      ...meta,
+      structuralTruncated: meta.structuralTruncated || caps.length > 0,
+      ...(caps.length ? { capsHit: caps } : {}),
+    },
     truncated,
     redacted,
   };
@@ -98,6 +123,7 @@ export function markOutcomeUnknown(result: ExecutionFailure): ExecutionFailure {
   const message = result.error.message;
   return {
     ...result,
+    dispatched: true,
     status: 'unknown',
     outcome: 'unknown',
     retry: false,
@@ -116,19 +142,24 @@ export function buildJavaScriptSuccessResponse(
   startTime: number,
   warnings?: string[],
   refBridge?: RefBridgeDiagnostic,
+  effects?: EvaluationEffects,
 ): ToolResult {
+  const { observationWarning, ...observed } = effects ?? {};
+  const receiptWarnings = observationWarning ? [...(warnings ?? []), observationWarning] : warnings;
   const payload: JavaScriptToolResult = {
     success: true,
     tabId,
     engine: result.engine,
     result: result.output,
     resultValue: result.resultValue,
+    resultMeta: result.resultMeta,
     truncated: result.truncated || undefined,
     redacted: result.redacted || undefined,
-    warnings: warnings?.length ? warnings : undefined,
+    warnings: receiptWarnings?.length ? receiptWarnings : undefined,
     metrics: { elapsedMs: Math.round(performance.now() - startTime) },
     refBridge:
       refBridge && (refBridge.candidateCount > 0 || refBridge.capped) ? refBridge : undefined,
+    ...observed,
   };
 
   return {
@@ -143,7 +174,10 @@ export function buildJavaScriptErrorResponse(
   startTime: number,
   warnings?: string[],
   refBridge?: RefBridgeDiagnostic,
+  effects?: EvaluationEffects,
 ): ToolResult {
+  const { observationWarning, ...observed } = effects ?? {};
+  const receiptWarnings = observationWarning ? [...(warnings ?? []), observationWarning] : warnings;
   const payload: JavaScriptToolResult = {
     success: false,
     tabId,
@@ -152,10 +186,11 @@ export function buildJavaScriptErrorResponse(
     outcome: result.outcome,
     retry: result.retry,
     error: result.error,
-    warnings: warnings?.length ? warnings : undefined,
+    warnings: receiptWarnings?.length ? receiptWarnings : undefined,
     metrics: { elapsedMs: Math.round(performance.now() - startTime) },
     refBridge:
       refBridge && (refBridge.candidateCount > 0 || refBridge.capped) ? refBridge : undefined,
+    ...observed,
   };
 
   return {

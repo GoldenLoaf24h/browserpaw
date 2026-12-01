@@ -128,6 +128,40 @@ describe('JavaScript execution outcome classification', () => {
     },
   );
 
+  it('encodes the actual CDP expression result and reports observed URL changes', async () => {
+    let currentUrl = tab.url;
+    vi.spyOn(chrome.tabs, 'get').mockImplementation(async () => ({ ...tab, url: currentUrl }));
+    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, fn) => fn());
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(async (_tab, method, args) => {
+      if (method !== 'Runtime.evaluate') return {};
+      const value = await (0, eval)(String(args?.expression));
+      currentUrl = 'https://example.com/changed';
+      return { result: { value: JSON.parse(JSON.stringify(value)) } };
+    });
+
+    const response = await javascriptTool.execute({
+      code: 'return await Promise.resolve({ map: new Map(), list: Array("201" - "0").fill(true), nested: {}, big: BigInt("123") });',
+      tabId: 42,
+    });
+    expect(response.isError).toBe(false);
+    const payload = JSON.parse((response.content[0] as { text: string }).text);
+    expect(payload).toMatchObject({
+      resultValue: { map: '[Map]', nested: {}, big: '123n' },
+      resultMeta: {
+        valueType: 'object',
+        structuralTruncated: true,
+        capsHit: ['array'],
+        unsupportedType: 'Map',
+      },
+      previousUrl: tab.url,
+      currentUrl,
+      urlChanged: true,
+    });
+    expect(payload.resultValue.list).toHaveLength(200);
+    expect(payload.truncated).toBeUndefined();
+    expect(payload.chainedSnapshot).toBeUndefined();
+  });
+
   it('never replays root JavaScript through scripting after Runtime.evaluate was dispatched', async () => {
     let sideEffects = 0;
     let scriptingRuns = 0;
@@ -575,6 +609,29 @@ describe('D-15 scripting fallback teardown', () => {
     expect((globalThis as { __mcpHasTextPolyfill?: unknown }).__mcpHasTextPolyfill).toBeUndefined();
   });
 
+  it('serializes a cyclic asynchronous scripting result with special-type diagnostics', async () => {
+    const response = await javascriptTool.execute({
+      tabId: 42,
+      code: `
+        const value = { set: new Set(), date: new Date('2026-01-01'), node: document.body };
+        value.self = value;
+        return await Promise.resolve(value);
+      `,
+    });
+    expect(response.isError).toBe(false);
+    const payload = JSON.parse((response.content[0] as { text: string }).text);
+    expect(payload).toMatchObject({
+      engine: 'scripting',
+      resultMeta: { valueType: 'object', structuralTruncated: false, unsupportedType: 'Set' },
+      resultValue: {
+        set: '[Set]',
+        date: '2026-01-01T00:00:00.000Z',
+        node: '[DOM node]',
+        self: '[Circular]',
+      },
+    });
+  });
+
   it('reinstalls the polyfill on the next scripting fallback run', async () => {
     await javascriptTool.execute({ tabId: 42, code: 'throw new Error("boom");' });
     expectPrototypesRestored();
@@ -758,17 +815,13 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
     let stampCount = 0;
     let evalCount = 0;
     const observed: Array<string | null> = [];
-    // executeViaScripting's injected function is (userCode, inpageHelpers, attr);
-    // the bridge stamp is (attr, ids) and cleanup is (attr).
-    const isEvaluation = (opts: { args?: unknown[] }) =>
-      opts.args?.length === 3 && !String(opts.args[0]).startsWith('data-browserpaw-ref-');
     executeScript.mockImplementation(
-      async (opts: { func: (...a: any[]) => unknown; args?: unknown[] }) => {
+      async (opts: { func: (...a: any[]) => unknown; args?: unknown[]; world?: string }) => {
         if (opts.args?.length === 2) {
           stampCount++;
           return [{ result: await opts.func(...opts.args) }];
         }
-        if (!isEvaluation(opts)) {
+        if (opts.world !== 'MAIN') {
           return [{ result: await opts.func(...(opts.args ?? [])) }];
         }
         const call = ++evalCount;
@@ -817,7 +870,7 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
     let bothStamped!: () => void;
     const secondStamp = new Promise<void>((resolve) => (bothStamped = resolve));
     executeScript.mockImplementation(
-      async (opts: { func: (...a: any[]) => unknown; args?: unknown[] }) => {
+      async (opts: { func: (...a: any[]) => unknown; args?: unknown[]; world?: string }) => {
         if (opts.args?.length === 2) {
           // Stamps are (attr, ids); cleanup is (attr).
           stampCount++;
@@ -833,8 +886,8 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
           if (stampCount === 2) bothStamped();
           return out;
         }
-        if (opts.args?.length === 3) {
-          const attr = String(opts.args[2]);
+        if (opts.world === 'MAIN') {
+          const attr = String(opts.args?.[2]);
           await secondStamp;
           observed.push(
             (await inPageWorld(() =>
@@ -879,15 +932,15 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
   });
 
   it('charges bridge setup to the tool deadline instead of granting a fresh one', async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     try {
-      vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
+      const cdp = vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
         new Error('Another debugger is already attached to this target'),
       );
       // The bridge injection never settles, as with an open native dialog; the
       // evaluation itself would answer at once if it ever ran.
       executeScript.mockImplementation((opts: { args?: unknown[] }) =>
-        opts.args?.length === 3
+        opts.args?.length === 2
           ? new Promise(() => {})
           : Promise.resolve([{ result: { ok: true, value: 'done' } }]),
       );
@@ -904,6 +957,7 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
       const res = await pending;
       expect(res.isError).toBe(true);
       expect((res.content[0] as { text: string }).text).toContain('timed out');
+      expect(cdp).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

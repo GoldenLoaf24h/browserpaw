@@ -1157,6 +1157,14 @@ describe('BrowserTaskManager', () => {
 
     const inspected = await manager.callTool(task!.id, 'chrome_read_dom', {});
     expect(inspected.isError).toBe(false);
+    expect(call).toHaveBeenCalledWith(
+      'chrome_read_dom',
+      { tabId: 310 },
+      undefined,
+      expect.any(AbortSignal),
+      { tabId: 310, documentId: 'doc-second', browserInstanceId: 'browser-1' },
+      true,
+    );
     expect(JSON.parse((inspected.content[0] as { text: string }).text).marker).toBe('inspected');
     expect((await manager.execute({ action: 'status', taskId: task!.id })).task?.pages[0]).toEqual(
       expect.objectContaining({ documentId: 'doc-first', pendingDocumentId: 'doc-second' }),
@@ -1174,6 +1182,102 @@ describe('BrowserTaskManager', () => {
     await expect(
       manager.callTool(task!.id, 'chrome_interact_index', { action: 'click' }),
     ).resolves.toBeDefined();
+  });
+
+  it.each([
+    { scenario: 'verified same origin', url: 'https://stable.example/next', mode: 'adopted' },
+    { scenario: 'opt-in omitted', url: 'https://stable.example/next', mode: 'pending', optOut: true },
+    { scenario: 'different origin', url: 'https://other.example/', mode: 'pending' },
+    { scenario: 'script outcome unknown', url: 'https://stable.example/next', mode: 'pending', failed: true },
+    { scenario: 'mismatched commit', url: 'https://stable.example/next', mode: 'blocked', receiptDocument: 'superseded' },
+    { scenario: 'untrusted nested metadata', url: 'https://stable.example/next', mode: 'blocked', nested: true },
+    { scenario: 'denied destination', url: 'https://other.example/', mode: 'blocked', denied: true },
+  ])('revalidates eval navigation evidence: $scenario', async ({ url, mode, optOut, failed, receiptDocument, nested, denied }) => {
+    const storageDir = testDir('eval-document-adoption');
+    const before = { ...tab(311, 'https://stable.example/', false, 'doc-before'), pendingUrl: null };
+    const after = { ...tab(311, url, false, 'doc-after'), pendingUrl: null };
+    let current = before;
+    const call = jest.fn<BrowserCall>(async (name) => {
+      if (name === 'get_windows_and_tabs') return live([current]);
+      if (name === 'chrome_javascript') {
+        current = after;
+        const navigation = { status: 'committed', documentId: receiptDocument ?? 'doc-after', url };
+        return result({
+          success: !failed,
+          tabId: 311,
+          ...(nested ? { resultValue: { navigation } } : { navigation }),
+        }, failed);
+      }
+      if (name === 'chrome_read_dom') return result({ success: true, marker: 'fresh' });
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({
+      action: 'start', name: 'Eval document adoption',
+      ...(denied ? { denyDomains: ['other.example'] } : {}),
+    });
+    await manager.execute({ action: 'borrow', taskId: task!.id, tabId: 311 });
+
+    const evaluated = await manager.callTool(task!.id, 'chrome_javascript', {
+      code: 'navigate()', ...(optOut ? {} : { allowNavigation: true }),
+    });
+    const status = await manager.execute({ action: 'status', taskId: task!.id });
+    const page = status.task?.pages[0];
+    if (mode === 'adopted') {
+      const audit = {
+        tabId: 311, previousDocumentId: 'doc-before', documentId: 'doc-after',
+        origin: 'https://stable.example', adoptedAt: expect.any(Number),
+      };
+      expect(evaluated.isError).toBe(false);
+      expect(evaluated.structuredContent?.navigationAdoption).toEqual(audit);
+      expect(page).toMatchObject({ documentId: 'doc-after', lastEvalNavigationAdoption: audit });
+      expect(page?.pendingDocumentId).toBeUndefined();
+      const reopened = new BrowserTaskManager({ call, storageDir });
+      expect((await reopened.execute({ action: 'status', taskId: task!.id })).task?.pages[0])
+        .toMatchObject({ documentId: 'doc-after', lastEvalNavigationAdoption: audit });
+    } else {
+      expect(page?.documentId).toBe('doc-before');
+      expect(page?.pendingDocumentId).toBe(mode === 'pending' ? 'doc-after' : undefined);
+      expect(page?.lastEvalNavigationAdoption).toBeUndefined();
+      if (mode === 'blocked') expect(evaluated.isError).toBe(true);
+    }
+    expect(call.mock.calls.filter(([name]) => name === 'chrome_javascript')).toHaveLength(1);
+  });
+
+  it('records a correlated late commit and observes the adopted document without replaying eval', async () => {
+    const url = 'https://stable.example/next';
+    const before = { ...tab(312, 'https://stable.example/', false, 'doc-before'), pendingUrl: null };
+    const after = { ...tab(312, url, false, 'doc-after'), pendingUrl: null };
+    let readsAfterDispatch: number | undefined;
+    const call = jest.fn<BrowserCall>(async (name) => {
+      if (name === 'get_windows_and_tabs') {
+        const observed = readsAfterDispatch !== undefined && readsAfterDispatch++ > 0 ? after : before;
+        return live([observed]);
+      }
+      if (name === 'chrome_javascript') {
+        readsAfterDispatch = 0;
+        return result({ success: true, tabId: 312, navigation: { status: 'pending', url } });
+      }
+      if (name === 'chrome_read_dom') return result({ success: true, marker: 'fresh' });
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir: testDir('eval-late-commit') });
+    const { task } = await manager.execute({ action: 'start', name: 'Late eval navigation' });
+    await manager.execute({ action: 'borrow', taskId: task!.id, tabId: 312 });
+
+    await expect(manager.callTool(task!.id, 'chrome_javascript', { code: 'navigate()', allowNavigation: true }))
+      .resolves.toMatchObject({ isError: false });
+    const state = await manager.execute({ action: 'status', taskId: task!.id });
+    expect(state.task?.pages[0]).toMatchObject({ documentId: 'doc-before', pendingDocumentId: 'doc-after' });
+    await expect(manager.execute({ action: 'resume', taskId: task!.id, adopt: true, observe: true }))
+      .resolves.toMatchObject({ ok: true, observation: {
+        status: 'observed', tabId: 312, documentId: 'doc-after', data: { marker: 'fresh' },
+      } });
+    expect(call).toHaveBeenCalledWith(
+      'chrome_read_dom', { tabId: 312 }, undefined, undefined,
+      { tabId: 312, documentId: 'doc-after', browserInstanceId: 'browser-1' }, false,
+    );
+    expect(call.mock.calls.filter(([name]) => name === 'chrome_javascript')).toHaveLength(1);
   });
 
   it('blocks task navigation before dispatch when the extension cannot bind the exact tab', async () => {

@@ -56,9 +56,9 @@ export const COMMANDS = {
     ),
   },
   status: {
-    usage: 'status',
+    usage: 'status [--extension-dir DIR] [--strict-build]',
     summary: 'Show local host and extension connection and build identity.',
-    ...metadata({}, {}),
+    ...metadata({}, { 'extension-dir': 'value', 'strict-build': 'flag' }),
   },
   doctor: {
     usage: 'doctor [--fix]',
@@ -102,13 +102,13 @@ export const COMMANDS = {
     ...metadata({}, {}),
   },
   observe: {
-    usage: 'observe [--scope CSS|--selector CSS] [--delta] [--max N]',
+    usage: 'observe [--scope CSS|--selector CSS] [--delta] [--max N] [--cursor N]',
     summary:
       'Read page structure, frame IDs, and actionable refs. --selector is an alias for --scope.',
     keywords: ['DOM snapshot', 'inspect elements', '网页结构', '元素定位'],
     ...metadata(
       { task: true, tab: true },
-      { scope: 'value', selector: 'value', delta: 'flag', max: 'value' },
+      { scope: 'value', selector: 'value', delta: 'flag', max: 'value', cursor: 'value' },
     ),
   },
   find: {
@@ -205,10 +205,19 @@ export const COMMANDS = {
     ),
   },
   eval: {
-    usage: 'eval [CODE] [--file FILE|-] [--timeout MS]',
+    usage: 'eval [CODE] [--file FILE|-] [--timeout MS] [--max-bytes N] [--observe] [--allow-navigation]',
     summary: 'Evaluate explicit JavaScript in the selected page.',
     keywords: ['execute JavaScript', 'run page script'],
-    ...metadata({ task: true, tab: true, frame: true }, { file: 'value', timeout: 'value' }),
+    ...metadata(
+      { task: true, tab: true, frame: true },
+      {
+        file: 'value',
+        timeout: 'value',
+        'max-bytes': 'value',
+        observe: 'flag',
+        'allow-navigation': 'flag',
+      },
+    ),
   },
   fetch: {
     usage: 'fetch URL [--method METHOD] [--header KEY:VALUE]... [--body BODY]',
@@ -238,11 +247,11 @@ export const COMMANDS = {
     ...metadata({ task: true }, {}),
   },
   'task resume': {
-    usage: 'task resume --task ID [--adopt]',
+    usage: 'task resume --task ID [--adopt [--observe]]',
     summary:
       'Revalidate task pages. After inspecting the page, use --adopt to accept a recorded pending document.',
     keywords: ['recover task', 'pending navigation', 'document identity', '恢复任务', '文档身份'],
-    ...metadata({ task: true }, { adopt: 'flag' }),
+    ...metadata({ task: true }, { adopt: 'flag', observe: 'flag' }),
   },
   'task finish': {
     usage: 'task finish [--keep ID]... [--keep-unknown]',
@@ -991,7 +1000,7 @@ export function commandHelp(topic?: string): string {
     'BrowserPaw CLI — control Chrome through the BrowserPaw extension.',
     'Run browserpaw status to verify the connection, or browserpaw setup to install.',
     'Workflow: task start → open --task ID → observe --task ID → act → verify → task finish --task ID.',
-    'Use --tab ID to select an existing tab, or --task ID for a task page. --json emits a single receipt.',
+    'Use --tab ID to select an existing tab, or --task ID for a task page. For scripts, use --json and read the command result under data.',
     exitHelp,
     'Run browserpaw search KEYWORD to find commands by name, purpose, or option.',
     'Run browserpaw help GROUP for a list, help COMMAND for usage, or help targets for locator syntax.',

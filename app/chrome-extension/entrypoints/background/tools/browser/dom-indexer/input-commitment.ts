@@ -858,6 +858,7 @@ export function inPageVerifyInputCommitment(
   expectedValue: string;
   length: number;
   tagName: string;
+  inputType?: 'checkbox' | 'radio';
   isComposer?: boolean;
   submitButtonState?: {
     found: boolean;
@@ -1003,6 +1004,7 @@ export function inPageVerifyInputCommitment(
       expectedValue: String(isTruthy),
       length: String(isChecked).length,
       tagName: el.tagName.toLowerCase(),
+      inputType: el.type,
       isComposer: false,
       submitButtonState: submitButtonState.found ? submitButtonState : undefined,
       diagnostics: committed

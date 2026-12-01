@@ -76,8 +76,10 @@ describe('frame-merge', () => {
     ]);
     expect(merged.mergedData.assets?.[1]).toMatchObject({
       index: 2,
-      src: 'https://example.com/image.png#@frame=9',
+      src: 'https://example.com/image.png',
+      frameId: 9,
     });
+    expect(merged.mergedData.assets?.[0]?.frameId).toBe(0);
     expect(merged.assetRoutes.get(2)).toEqual({ frameId: 9, localIndex: 0 });
     expect(merged.subframeLines).toEqual(['\n<!-- Frame 9 -->', '9:2']);
     expect(render).toHaveBeenCalledWith(child, 9);

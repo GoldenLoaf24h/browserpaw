@@ -110,6 +110,51 @@ describe('BrowserPaw CLI dispatch regressions', () => {
     );
   });
 
+  it('passes observation offsets and rejects pagination of a delta', async () => {
+    mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
+    const dispatch = (...args: string[]) =>
+      dispatchCommand(parseCommand(args), new AbortController().signal);
+    await dispatch('observe', '--scope', 'main', '--tab', '12', '--cursor', '3', '--max', '2');
+    expect(mockedBrowserCall).toHaveBeenCalledWith(
+      'chrome_read_dom',
+      { tabId: 12, selector: 'main', cursor: 3, limit: 2 },
+      'cli-tab:12',
+      expect.any(AbortSignal),
+    );
+    await expect(dispatch('observe', '--tab', '12', '--cursor', '-1')).rejects.toThrow(/Cursor/i);
+    await expect(dispatch('observe', '--tab', '12', '--cursor', '0', '--delta')).rejects.toThrow(
+      '--cursor requires a full observation',
+    );
+    expect(mockedBrowserCall).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards eval options and limits navigation opt-in to the task main frame', async () => {
+    const id = '01234567-89ab-4cde-8f01-23456789abcd';
+    mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
+    const dispatch = (...args: string[]) =>
+      dispatchCommand(parseCommand(args), new AbortController().signal);
+    await dispatch('eval', '42', '--task', id, '--max-bytes', '1000', '--observe', '--allow-navigation');
+    expect(mockedBrowserCall).toHaveBeenCalledWith(
+      'chrome_javascript',
+      expect.objectContaining({
+        taskId: id,
+        code: '42',
+        maxOutputBytes: 1000,
+        observeEffects: 'snapshot',
+        allowNavigation: true,
+      }),
+      `browserpaw-cli:${id}`,
+      expect.any(AbortSignal),
+    );
+    await expect(dispatch('eval', '42', '--tab', '12', '--allow-navigation')).rejects.toThrow(
+      '--allow-navigation requires a task and its main frame',
+    );
+    await expect(
+      dispatch('eval', '42', '--task', id, '--frame', '1', '--allow-navigation'),
+    ).rejects.toThrow('--allow-navigation requires a task and its main frame');
+    expect(mockedBrowserCall).toHaveBeenCalledTimes(1);
+  });
+
   it('truncates Markdown text and reports the original character count', async () => {
     mockedBrowserCall.mockResolvedValueOnce({
       content: [{ type: 'text', text: 'abcdef' }],
