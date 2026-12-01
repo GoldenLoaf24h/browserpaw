@@ -13,19 +13,19 @@ The Agent reads the BrowserPaw Agent Skill, runs compact `browserpaw` CLI comman
 Requires **Node.js 22.6+** and desktop Chrome or Chromium on Windows, macOS, or Linux. Install the CLI globally, run `setup` to register the Native Messaging host and install the global Agent Skill (`~/.agents/skills/browserpaw`, Windows `%USERPROFILE%\.agents\skills\browserpaw`), then load the unpacked extension in Chrome or Chromium:
 
 ```sh
-npm install -g browserpaw@5.0.1
+npm install -g browserpaw@latest
 browserpaw setup
 ```
 
-> **Note on npm availability:** `npm install -g browserpaw@5.0.1` and `npx browserpaw@5.0.1` apply once `5.0.1` is published to npm. For a pre-release local tarball, use `npx --yes --package /path/to/browserpaw-5.0.1.tgz browserpaw setup`.
+> Use the npm `latest` release for everyday installation. To test the local 5.1.0 candidate, use `npx --yes --package /path/to/browserpaw-5.1.0.tgz browserpaw setup`.
 
 Open `chrome://extensions` (or `chromium://extensions`), enable **Developer mode**, click **Load unpacked**, and select the extension directory printed by `setup` (default `~/.browserpaw/extension`, Windows `%USERPROFILE%\.browserpaw\extension`), then verify with `browserpaw status`.
 
-| Install Option                             | Best For                                                                    | Command                                               |
-| :----------------------------------------- | :-------------------------------------------------------------------------- | :---------------------------------------------------- |
-| **Global Skill + npm CLI** _(Recommended)_ | Everyday use across Codex, Claude Code, Cursor, Windsurf, and DSH           | `npm install -g browserpaw@5.0.1 && browserpaw setup` |
-| **`npx` / Tarball / Project Skill**        | No global install or workspace-scoped Skill (`./.agents/skills/browserpaw`) | `npx browserpaw@5.0.1 setup --skill-scope project`    |
-| **Native Client Plugin**                   | Host-native marketplace/plugin install (read-only base Skill + npm CLI)     | See [Client Plugins](#client-plugins) below           |
+| Install Option                             | Best For                                                                    | Command                                                |
+| :----------------------------------------- | :-------------------------------------------------------------------------- | :----------------------------------------------------- |
+| **Global Skill + npm CLI** _(Recommended)_ | Everyday use across Codex, Claude Code, Cursor, Windsurf, and DSH           | `npm install -g browserpaw@latest && browserpaw setup` |
+| **`npx` / Tarball / Project Skill**        | No global install or workspace-scoped Skill (`./.agents/skills/browserpaw`) | `npx browserpaw@latest setup --skill-scope project`    |
+| **Native Client Plugin**                   | Host-native marketplace/plugin install (read-only base Skill + npm CLI)     | See [Client Plugins](#client-plugins) below            |
 
 - **Setup flags:** `--skill-scope user` (default), `--skill-scope project`, `--skill-dir DIR`, `--no-skill`, and `--browser chromium`.
 - See the full multi-path [Installation Guide](INSTALL.md) for human and Agent-assisted onboarding.
@@ -35,12 +35,12 @@ Open `chrome://extensions` (or `chromium://extensions`), enable **Developer mode
 
 All four official client plugins stay synchronized with the canonical `skills/browserpaw/` base skill and v5 CLI. Read-only base skills live inside each host's plugin directory, while evolving self-learned site workflows live separately under `~/.browserpaw` with zero conflict.
 
-| Client               | Package                                                          | Included Capabilities                                                                                | Install                                                                                                                                                              |
-| :------------------- | :--------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **DeepSeek Harness** | [plugins/browserpaw-dsh](plugins/browserpaw-dsh/README.md)       | Bundles `browserpaw` npm package + read-only base skill + `~/.browserpaw` learned-workflow table     | `dsh plugin --profile web add dsh-browserpaw` then `dsh plugin --profile web exec browserpaw setup --no-skill`                                                       |
-| **Hermes Agent**     | [plugins/browserpaw-hermes](plugins/browserpaw-hermes/README.md) | Read-only `browserpaw:browserpaw` skill + unified `browserpaw` CLI tool + `MEDIA:` screenshot output | `npm i -g browserpaw@5.0.1 && browserpaw setup --no-skill` + `hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes`                             |
-| **Claude Code**      | [plugins/browserpaw-claude](plugins/browserpaw-claude/README.md) | Read-only base skill + `SessionStart` hook (CLI check + `~/.browserpaw` learned-workflow context)    | `npm i -g browserpaw@5.0.1 && browserpaw setup --no-skill` + `claude plugin marketplace add GoldenLoaf24h/browserpaw && claude plugin install browserpaw@browserpaw` |
-| **ChatGPT / Codex**  | [plugins/browserpaw](plugins/browserpaw/README.md)               | Portable Agent Plugins v1.0.0 base skill + icons (no hooks)                                          | `npm i -g browserpaw@5.0.1 && browserpaw setup --no-skill` + `codex plugin marketplace add GoldenLoaf24h/browserpaw && codex plugin add browserpaw@browserpaw`       |
+| Client               | Package                                                          | Included Capabilities                                                                                | Install                                                                                                                                                               |
+| :------------------- | :--------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **DeepSeek Harness** | [plugins/browserpaw-dsh](plugins/browserpaw-dsh/README.md)       | Bundles `browserpaw` npm package + read-only base skill + `~/.browserpaw` learned-workflow table     | `dsh plugin --profile web add dsh-browserpaw` then `dsh plugin --profile web exec browserpaw setup --no-skill`                                                        |
+| **Hermes Agent**     | [plugins/browserpaw-hermes](plugins/browserpaw-hermes/README.md) | Read-only `browserpaw:browserpaw` skill + unified `browserpaw` CLI tool + `MEDIA:` screenshot output | `npm i -g browserpaw@latest && browserpaw setup --no-skill` + `hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes`                             |
+| **Claude Code**      | [plugins/browserpaw-claude](plugins/browserpaw-claude/README.md) | Read-only base skill + `SessionStart` hook (CLI check + `~/.browserpaw` learned-workflow context)    | `npm i -g browserpaw@latest && browserpaw setup --no-skill` + `claude plugin marketplace add GoldenLoaf24h/browserpaw && claude plugin install browserpaw@browserpaw` |
+| **ChatGPT / Codex**  | [plugins/browserpaw](plugins/browserpaw/README.md)               | Portable Agent Plugins v1.0.0 base skill + icons (no hooks)                                          | `npm i -g browserpaw@latest && browserpaw setup --no-skill` + `codex plugin marketplace add GoldenLoaf24h/browserpaw && codex plugin add browserpaw@browserpaw`       |
 
 See [Plugin Compatibility & Spec Boundaries](docs/development/PLUGIN_COMPATIBILITY.md) for why npm auto-installation and hooks differ across host specifications.
 

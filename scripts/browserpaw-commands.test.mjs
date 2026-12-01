@@ -34,6 +34,14 @@ test('typed commands parse shell arguments and preserve literal text', () => {
   assert.equal(found.options.all, true);
   assert.equal(parseCommand(['recipe', 'show', 'x-search-thread']).name, 'recipe show');
   assert.equal(parseCommand(['recipe', 'validate', 'x-search-thread']).name, 'recipe validate');
+  assert.equal(
+    parseCommand(['recipe', 'record', 'start', '--task', 'example']).name,
+    'recipe record start',
+  );
+  assert.equal(
+    parseCommand(['recipe', 'record', '--task', 'example', '--id', 'flow']).name,
+    'recipe record',
+  );
   const patch = parseCommand([
     'recipe',
     'patch',

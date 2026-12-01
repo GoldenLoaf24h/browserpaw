@@ -1,4 +1,5 @@
 import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
+import { protectDiagnosticResult } from './diagnostic-redaction';
 import { argumentCount, CommandError, integer, type CommandRun } from './command-utils';
 
 function number(value: unknown, label: string, min: number, max: number) {
@@ -152,7 +153,7 @@ export function dispatchDebug(
       return run('chrome_network_capture', {
         action: 'stop',
         ...(options.bodies === true ? { needResponseBody: true } : {}),
-      });
+      }).then((result) => protectDiagnosticResult(command, result));
     case 'network list':
       argumentCount(command, 0);
       return run('chrome_network_capture', {
@@ -169,7 +170,7 @@ export function dispatchDebug(
         action: 'show',
         requestId: first,
         ...(options.out ? { outputPath: options.out } : {}),
-      }).then((result) => filterNetworkShow(command, result));
+      }).then((result) => protectDiagnosticResult(command, filterNetworkShow(command, result)));
     case 'network clear':
       argumentCount(command, 0);
       return run('chrome_network_capture', { action: 'clear' });

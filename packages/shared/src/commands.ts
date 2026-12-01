@@ -40,9 +40,9 @@ function metadata(
 
 export const COMMANDS = {
   setup: {
-    usage: 'setup [--browser BROWSER] [--skill-scope SCOPE] [--skill-dir DIR] [--no-skill]',
-    summary:
-      'Install or refresh the host and base Skill. Prepare the bundled extension on first setup only.',
+    usage:
+      'setup [--browser auto|chrome|chromium|all] [--system] [--skill-scope SCOPE] [--skill-dir DIR] [--no-skill|--replace-skill]',
+    summary: 'Install or refresh the host, base Skill, and managed extension files.',
     ...metadata(
       {},
       {
@@ -50,6 +50,8 @@ export const COMMANDS = {
         'skill-scope': 'value',
         'skill-dir': 'value',
         'no-skill': 'flag',
+        'replace-skill': 'flag',
+        system: 'flag',
       },
     ),
   },
@@ -121,26 +123,52 @@ export const COMMANDS = {
     ...metadata({ task: true, tab: true }, { full: 'flag', out: 'value' }),
   },
   wait: {
-    usage: 'wait [TARGET] [--text TEXT|--url URL] [--gone] [--timeout MS]',
-    summary: 'Wait for a target, page text, or URL condition.',
+    usage:
+      'wait [TARGET] [--text TEXT|--url URL|--response PATTERN] [--status CODE] [--gone] [--timeout MS]',
+    summary: 'Wait for a target, page text, URL, or tab-scoped HTTP response.',
     ...metadata(
       { task: true, tab: true, frame: true },
-      { text: 'value', url: 'value', gone: 'flag', timeout: 'value' },
+      {
+        text: 'value',
+        url: 'value',
+        response: 'value',
+        status: 'value',
+        gone: 'flag',
+        timeout: 'value',
+      },
     ),
   },
   click: {
-    usage: 'click TARGET [--double|--right] [--capture ID]',
+    usage:
+      'click TARGET [--double|--right] [--capture ID] [--wait-network [--network-timeout MS]] [--capture-network]',
     summary: 'Click the target from the current observation or capture.',
     ...metadata(
       { task: true, tab: true, frame: true },
-      { double: 'flag', right: 'flag', capture: 'value' },
+      {
+        double: 'flag',
+        right: 'flag',
+        capture: 'value',
+        'wait-network': 'flag',
+        'network-timeout': 'value',
+        'capture-network': 'flag',
+      },
     ),
   },
   fill: {
-    usage: 'fill TARGET TEXT [--append] [--input FILE|-]',
+    usage:
+      'fill TARGET TEXT [--append] [--input FILE|-] [--wait-network [--network-timeout MS]] [--capture-network]',
     summary: 'Replace or append text. Use -- before option-like text.',
     keywords: ['form input', 'type into a field'],
-    ...metadata({ task: true, tab: true, frame: true }, { append: 'flag', input: 'value' }),
+    ...metadata(
+      { task: true, tab: true, frame: true },
+      {
+        append: 'flag',
+        input: 'value',
+        'wait-network': 'flag',
+        'network-timeout': 'value',
+        'capture-network': 'flag',
+      },
+    ),
   },
   hover: {
     usage: 'hover TARGET [--capture ID]',
@@ -199,9 +227,9 @@ export const COMMANDS = {
     ...metadata({ task: true, tab: true }, { timeout: 'value' }),
   },
   'task start': {
-    usage: 'task start NAME [--goal TEXT]',
+    usage: 'task start NAME [--goal TEXT] [--allow-domain HOST]... [--deny-domain HOST]...',
     summary: 'Start a durable task and return its ID.',
-    ...metadata({}, { goal: 'value' }),
+    ...metadata({}, { goal: 'value', 'allow-domain': 'repeat', 'deny-domain': 'repeat' }),
   },
   'task list': { usage: 'task list', summary: 'List local tasks.', ...metadata({}, {}) },
   'task status': {
@@ -252,9 +280,9 @@ export const COMMANDS = {
     ...metadata({}, { url: 'value', all: 'flag' }),
   },
   'recipe show': {
-    usage: 'recipe show ID',
+    usage: 'recipe show ID [--definition]',
     summary: 'Inspect a learned skill or saved workflow and its inputs.',
-    ...metadata({}, {}),
+    ...metadata({}, { definition: 'flag' }),
   },
   'recipe run': {
     usage: 'recipe run ID [KEY=VALUE...]',
@@ -273,9 +301,44 @@ export const COMMANDS = {
     ...metadata({}, { step: 'value' }),
   },
   'recipe validate': {
-    usage: 'recipe validate ID [KEY=VALUE...]',
+    usage: 'recipe validate ID [KEY=VALUE...] [--dry-run]',
     summary: 'Validate and activate a read-only candidate. Skills validate in fresh tasks.',
-    ...metadata({ task: true, tab: true }, {}),
+    ...metadata({ task: true, tab: true }, { 'dry-run': 'flag' }),
+  },
+  'recipe lint': {
+    usage: 'recipe lint FILE|-|ID',
+    summary: 'Check a recipe definition locally without executing it.',
+    ...metadata({}, {}),
+  },
+  'recipe record start': {
+    usage: 'recipe record start --task ID',
+    summary: 'Start recording verified read-only workflow steps for a task.',
+    ...metadata({ task: true }, {}),
+  },
+  'recipe record stop': {
+    usage: 'recipe record stop --task ID',
+    summary: 'Discard the current task recording.',
+    ...metadata({ task: true }, {}),
+  },
+  'recipe record': {
+    usage: 'recipe record --task ID --id NAME [--title TEXT]',
+    summary: 'Save the task recording as a local recipe candidate.',
+    ...metadata({ task: true }, { id: 'value', title: 'value' }),
+  },
+  'recipe export': {
+    usage: 'recipe export ID --out FILE',
+    summary: 'Export a locally stored recipe definition.',
+    ...metadata({}, { out: 'value' }),
+  },
+  'recipe install': {
+    usage: 'recipe install FILE',
+    summary: 'Check and install a local recipe definition as a candidate.',
+    ...metadata({}, {}),
+  },
+  'recipe rollback': {
+    usage: 'recipe rollback ID',
+    summary: 'Restore the previous active workflow revision.',
+    ...metadata({}, {}),
   },
   'recipe rm': {
     usage: 'recipe rm ID',
@@ -369,13 +432,16 @@ const pageAndDataMetadata: Record<
   'downloads list': { context: {}, options: { limit: 'value', state: 'value' } },
   'downloads reveal': { context: {}, options: {} },
   'downloads rm': { context: {}, options: { file: 'flag' } },
-  'storage get': { context: { task: true, tab: true }, options: { session: 'flag' } },
+  'storage get': {
+    context: { task: true, tab: true },
+    options: { session: 'flag', reveal: 'flag' },
+  },
   'storage set': { context: { task: true, tab: true }, options: { session: 'flag' } },
   'storage rm': { context: { task: true, tab: true }, options: { session: 'flag' } },
   'storage clear': { context: { task: true, tab: true }, options: { session: 'flag' } },
   'cookies list': {
     context: {},
-    options: { url: 'value', domain: 'value', values: 'flag', limit: 'value' },
+    options: { url: 'value', domain: 'value', values: 'flag', limit: 'value', reveal: 'flag' },
   },
   'cookies set': {
     context: {},
@@ -408,8 +474,14 @@ const pageAndDataMetadata: Record<
       idle: 'value',
     },
   },
-  'network stop': { context: { task: true, tab: true }, options: { bodies: 'flag' } },
-  'network show': { context: { task: true, tab: true }, options: { out: 'value' } },
+  'network stop': {
+    context: { task: true, tab: true },
+    options: { bodies: 'flag', reveal: 'flag' },
+  },
+  'network show': {
+    context: { task: true, tab: true },
+    options: { out: 'value', reveal: 'flag' },
+  },
   'network list': {
     context: { task: true, tab: true },
     options: {
@@ -532,8 +604,9 @@ const isCommand = (key: string): key is CommandName =>
   Object.prototype.hasOwnProperty.call(COMMANDS, key);
 
 export function parseCommand(argv: readonly string[]): ParsedCommand {
+  const subcommand = argv.slice(0, 3).join(' ');
   const qualified = `${argv[0]} ${argv[1]}`;
-  const name = isCommand(qualified) ? qualified : argv[0];
+  const name = isCommand(subcommand) ? subcommand : isCommand(qualified) ? qualified : argv[0];
   if (!isCommand(name)) throw new Error('Unknown command. Run browserpaw help.');
   const command = commandSpec(name);
   const contextual: CommandOptionSpec[] = [
@@ -884,7 +957,7 @@ export function searchCommands(query: string) {
 export function commandHelp(topic?: string): string {
   if (topic === 'targets') return TARGET_HELP;
   if (topic === 'recipes')
-    return 'Learned skills and recipes live under ~/.browserpaw. Use recipe find to match by intent or URL, recipe show ID for inputs, recipe patch ID --step INDEX -- ARGS... to create a candidate revision, recipe run ID key=value to execute, recipe save FILE to save a candidate or propose a verified skill, and recipe validate ID key=value to activate only a verified read-only candidate.';
+    return 'Learned skills and recipes live under ~/.browserpaw. Use recipe find to match by intent or URL, recipe record start --task ID to opt into recording, and recipe record --task ID --id NAME to save the recording. Use recipe lint to check definitions offline, recipe validate ID key=value to activate a read-only candidate, and recipe run ID key=value to execute it.';
   if (topic && isCommand(topic)) {
     const spec = commandSpec(topic);
     const common = [

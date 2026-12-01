@@ -12,11 +12,11 @@ export const debugCommands = {
     keywords: ['network capture traffic', '开始抓包', '网络抓包', '抓包'],
   },
   'network stop': {
-    usage: 'network stop [--bodies]',
+    usage: 'network stop [--bodies] [--reveal]',
     summary: 'Stop the selected page recording and return captured events.',
   },
   'network show': {
-    usage: 'network show ID [--out FILE]',
+    usage: 'network show ID [--out FILE] [--reveal]',
     summary: 'Inspect one request by its recorded ID. --out writes its textual body.',
     keywords: ['export response body', 'save response body', '响应体', '响应正文', '导出响应正文'],
   },

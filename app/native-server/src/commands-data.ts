@@ -1,4 +1,5 @@
 import type { ParsedCommand } from 'chrome-mcp-shared';
+import { protectDiagnosticResult } from './diagnostic-redaction';
 import { argumentCount, CommandError, integer, type CommandRun } from './command-utils';
 
 export const profileCommands = new Set(['history', 'bookmark', 'downloads', 'cookies']);
@@ -151,6 +152,7 @@ export function dispatchData(command: ParsedCommand, run: CommandRun) {
       argumentCount(command, 0);
       if ((options.url && options.domain) || (options.values && !options.url && !options.domain))
         throw new CommandError('Choose one URL or domain. --values requires a scope.');
+      if (options.reveal && !options.values) throw new CommandError('--reveal requires --values.');
       if (
         typeof options.domain === 'string' &&
         !/^\.?[\p{L}\d-]+(?:\.[\p{L}\d-]+)*$/u.test(options.domain)
@@ -161,7 +163,7 @@ export function dispatchData(command: ParsedCommand, run: CommandRun) {
         domain: options.domain,
         values: !!options.values,
         limit: limit(),
-      });
+      }).then((result) => protectDiagnosticResult(command, result));
     }
     argumentCount(command, action === 'rm' ? 2 : 3);
     const name = second;
@@ -200,6 +202,6 @@ export function dispatchData(command: ParsedCommand, run: CommandRun) {
       key: first,
       value: second,
       area: options.session ? 'session' : 'local',
-    });
+    }).then((result) => protectDiagnosticResult(command, result));
   }
 }

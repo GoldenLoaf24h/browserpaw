@@ -78,7 +78,7 @@ class WindowTool extends BaseBrowserToolExecutor {
 
       const result = {
         browserInstanceId,
-        capabilities: { sourceDownloads, exactTaskNavigation: true },
+        capabilities: { sourceDownloads, exactTaskNavigation: true, taskDomainPolicy: true },
         windowCount: windows.length,
         tabCount: tabCount,
         windows: structuredWindows,

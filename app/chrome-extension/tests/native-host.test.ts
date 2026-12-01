@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { BACKGROUND_MESSAGE_TYPES, NATIVE_CONNECTION_STATUS_KEY } from '../common/message-types';
 
 /**
  * E-14: the `forward_to_native` handler must surface safePostMessage's boolean
@@ -149,5 +150,35 @@ describe('E-14: forward_to_native reports the real delivery outcome', () => {
     ).toBe(false);
     expect(fromForeignExtension).not.toHaveBeenCalled();
     expect(port.postMessage).not.toHaveBeenCalled();
+  });
+
+  it('publishes a classified disconnect to extension UI without copying native error details', async () => {
+    const port = makePort();
+    const listener = await loadListener(port, true);
+    const disconnect = port.onDisconnect.addListener.mock.calls[0][0];
+    const runtime = chrome.runtime as any;
+    runtime.lastError = { message: 'Specified native messaging host not found. private-detail' };
+    try {
+      disconnect();
+    } finally {
+      delete runtime.lastError;
+    }
+    const sendResponse = vi.fn();
+    listener({ type: BACKGROUND_MESSAGE_TYPES.GET_SERVER_STATUS }, trustedSender(), sendResponse);
+    const expected = {
+      connected: false,
+      serverStatus: expect.objectContaining({ isRunning: false, issue: 'host_missing' }),
+    };
+    expect(sendResponse).toHaveBeenCalledWith({ success: true, ...expected });
+    expect(JSON.stringify(sendResponse.mock.calls)).not.toContain('private-detail');
+    await vi.waitFor(() => {
+      expect(chrome.storage.session.set).toHaveBeenCalledWith({
+        [NATIVE_CONNECTION_STATUS_KEY]: expected,
+      });
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
+        type: BACKGROUND_MESSAGE_TYPES.SERVER_STATUS_CHANGED,
+        payload: expected,
+      });
+    });
   });
 });

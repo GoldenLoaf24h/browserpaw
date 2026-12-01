@@ -107,6 +107,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
     jest.doMock('chrome-mcp-shared', () => ({
       ...actualShared,
       CURRENT_VERSION: '5.0.1',
+      LATEST_EXTENSION_VERSION: '5.0.1',
     }));
     const { runCommands } = await import('./command-client');
 

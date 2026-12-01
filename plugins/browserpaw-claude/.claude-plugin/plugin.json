@@ -1,7 +1,7 @@
 {
   "name": "browserpaw",
   "displayName": "BrowserPaw",
-  "version": "5.0.1",
+  "version": "5.1.0",
   "icon": "./assets/icon.png",
   "description": "BrowserPaw Agent Skill for navigation, page observation, form interaction, and screenshots through the BrowserPaw CLI.",
   "author": {
@@ -10,6 +10,6 @@
   },
   "homepage": "https://github.com/GoldenLoaf24h/browserpaw",
   "repository": "https://github.com/GoldenLoaf24h/browserpaw",
-  "license": "AGPL-3.0",
+  "license": "AGPL-3.0-or-later",
   "keywords": ["browser", "chrome", "automation", "cli", "agent", "cdp"]
 }

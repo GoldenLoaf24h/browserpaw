@@ -17,9 +17,11 @@ spec.loader.exec_module(plugin)
 
 
 def test_manifest_and_version_parity():
-    root_version = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+    root_manifest = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
     yaml_text = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
-    assert f"version: '{root_version}'" in yaml_text
+    assert f"version: '{root_manifest['version']}'" in yaml_text
+    assert f"license: {root_manifest['license']}\n" in yaml_text
+    assert plugin._cli_package_spec() == f"browserpaw@{root_manifest['version']}"
     assert "provides_tools:\n  - browserpaw" in yaml_text
     assert (PLUGIN_ROOT / "skills" / "browserpaw" / "SKILL.md").is_file()
 
@@ -172,6 +174,7 @@ def test_confines_out_paths_and_honors_hermes_write_safety(monkeypatch, tmp_path
         ["pdf", "--out", traversal_out],
         ["bookmark", "export", "--out", str(outside_file)],
         ["network", "show", "req-1", "--out", str(outside_file)],
+        ["recipe", "export", "work", "--out", str(outside_file)],
         ["perf", "trace", "stop", "--out", str(outside_file)],
         ["download", "--url", "https://example.com/a.zip", "--out", str(tmp_path / "hermes_home" / "skills")],
         ["screenshot", "--out", r"\\?\C:\Windows\Temp\x.png"],
@@ -233,6 +236,8 @@ def test_checks_read_paths_across_flags_upload_and_recipe_save(monkeypatch, tmp_
         ["eval", "--file", str(auth_json)],
         ["eval", f"--file={dotenv}"],
         ["recipe", "save", str(auth_json)],
+        ["recipe", "install", str(auth_json)],
+        ["recipe", "lint", str(auth_json)],
         ["batch", str(auth_json)],
         ["upload", "--unknown-flag", "12", str(auth_json)],
     ):
@@ -251,8 +256,11 @@ def test_checks_read_paths_across_flags_upload_and_recipe_save(monkeypatch, tmp_
     assert json.loads(handler({"args": ["fill", "12", "--input", str(safe_file)]}))["ok"] is True
     assert json.loads(handler({"args": ["eval", "--file", str(safe_file)]}))["ok"] is True
     assert json.loads(handler({"args": ["recipe", "save", str(safe_recipe)]}))["ok"] is True
+    assert json.loads(handler({"args": ["recipe", "install", str(safe_recipe)]}))["ok"] is True
+    assert json.loads(handler({"args": ["recipe", "lint", str(safe_recipe)]}))["ok"] is True
+    assert json.loads(handler({"args": ["recipe", "lint", "safe-id"]}))["ok"] is True
     assert json.loads(handler({"args": ["downloads", "rm", "42", "--file"]}))["ok"] is True
-    assert len(called) == 5
+    assert len(called) == 8
 
     # Verify agent.file_safety.raise_if_read_blocked is invoked and honored
     read_checks: list[str] = []
@@ -273,7 +281,7 @@ def test_checks_read_paths_across_flags_upload_and_recipe_save(monkeypatch, tmp_
     assert blocked["ok"] is False
     assert "Read blocked by mock" in blocked["error"]
     assert read_checks
-    assert len(called) == 5
+    assert len(called) == 8
 
 
 def test_blocks_nested_smuggling_in_batch_and_recipes(monkeypatch, tmp_path):
@@ -346,11 +354,25 @@ def test_rejects_stdin_placeholders_because_hermes_uses_devnull(monkeypatch, tmp
         ["eval", "--file=-"],
         ["batch", "-"],
         ["recipe", "save", "-"],
+        ["recipe", "lint", "-"],
     ):
         res = json.loads(handler({"args": blocked_args}))
         assert res["ok"] is False, f"Expected stdin refusal for {blocked_args}"
         assert "stdin" in res["error"].lower()
 
+    assert called == []
+
+
+def test_reveal_is_user_only(monkeypatch, tmp_path):
+    handler, called = _make_stub_handler(monkeypatch, tmp_path)
+    for args in (
+        ["network", "show", "req-1", "--reveal"],
+        ["cookies", "list", "example.com", "--values", "--reveal=true"],
+        ["storage", "get", "value", "--reveal"],
+    ):
+        result = json.loads(handler({"args": args}))
+        assert result["ok"] is False
+        assert "--reveal" in result["error"]
     assert called == []
 
 

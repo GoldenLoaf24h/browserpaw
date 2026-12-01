@@ -32,6 +32,21 @@ IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 RECIPE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 TEMPLATE_PLACEHOLDER_PATTERN = re.compile(r"\{\{([a-zA-Z0-9_-]{1,64})\}\}")
 
+
+def _cli_package_spec() -> str:
+    try:
+        manifest = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        version = re.search(
+            r"""^version:\s*['"]?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-z.-]+)?)['"]?\s*$""",
+            manifest,
+            re.M | re.I,
+        )
+        if version:
+            return f"browserpaw@{version.group(1)}"
+    except (OSError, UnicodeError):
+        pass
+    return "browserpaw"
+
 BROWSERPAW_TOOL_SCHEMA: dict[str, Any] = {
     "name": "browserpaw",
     "description": (
@@ -85,6 +100,11 @@ TWO_WORD_COMMANDS = frozenset(
         "recipe show",
         "recipe run",
         "recipe save",
+        "recipe install",
+        "recipe lint",
+        "recipe export",
+        "recipe record",
+        "recipe rollback",
         "recipe patch",
         "recipe validate",
         "recipe rm",
@@ -137,11 +157,14 @@ POSITIONAL_PATH_COMMAND_OPTIONS: dict[str, dict[str, bool]] = {
     "upload": {"task": True, "tab": True, "frame": True, "json": False, "help": False},
     "batch": {"task": True, "tab": True, "frame": True, "json": False, "help": False},
     "recipe save": {"task": True, "tab": True, "frame": True, "json": False, "help": False},
+    "recipe install": {"json": False, "help": False},
+    "recipe lint": {"json": False, "help": False},
     "recipe patch": {"step": True, "task": True, "tab": True, "frame": True, "json": False, "help": False},
 }
 
 VALUE_OPTIONS = frozenset(
     {
+        "allow-domain",
         "body",
         "browser",
         "by",
@@ -149,6 +172,7 @@ VALUE_OPTIONS = frozenset(
         "color",
         "color-scheme",
         "cpu-rate",
+        "deny-domain",
         "domain",
         "download-kbps",
         "dpr",
@@ -177,10 +201,12 @@ VALUE_OPTIONS = frozenset(
         "max-chars",
         "max-time",
         "method",
+        "network-timeout",
         "out",
         "paper",
         "path",
         "query",
+        "response",
         "same-site",
         "scale",
         "scope",
@@ -219,12 +245,15 @@ BOOLEAN_OPTIONS = frozenset(
         "background",
         "bodies",
         "bottom",
+        "capture-network",
         "clear",
         "collapsed",
         "content",
         "delta",
+        "definition",
         "double",
         "down",
+        "dry-run",
         "fix",
         "footer",
         "foreground",
@@ -255,6 +284,7 @@ BOOLEAN_OPTIONS = frozenset(
         "top",
         "up",
         "values",
+        "wait-network",
         "windows",
         "yes",
     }
@@ -765,7 +795,10 @@ def _validate_and_sanitize_argv(
             None,
             f"Subcommand '{cmd}' is an installation command reserved for the user and cannot be called by the agent.",
         )
-    if not allow_nested and cmd in ("batch", "recipe save", "recipe patch", "recipe run", "recipe validate"):
+    if not allow_nested and cmd in (
+        "batch", "recipe save", "recipe patch", "recipe run", "recipe validate",
+        "recipe install", "recipe lint", "recipe export", "recipe record", "recipe rollback",
+    ):
         return None, None, f"Subcommand '{cmd}' is not allowed inside a batch or recipe step."
 
     strict_options = POSITIONAL_PATH_COMMAND_OPTIONS.get(cmd)
@@ -798,6 +831,8 @@ def _validate_and_sanitize_argv(
                 None,
                 "Option '--skill-dir' is restricted to user-run installation commands and cannot be called by the agent.",
             )
+        if key == "reveal":
+            return None, None, "Option '--reveal' is reserved for the user and cannot be called by the agent."
 
         if key in ("out", "input") or (key == "file" and (cmd != "downloads rm" or has_inline)):
             if has_inline:
@@ -854,14 +889,16 @@ def _validate_and_sanitize_argv(
             if err or checked is None:
                 return None, None, err
             sanitized[operand_idx] = checked
-    elif cmd in ("batch", "recipe save"):
-        label = "batch file" if cmd == "batch" else "recipe save file"
+    elif cmd in ("batch", "recipe save", "recipe install", "recipe lint"):
+        label = f"{cmd} file"
         for operand_idx, raw_file in operands:
+            if cmd == "recipe lint" and RECIPE_ID_PATTERN.fullmatch(raw_file):
+                continue
             checked, err = _validate_read_path(raw_file, label=label)
             if err or checked is None:
                 return None, None, err
             sanitized[operand_idx] = checked
-        if allow_nested and len(operands) == 1:
+        if cmd != "recipe lint" and allow_nested and len(operands) == 1:
             target_file = sanitized[operands[0][0]]
             parsed_json, err = _load_json_input_file(target_file, label)
             if err:
@@ -984,7 +1021,7 @@ def _make_handler(ctx: Any):
                 if configured_cli
                 else (
                     "browserpaw CLI not found on PATH. Install with "
-                    "`npm install -g browserpaw@5.0.1`, run `browserpaw setup --no-skill`, "
+                    f"`npm install -g {_cli_package_spec()}`, run `browserpaw setup --no-skill`, "
                     "and load the Chrome extension."
                 )
             )

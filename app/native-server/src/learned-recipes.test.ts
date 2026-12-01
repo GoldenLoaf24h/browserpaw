@@ -115,6 +115,23 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     expect(spoofed).toEqual([]);
   });
 
+  it('ranks a matching bundled URL over an active host-only hint and isolates a corrupt index entry', () => {
+    const skillsDir = path.join(homeDir, 'skills');
+    writeActiveSkill(homeDir, 'local-generic-x', {
+      id: 'local-generic-x',
+      domains: ['x.com'],
+      keywords: ['search'],
+    });
+    fs.writeFileSync(
+      path.join(skillsDir, 'broken-index.json'),
+      JSON.stringify({ id: 'broken-index', activeVersion: 1, versions: [null, 'bad'] }),
+    );
+    expect(findLearnedWorkflows(homeDir, { url: 'https://mobile.x.com/search?q=example' }).matches[0]?.id).toBe('x-search-thread');
+    expect(findLearnedWorkflows(homeDir, { url: 'https://www.npmjs.com/package/react' }).matches[0]?.id).toBe('npm-compare');
+    expect(findLearnedWorkflows(homeDir, { url: 'https://developer.mozilla.org/en-US/search?q=fetch' }).matches[0]?.id).toBe('mdn-search');
+    expect(findLearnedWorkflows(homeDir, { url: 'https://github.com/search?q=typescript&type=issues' }).matches.map(({id}) => id)).not.toContain('github-repo-search');
+  });
+
   it('validates saved recipes, rejects secrets, coerces typed inputs, and URL-encodes URL placeholders', () => {
     expect(() =>
       validateSavedRecipe({

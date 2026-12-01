@@ -3,12 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import manifest from './package.json' with { type: 'json' };
 
 const SKILL_NAME = 'browserpaw';
 const DEFAULT_DESCRIPTION =
   "Control the user's Chrome or Chromium through the BrowserPaw CLI and run learned site workflows stored in ~/.browserpaw.";
 const MAX_INDEX_BYTES = 1024 * 1024;
-const MAX_ROUTING_ROWS = 30;
+const MAX_ROUTING_ROWS = 8;
+const MAX_CONTEXT_BYTES = 6 * 1024;
+const RECIPE_ID = /^[a-z][a-z0-9-]{0,63}$/;
+const DISCOVERY = 'Use `browserpaw recipe find <query>` for live workflow discovery.';
 
 export const name = 'browserpaw-skill';
 export const inject = ['skills'];
@@ -58,13 +62,17 @@ export function readLearnedWorkflowState(homeDir = resolveBrowserPawHome()) {
       (item) =>
         item &&
         typeof item.id === 'string' &&
+        RECIPE_ID.test(item.id) &&
         (!item.status || item.status === 'active' || item.status === 'bundled'),
     );
     const workflows = eligible.slice(0, MAX_ROUTING_ROWS).map((item) => ({
       id: item.id,
-      domains: Array.isArray(item.domains) ? item.domains.filter((d) => typeof d === 'string') : [],
+      domains: Array.isArray(item.domains)
+        ? item.domains
+            .filter((domain) => typeof domain === 'string' && /^[a-z\d.-]{1,63}$/i.test(domain))
+            .slice(0, 3)
+        : [],
       command: typeof item.command === 'string' ? item.command : `browserpaw recipe run ${item.id}`,
-      description: typeof item.description === 'string' ? item.description : '',
     }));
     return {
       workflows,
@@ -102,52 +110,28 @@ function stripFrontmatter(markdown) {
   return markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
 }
 
-function escapeCell(value) {
-  return String(value ?? '')
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/\|/g, '\\|')
-    .trim();
-}
-
-export function buildRuntimeNote({ bundledCliPath = null, homeDir = '~/.browserpaw' } = {}) {
-  const lines = [
-    '> **DeepSeek Harness Integration**: This read-only base skill is bundled inside the `dsh-browserpaw` plugin directory. Evolving self-learned site workflows live separately under `' +
-      homeDir +
-      '` (`skills/`, `recipes/`, `learned-index.json`) and never conflict with this base skill. Run `browserpaw recipe find` for live discovery; newly saved workflows appear in the static table below after restarting the DSH profile.',
-  ];
+export function buildRuntimeNote({ bundledCliPath = null } = {}) {
   if (bundledCliPath) {
-    lines.push(
-      `> **Bundled CLI**: Invoke the plugin-bundled CLI via \`node "${bundledCliPath}"\` (avoiding stale global \`PATH\` installs), or fall back to \`browserpaw\` on \`PATH\` if needed. For first-time setup run \`node "${bundledCliPath}" setup --no-skill\` (or \`dsh plugin --profile <name> exec browserpaw setup --no-skill\`) and load the printed Chrome extension directory.`,
-    );
-  } else {
-    lines.push(
-      '> **CLI Prerequisite**: Run `browserpaw status` to verify the host and Chrome extension. If `browserpaw` is not on `PATH`, install with `npm install -g browserpaw@5.0.1 && browserpaw setup --no-skill`.',
-    );
+    return `Invoke the plugin-bundled CLI via \`node "${bundledCliPath}"\`. For first setup, run \`dsh plugin --profile <name> exec browserpaw setup --no-skill\` and load the printed extension directory.`;
   }
-  return lines.join('\n');
+  return `If the CLI is missing, run \`npm install -g browserpaw@${manifest.version}\` and \`browserpaw setup --no-skill\`. Load the printed extension directory in Chrome.`;
 }
 
 export function buildLearnedWorkflowsSection(workflows = [], state = null) {
   if (state?.oversized) {
-    return [
-      '## Learned Workflow Index',
-      '',
-      `\`learned-index.json\` at \`${state.indexPath}\` is larger than 1 MiB (${state.sizeBytes} bytes), so static routing rows were skipped. Use \`browserpaw recipe find <query>\` for live discovery.`,
-    ].join('\n');
+    return `Learned workflow index exceeds 1 MiB. ${DISCOVERY}`;
   }
   if (!workflows.length) return '';
-  const bounded = state?.truncated
-    ? ` (showing ${workflows.length} of ${state.total}; ${state.remaining} more available via \`browserpaw recipe find <query>\`)`
-    : '';
-  const lines = [
-    `## Active Learned Workflows (\`~/.browserpaw\`)${bounded}`,
-    '',
-    '| Workflow | Domains | Command | Summary |',
-    '| :--- | :--- | :--- | :--- |',
-  ];
+  const bounded = state?.truncated ? ` (showing ${workflows.length} of ${state.total})` : '';
+  const lines = [`**Active workflow hints${bounded}**`, '', DISCOVERY, ''];
   for (const wf of workflows) {
+    const commandPrefix = `browserpaw recipe run ${wf.id}`;
+    const args = wf.command.startsWith(commandPrefix) ? wf.command.slice(commandPrefix.length) : '';
+    const command = /^(?: [a-z\d_-]{1,64}=<[a-z\d_-]{1,64}>){0,3}$/i.test(args)
+      ? commandPrefix + args
+      : commandPrefix;
     lines.push(
-      `| \`${escapeCell(wf.id)}\` | ${escapeCell(wf.domains.join(', ')) || '-'} | \`${escapeCell(wf.command)}\` | ${escapeCell(wf.description)} |`,
+      `- ${wf.id}${wf.domains.length ? ` [${wf.domains.join(', ')}]` : ''} → \`${command}\``,
     );
   }
   return lines.join('\n');
@@ -156,20 +140,33 @@ export function buildLearnedWorkflowsSection(workflows = [], state = null) {
 export function apply(ctx) {
   const pkgRoot = path.dirname(fileURLToPath(import.meta.url));
   const skillDir = path.join(pkgRoot, 'skills', SKILL_NAME);
-  const skillContent = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
-  const description = parseSkillDescription(skillContent);
-  const skillBody = stripFrontmatter(skillContent);
-  const homeDir = resolveBrowserPawHome();
   const bundledCliPath = resolveBundledCliBin();
-  const state = readLearnedWorkflowState(homeDir);
-  const runtimeNote = buildRuntimeNote({ bundledCliPath, homeDir });
+  const runtimeNote = buildRuntimeNote({ bundledCliPath });
+  const fallback = `The bundled BrowserPaw skill could not be read. Reinstall the plugin, or run \`browserpaw help\` and \`browserpaw doctor\` to continue. ${DISCOVERY}`;
+  const state = readLearnedWorkflowState();
   const workflowsSection = buildLearnedWorkflowsSection(state.workflows, state);
-  const content = [runtimeNote, skillBody.trimEnd(), workflowsSection].filter(Boolean).join('\n\n');
+  let description = DEFAULT_DESCRIPTION;
+  let skillBody = fallback;
+  try {
+    const skillFile = path.join(skillDir, 'SKILL.md');
+    if (fs.statSync(skillFile).size <= MAX_CONTEXT_BYTES) {
+      const markdown = fs.readFileSync(skillFile, 'utf8');
+      const body = stripFrontmatter(markdown).trim();
+      if (body && body !== markdown.trim() && !markdown.includes('\uFFFD')) {
+        const parsedDescription = parseSkillDescription(markdown);
+        if (Buffer.byteLength(parsedDescription) <= 512) description = parsedDescription;
+        skillBody = body;
+      }
+    }
+  } catch {}
+  const base = [runtimeNote, skillBody].join('\n\n');
+  const content = [base, workflowsSection].filter(Boolean).join('\n\n');
+  const contentLimit = MAX_CONTEXT_BYTES - Buffer.byteLength(description);
 
   ctx.skills.register({
     name: SKILL_NAME,
     description,
-    content,
+    content: [content, base, fallback].find((value) => Buffer.byteLength(value) <= contentLimit),
     source: 'runtime',
     resourceBase: { kind: 'directory', path: skillDir },
   });

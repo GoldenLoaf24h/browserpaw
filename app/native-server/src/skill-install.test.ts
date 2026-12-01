@@ -188,6 +188,12 @@ describe('BrowserPaw neutral skill installer', () => {
         /installation marker/,
       );
       expect(fs.readFileSync(path.join(destination, 'user-file.txt'), 'utf8')).toBe('keep\n');
+      const replaced = installSkill({ sourceDir, targetRoot, replaceUnmanaged: true });
+      expect(replaced.backupPath).toBeDefined();
+      expect(fs.readFileSync(path.join(replaced.backupPath!, 'user-file.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+      expect(fs.existsSync(path.join(destination, 'user-file.txt'))).toBe(false);
       fs.writeFileSync(
         path.join(destination, '.browserpaw-skill.json'),
         JSON.stringify({ name: 'browserpaw', version: '3.0.0' }),

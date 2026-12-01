@@ -2,10 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  accessSync,
+  constants,
   cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -13,15 +16,28 @@ import {
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   HOST_NAME,
   CURRENT_VERSION,
   LATEST_EXTENSION_VERSION,
   extensionReleaseAssetUrl,
+  isCompatibleExtensionVersion,
+  isNewerVersion,
   type ParsedCommand,
 } from 'chrome-mcp-shared';
-import { BrowserType, getBrowserConfig } from './scripts/browser-config';
+import {
+  assertSystemRuntimePaths,
+  BrowserType,
+  detectInstalledBrowsers,
+  getBrowserConfig,
+} from './scripts/browser-config';
+import {
+  inspectExtension,
+  ownsInstalledExtension,
+  readExtensionManifest,
+  stageBundledExtension,
+} from './cli-extension-install';
 import { installSkill, upgradeInstalledSkill, type InstalledSkillScope } from './skill-install';
 import { loadLearnedWorkflows, syncLearnedRouting } from './learned-recipes';
 import type { requestHost as hostRequest } from './command-client';
@@ -29,6 +45,10 @@ import type { requestHost as hostRequest } from './command-client';
 const installationRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'));
 const files = ['host.cjs', 'run_host.bat', 'run_host.sh'];
+const { acquireLock, assertNoLinks } = require('./cli-files.cjs') as {
+  acquireLock(path: string): () => void;
+  assertNoLinks(path: string): void;
+};
 type SkillMode = 'managed' | 'disabled' | 'plugin';
 
 interface Installation {
@@ -44,14 +64,19 @@ interface Installation {
   skillScope?: InstalledSkillScope;
   skillPaths?: string[];
   extensionId: string;
+  extensionDigest?: string;
+  extensionUnmanaged?: boolean;
+  systemRegistration?: boolean;
 }
 
 function readJson(path: string) {
+  assertNoLinks(path);
   if (!existsSync(path)) return undefined;
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 
 function writeJson(path: string, value: unknown) {
+  assertNoLinks(path);
   const temporary = path + '.' + randomUUID() + '.tmp';
   try {
     writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
@@ -71,51 +96,68 @@ function manifestFor(root: string, extensionId: string) {
   };
 }
 
-function register(root: string, browser: BrowserType, extensionId: string) {
+function registrationLocation(browser: BrowserType, system?: boolean) {
   const config = getBrowserConfig(browser);
-  const manifest = manifestFor(root, extensionId);
-  const existing = readJson(config.userManifestPath);
-  if (existing && existing.path !== manifest.path)
-    throw new Error(
-      `BrowserPaw is already registered from another installation: ${config.userManifestPath}`,
-    );
-  mkdirSync(dirname(config.userManifestPath), { recursive: true });
-  writeJson(config.userManifestPath, manifest);
-  if (config.registryKey)
-    execFileSync('reg.exe', [
-      'add',
-      config.registryKey,
-      '/ve',
-      '/t',
-      'REG_SZ',
-      '/d',
-      config.userManifestPath,
-      '/f',
-    ]);
+  return system
+    ? { path: config.systemManifestPath, key: config.systemRegistryKey }
+    : { path: config.userManifestPath, key: config.registryKey };
 }
 
-function unregister(root: string, browser: BrowserType, extensionId: string) {
-  const config = getBrowserConfig(browser);
-  const manifest = readJson(config.userManifestPath);
-  if (!manifest || manifest.path !== manifestFor(root, extensionId).path) return;
-  if (config.registryKey) {
-    let value = '';
-    try {
-      value = execFileSync('reg.exe', ['query', config.registryKey, '/ve'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-    } catch (error) {
-      if ((error as { status?: number }).status !== 1) throw error;
-    }
-    const registeredPath = /REG_SZ\s+(.+)\s*$/.exec(value.trim())?.[1];
-    if (registeredPath === config.userManifestPath)
-      execFileSync('reg.exe', ['delete', config.registryKey, '/ve', '/f']);
+function registryPath(key: string | undefined): string | undefined {
+  if (!key) return undefined;
+  try {
+    const value = execFileSync('reg.exe', ['query', key, '/ve'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    return /REG_(?:EXPAND_)?SZ\s+(.+)\s*$/.exec(value.trim())?.[1] ?? value.trim();
+  } catch (error) {
+    if ((error as { status?: number }).status !== 1) throw error;
+    return undefined;
   }
-  rmSync(config.userManifestPath);
+}
+
+function assertRegistrationOwner(
+  root: string,
+  browser: BrowserType,
+  extensionId: string,
+  system?: boolean,
+) {
+  const location = registrationLocation(browser, system);
+  const manifest = manifestFor(root, extensionId);
+  const existing = readJson(location.path);
+  const registered = registryPath(location.key);
+  if ((existing && existing.path !== manifest.path) || (registered && registered !== location.path))
+    throw new Error(`BrowserPaw is already registered from another installation: ${location.path}`);
+  return { location, manifest };
+}
+
+function register(root: string, browser: BrowserType, extensionId: string, system?: boolean) {
+  const { location, manifest } = assertRegistrationOwner(root, browser, extensionId, system);
+  mkdirSync(dirname(location.path), { recursive: true });
+  writeJson(location.path, manifest);
+  if (location.key)
+    execFileSync(
+      'reg.exe',
+      ['add', location.key, '/ve', '/t', 'REG_SZ', '/d', location.path, '/f'],
+      {
+        windowsHide: true,
+      },
+    );
+}
+
+function unregister(root: string, browser: BrowserType, extensionId: string, system?: boolean) {
+  const location = registrationLocation(browser, system);
+  const manifest = readJson(location.path);
+  if (!manifest || manifest.path !== manifestFor(root, extensionId).path) return;
+  if (location.key && registryPath(location.key) === location.path)
+    execFileSync('reg.exe', ['delete', location.key, '/ve', '/f'], { windowsHide: true });
+  rmSync(location.path);
 }
 
 function replaceDirectory(destination: string, prepare: (staging: string) => void) {
+  assertNoLinks(destination);
   const staging = destination + '.staging-' + randomUUID();
   const backup = destination + '.backup-' + randomUUID();
   mkdirSync(staging);
@@ -128,9 +170,26 @@ function replaceDirectory(destination: string, prepare: (staging: string) => voi
       if (existsSync(backup)) renameSync(backup, destination);
       throw error;
     }
-    rmSync(backup, { recursive: true, force: true });
+    try {
+      rmSync(backup, { recursive: true, force: true });
+    } catch {
+      return;
+    }
   } finally {
     rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+function replaceHostFile(destination: string, file: string, bytes: Buffer, mode: number) {
+  const target = join(destination, file);
+  assertNoLinks(target);
+  if (existsSync(target) && readFileSync(target).equals(bytes)) return;
+  const staging = target + '.' + randomUUID() + '.tmp';
+  try {
+    writeFileSync(staging, bytes, { flag: 'wx', mode });
+    renameSync(staging, target);
+  } finally {
+    rmSync(staging, { force: true });
   }
 }
 
@@ -139,35 +198,46 @@ function installHost(
   sourceDir: string = __dirname,
   version: string = CURRENT_VERSION,
 ): { version: string; fingerprint: string } {
+  assertNoLinks(destination);
   mkdirSync(destination, { recursive: true, mode: 0o700 });
-  const replace = (file: string, bytes: Buffer, mode: number) => {
-    const target = join(destination, file);
-    if (existsSync(target) && readFileSync(target).equals(bytes)) return;
-    const staging = target + '.' + randomUUID() + '.tmp';
-    try {
-      writeFileSync(staging, bytes, { flag: 'wx', mode });
-      renameSync(staging, target);
-    } finally {
-      rmSync(staging, { force: true });
-    }
-  };
   const fingerprint = createHash('sha256')
     .update(readFileSync(join(sourceDir, 'host.cjs')))
     .digest('hex')
     .slice(0, 16);
   for (const file of files) {
     const source = join(sourceDir, file);
-    replace(file, readFileSync(source), statSync(source).mode & 0o777);
+    replaceHostFile(destination, file, readFileSync(source), statSync(source).mode & 0o777);
     if (file === 'run_host.sh' && process.platform !== 'win32')
       chmodSync(join(destination, file), 0o755);
   }
-  replace('node_path.txt', Buffer.from(process.execPath + '\n'), 0o600);
+  replaceHostFile(
+    destination,
+    'node_path.txt',
+    Buffer.from(realpathSync(process.execPath) + '\n'),
+    0o600,
+  );
   replaceDirectory(join(destination, 'recipes'), (staging) =>
     cpSync(join(sourceDir, 'recipes'), staging, { recursive: true }),
   );
-  replace('host-version.txt', Buffer.from(version + '\n'), 0o600);
-  replace('host-fingerprint.txt', Buffer.from(fingerprint + '\n'), 0o600);
   return { version, fingerprint };
+}
+
+function writeHostIdentity(
+  root: string,
+  host: ReturnType<typeof installHost>,
+  skillStale: boolean,
+) {
+  if (skillStale) return;
+  const destination = join(root, 'host');
+  replaceHostFile(destination, 'host-fingerprint.txt', Buffer.from(host.fingerprint + '\n'), 0o600);
+  replaceHostFile(destination, 'host-version.txt', Buffer.from(host.version + '\n'), 0o600);
+}
+
+function checkSystemRuntime(root: string) {
+  const targets = [root, join(root, 'host'), realpathSync(process.execPath)];
+  for (const file of [...files, 'node_path.txt']) targets.push(join(root, 'host', file));
+  for (const target of targets) assertNoLinks(target);
+  assertSystemRuntimePaths(targets);
 }
 
 export function syncInstalledHostFromDist(
@@ -182,12 +252,20 @@ export function syncInstalledHostFromDist(
     if (!existsSync(join(sourceDistDir, file))) return false;
   }
   if (!existsSync(join(sourceDistDir, 'recipes'))) return false;
-  const { acquireLock, assertNoLinks } = require('./cli-files.cjs');
   assertNoLinks(root);
   const unlock = acquireLock(join(root, '.installation.lock'));
   try {
     const current: Installation | undefined = readJson(recordPath);
     if (!current) return false;
+    if (current.systemRegistration) checkSystemRuntime(root);
+    const extensionSource = join(sourceDistDir, 'extension');
+    const bundled = existsSync(join(extensionSource, 'manifest.json'))
+      ? inspectExtension(extensionSource)
+      : undefined;
+    const extension =
+      bundled?.id === current.extensionId
+        ? stageBundledExtension(extensionSource, bundled, join(root, 'extension'), current)
+        : undefined;
     const host = installHost(join(root, 'host'), sourceDistDir, version);
     const skillSourceDir = join(sourceDistDir, 'skill', 'browserpaw');
     const skillPaths = new Set<string>([
@@ -212,6 +290,7 @@ export function syncInstalledHostFromDist(
       skillErrors.push(`routing: ${error instanceof Error ? error.message : error}`);
     }
     const skillStale = skillErrors.length > 0;
+    writeHostIdentity(root, host, skillStale);
     writeJson(recordPath, {
       ...current,
       version: skillStale ? current.version : version,
@@ -220,6 +299,8 @@ export function syncInstalledHostFromDist(
       skillVersion,
       skillStale: skillStale ? true : undefined,
       skillSyncError: skillStale ? skillErrors.join('; ') : undefined,
+      extensionDigest: extension?.digest ?? current.extensionDigest,
+      extensionUnmanaged: extension?.digest ? undefined : current.extensionUnmanaged,
     });
     return true;
   } finally {
@@ -227,46 +308,91 @@ export function syncInstalledHostFromDist(
   }
 }
 
-export async function manageInstallation(command: ParsedCommand, requestHost: typeof hostRequest) {
+export async function manageInstallation(
+  command: ParsedCommand,
+  requestHost: typeof hostRequest,
+  sourceDistDir = __dirname,
+) {
   const root = installationRoot();
   const recordPath = join(root, 'installation.json');
-  const previous: Installation | undefined = readJson(recordPath);
   if (command.name === 'uninstall') {
-    if (!previous) return { installed: false };
-    for (const browser of previous.browsers) unregister(root, browser, previous.extensionId);
-    const managedSkills = new Set<string>([
-      ...(Array.isArray(previous.skillPaths) ? previous.skillPaths : []),
-      ...(previous.skillPath ? [previous.skillPath] : []),
-    ]);
-    for (const candidate of managedSkills) {
-      const marker = readJson(join(candidate, '.browserpaw-skill.json'));
-      if (marker?.name === 'browserpaw') rmSync(candidate, { recursive: true, force: true });
+    if (!existsSync(recordPath)) return { installed: false };
+    const unlock = acquireLock(join(root, '.installation.lock'));
+    try {
+      const previous: Installation | undefined = readJson(recordPath);
+      if (!previous) return { installed: false };
+      for (const browser of previous.browsers)
+        unregister(root, browser, previous.extensionId, previous.systemRegistration);
+      const managedSkills = new Set<string>([
+        ...(Array.isArray(previous.skillPaths) ? previous.skillPaths : []),
+        ...(previous.skillPath ? [previous.skillPath] : []),
+      ]);
+      for (const candidate of managedSkills) {
+        const marker = readJson(join(candidate, '.browserpaw-skill.json'));
+        if (marker?.name === 'browserpaw') rmSync(candidate, { recursive: true, force: true });
+      }
+      const hostDir = join(root, 'host');
+      const extensionDir = join(root, 'extension');
+      assertNoLinks(hostDir);
+      rmSync(hostDir, { recursive: true, force: true });
+      const extensionPreserved =
+        existsSync(extensionDir) && !ownsInstalledExtension(extensionDir, previous);
+      if (!extensionPreserved) rmSync(extensionDir, { recursive: true, force: true });
+      rmSync(recordPath, { force: true });
+      if (command.options.purge) {
+        for (const target of [
+          'tasks.json',
+          'skills',
+          'recipes',
+          'learned-index.json',
+          'out',
+          'logs',
+          'token',
+          'host.json',
+          'cli-versions',
+          'cli-update.json',
+        ])
+          rmSync(join(root, target), { recursive: true, force: true });
+      }
+      return {
+        installed: false,
+        dataPreserved: !command.options.purge,
+        ...(extensionPreserved ? { extensionPreserved: true, extension: extensionDir } : {}),
+      };
+    } finally {
+      unlock();
     }
-    for (const target of ['host', 'extension'])
-      rmSync(join(root, target), { recursive: true, force: true });
-    rmSync(recordPath, { force: true });
-    if (command.options.purge) {
-      for (const target of [
-        'tasks.json',
-        'skills',
-        'recipes',
-        'learned-index.json',
-        'out',
-        'logs',
-        'token',
-        'host.json',
-        'cli-versions',
-        'cli-update.json',
-      ])
-        rmSync(join(root, target), { recursive: true, force: true });
-    }
-    return { installed: false, dataPreserved: !command.options.purge };
   }
   if (command.name === 'doctor') {
+    let previous: Installation | undefined = readJson(recordPath);
     if (command.options.fix && !previous) throw new Error('Run browserpaw setup first.');
+    const issues: Array<{ code: string; message: string }> = [];
+    const addIssue = (code: string, message: string) => issues.push({ code, message });
     if (command.options.fix && previous) {
-      for (const browser of previous.browsers) register(root, browser, previous.extensionId);
-      syncLearnedRouting(root);
+      const unlock = acquireLock(join(root, '.installation.lock'));
+      try {
+        previous = readJson(recordPath);
+        if (!previous) throw new Error('Run browserpaw setup first.');
+        if (previous.systemRegistration) checkSystemRuntime(root);
+        for (const browser of previous.browsers) {
+          try {
+            register(root, browser, previous.extensionId, previous.systemRegistration);
+          } catch (error) {
+            addIssue('registration_repair_failed', String(error));
+          }
+        }
+        const hostDir = join(root, 'host');
+        if (existsSync(join(hostDir, 'host.cjs')))
+          replaceHostFile(
+            hostDir,
+            'node_path.txt',
+            Buffer.from(realpathSync(process.execPath) + '\n'),
+            0o600,
+          );
+        syncLearnedRouting(root);
+      } finally {
+        unlock();
+      }
     }
     const installedHost = existsSync(join(root, 'host', 'host.cjs'));
     const extension = join(root, 'extension');
@@ -274,6 +400,103 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       .then(async (response) => (response.ok ? await response.json() : undefined))
       .catch(() => undefined);
     const learnedCount = loadLearnedWorkflows(root, { includeCandidates: false }).length;
+    if (!installedHost)
+      addIssue('host_missing', 'Run browserpaw setup to install the native host.');
+    const nodePathFile = join(root, 'host', 'node_path.txt');
+    let nodePath: string | undefined;
+    let nodeAvailable = false;
+    try {
+      assertNoLinks(nodePathFile);
+      nodePath = readFileSync(nodePathFile, 'utf8').trim();
+      if (!isAbsolute(nodePath) || !statSync(nodePath).isFile())
+        throw new Error('Invalid Node path.');
+      accessSync(nodePath, constants.X_OK);
+      nodeAvailable = true;
+    } catch {
+      if (installedHost)
+        addIssue(
+          'node_unavailable',
+          'Run browserpaw doctor --fix to reset the native host Node path.',
+        );
+    }
+    let installedExtension: ReturnType<typeof readExtensionManifest> | undefined;
+    try {
+      installedExtension = readExtensionManifest(extension);
+      if (previous && installedExtension.id !== previous.extensionId)
+        addIssue(
+          'extension_id_mismatch',
+          'The staged extension ID differs from the registered ID.',
+        );
+    } catch {
+      addIssue('extension_unavailable', 'Run browserpaw setup to stage the bundled extension.');
+    }
+    const onlineVersion = host?.extension?.manifestVersion;
+    const extensionCompatible = host?.connected
+      ? isCompatibleExtensionVersion(onlineVersion, CURRENT_VERSION)
+      : undefined;
+    if (!host?.connected)
+      addIssue(
+        'extension_disconnected',
+        'Load or reload the BrowserPaw extension in chrome://extensions.',
+      );
+    else if (!extensionCompatible && !onlineVersion)
+      addIssue(
+        'extension_identity_unavailable',
+        'The connected extension did not report its version. Run browserpaw status again.',
+      );
+    else if (!extensionCompatible)
+      addIssue(
+        'extension_incompatible',
+        'Run browserpaw setup and reload the compatible extension in chrome://extensions.',
+      );
+    else if (installedExtension && isNewerVersion(installedExtension.version, onlineVersion))
+      addIssue('extension_reload_required', 'Reload the staged extension in chrome://extensions.');
+    else if (installedExtension?.version === onlineVersion && onlineVersion) {
+      try {
+        const stagedBuildId = readJson(join(extension, 'browserpaw-build.json'))?.buildId;
+        if (stagedBuildId && host.extension.buildId !== stagedBuildId)
+          addIssue(
+            'extension_build_mismatch',
+            'The online extension build differs from the staged build. Verify the loaded directory in chrome://extensions.',
+          );
+      } catch {
+        addIssue(
+          'extension_build_unavailable',
+          'The staged extension build identity is unreadable.',
+        );
+      }
+    }
+    const registeredBrowsers =
+      previous?.browsers.map((browser) => {
+        const { path, key } = registrationLocation(browser, previous.systemRegistration);
+        const expected = manifestFor(root, previous.extensionId);
+        const errors: string[] = [];
+        try {
+          const manifest = readJson(path);
+          if (!manifest) errors.push('missing_manifest');
+          else {
+            if (manifest.name !== HOST_NAME) errors.push('manifest_name');
+            if (manifest.path !== expected.path || !existsSync(expected.path))
+              errors.push('host_path');
+            if (manifest.type !== 'stdio') errors.push('manifest_type');
+            if (
+              !Array.isArray(manifest.allowed_origins) ||
+              manifest.allowed_origins.length !== 1 ||
+              manifest.allowed_origins[0] !== expected.allowed_origins[0]
+            )
+              errors.push('allowed_origins');
+          }
+        } catch {
+          errors.push('invalid_manifest');
+        }
+        if (key && registryPath(key) !== path) errors.push('registry_path');
+        return { browser, path, registered: errors.length === 0, errors };
+      }) ?? [];
+    if (registeredBrowsers.some(({ registered }) => !registered))
+      addIssue(
+        'registration_invalid',
+        'Run browserpaw doctor --fix to repair Native Messaging registration.',
+      );
     return {
       installed: previous?.version,
       ...(previous?.hostVersion ? { hostVersion: previous.hostVersion } : {}),
@@ -282,8 +505,14 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       ...(previous?.skillStale ? { skillStale: true } : {}),
       ...(previous?.skillSyncError ? { skillSyncError: previous.skillSyncError } : {}),
       hostPresent: installedHost,
+      nodePath,
+      nodeAvailable,
       extension,
-      extensionPresent: existsSync(join(extension, 'manifest.json')),
+      extensionPresent: Boolean(installedExtension),
+      extensionVersion: installedExtension?.version,
+      onlineExtensionVersion: onlineVersion,
+      extensionCompatible,
+      registrationScope: previous?.systemRegistration ? 'system' : 'user',
       ...(previous?.skillPath
         ? {
             skillPath: previous.skillPath,
@@ -294,51 +523,46 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       learnedHome: root,
       learnedCount,
       host,
-      registeredBrowsers:
-        previous?.browsers.map((browser) => {
-          const path = getBrowserConfig(browser).userManifestPath;
-          return {
-            browser,
-            path,
-            registered: readJson(path)?.path === manifestFor(root, previous.extensionId).path,
-          };
-        }) ?? [],
-      next: !installedHost
-        ? 'Run browserpaw setup.'
-        : !host?.connected
-          ? 'Load the installed directory in chrome://extensions.'
-          : 'Run browserpaw status.',
+      registeredBrowsers,
+      issues,
+      next: issues[0]?.message ?? 'Run browserpaw status.',
     };
   }
-  const browser = command.options.browser;
-  if (browser !== undefined && browser !== 'chrome' && browser !== 'chromium' && browser !== 'all')
-    throw new Error('Use --browser chrome, chromium, or all.');
-  const browsers =
-    browser === 'all'
-      ? [BrowserType.CHROME, BrowserType.CHROMIUM]
-      : browser
-        ? [browser as BrowserType]
-        : (previous?.browsers ?? [BrowserType.CHROME]);
-  const extensionSource = join(__dirname, 'extension');
-  const extension = readJson(join(extensionSource, 'manifest.json'));
-  if (typeof extension?.key !== 'string')
-    throw new Error('Packaged extension is missing its public key.');
-  const extensionId = createHash('sha256')
-    .update(Buffer.from(extension.key, 'base64'))
-    .digest('hex')
-    .slice(0, 32)
-    .replace(/[\da-f]/g, (char) => String.fromCharCode(97 + Number.parseInt(char, 16)));
-  for (const browser of browsers) {
-    const config = getBrowserConfig(browser);
-    const oldManifest = readJson(config.userManifestPath);
-    if (oldManifest && oldManifest.path !== manifestFor(root, extensionId).path)
-      throw new Error(`A different installation owns ${config.userManifestPath}.`);
-  }
+  const extensionSource = join(sourceDistDir, 'extension');
+  const bundled = inspectExtension(extensionSource);
+  const extensionId = bundled.id;
+  assertNoLinks(root);
+  if (command.options.system) checkSystemRuntime(root);
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  const { acquireLock, assertNoLinks } = require('./cli-files.cjs');
   assertNoLinks(root);
   const unlock = acquireLock(join(root, '.installation.lock'));
   try {
+    const previous: Installation | undefined = readJson(recordPath);
+    const browser = command.options.browser;
+    if (
+      browser !== undefined &&
+      browser !== 'chrome' &&
+      browser !== 'chromium' &&
+      browser !== 'all' &&
+      browser !== 'auto'
+    )
+      throw new Error('Use --browser auto, chrome, chromium, or all.');
+    const browsers =
+      browser === 'all'
+        ? [BrowserType.CHROME, BrowserType.CHROMIUM]
+        : browser === 'auto'
+          ? detectInstalledBrowsers()
+          : browser
+            ? [browser as BrowserType]
+            : (previous?.browsers ?? [BrowserType.CHROME]);
+    if (!browsers.length)
+      throw new Error('No supported browser detected. Specify --browser chrome or chromium.');
+    const systemRegistration = Boolean(command.options.system || previous?.systemRegistration);
+    if (previous && previous.extensionId !== extensionId)
+      throw new Error('The packaged extension belongs to a different installation ID.');
+    if (systemRegistration && !command.options.system) checkSystemRuntime(root);
+    for (const browser of browsers)
+      assertRegistrationOwner(root, browser, extensionId, systemRegistration);
     const managedArtifactDirectory = (name: 'host' | 'extension') => {
       const directory = join(root, name);
       if (name === 'host') return files.some((file) => existsSync(join(directory, file)));
@@ -363,6 +587,7 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
     let skillPath = previous?.skillPath;
     let skillScope = previous?.skillScope;
     let skillVersion = previous?.skillVersion;
+    let skillBackupPath: string | undefined;
     const skillErrors: string[] = [];
     const skillPaths = new Set<string>([
       ...(Array.isArray(previous?.skillPaths) ? previous.skillPaths : []),
@@ -375,10 +600,14 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
         : undefined;
     const requestedDir =
       typeof command.options['skill-dir'] === 'string' ? command.options['skill-dir'] : undefined;
-    if (command.options['no-skill'] && (requestedScope || requestedDir)) {
-      throw new Error('Do not combine --no-skill with --skill-scope or --skill-dir.');
+    const replaceSkill = command.options['replace-skill'] === true;
+    if (command.options['no-skill'] && (requestedScope || requestedDir || replaceSkill)) {
+      throw new Error(
+        'Do not combine --no-skill with --skill-scope, --skill-dir, or --replace-skill.',
+      );
     }
-    const usesPluginSkill = previous?.skillMode === 'plugin' && !requestedScope && !requestedDir;
+    const usesPluginSkill =
+      previous?.skillMode === 'plugin' && !requestedScope && !requestedDir && !replaceSkill;
     let skillMode: SkillMode = command.options['no-skill']
       ? 'disabled'
       : usesPluginSkill
@@ -387,6 +616,8 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
     if (!command.options['no-skill'] && !usesPluginSkill) {
       const installedSkill = installSkill({
         force: true,
+        replaceUnmanaged: replaceSkill,
+        sourceDir: join(sourceDistDir, 'skill', 'browserpaw'),
         version: CURRENT_VERSION,
         ...(previous?.skillScope && !requestedScope && !requestedDir
           ? { scopeHint: previous.skillScope }
@@ -399,6 +630,7 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
             : {}),
       });
       skillPath = installedSkill.installedPath;
+      skillBackupPath = installedSkill.backupPath;
       skillVersion = installedSkill.version;
       skillScope =
         requestedScope || requestedDir
@@ -410,7 +642,10 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       for (const candidate of skillPaths) {
         if (candidate === skillPath) continue;
         try {
-          const upgraded = upgradeInstalledSkill(candidate, { version: CURRENT_VERSION });
+          const upgraded = upgradeInstalledSkill(candidate, {
+            sourceDir: join(sourceDistDir, 'skill', 'browserpaw'),
+            version: CURRENT_VERSION,
+          });
           if (upgraded) {
             updatedSkillPaths.push(candidate);
             skillVersion = upgraded.version;
@@ -421,32 +656,15 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       }
     }
     const extensionTarget = join(root, 'extension');
-    const manifestPath = join(extensionTarget, 'manifest.json');
-    let hasValidManifest = false;
-    if (existsSync(manifestPath)) {
-      try {
-        const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
-          name?: unknown;
-        };
-        hasValidManifest =
-          parsed !== null &&
-          typeof parsed === 'object' &&
-          typeof parsed.name === 'string' &&
-          parsed.name.trim().length > 0;
-      } catch {
-        hasValidManifest = false;
-      }
-    }
-    const extensionPrepared = !previous || !hasValidManifest;
-    if (extensionPrepared) {
-      replaceDirectory(extensionTarget, (target) =>
-        cpSync(extensionSource, target, { recursive: true }),
-      );
-    }
-    const host = installHost(join(root, 'host'));
-    for (const browser of browsers) register(root, browser, extensionId);
+    const extension = stageBundledExtension(extensionSource, bundled, extensionTarget, previous);
+    const host = installHost(join(root, 'host'), sourceDistDir);
+    for (const browser of browsers) register(root, browser, extensionId, systemRegistration);
     for (const browser of previous?.browsers ?? []) {
-      if (!browsers.includes(browser)) unregister(root, browser, previous!.extensionId);
+      if (
+        !browsers.includes(browser) ||
+        Boolean(previous?.systemRegistration) !== systemRegistration
+      )
+        unregister(root, browser, previous!.extensionId, previous!.systemRegistration);
     }
     let learnedCount = 0;
     try {
@@ -455,6 +673,7 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       skillErrors.push(`routing: ${error instanceof Error ? error.message : error}`);
     }
     const skillStale = skillErrors.length > 0;
+    writeHostIdentity(root, host, skillStale);
     writeJson(recordPath, {
       version: skillStale ? (previous?.version ?? CURRENT_VERSION) : CURRENT_VERSION,
       hostVersion: host.version,
@@ -468,6 +687,11 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       skillScope,
       skillPaths: [...skillPaths],
       extensionId,
+      extensionDigest: extension.digest ?? previous?.extensionDigest,
+      extensionUnmanaged: extension.digest
+        ? undefined
+        : (previous?.extensionUnmanaged ?? !previous),
+      systemRegistration,
     });
     const releaseAsset = extensionReleaseAssetUrl(LATEST_EXTENSION_VERSION);
     return {
@@ -475,16 +699,27 @@ export async function manageInstallation(command: ParsedCommand, requestHost: ty
       extension: join(root, 'extension'),
       extensionId,
       skillPath,
+      ...(skillBackupPath ? { skillBackupPath } : {}),
+      registrationScope: systemRegistration ? 'system' : 'user',
       updatedSkillPaths,
       ...(skillScope ? { skillScope } : {}),
       learnedHome: root,
       learnedCount,
       ...(skillStale ? { skillStale: true, skillSyncError: skillErrors.join('; ') } : {}),
-      extensionPrepared,
-      ...(previous && !extensionPrepared ? { releaseAsset } : {}),
-      next: extensionPrepared
-        ? 'Open chrome://extensions, enable Developer mode, then load the installed extension directory.'
-        : 'If the extension version differs, download and unpack the release ZIP from releaseAsset. Load it in chrome://extensions or reload after replacing the files in the loaded directory. Reload an already matching extension to reconnect the host, then run browserpaw status.',
+      extensionPrepared: extension.prepared,
+      ...(extension.preserved ? { extensionPreserved: true } : {}),
+      ...(!extension.prepared ? { releaseAsset } : {}),
+      ...(extension.digest
+        ? {
+            extensionBuildId: extension.bundled.buildId,
+            extensionVersion: extension.bundled.version,
+          }
+        : {}),
+      next: extension.preserved
+        ? 'The existing extension directory was preserved. Check its build with browserpaw doctor or install a verified release ZIP in Chrome.'
+        : previous
+          ? 'Reload the BrowserPaw extension from this directory in chrome://extensions, then run browserpaw status.'
+          : 'Open chrome://extensions, enable Developer mode, then load the installed extension directory.',
     };
   } finally {
     unlock();

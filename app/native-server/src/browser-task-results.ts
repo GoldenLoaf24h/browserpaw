@@ -62,6 +62,7 @@ export function errorPayload(error: unknown): Record<string, unknown> {
   const source = isRecord(error) ? error : {};
   return {
     success: false,
+    ...(typeof source.code === 'string' ? { code: source.code } : {}),
     ...(typeof source.status === 'string' ? { status: source.status } : {}),
     ...(typeof source.outcome === 'string' ? { outcome: source.outcome } : {}),
     ...(typeof source.retry === 'boolean' ? { retry: source.retry } : {}),

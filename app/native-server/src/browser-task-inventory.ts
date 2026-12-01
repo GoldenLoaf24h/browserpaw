@@ -127,6 +127,8 @@ export async function readBrowserInventory(
       isRecord(payload.capabilities) && payload.capabilities.exactTaskNavigation === true,
     sourceDownloads:
       isRecord(payload.capabilities) && payload.capabilities.sourceDownloads === true,
+    taskDomainPolicy:
+      isRecord(payload.capabilities) && payload.capabilities.taskDomainPolicy === true,
   };
 }
 

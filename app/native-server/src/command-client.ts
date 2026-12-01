@@ -23,6 +23,9 @@ import type { ParsedCommand } from 'chrome-mcp-shared';
 import { checkForCliUpdate, maybeDelegateToManagedCli } from './cli-update';
 import { readBridgeToken } from './server/token';
 import { pruneOutput } from './output-retention';
+import { isOfflineRecipeCommand } from './command-utils';
+import { isDiagnosticCommand, protectDiagnosticResult } from './diagnostic-redaction';
+import type { CallToolResult } from 'chrome-mcp-shared';
 
 type Fields = Record<string, unknown>;
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
@@ -88,6 +91,22 @@ function writeReceipt(result: Fields, json: boolean) {
   console.log(JSON.stringify(json ? result : result.data, null, json ? undefined : 2));
 }
 
+function writeRecipeList(command: string, data: Fields, json: boolean) {
+  if (json) {
+    writeReceipt({ ok: true, command, outcome: 'done', data }, true);
+    return;
+  }
+  const entries = (data.workflows ?? data.matches) as Fields[];
+  if (!entries.length) {
+    console.log('No matching BrowserPaw workflows.');
+    return;
+  }
+  console.log([
+    'ID\tSTATUS\tINPUTS\tCOMMAND',
+    ...entries.map((entry) => [entry.id, entry.status, Object.keys((entry.inputs as Fields) ?? {}).join(', ') || '-', entry.command].join('\t')),
+  ].join('\n'));
+}
+
 function receiptDirectory(command: ParsedCommand, requestId: string) {
   return join(
     outputRoot(),
@@ -99,6 +118,10 @@ function receiptDirectory(command: ParsedCommand, requestId: string) {
 }
 
 async function saveOutput(result: BackendResult, command: ParsedCommand, requestId: string) {
+  const revealed =
+    command.options.reveal === true && isDiagnosticCommand(command) ? resultData(result) : undefined;
+  if (isDiagnosticCommand(command))
+    result = protectDiagnosticResult(command, result as CallToolResult, true) as BackendResult;
   const directory = receiptDirectory(command, requestId);
   const { ensureDirectory, atomicWrite, assertNoLinks } = require('./cli-files.cjs');
   const rawPath = join(directory, 'result.json');
@@ -268,6 +291,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
         'totalCandidates',
         'omittedCandidates',
         'coverage',
+        'redacted',
       ]) {
         if (view[key] !== undefined) control[key] = view[key];
       }
@@ -280,7 +304,9 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     }
   }
   if (resultPath) view.resultPath = resultPath;
-  return view;
+  if (!revealed) return view;
+  const { redacted: _redacted, ...receipt } = view;
+  return { ...receipt, ...revealed, ...(view.outputPath ? { outputPath: view.outputPath } : {}) };
 }
 
 async function inputFor(command: ParsedCommand) {
@@ -522,7 +548,9 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       }
       return 0;
     }
+    const offlineRecipe = isOfflineRecipeCommand(command);
     const allowNetworkUpdateCheck =
+      !offlineRecipe &&
       process.env.BROWSERPAW_NO_AUTO_UPDATE !== '1' &&
       !['recipe list', 'recipe find', 'recipe show'].includes(command.name);
     if (command.name !== 'setup' && command.name !== 'uninstall')
@@ -548,12 +576,28 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         'recipe save',
         'recipe patch',
         'recipe validate',
+        'recipe record',
+        'recipe record start',
+        'recipe record stop',
         'recipe rm',
       ].includes(command.name)
     ) {
       const end = argv.indexOf('--');
       argv.splice(end === -1 ? argv.length : end, 0, '--task', process.env.BROWSERPAW_TASK);
       command = parseCommand(argv);
+    }
+    if (offlineRecipe) {
+      const { runOfflineRecipeCommand } = await import('./recipe-offline.js');
+      try {
+        const stdin = command.name === 'recipe lint' && command.operands[0] === '-' ? await readStdin() : undefined;
+        const data = runOfflineRecipeCommand(command, stdin);
+        writeReceipt({ ok: true, command: command.name, outcome: 'done', data }, json);
+        return 0;
+      } catch (error) {
+        const parsedError = error as Error & { code?: string };
+        const code = parsedError.code || 'invalid_arguments';
+        return failure(code === 'invalid_arguments' ? 2 : 1, code, parsedError.message);
+      }
     }
     if (['recipe list', 'recipe find', 'recipe show'].includes(command.name)) {
       const { browserPawHome, findLearnedWorkflows, listLearnedWorkflows, showLearnedWorkflow } =
@@ -568,17 +612,13 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           );
         const url = typeof command.options.url === 'string' ? command.options.url : undefined;
         const query = typeof command.options.query === 'string' ? command.options.query : undefined;
-        writeReceipt(
-          {
-            ok: true,
-            command: command.name,
-            outcome: 'done',
-            data: listLearnedWorkflows(homeDir, {
+        writeRecipeList(
+          command.name,
+          listLearnedWorkflows(homeDir, {
               includeCandidates: Boolean(command.options.all),
               url,
               query,
-            }),
-          },
+          }),
           json,
         );
         return 0;
@@ -586,17 +626,13 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       if (command.name === 'recipe find') {
         const url = typeof command.options.url === 'string' ? command.options.url : undefined;
         const query = command.operands.join(' ').trim();
-        writeReceipt(
-          {
-            ok: true,
-            command: command.name,
-            outcome: 'done',
-            data: findLearnedWorkflows(homeDir, {
+        writeRecipeList(
+          command.name,
+          findLearnedWorkflows(homeDir, {
               includeCandidates: Boolean(command.options.all),
               url,
               query,
-            }),
-          },
+          }),
           json,
         );
         return 0;
@@ -615,7 +651,10 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           ok: true,
           command: command.name,
           outcome: 'done',
-          data: { ...inspected.summary, definition: inspected.definition },
+          data: {
+            ...inspected.summary,
+            ...(command.options.definition === true ? { definition: inspected.definition } : {}),
+          },
         },
         json,
       );
@@ -625,8 +664,17 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       if (command.operands.length)
         return failure(2, 'invalid_arguments', 'Unexpected command operands.');
       const { manageInstallation } = await import('./cli-setup.js');
-      const data = await manageInstallation(command, requestHost);
-      writeReceipt({ ok: true, command: command.name, outcome: 'done', data }, json);
+      const { UnmanagedSkillError } = await import('./skill-install.js');
+      try {
+        const data = await manageInstallation(command, requestHost);
+        writeReceipt({ ok: true, command: command.name, outcome: 'done', data }, json);
+      } catch (error) {
+        if (!(error instanceof UnmanagedSkillError)) throw error;
+        return failure(1, 'unmanaged_skill', error.message, {
+          skillPath: error.skillPath,
+          next: 'Repeat setup with --replace-skill to keep a backup, or use --no-skill to keep the existing Skill.',
+        });
+      }
       return 0;
     }
     if (command.name === 'status') {

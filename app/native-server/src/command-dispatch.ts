@@ -1,6 +1,6 @@
 import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
 import { createCommandContext } from './command-context';
-import { argumentCount, CommandError, integer } from './command-utils';
+import { argumentCount, CommandError, integer, isOfflineRecipeCommand } from './command-utils';
 import { dispatchActions, truncateTextResult } from './commands-actions';
 import { dispatchAdvanced } from './commands-advanced';
 import { batchCommands, runBatch } from './commands-batch';
@@ -11,6 +11,8 @@ import { dispatchPage } from './commands-page';
 import { dispatchRecipe } from './commands-recipes';
 import { dispatchTask } from './commands-tasks';
 import { dispatchWait } from './commands-wait';
+import { runOfflineRecipeCommand } from './recipe-offline';
+import { dispatchRecipeRecording, recordCompletedRecipeStep } from './recipe-recording';
 
 export { CommandError, integer, parseTarget } from './command-utils';
 export { batchCommands } from './commands-batch';
@@ -22,6 +24,26 @@ export async function dispatchCommand(
   input?: unknown,
   preparedBatch?: ParsedCommand[],
 ): Promise<CallToolResult> {
+  const result = await dispatch(command, signal, input, preparedBatch);
+  if (!command.options.task || command.name.startsWith('recipe ')) return result;
+  return recordCompletedRecipeStep(command, result);
+}
+
+async function dispatch(
+  command: ParsedCommand,
+  signal: AbortSignal,
+  input?: unknown,
+  preparedBatch?: ParsedCommand[],
+): Promise<CallToolResult> {
+  if (isOfflineRecipeCommand(command)) {
+    return {
+      content: [],
+      structuredContent: runOfflineRecipeCommand(
+        command,
+        typeof input === 'string' ? input : undefined,
+      ),
+    };
+  }
   const { name, options } = command;
   const context = createCommandContext(command, signal);
   const { run } = context;
@@ -40,6 +62,9 @@ export async function dispatchCommand(
     return runBatch(dispatchCommand, preparedBatch ?? batchCommands(input, options), signal);
   }
   if (name === 'wait') return dispatchWait(command, context, signal);
+  if (name === 'recipe record' || name === 'recipe record start' || name === 'recipe record stop') {
+    return dispatchRecipeRecording(command, context.taskId);
+  }
   if (name.startsWith('recipe '))
     return dispatchRecipe(command, context, signal, input, dispatchCommand);
 

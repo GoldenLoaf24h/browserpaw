@@ -71,7 +71,21 @@ export function dispatchActions(
   const { name, options } = command;
   const [first, second] = command.operands;
   const { run, frameId, target, selector, indexOrSelector, batchAction } = context;
-  const interact = (action: string) => {
+  const networkOptions = () => {
+    const timeout = options['network-timeout'];
+    if (timeout !== undefined && options['wait-network'] !== true)
+      throw new CommandError('--network-timeout requires --wait-network.');
+    return {
+      ...(options['wait-network'] === true ? { waitForNetworkQuiescence: true } : {}),
+      ...(timeout === undefined
+        ? {}
+        : { quiescenceTimeoutMs: integer(timeout, 'Network timeout', 1, 30000) }),
+      ...(options['capture-network'] === true
+        ? { captureNetwork: { urlPattern: '*', metadataOnly: true } }
+        : {}),
+    };
+  };
+  const interact = (action: string, network = {}) => {
     const fields = target(first);
     if (fields.coordinate) {
       if (typeof options.capture !== 'string')
@@ -79,13 +93,14 @@ export function dispatchActions(
       return run('chrome_interact_index', {
         ...fields,
         action,
+        ...network,
         captureId: options.capture,
         coordinateSpace: 'screenshot',
         autoSnap: false,
       });
     }
-    if (fields.index) return run('chrome_interact_index', { ...fields, action });
-    return batchAction({ type: action, ...fields });
+    if (fields.index) return run('chrome_interact_index', { ...fields, action, ...network });
+    return run('chrome_batch_actions', { actions: [{ type: action, ...fields }], ...network });
   };
   switch (name) {
     case 'observe':
@@ -132,7 +147,10 @@ export function dispatchActions(
       argumentCount(command, 1);
       if (options.double && options.right)
         throw new CommandError('Select either --double or --right.');
-      return interact(options.double ? 'double_click' : options.right ? 'right_click' : 'click');
+      return interact(
+        options.double ? 'double_click' : options.right ? 'right_click' : 'click',
+        networkOptions(),
+      );
     case 'hover':
       argumentCount(command, 1);
       return interact('hover');
@@ -143,7 +161,10 @@ export function dispatchActions(
       const fields = target(first);
       if (fields.coordinate) throw new CommandError('Fill requires a ref or strict locator.');
       const fill = { ...fields, text, clear: !options.append };
-      return fields.index ? run('chrome_fill_index', fill) : batchAction({ type: 'fill', ...fill });
+      const network = networkOptions();
+      return fields.index
+        ? run('chrome_fill_index', { ...fill, ...network })
+        : run('chrome_batch_actions', { actions: [{ type: 'fill', ...fill }], ...network });
     }
     case 'select': {
       argumentCount(command, 1, Infinity);

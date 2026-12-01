@@ -67,7 +67,7 @@ export const dataCommands = {
     summary: 'Erase one download record. --file also removes the downloaded file.',
   },
   'storage get': {
-    usage: 'storage get [KEY] [--session]',
+    usage: 'storage get [KEY] [--session] [--reveal]',
     summary: 'Read an entry or list keys in the selected page storage.',
     keywords: ['read localStorage', 'read sessionStorage'],
   },
@@ -85,7 +85,7 @@ export const dataCommands = {
     summary: 'Clear the selected page origin and storage area.',
   },
   'cookies list': {
-    usage: 'cookies list [--url URL|--domain DOMAIN] [--values] [--limit N]',
+    usage: 'cookies list [--url URL|--domain DOMAIN] [--values [--reveal]] [--limit N]',
     summary: 'List unpartitioned cookies in the default store. Values require an explicit scope.',
   },
   'cookies set': {

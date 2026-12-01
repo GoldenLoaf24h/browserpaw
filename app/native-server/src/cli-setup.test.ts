@@ -1,11 +1,12 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { parseCommand } from 'chrome-mcp-shared';
-import { BrowserType, getBrowserConfig } from './scripts/browser-config';
+import { CURRENT_VERSION, parseCommand } from 'chrome-mcp-shared';
+import { BrowserType, detectInstalledBrowsers, getBrowserConfig } from './scripts/browser-config';
 import { installSkill, syncInstalledSkillRouting, upgradeInstalledSkill } from './skill-install';
-import { manageInstallation } from './cli-setup';
+import { manageInstallation as runInstallation, syncInstalledHostFromDist } from './cli-setup';
 
 jest.mock('./skill-install', () => {
   const actual = jest.requireActual<typeof import('./skill-install')>('./skill-install');
@@ -21,96 +22,84 @@ jest.mock('./scripts/browser-config', () => {
   const actual = jest.requireActual<typeof import('./scripts/browser-config')>(
     './scripts/browser-config',
   );
-  return { ...actual, getBrowserConfig: jest.fn() };
+  return {
+    ...actual,
+    getBrowserConfig: jest.fn(),
+    detectInstalledBrowsers: jest.fn(),
+    assertSystemRuntimePaths: jest.fn(),
+  };
 });
 
 const mockedInstallSkill = jest.mocked(installSkill);
 const mockedSyncInstalledSkillRouting = jest.mocked(syncInstalledSkillRouting);
 const mockedUpgradeInstalledSkill = jest.mocked(upgradeInstalledSkill);
 const mockedGetBrowserConfig = jest.mocked(getBrowserConfig);
-const requestHost = jest.fn(async () => new Response()) as unknown as Parameters<
-  typeof manageInstallation
->[1];
+const mockRequestHost = jest.fn(async () => Response.json({ connected: false }));
+const requestHost = mockRequestHost as unknown as Parameters<typeof runInstallation>[1];
 
 describe('BrowserPaw setup transaction', () => {
   const originalPlatform = process.platform;
   let homeDir: string;
+  let sourceDir: string;
   let previousHome: string | undefined;
   let extensionFails: boolean;
   let recipesFail: boolean;
-  let readFileSync: ReturnType<typeof jest.spyOn>;
-  let existsSync: ReturnType<typeof jest.spyOn>;
-  let statSync: ReturnType<typeof jest.spyOn>;
-  let cpSync: ReturnType<typeof jest.spyOn>;
   let chmodSync: ReturnType<typeof jest.spyOn>;
+
+  const manageInstallation = (
+    command: Parameters<typeof runInstallation>[0],
+    request: typeof requestHost,
+  ) => runInstallation(command, request, sourceDir);
+
+  function bundleExtension(version: string, buildId: string) {
+    const extension = path.join(sourceDir, 'extension');
+    fs.mkdirSync(extension, { recursive: true });
+    const files = {
+      'manifest.json': JSON.stringify({
+        name: 'browserpaw',
+        version,
+        key: Buffer.from('browserpaw-test-key').toString('base64'),
+      }),
+      'popup.html': `${buildId}\n`,
+    };
+    const artifacts = Object.fromEntries(
+      Object.entries(files).map(([name, contents]) => {
+        fs.writeFileSync(path.join(extension, name), contents);
+        return [name, createHash('sha256').update(contents).digest('hex')];
+      }),
+    );
+    fs.writeFileSync(
+      path.join(extension, 'browserpaw-build.json'),
+      JSON.stringify({
+        buildId,
+        buildMode: 'production',
+        artifacts,
+      }),
+    );
+  }
 
   beforeEach(() => {
     previousHome = process.env.BROWSERPAW_HOME;
     homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-setup-'));
+    sourceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-setup-source-'));
     process.env.BROWSERPAW_HOME = homeDir;
     Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
     extensionFails = false;
     recipesFail = false;
 
-    const virtual = new Map<string, Buffer>([
-      [path.join(__dirname, 'host.cjs'), Buffer.from('host\n')],
-      [path.join(__dirname, 'run_host.bat'), Buffer.from('bat\n')],
-      [path.join(__dirname, 'run_host.sh'), Buffer.from('sh\n')],
-      [
-        path.join(__dirname, 'extension', 'manifest.json'),
-        Buffer.from(
-          JSON.stringify({
-            name: 'browserpaw',
-            version: '5.0.0',
-            key: Buffer.from('browserpaw-test-key').toString('base64'),
-          }),
-        ),
-      ],
-    ]);
-    const originalReadFileSync = fs.readFileSync.bind(fs);
-    readFileSync = jest.spyOn(fs, 'readFileSync').mockImplementation(((
-      file: fs.PathOrFileDescriptor,
-      options?: unknown,
-    ) => {
-      const bundled = virtual.get(String(file));
-      if (bundled) return bundled;
-      return (originalReadFileSync as (...args: unknown[]) => unknown)(file, options);
-    }) as typeof fs.readFileSync);
-    const originalExistsSync = fs.existsSync.bind(fs);
-    existsSync = jest
-      .spyOn(fs, 'existsSync')
-      .mockImplementation((file) => virtual.has(String(file)) || originalExistsSync(file));
-    const originalStatSync = fs.statSync.bind(fs);
-    statSync = jest.spyOn(fs, 'statSync').mockImplementation(((
-      file: fs.PathLike,
-      options?: unknown,
-    ) => {
-      if (virtual.has(String(file))) return { mode: 0o644 } as fs.Stats;
-      return (originalStatSync as (...args: unknown[]) => unknown)(file, options) as fs.Stats;
-    }) as typeof fs.statSync);
+    for (const name of ['host.cjs', 'run_host.bat', 'run_host.sh'])
+      fs.writeFileSync(path.join(sourceDir, name), `${name}\n`);
+    fs.mkdirSync(path.join(sourceDir, 'recipes'));
+    fs.writeFileSync(path.join(sourceDir, 'recipes', 'example.json'), '{}\n');
+    bundleExtension('5.0.0', 'paw-first');
     const originalCpSync = fs.cpSync.bind(fs);
-    cpSync = jest.spyOn(fs, 'cpSync').mockImplementation(((
-      source: fs.PathLike,
-      destination: fs.PathLike,
-    ) => {
-      const from = String(source);
-      const to = String(destination);
-      if (from === path.join(__dirname, 'extension')) {
-        if (extensionFails) throw new Error('simulated extension copy failure');
-        fs.writeFileSync(
-          path.join(to, 'manifest.json'),
-          JSON.stringify({ name: 'browserpaw', version: '5.0.0' }),
-        );
-        fs.writeFileSync(path.join(to, 'popup.html'), 'packaged\n');
-        return;
-      }
-      if (from === path.join(__dirname, 'recipes')) {
-        if (recipesFail) throw new Error('simulated recipes copy failure');
-        fs.writeFileSync(path.join(to, 'example.json'), '{}\n');
-        return;
-      }
-      return (originalCpSync as (...args: unknown[]) => unknown)(source, destination);
-    }) as typeof fs.cpSync);
+    jest.spyOn(fs, 'cpSync').mockImplementation((source, destination, options) => {
+      if (String(source) === path.join(sourceDir, 'extension') && extensionFails)
+        throw new Error('simulated extension copy failure');
+      if (String(source) === path.join(sourceDir, 'recipes') && recipesFail)
+        throw new Error('simulated recipes copy failure');
+      return originalCpSync(source, destination, options);
+    });
     const originalChmodSync = fs.chmodSync.bind(fs);
     chmodSync = jest
       .spyOn(fs, 'chmodSync')
@@ -135,6 +124,8 @@ describe('BrowserPaw setup transaction', () => {
     });
     mockedSyncInstalledSkillRouting.mockReturnValue(true);
     mockedUpgradeInstalledSkill.mockReturnValue(undefined);
+    mockRequestHost.mockReset().mockResolvedValue(Response.json({ connected: false }));
+    jest.mocked(detectInstalledBrowsers).mockReset().mockReturnValue([BrowserType.CHROMIUM]);
   });
 
   afterEach(() => {
@@ -143,6 +134,7 @@ describe('BrowserPaw setup transaction', () => {
     Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
     jest.restoreAllMocks();
     fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(sourceDir, { recursive: true, force: true });
   });
 
   it('records Skill mode after setup and preserves a complete extension during upgrades', async () => {
@@ -161,7 +153,7 @@ describe('BrowserPaw setup transaction', () => {
     const extensionFile = path.join(homeDir, 'extension', 'popup.html');
     fs.writeFileSync(extensionFile, 'user extension\n');
     const second = await manageInstallation(parseCommand(['setup']), requestHost);
-    expect(second).toMatchObject({ extensionPrepared: false });
+    expect(second).toMatchObject({ extensionPrepared: false, extensionPreserved: true });
     expect(mockedInstallSkill).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(extensionFile, 'utf8')).toBe('user extension\n');
     expect(JSON.parse(fs.readFileSync(recordPath, 'utf8')).skillMode).toBe('managed');
@@ -169,6 +161,89 @@ describe('BrowserPaw setup transaction', () => {
     chmodSync.mockClear();
     await manageInstallation(parseCommand(['setup']), requestHost);
     expect(chmodSync).toHaveBeenCalledWith(path.join(homeDir, 'host', 'run_host.sh'), 0o755);
+  });
+
+  it('stages a verified upgrade, preserves the existing build on copy failure and avoids downgrades', async () => {
+    const setup = parseCommand(['setup', '--no-skill']);
+    await manageInstallation(setup, requestHost);
+    const installed = path.join(homeDir, 'extension', 'popup.html');
+    const inode = fs.statSync(path.dirname(installed)).ino;
+    bundleExtension('5.1.0', 'paw-second');
+    extensionFails = true;
+    await expect(manageInstallation(setup, requestHost)).rejects.toThrow(/extension copy failure/);
+    expect(fs.readFileSync(installed, 'utf8')).toBe('paw-first\n');
+    extensionFails = false;
+    expect(syncInstalledHostFromDist(homeDir, sourceDir, '5.1.0')).toBe(true);
+    expect(fs.readFileSync(installed, 'utf8')).toBe('paw-second\n');
+    expect(fs.statSync(path.dirname(installed)).ino).toBe(inode);
+    await expect(manageInstallation(setup, requestHost)).resolves.toMatchObject({
+      extensionPrepared: false,
+    });
+    bundleExtension('5.0.0', 'paw-third');
+    await expect(manageInstallation(setup, requestHost)).resolves.toMatchObject({
+      extensionPreserved: true,
+    });
+    expect(fs.readFileSync(installed, 'utf8')).toBe('paw-second\n');
+    expect(mockRequestHost).not.toHaveBeenCalled();
+  });
+
+  it('does not claim an unrecorded extension with a different verified build', async () => {
+    const setup = parseCommand(['setup', '--no-skill']);
+    await manageInstallation(setup, requestHost);
+    fs.unlinkSync(path.join(homeDir, 'installation.json'));
+    bundleExtension('5.1.0', 'paw-second');
+    for (let attempt = 0; attempt < 2; attempt++)
+      await expect(manageInstallation(setup, requestHost)).resolves.toMatchObject({
+        extensionPreserved: true,
+      });
+    await expect(
+      manageInstallation(parseCommand(['uninstall']), requestHost),
+    ).resolves.toMatchObject({
+      extensionPreserved: true,
+    });
+    expect(fs.readFileSync(path.join(homeDir, 'extension', 'popup.html'), 'utf8')).toBe(
+      'paw-first\n',
+    );
+  });
+
+  it('checks and repairs native registration and Node path, and verifies the running extension version', async () => {
+    await manageInstallation(
+      parseCommand(['setup', '--browser', 'auto', '--system', '--no-skill']),
+      requestHost,
+    );
+    const manifestPath = path.join(homeDir, 'system', 'chromium.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({ ...manifest, type: 'invalid', allowed_origins: [] }),
+    );
+    fs.writeFileSync(
+      path.join(homeDir, 'host', 'node_path.txt'),
+      path.join(homeDir, 'missing-node'),
+    );
+    mockRequestHost.mockImplementation(async () =>
+      Response.json({ connected: true, extension: { manifestVersion: '4.0.0' } }),
+    );
+    await expect(manageInstallation(parseCommand(['doctor']), requestHost)).resolves.toMatchObject({
+      registrationScope: 'system',
+      nodeAvailable: false,
+      extensionCompatible: false,
+      registeredBrowsers: [
+        { browser: 'chromium', registered: false, errors: ['manifest_type', 'allowed_origins'] },
+      ],
+    });
+    await expect(
+      manageInstallation(parseCommand(['doctor', '--fix']), requestHost),
+    ).resolves.toMatchObject({
+      nodeAvailable: true,
+      registeredBrowsers: [{ browser: 'chromium', registered: true, errors: [] }],
+    });
+    fs.writeFileSync(path.join(homeDir, 'tasks.json'), '{}\n');
+    await expect(
+      manageInstallation(parseCommand(['uninstall']), requestHost),
+    ).resolves.toMatchObject({ dataPreserved: true });
+    expect(fs.existsSync(manifestPath)).toBe(false);
+    expect(fs.existsSync(path.join(homeDir, 'tasks.json'))).toBe(true);
   });
 
   it('does not write an installation record before extension preparation succeeds', async () => {
@@ -222,7 +297,7 @@ describe('BrowserPaw setup transaction', () => {
     recipesFail = false;
     await manageInstallation(parseCommand(['setup', '--no-skill']), requestHost);
     expect(fs.readFileSync(path.join(homeDir, 'host', 'host-version.txt'), 'utf8').trim()).toBe(
-      '5.0.1',
+      CURRENT_VERSION,
     );
     expect(
       fs.readFileSync(path.join(homeDir, 'host', 'host-fingerprint.txt'), 'utf8').trim(),

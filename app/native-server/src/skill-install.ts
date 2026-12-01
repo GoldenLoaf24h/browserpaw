@@ -10,6 +10,7 @@ export interface SkillInstallOptions {
   targetRoot?: string;
   cwd?: string;
   force?: boolean;
+  replaceUnmanaged?: boolean;
   sourceDir?: string;
   version?: string;
 }
@@ -20,6 +21,13 @@ export interface SkillInstallResult {
   installedPath: string;
   version: string;
   scope: InstalledSkillScope;
+  backupPath?: string;
+}
+
+export class UnmanagedSkillError extends Error {
+  constructor(readonly skillPath: string) {
+    super(`Refusing to replace ${skillPath}: it has no BrowserPaw installation marker.`);
+  }
 }
 
 const markerName = '.browserpaw-skill.json';
@@ -145,19 +153,19 @@ export function installSkill(options: SkillInstallOptions = {}): SkillInstallRes
     fs.readFileSync(path.join(sourceDir, 'SKILL.md'), 'utf8'),
   );
 
+  let preserveBackup = false;
   if (fs.existsSync(destination)) {
+    if (!fs.statSync(destination).isDirectory())
+      throw new Error(`Existing Skill path is not a directory: ${destination}`);
     const marker = readMarker(destination);
-    if (!marker || marker.name !== skillName) {
-      throw new Error(
-        `Refusing to replace ${destination}: it has no BrowserPaw installation marker`,
-      );
-    }
-    if (!options.force) {
+    preserveBackup = marker?.name !== skillName;
+    if (preserveBackup && !options.replaceUnmanaged) throw new UnmanagedSkillError(destination);
+    if (!preserveBackup && !options.force) {
       throw new Error(
         `BrowserPaw skill already exists at ${destination}; use --force to replace it`,
       );
     }
-    if (options.targetRoot && (marker.scope === 'user' || marker.scope === 'project')) {
+    if (options.targetRoot && (marker?.scope === 'user' || marker?.scope === 'project')) {
       scope = marker.scope;
     }
   }
@@ -217,11 +225,16 @@ export function installSkill(options: SkillInstallOptions = {}): SkillInstallRes
     throw error;
   }
   try {
-    fs.rmSync(backup, { recursive: true, force: true });
+    if (!preserveBackup) fs.rmSync(backup, { recursive: true, force: true });
   } catch {
     // A leftover backup is safer than failing a completed install.
   }
-  return { installedPath: destination, version, scope };
+  return {
+    installedPath: destination,
+    version,
+    scope,
+    ...(preserveBackup ? { backupPath: backup } : {}),
+  };
 }
 
 export function upgradeInstalledSkill(

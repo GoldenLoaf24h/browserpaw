@@ -1,4 +1,4 @@
-import type { CallToolResult, TaskExecutionGuard } from 'chrome-mcp-shared';
+import type { CallToolResult, TaskDomainPolicy, TaskExecutionGuard } from 'chrome-mcp-shared';
 import type { DownloadObservation } from 'chrome-mcp-shared';
 
 export type BrowserCall = (
@@ -75,6 +75,7 @@ export interface BrowserTask {
   browserInstanceId?: string;
   status: TaskStatus;
   maxPages: number;
+  policy?: TaskDomainPolicy;
   currentTabId?: number;
   createdAt: number;
   updatedAt: number;
@@ -83,7 +84,10 @@ export interface BrowserTask {
   pages: TaskPage[];
   pendingCreations: BrowserTaskPendingCreation[];
   downloads?: Array<DownloadObservation & { browserInstanceId: string }>;
+  recipeRecording?: { steps: RecipeRecordingStep[] };
 }
+
+export type RecipeRecordingStep = 'open' | 'nav' | 'observe' | 'text' | 'find' | 'screenshot';
 
 export interface TaskLedger {
   version: 1;
@@ -112,6 +116,7 @@ export interface BrowserInventory {
   browserInstanceId: string;
   sourceDownloads: boolean;
   exactTaskNavigation: boolean;
+  taskDomainPolicy?: boolean;
   tabs: BrowserTabSnapshot[];
 }
 
@@ -140,6 +145,7 @@ export interface BrowserTaskInventory {
   browserInstanceId?: string;
   status: TaskStatus;
   maxPages: number;
+  policy?: TaskDomainPolicy;
   currentTabId?: number;
   createdAt: number;
   updatedAt: number;

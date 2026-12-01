@@ -1,3 +1,5 @@
+import type { TaskDomainPolicy } from './task-domain-policy';
+
 export enum NativeMessageType {
   START = 'start',
   STARTED = 'started',
@@ -34,6 +36,7 @@ export interface TaskExecutionGuard {
   tabId: number;
   documentId: string;
   browserInstanceId: string;
+  domainPolicy?: TaskDomainPolicy;
 }
 
 /**
@@ -258,6 +261,7 @@ export interface BatchActionItem {
 
 export interface CaptureNetworkOptions {
   urlPattern: string;
+  metadataOnly?: boolean;
   method?: string;
   timeoutMs?: number;
   statusCodes?: number[];
@@ -267,6 +271,8 @@ export interface CapturedNetworkResult {
   url: string;
   status: number;
   data: any;
+  metadataOnly?: boolean;
+  timingMs?: number;
   mimeType?: string;
   durationMs?: number;
   error?: string;

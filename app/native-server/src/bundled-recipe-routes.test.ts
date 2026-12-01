@@ -9,13 +9,12 @@ describe('bundled recipe route table', () => {
   it('keeps unique recipe IDs that correspond to bundled recipe files', () => {
     const ids = Object.keys(BUNDLED_RECIPE_ROUTES);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(ids.length).toBeGreaterThan(0);
-
     const recipesDir = path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes');
-    for (const id of ids) {
-      const candidates = [`${id}.json`, `${id}.md`].map((name) => path.join(recipesDir, name));
-      expect(candidates.some((file) => fs.existsSync(file))).toBe(true);
-    }
+    const bundledIds = fs
+      .readdirSync(recipesDir)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => path.basename(name, '.json'));
+    expect(ids.sort()).toEqual(bundledIds.sort());
   });
 
   it('uses valid host names and URL path templates', () => {

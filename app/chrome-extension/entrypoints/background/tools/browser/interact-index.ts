@@ -17,7 +17,7 @@ import {
   isCdpOutcomeUncertainError,
 } from '../../../../utils/race-cdp';
 import { executeInPage } from './in-page-engine';
-import { waitForPageSettle, waitForNetworkQuiescence } from '../../../../utils/action-watchdog';
+import { waitForPageSettle } from '../../../../utils/action-watchdog';
 import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
 import { screenshotContextManager, scaleCoordinates } from '../../../../utils/screenshot-context';
 import { screenshotOriginViolation } from '../../../../utils/screenshot-guard';
@@ -41,7 +41,7 @@ import {
   ensureSnapshotBaseline,
 } from '../../../../utils/delta-helper';
 import { tabFaviconManager } from './tab-favicon';
-import { startActionNetworkCapture } from '../../../../utils/action-network-capture';
+import { startActionNetworkObservation } from '../../../../utils/passive-network-observation';
 import { projectFramePoint } from '../../../../utils/frame-coordinates';
 import { withActionReceipt, attachActionReceipt } from '../../../../utils/action-receipt';
 import { assertObservedTarget } from '../../../../utils/observed-target-guard';
@@ -177,7 +177,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
       let handoverTracker: ReturnType<typeof sessionTabAffinity.startHandoverTracking> | null =
         null;
       let navigationWatch: ReturnType<typeof watchActionNavigation> | undefined;
-      let netCapture: ReturnType<typeof startActionNetworkCapture> | undefined;
+      let netCapture: ReturnType<typeof startActionNetworkObservation> | undefined;
       const cancelHandoverTracker = () => {
         handoverTracker?.cancel();
         handoverTracker = null;
@@ -647,6 +647,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               await assertObservedTarget(tabId, args.index, targetFrameId, args.expectedGuard);
               throwIfAborted(signal, 'before observed option selection');
               navigationWatch ??= watchActionNavigation(tabId);
+              netCapture ??= startActionNetworkObservation(tabId, args, signal);
               const selectRes = (
                 await executeInPage(
                   targetFrameId ? { tabId, frameIds: [targetFrameId] } : { tabId },
@@ -878,7 +879,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         });
 
         // Start inline network capture if requested
-        netCapture = startActionNetworkCapture(tabId, args.captureNetwork);
+        netCapture ??= startActionNetworkObservation(tabId, args, signal);
 
         const modifierMask = computeModifierMask(args.modifiers);
         const clickButton = args.button ?? 'left';
@@ -1152,11 +1153,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
 
         // 3. Action Settle & Auto-Wait Watchdog
         let settleResult: any = undefined;
-        let networkSettled: boolean | undefined = undefined;
-
-        if (args.waitForNetworkQuiescence) {
-          networkSettled = await waitForNetworkQuiescence(tabId, args.quiescenceTimeoutMs || 2000);
-        }
+        const networkSettled = await netCapture.waitForQuiet();
 
         if (args.waitForSettle) {
           settleResult = await waitForPageSettle(tabId, {

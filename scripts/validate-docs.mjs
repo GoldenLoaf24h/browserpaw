@@ -231,6 +231,23 @@ export function checkPackageVersions(repoRoot) {
     }
   }
 
+  if (canonicalVersion) {
+    for (const file of ['README.md', 'README.zh-CN.md', 'INSTALL.md']) {
+      const fullPath = path.join(repoRoot, file);
+      if (!fs.existsSync(fullPath)) continue;
+      const content = fs.readFileSync(fullPath, 'utf8');
+      for (const match of content.matchAll(
+        /\bbrowserpaw(?:@([0-9]+\.[0-9]+\.[0-9]+)|-([0-9]+\.[0-9]+\.[0-9]+)\.tgz)\b/g,
+      )) {
+        if ((match[1] ?? match[2]) !== canonicalVersion) {
+          results.matched = false;
+          results.errors.push(
+            `Stale install example in ${file}: ${match[0]}; use browserpaw@latest or browserpaw-${canonicalVersion}.tgz`,
+          );
+        }
+      }
+    }
+  }
   results.canonicalVersion = canonicalVersion;
   return results;
 }

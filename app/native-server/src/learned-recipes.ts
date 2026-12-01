@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseCommand } from 'chrome-mcp-shared';
 import { BUNDLED_RECIPE_ROUTES } from './bundled-recipe-routes';
-import { assertBatchStep } from './command-utils';
+import { assertBatchStep, CommandError } from './command-utils';
 import {
   DOM_EXTRACTION_PROGRAM_ALIAS,
   PUBLISHED_READ_ONLY_PROGRAMS,
@@ -197,6 +197,118 @@ export function candidateRecipeFilePath(id: unknown, homeDir = browserPawHome())
 }
 
 export const RECIPE_MAX_BYTES = 256 * 1024;
+
+export function withRecipeLock<T>(id: string, homeDir: string, run: () => T): T {
+  const activePath = savedRecipeFilePath(id, homeDir);
+  const { acquireLock, ensureDirectory } = require('./cli-files.cjs');
+  ensureDirectory(recipesDirectory(homeDir));
+  const release = acquireLock(`${activePath}.lock`, { verifyProcessIdentity: true });
+  try {
+    return run();
+  } finally {
+    release();
+  }
+}
+
+function previousRecipeFilePath(id: string, homeDir: string): string {
+  return savedRecipeFilePath(id, homeDir).replace(/\.json$/, '.previous.json');
+}
+
+export function readRecipeDefinition(file: string): unknown {
+  const { assertNoLinks } = require('./cli-files.cjs');
+  assertNoLinks(file);
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.size > RECIPE_MAX_BYTES) {
+    throw new Error('Recipe definition must be a regular file no larger than 256 KiB.');
+  }
+  return JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+}
+
+export function saveRecipeCandidate(input: unknown, homeDir = browserPawHome()) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Expected a recipe object with id and steps.');
+  }
+  const recipe = validateSavedRecipe({ ...input, status: 'candidate' });
+  const file = candidateRecipeFilePath(recipe.id, homeDir);
+  const serialized = serializeSavedRecipe(recipe);
+  return withRecipeLock(recipe.id, homeDir, () => {
+    const skillCollision = loadLearnedWorkflows(homeDir, { includeCandidates: true }).some(
+      (workflow) => workflow.id === recipe.id && workflow.kind === 'skill',
+    );
+    if (skillCollision) {
+      throw new CommandError(
+        `Recipe ID ${recipe.id} is already used by a built-in or active Skill. Choose a distinct ID such as ${recipe.id}-recipe and save again.`,
+        'recipe_id_conflict',
+      );
+    }
+    const { atomicWrite } = require('./cli-files.cjs');
+    atomicWrite(file, serialized);
+    return { recipe, file };
+  });
+}
+
+function sameRecipe(left: SavedRecipe | undefined, right: SavedRecipe): boolean {
+  const comparable = (recipe: SavedRecipe | undefined) =>
+    JSON.stringify({ ...recipe, updatedAt: undefined, status: undefined });
+  return comparable(left) === comparable(right);
+}
+
+export function activateRecipeCandidate(definition: SavedRecipe, homeDir: string): boolean {
+  return withRecipeLock(definition.id, homeDir, () => {
+    const candidateFile = candidateRecipeFilePath(definition.id, homeDir);
+    const candidate = readJsonSafe(candidateFile, RECIPE_MAX_BYTES);
+    if (!candidate || !sameRecipe(validateSavedRecipe(candidate), definition)) return false;
+
+    const activeFile = savedRecipeFilePath(definition.id, homeDir);
+    const replacement = serializeSavedRecipe({ ...definition, status: 'active' });
+    const { atomicWrite, assertNoLinks } = require('./cli-files.cjs');
+    assertNoLinks(candidateFile);
+    assertNoLinks(activeFile);
+    if (fs.existsSync(activeFile)) {
+      const previous = validateSavedRecipe(readRecipeDefinition(activeFile));
+      if (previous.id !== definition.id || previous.status === 'candidate') {
+        throw new Error('Active recipe file does not contain the expected active revision.');
+      }
+      if (!sameRecipe(previous, definition)) {
+        atomicWrite(previousRecipeFilePath(definition.id, homeDir), serializeSavedRecipe(previous));
+      }
+    }
+    atomicWrite(activeFile, replacement);
+    fs.rmSync(candidateFile, { force: true });
+    return true;
+  });
+}
+
+export function rollbackSavedRecipe(id: string, homeDir = browserPawHome()) {
+  return withRecipeLock(id, homeDir, () => {
+    const activeFile = savedRecipeFilePath(id, homeDir);
+    const previousFile = previousRecipeFilePath(id, homeDir);
+    if (!fs.existsSync(activeFile) || !fs.existsSync(previousFile)) {
+      throw new CommandError(
+        `Recipe ${id} has no previous active revision.`,
+        'recipe_revision_not_found',
+      );
+    }
+    const previous = validateSavedRecipe(readRecipeDefinition(previousFile));
+    if (previous.id !== id || previous.status === 'candidate') {
+      throw new Error('Previous recipe file does not contain the expected active revision.');
+    }
+    const { atomicWrite } = require('./cli-files.cjs');
+    atomicWrite(activeFile, serializeSavedRecipe({ ...previous, status: 'active' }));
+    return activeFile;
+  });
+}
+
+export function removeSavedRecipe(id: string, homeDir: string, candidateOnly = false): void {
+  withRecipeLock(id, homeDir, () => {
+    const { assertNoLinks } = require('./cli-files.cjs');
+    const files = [candidateRecipeFilePath(id, homeDir)];
+    if (!candidateOnly)
+      files.push(savedRecipeFilePath(id, homeDir), previousRecipeFilePath(id, homeDir));
+    for (const file of files) assertNoLinks(file);
+    for (const file of files) fs.rmSync(file, { force: true });
+  });
+}
 
 export function serializeSavedRecipe(recipe: SavedRecipe): string {
   const serialized = `${JSON.stringify(recipe, null, 2)}\n`;
@@ -405,7 +517,7 @@ export function validateSavedRecipe(input: unknown): SavedRecipe {
     if (!raw.inputs || typeof raw.inputs !== 'object' || Array.isArray(raw.inputs)) {
       throw new Error('Recipe inputs must be an object mapping input names to specs.');
     }
-    const validatedInputs: Record<string, RecipeInputSpec> = {};
+    const validatedInputs: Record<string, RecipeInputSpec> = Object.create(null);
     for (const [key, specRaw] of Object.entries(raw.inputs)) {
       if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key)) throw new Error(`Invalid recipe input name: ${key}`);
       if (!specRaw || typeof specRaw !== 'object' || Array.isArray(specRaw)) {
@@ -579,7 +691,7 @@ function skillRoutes(definition: {
 }): WorkflowRoute[] {
   const declared = definition.id ? BUNDLED_RECIPE_ROUTES[definition.id] : undefined;
   if (declared && isTrustedBundledReadOnlySkill(definition)) {
-    return uniqueRoutes(
+    const routes = uniqueRoutes(
       declared.flatMap(({ hosts, paths, excludedFirstSegments }) =>
         hosts.flatMap((host) =>
           paths.map((pathname) => {
@@ -591,6 +703,14 @@ function skillRoutes(definition: {
         ),
       ),
     );
+    const start = definition.startUrl && routeFromUrlTemplate(definition.startUrl, true);
+    if (
+      start &&
+      !routes.some((route) => route.host === start.host && route.pathname === start.pathname)
+    ) {
+      routes.push(start);
+    }
+    return routes;
   }
   return uniqueRoutes([
     ...(typeof definition.startUrl === 'string' ? [routeFromUrlTemplate(definition.startUrl)] : []),
@@ -637,7 +757,7 @@ function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL): RankedRoute 
   let best: RankedRoute | undefined;
   const targetHost = actual.hostname.toLowerCase().replace(/\.$/, '');
   for (const route of entry.routes) {
-    if (route.host !== targetHost) continue;
+    if (!domainMatchesHost(targetHost, route.host)) continue;
     const pathScore = routePathSpecificity(route, actual.pathname);
     if (pathScore === undefined) continue;
     if (route.queryKeys.some((key) => !actual.searchParams.get(key))) continue;
@@ -649,7 +769,7 @@ function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL): RankedRoute 
       continue;
     }
     const hasQuery = route.queryKeys.length > 0;
-    const score = 60 + pathScore + route.queryKeys.length * 4;
+    const score = 60 + pathScore + route.queryKeys.length * 4 + (route.host === targetHost ? 1 : 0);
     if (!best || score > best.score) {
       best = {
         score,
@@ -678,7 +798,12 @@ export function loadLearnedWorkflows(
       const parsed = readJsonSafe(fullPath, 256 * 1024);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
       const rec = parsed as SavedRecipe;
-      if (typeof rec.id !== 'string' || !Array.isArray(rec.steps)) continue;
+      if (
+        typeof rec.id !== 'string' ||
+        !RECIPE_ID_PATTERN.test(rec.id) ||
+        !Array.isArray(rec.steps) ||
+        !rec.steps.every((step) => Array.isArray(step) && step.every((part) => typeof part === 'string'))
+      ) continue;
       const candidateFile = file.endsWith('.candidate.json');
       const status = candidateFile || rec.status === 'candidate' ? 'candidate' : 'active';
       if (status === 'candidate' && !options.includeCandidates) continue;
@@ -737,17 +862,18 @@ export function loadLearnedWorkflows(
         }>;
       };
       if (typeof record.id !== 'string' || !Array.isArray(record.versions)) continue;
-      const active = record.versions.find(
+      const versions = record.versions.filter((item) => item && typeof item === 'object');
+      const active = versions.find(
         (item) => item.version === record.activeVersion && item.status === 'active',
       );
-      const hasUserOwnedVersion = record.versions.some(
+      const hasUserOwnedVersion = versions.some(
         (item) => item.definition?.source?.type && item.definition.source.type !== 'builtin',
       );
       const isDisabledByUser =
         record.userDisabled === true ||
         record.autoUpdatePolicy === 'disabled' ||
         (!active &&
-          record.versions.some(
+          versions.some(
             (item) =>
               item.status === 'disabled' &&
               (item.userDisabled === true || (item.degraded !== true && !item.lastError)),
@@ -755,7 +881,7 @@ export function loadLearnedWorkflows(
       if (hasUserOwnedVersion || isDisabledByUser) {
         suppressedBundledIds.add(record.id);
       }
-      const latestCandidate = [...record.versions]
+      const latestCandidate = [...versions]
         .reverse()
         .find((item) => item.status === 'candidate');
       const autoDiscoverableBundled =
@@ -890,7 +1016,7 @@ export function matchLearnedWorkflows(
     const hostname = actualUrl.hostname.toLowerCase();
     pool = pool.filter(
       (entry) =>
-        entry.routes.some((route) => route.host === hostname) ||
+        entry.routes.some((route) => domainMatchesHost(hostname, route.host)) ||
         entry.domains.some((domain) => domainMatchesHost(hostname, domain)),
     );
   }
@@ -899,7 +1025,7 @@ export function matchLearnedWorkflows(
   if (!query) {
     return pool
       .map((entry) => {
-        if (!actualUrl) return { ...entry, score: 1 };
+        if (!actualUrl) return { ...entry, score: 1 + statusBonus(entry.status) };
         const route =
           scoreUrlRoute(entry, actualUrl) ??
           (entry.status === 'active' && entry.routes.length === 0
@@ -909,14 +1035,12 @@ export function matchLearnedWorkflows(
                 confidence: 0.25,
               }
             : undefined);
-        return route ? { ...entry, ...route } : undefined;
+        return route
+          ? { ...entry, ...route, score: route.score + statusBonus(entry.status) }
+          : undefined;
       })
       .filter((entry): entry is MatchedWorkflow => entry !== undefined)
-      .sort((left, right) => {
-        if (left.status !== right.status) return left.status === 'active' ? -1 : 1;
-        if (right.score !== left.score) return right.score - left.score;
-        return left.id.localeCompare(right.id);
-      });
+      .sort(compareMatches);
   }
 
   const signals = extractQuerySignals(query);
@@ -977,16 +1101,20 @@ export function matchLearnedWorkflows(
       scored.push({
         ...entry,
         ...route,
-        score: score + descriptionScore,
+        score: score + descriptionScore + statusBonus(entry.status),
       });
     }
   }
 
-  return scored.sort((left, right) => {
-    if (left.status !== right.status) return left.status === 'active' ? -1 : 1;
-    if (right.score !== left.score) return right.score - left.score;
-    return left.id.localeCompare(right.id);
-  });
+  return scored.sort(compareMatches);
+}
+
+function statusBonus(status: LearnedWorkflowSummary['status']): number {
+  return status === 'active' ? 2 : status === 'bundled' ? 1 : 0;
+}
+
+function compareMatches(left: MatchedWorkflow, right: MatchedWorkflow): number {
+  return right.score - left.score || left.id.localeCompare(right.id);
 }
 
 export function listLearnedWorkflows(
@@ -1022,7 +1150,7 @@ export function findLearnedWorkflows(
 }
 
 export function parseRecipeKeyValues(operands: readonly string[]): Record<string, string> {
-  const inputs: Record<string, string> = {};
+  const inputs: Record<string, string> = Object.create(null);
   for (const part of operands) {
     const index = part.indexOf('=');
     if (index < 1) throw new Error('Recipe inputs use KEY=VALUE.');
@@ -1035,7 +1163,7 @@ export function coerceWorkflowInputs(
   raw: Record<string, string>,
   specs: Record<string, RecipeInputSpec> = {},
 ): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
+  const result: Record<string, unknown> = Object.create(null);
   for (const [key, spec] of Object.entries(specs)) {
     if (!Object.prototype.hasOwnProperty.call(raw, key) && spec.default !== undefined) {
       result[key] = spec.default;
@@ -1165,9 +1293,9 @@ export function inspectLearnedWorkflow(
       activeVersion?: number;
       versions: Array<{ version: number; status: string; definition: unknown; evidence?: unknown }>;
     };
+    const versions = record.versions.filter((item) => item && typeof item === 'object');
     const selected =
-      record.versions.find((item) => item.version === record.activeVersion) ??
-      record.versions[record.versions.length - 1];
+      versions.find((item) => item.version === record.activeVersion) ?? versions[versions.length - 1];
     return { summary, definition: selected?.definition ?? raw };
   }
   return { summary, definition: raw };
@@ -1185,30 +1313,32 @@ export function patchSavedRecipe(
       : typeof stepIndex === 'string' && /^\d+$/.test(stepIndex)
         ? Number(stepIndex)
         : NaN;
-  const activePath = savedRecipeFilePath(id, homeDir);
-  const active = readJsonSafe(activePath, 256 * 1024);
-  const candidatePath = candidateRecipeFilePath(id, homeDir);
-  const candidate = readJsonSafe(candidatePath, 256 * 1024);
-  const source = candidate ?? active;
-  if (!source || typeof source !== 'object' || Array.isArray(source)) {
-    throw new Error(`Unknown saved recipe: ${id}.`);
-  }
-  const recipe = validateSavedRecipe(source);
-  if (!Number.isSafeInteger(index) || index < 0 || index >= recipe.steps.length) {
-    throw new Error(`Recipe step index must be from 0 to ${recipe.steps.length - 1}.`);
-  }
-  if (!Array.isArray(args) || !args.length || args.some((part) => typeof part !== 'string')) {
-    throw new Error('Replacement step must be a command argument array.');
-  }
-  const steps = recipe.steps.map((step, current) =>
-    current === index ? [...(args as string[])] : step,
-  );
-  const patched = validateSavedRecipe({ ...recipe, status: 'candidate', steps });
-  const serialized = serializeSavedRecipe(patched);
-  const { ensureDirectory, atomicWrite } = require('./cli-files.cjs');
-  ensureDirectory(recipesDirectory(homeDir));
-  atomicWrite(candidatePath, serialized);
-  return patched;
+  return withRecipeLock(id, homeDir, () => {
+    const activePath = savedRecipeFilePath(id, homeDir);
+    const active = readJsonSafe(activePath, 256 * 1024);
+    const candidatePath = candidateRecipeFilePath(id, homeDir);
+    const candidate = readJsonSafe(candidatePath, 256 * 1024);
+    const source = candidate ?? active;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      throw new Error(`Unknown saved recipe: ${id}.`);
+    }
+    const recipe = validateSavedRecipe(source);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= recipe.steps.length) {
+      throw new Error(`Recipe step index must be from 0 to ${recipe.steps.length - 1}.`);
+    }
+    if (!Array.isArray(args) || !args.length || args.some((part) => typeof part !== 'string')) {
+      throw new Error('Replacement step must be a command argument array.');
+    }
+    const steps = recipe.steps.map((step, current) =>
+      current === index ? [...(args as string[])] : step,
+    );
+    const patched = validateSavedRecipe({ ...recipe, status: 'candidate', steps });
+    const serialized = serializeSavedRecipe(patched);
+    const { ensureDirectory, atomicWrite } = require('./cli-files.cjs');
+    ensureDirectory(recipesDirectory(homeDir));
+    atomicWrite(candidatePath, serialized);
+    return patched;
+  });
 }
 
 export function showLearnedWorkflow(

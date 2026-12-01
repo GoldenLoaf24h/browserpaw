@@ -1,4 +1,9 @@
-import type { CallToolResult } from 'chrome-mcp-shared';
+import {
+  assertTaskDomainUrl,
+  normalizeTaskDomains,
+  TaskDomainPolicyError,
+  type CallToolResult,
+} from 'chrome-mcp-shared';
 import * as crypto from 'node:crypto';
 import {
   reserveCommandTab,
@@ -63,6 +68,7 @@ import type {
   BrowserTaskPendingCreation,
   BrowserTaskResult,
   BrowserTaskViewport,
+  RecipeRecordingStep,
   TaskPage,
 } from './browser-task-types';
 
@@ -113,6 +119,16 @@ class TaskPageLeaseConflictError extends Error {
     super(leaseConflictMessage(conflict));
     this.name = 'TaskPageLeaseConflictError';
   }
+}
+
+function assertTaskPageDomain(task: BrowserTask, inventory: BrowserInventory, tabId: number): void {
+  if (task.policy === undefined) return;
+  if (!inventory.taskDomainPolicy) {
+    throw new TaskDomainPolicyError('Update and reload the BrowserPaw extension to use task domain policy.');
+  }
+  const page = inventory.tabs.find((tab) => tab.tabId === tabId);
+  assertTaskDomainUrl(task.policy, page?.url);
+  if (page?.pendingUrl) assertTaskDomainUrl(task.policy, page.pendingUrl);
 }
 
 function leaseConflictMessage(conflict: PageLeaseConflict): string {
@@ -214,6 +230,17 @@ export class BrowserTaskManager {
           return { ok: false, action, error: `Unknown action: ${action || '(missing)'}` };
       }
     } catch (error) {
+      if (error instanceof TaskDomainPolicyError) {
+        return {
+          ok: false,
+          action,
+          code: error.code,
+          status: 'blocked',
+          retry: false,
+          dispatched: false,
+          error: error.message,
+        };
+      }
       const detail = isRecord(error) ? error : {};
       const attached = isCallToolResult(detail.result) ? detail.result : undefined;
       if (attached || typeof detail.requestDispatched === 'boolean') {
@@ -229,6 +256,41 @@ export class BrowserTaskManager {
       }
       return { ok: false, action, error: errorMessage(error) };
     }
+  }
+
+  async updateRecipeRecording(
+    taskId: string,
+    sessionId: string,
+    action: 'start' | 'read' | 'clear' | RecipeRecordingStep,
+  ): Promise<BrowserTask['recipeRecording']> {
+    return this.withTaskLock(taskId, () => this.ledgerStore.withLock(async () => {
+      await this.ledgerStore.ensureLoaded();
+      const task = this.requireTask(taskId);
+      this.assertTaskAccess(task, sessionId);
+      const previous = task.recipeRecording;
+      if (action === 'read') return previous;
+      if (action === 'start') {
+        this.requireActiveTask(task);
+        if (previous) throw new Error('Finalize the existing recording before starting another one.');
+        task.recipeRecording = { steps: [] };
+      } else if (action === 'clear') {
+        if (!previous) return undefined;
+        delete task.recipeRecording;
+      } else {
+        if (task.status !== 'active' || !previous || previous.steps.length >= 100) {
+          return previous;
+        }
+        task.recipeRecording = { ...previous, steps: [...previous.steps, action] };
+      }
+      try {
+        await this.ledgerStore.persist();
+      } catch (error) {
+        if (previous) task.recipeRecording = previous;
+        else delete task.recipeRecording;
+        throw error;
+      }
+      return action === 'clear' ? previous : task.recipeRecording;
+    }));
   }
 
   async callTool(
@@ -359,6 +421,13 @@ export class BrowserTaskManager {
       const observingPendingDocument =
         name === 'chrome_read_dom' && pendingIdentityCanBeAdopted(task, target, before);
       try {
+        assertTaskPageDomain(task, before, target.tabId);
+        if (task.policy !== undefined && taskNavigation && callArgs.refresh !== true) {
+          if (callArgs.url === 'back' || callArgs.url === 'forward' || callArgs.action) {
+            throw new TaskDomainPolicyError('History navigation has no verifiable destination. Use an explicit URL.');
+          }
+          assertTaskDomainUrl(task.policy, optionalString(callArgs.url));
+        }
         if (!observingPendingDocument) assertObservedPage(task, target, before);
         if (taskNavigation && !before.exactTaskNavigation) {
           throw new Error('Update and reload the BrowserPaw extension to navigate within a task');
@@ -396,12 +465,16 @@ export class BrowserTaskManager {
       try {
         if (cancellationReason()) return cancelledResult(undefined, false);
         requestDispatched = true;
+        const guardedDocumentId = observingPendingDocument
+          ? before.tabs.find((tab) => tab.tabId === target.tabId)?.documentId
+          : target.documentId;
         const executionGuard =
-          !observingPendingDocument && target.documentId
+          (!observingPendingDocument || task.policy !== undefined) && guardedDocumentId
             ? {
                 tabId: target.tabId,
-                documentId: target.documentId,
+                documentId: guardedDocumentId,
                 browserInstanceId: target.browserInstanceId,
+                ...(task.policy !== undefined ? { domainPolicy: task.policy } : {}),
               }
             : undefined;
         result = await this.call(
@@ -440,8 +513,10 @@ export class BrowserTaskManager {
             throw new Error(`Browser did not confirm navigation in the task tab ${target.tabId}`);
           }
         }
+        if (result.isError && tryParseCallResult(result)?.code === 'domain_policy_blocked') return result;
         await this.refreshDownloads(taskId, before, result, target.tabId);
         let after = await this.readInventory(sessionId);
+        if (name !== 'chrome_close_tabs') assertTaskPageDomain(task, after, target.tabId);
         if (observingPendingDocument && !pendingIdentityCanBeAdopted(task, target, after)) {
           return blockedMutationResult(
             new Error(
@@ -542,6 +617,7 @@ export class BrowserTaskManager {
             if (activeCalls.size === 0) this.activeTaskCalls.delete(taskId);
           }
         }
+        assertTaskPageDomain(task, after, target.tabId);
         await this.persistObservedIdentity(taskId, target, after, observedNavigation, name);
 
         if (cancellationReason()) return cancelledResult(result, true);
@@ -549,6 +625,18 @@ export class BrowserTaskManager {
       } catch (error) {
         if (cancellationReason()) {
           return cancelledResult(result, true, undefined, error);
+        }
+        if (error instanceof TaskDomainPolicyError) {
+          return withStructuredPayload(undefined, {
+            success: false,
+            code: error.code,
+            status: observationOnly ? 'blocked' : 'unknown',
+            ...(observationOnly ? {} : { outcome: 'unknown' }),
+            dispatched: true,
+            retry: false,
+            error: error.message,
+            tabId: target.tabId,
+          });
         }
         return postActionUnknownResult(result, {
           taskId,
@@ -568,6 +656,8 @@ export class BrowserTaskManager {
     return this.ledgerStore.withLock(async () => {
       await this.ledgerStore.ensureLoaded();
       const name = requiredString(args.name, 'name');
+      const allowDomains = normalizeTaskDomains(args.allowDomains, '--allow-domain');
+      const denyDomains = normalizeTaskDomains(args.denyDomains, '--deny-domain');
       const now = Date.now();
       const id = crypto.randomUUID();
       const task: BrowserTask = {
@@ -580,6 +670,7 @@ export class BrowserTaskManager {
         ...(optionalString(args.browser) ? { browser: optionalString(args.browser) } : {}),
         status: 'active',
         maxPages: DEFAULT_MAX_PAGES,
+        ...(allowDomains.length || denyDomains.length ? { policy: { allowDomains, denyDomains } } : {}),
         createdAt: now,
         updatedAt: now,
         pages: [],
@@ -649,6 +740,20 @@ export class BrowserTaskManager {
         inventory,
         new Map<number, number | undefined>(),
       );
+      if (task.policy !== undefined) {
+        const present = new Set(inventory.tabs.map((tab) => tab.tabId));
+        for (const page of task.pages) {
+          if (page.state === 'active' && present.has(page.tabId)) {
+            assertTaskPageDomain(task, inventory, page.tabId);
+          }
+        }
+        if (adopt) {
+          for (const pending of task.pendingCreations) {
+            const tabId = knownPendingTabId(pending);
+            if (tabId !== undefined && present.has(tabId)) assertTaskPageDomain(task, inventory, tabId);
+          }
+        }
+      }
       await this.refreshDownloads(taskId, inventory);
       const verified = new Map<number, { exists: boolean; identityVerified: boolean }>();
       const restore: Array<Pick<TaskPage, 'tabId' | 'documentId' | 'browserInstanceId'>> = [];
@@ -956,11 +1061,23 @@ export class BrowserTaskManager {
         };
       }
 
+      if (task.policy !== undefined) {
+        assertTaskDomainUrl(task.policy, url);
+        if (!(await this.readInventory(sessionId, signal)).taskDomainPolicy) {
+          throw new TaskDomainPolicyError('Update and reload the BrowserPaw extension to use task domain policy.');
+        }
+      }
+
       let result: CallToolResult;
       try {
         result = await this.call(
           'chrome_navigate',
-          { url, newTab: true, background: true },
+          {
+            url,
+            newTab: true,
+            background: true,
+            ...(task.policy !== undefined ? { taskDomainPolicy: task.policy } : {}),
+          },
           sessionId,
           signal,
         );
@@ -1202,6 +1319,28 @@ export class BrowserTaskManager {
           budgetExceeded: committed.budgetExceeded,
         };
       }
+      if (task.policy !== undefined) {
+        try {
+          if (committed.page.url !== 'about:blank' || !committed.page.navigationPending) {
+            assertTaskDomainUrl(task.policy, committed.page.url);
+          }
+          if (committed.page.pendingUrl) assertTaskDomainUrl(task.policy, committed.page.pendingUrl);
+        } catch (error) {
+          if (!(error instanceof TaskDomainPolicyError)) throw error;
+          return {
+            ok: false,
+            action: 'open',
+            status: 'unknown',
+            outcome: 'unknown',
+            code: error.code,
+            retry: false,
+            dispatched: true,
+            error: error.message,
+            task: committed.task,
+            created: pageInventory(committed.page),
+          };
+        }
+      }
       if (committed.page.navigationPending) {
         return {
           ok: true,
@@ -1402,6 +1541,7 @@ export class BrowserTaskManager {
       ok: false,
       action: 'open',
       status,
+      ...(typeof payload.code === 'string' ? { code: payload.code } : {}),
       ...(outcome ? { outcome } : {}),
       retry: false,
       ...(known
@@ -1435,6 +1575,7 @@ export class BrowserTaskManager {
       const inventory = await this.readInventory(sessionId);
       const observed = inventory.tabs.find((tab) => tab.tabId === tabId);
       if (!observed) throw new Error(`Tab ${tabId} does not exist`);
+      assertTaskPageDomain(task, inventory, tabId);
       const documentId = observed.documentId;
       if (!documentId) {
         throw new Error(`Browser inventory did not provide documentId for tab ${tabId}`);

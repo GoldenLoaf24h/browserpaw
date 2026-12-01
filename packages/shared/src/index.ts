@@ -6,3 +6,4 @@ export * from './error-format';
 export * from './version';
 export * from './commands';
 export * from './operation-types';
+export * from './task-domain-policy';

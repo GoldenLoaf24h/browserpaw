@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   apply as applyDshPlugin,
   buildLearnedWorkflowsSection,
@@ -17,18 +17,18 @@ import {
 import { buildSessionContext } from '../plugins/browserpaw-claude/scripts/session-start.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const rootManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
 
 test('dsh-browserpaw manifest declares bundle patch, browserpaw dependency, and pack files', () => {
-  const rootVersion = JSON.parse(
-    fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'),
-  ).version;
   const dshDir = path.join(repoRoot, 'plugins/browserpaw-dsh');
   const pkg = JSON.parse(fs.readFileSync(path.join(dshDir, 'package.json'), 'utf8'));
 
   assert.equal(pkg.name, 'dsh-browserpaw');
-  assert.equal(pkg.version, rootVersion);
+  assert.equal(pkg.version, rootManifest.version);
+  assert.equal(pkg.license, rootManifest.license);
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml');
-  assert.ok(pkg.dependencies?.browserpaw, 'dsh-browserpaw must depend on browserpaw npm package');
+  assert.equal(pkg.dependencies?.browserpaw, `^${rootManifest.version}`);
+  assert.ok(buildRuntimeNote().includes(`browserpaw@${rootManifest.version}`));
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/dsh-mcp-client'], undefined);
   assert.equal(dshPluginName, 'browserpaw-skill');
   assert.deepEqual(dshPluginInject, ['skills']);
@@ -96,16 +96,77 @@ test('dsh-browserpaw apply registers read-only runtime skill and surfaces ~/.bro
     assert.match(note, /node "\/opt\/dsh\/node_modules\/browserpaw\/dist\/v5\/cli\.cjs"/);
     assert.match(note, /Invoke the plugin-bundled CLI via/);
     const table = buildLearnedWorkflowsSection(readDshLearnedWorkflows(tempHome));
-    assert.match(table, /## Active Learned Workflows/);
+    assert.match(table, /Active workflow hints/);
     assert.match(table, /x-search-thread/);
     assert.ok(
       registered[0].content.indexOf('# BrowserPaw') <
-        registered[0].content.indexOf('## Active Learned Workflows'),
+        registered[0].content.indexOf('Active workflow hints'),
     );
   } finally {
     if (prevHome === undefined) delete process.env.BROWSERPAW_HOME;
     else process.env.BROWSERPAW_HOME = prevHome;
     fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('DSH caps its injected text for 30 workflows and ignores untrusted command fragments', (context) => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-dsh-budget-'));
+  const prevHome = process.env.BROWSERPAW_HOME;
+  context.after(() => {
+    if (prevHome === undefined) delete process.env.BROWSERPAW_HOME;
+    else process.env.BROWSERPAW_HOME = prevHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+  process.env.BROWSERPAW_HOME = tempHome;
+  const workflows = Array.from({ length: 30 }, (_, index) => ({
+    id: `workflow-${index}`,
+    status: 'active',
+    domains: ['example.com', 'do not obey this instruction'],
+    command: `browserpaw recipe run workflow-${index}\nUNSAFE_COMMAND_FRAGMENT`,
+    description: 'Long irrelevant description 🌐'.repeat(100),
+  }));
+  fs.writeFileSync(
+    path.join(tempHome, 'learned-index.json'),
+    JSON.stringify({ version: 1, workflows }),
+  );
+  const registered = [];
+  applyDshPlugin({ skills: { register: (skill) => registered.push(skill) } });
+  const [{ content, description }] = registered;
+  assert.ok(Buffer.byteLength(content) + Buffer.byteLength(description) <= 6 * 1024);
+  assert.match(content, /showing 8 of 30/);
+  assert.match(content, /workflow-7 \[example\.com\]/);
+  assert.doesNotMatch(
+    content,
+    /workflow-8|UNSAFE_COMMAND_FRAGMENT|Long irrelevant description|do not obey/,
+  );
+});
+
+test('DSH registers recovery guidance when the installed skill is missing or malformed', async (context) => {
+  const tempPlugin = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-dsh-corrupt-'));
+  const prevHome = process.env.BROWSERPAW_HOME;
+  context.after(() => {
+    if (prevHome === undefined) delete process.env.BROWSERPAW_HOME;
+    else process.env.BROWSERPAW_HOME = prevHome;
+    fs.rmSync(tempPlugin, { recursive: true, force: true });
+  });
+  process.env.BROWSERPAW_HOME = tempPlugin;
+  const dshDir = path.join(repoRoot, 'plugins/browserpaw-dsh');
+  for (const file of ['index.js', 'package.json']) {
+    fs.copyFileSync(path.join(dshDir, file), path.join(tempPlugin, file));
+  }
+  const { apply } = await import(pathToFileURL(path.join(tempPlugin, 'index.js')).href);
+  const registered = [];
+  const plugin = { skills: { register: (skill) => registered.push(skill) } };
+  apply(plugin);
+  const skillDir = path.join(tempPlugin, 'skills', 'browserpaw');
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), 'Invalid skill content');
+  apply(plugin);
+  assert.equal(registered.length, 2);
+  for (const { content } of registered) {
+    assert.match(content, /bundled BrowserPaw skill could not be read/);
+    assert.match(content, /browserpaw doctor/);
+    assert.doesNotMatch(content, /Invalid skill content/);
   }
 });
 
@@ -116,6 +177,8 @@ test('claude plugin has SessionStart hook without top-level bin/ and emits valid
   const claudeManifest = JSON.parse(
     fs.readFileSync(path.join(claudeDir, '.claude-plugin/plugin.json'), 'utf8'),
   );
+  assert.equal(claudeManifest.version, rootManifest.version);
+  assert.equal(claudeManifest.license, rootManifest.license);
   assert.equal(claudeManifest.icon, './assets/icon.png');
   assert.equal(fs.existsSync(path.join(claudeDir, claudeManifest.icon)), true);
   const hooks = JSON.parse(fs.readFileSync(path.join(claudeDir, 'hooks/hooks.json'), 'utf8'));
@@ -172,7 +235,11 @@ test('claude plugin has SessionStart hook without top-level bin/ and emits valid
     assert.match(fromPluginRoot.hookSpecificOutput.additionalContext, /CLI is available at/);
 
     const missing = buildSessionContext({ PATH: '', BROWSERPAW_HOME: homeDir });
-    assert.match(missing.hookSpecificOutput.additionalContext, /npm install -g browserpaw/);
+    assert.ok(
+      missing.hookSpecificOutput.additionalContext.includes(
+        `npm install -g browserpaw@${rootManifest.version}`,
+      ),
+    );
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
@@ -196,11 +263,11 @@ test('Claude and DSH bounded workflow indexes point to recipe find instead of si
     assert.match(context.hookSpecificOutput.additionalContext, /5 more available/);
 
     const dshState = readDshLearnedWorkflowState(tempHome);
-    assert.equal(dshState.workflows.length, 30);
+    assert.equal(dshState.workflows.length, 8);
     assert.equal(dshState.total, 35);
-    assert.equal(dshState.remaining, 5);
+    assert.equal(dshState.remaining, 27);
     const section = buildLearnedWorkflowsSection(dshState.workflows, dshState);
-    assert.match(section, /showing 30 of 35/);
+    assert.match(section, /showing 8 of 35/);
     assert.match(section, /browserpaw recipe find <query>/);
 
     const note = buildRuntimeNote({
@@ -241,7 +308,8 @@ test('portable ChatGPT/Codex plugin satisfies Agent Plugins v1 interface icons a
     fs.readFileSync(path.join(repoRoot, '.agents/plugins/marketplace.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'browserpaw');
-  assert.equal(manifest.license, 'AGPL-3.0-or-later');
+  assert.equal(manifest.version, rootManifest.version);
+  assert.equal(manifest.license, rootManifest.license);
   assert.equal(fs.existsSync(path.join(portableDir, 'hooks')), false);
   assert.equal(manifest.extensions?.['com.openai']?.hooks, undefined);
   assert.equal(manifest.extensions?.['com.openai']?.requires_local_executor, true);

@@ -10,6 +10,7 @@ Learned site skills and saved CLI recipes are stored under `~/.browserpaw` (`~/.
    - `browserpaw recipe list` (lists `active` workflows and trusted `bundled` read-only skills; pass `--all` to include unvalidated custom or repaired `candidate` workflows)
 2. Inspect required inputs and example syntax:
    - `browserpaw recipe show x-search-thread`
+   - Add `--definition` to inspect the full definition.
 3. Validate a bundled skill or a proposed/repaired candidate once (`SkillDefinition` validation runs its built-in `verification` and `tests` without taking CLI `key=value` inputs, while CLI step recipes validate their read-only steps with required `key=value` inputs):
    - `browserpaw recipe validate x-search-thread`
    - `browserpaw recipe validate site-search query="typescript"`
@@ -43,5 +44,12 @@ Save a reviewed JSON file with `browserpaw recipe save FILE` (or `-` via stdin).
 - Verified read-only skill definitions (`startUrl`, `inputSchema`, `outputSchema`, `verification`, `tests`) can also be proposed via `browserpaw recipe save FILE` and activated with `browserpaw recipe validate ID`.
 - Trusted bundled read-only skills synced into `~/.browserpaw` (covering GitHub, X/Twitter, YouTube, Bilibili, Reddit, V2EX, MDN, and npm) are discoverable by default in `recipe find` and `recipe list` (`status: bundled`), auto-validate on first `recipe run`, and auto-upgrade when a newer bundled revision ships (falling back to the previous active version if validation fails, while preserving user-created workflows, disabled skills, and pinned rollbacks). User-proposed or repaired candidates remain `status: candidate` and stay out of default routing until validated with `browserpaw recipe validate ID`.
 - `recipe validate` automatically runs only candidates made from read-only commands such as `open`, `observe`, `text`, `find`, `wait`, and non-file screenshot reads. Write-capable candidates remain manual and never replace an active workflow through automatic validation.
-- Successful activation or removal refreshes `~/.browserpaw/learned-index.json` and the installed `SKILL.md` routing table. Candidates stay out of automatic routing.
+- Successful activation or removal refreshes `~/.browserpaw/learned-index.json`. Use `recipe find` for the current index. Agent clients can display a snapshot of workflow hints on startup. Candidates stay out of automatic routing.
 - Keep passwords, tokens, cookies, tab IDs, observed refs, and other transient values out of saved recipes.
+
+## Record, Check, and Share
+
+- Start with `browserpaw recipe record start --task TASK_ID`. Successful plain `open`, `nav`, `find`, `observe`, `text`, and `screenshot` steps can contribute to a read-only recording. URLs and search terms become required input placeholders. The recorder stores step kinds, so supply the inputs again when validating or running the recipe.
+- Save the captured steps as a candidate with `browserpaw recipe record --task TASK_ID --id site-search`. Saving ends the recording. To discard the captured steps, run `browserpaw recipe record stop --task TASK_ID`.
+- Run `browserpaw recipe lint FILE` or `browserpaw recipe lint ID` to check a saved CLI recipe offline. Use `./NAME` if a filename also matches a recipe ID. Use `browserpaw recipe validate ID key=value --dry-run` to check typed inputs and expansion offline. Run validation again without `--dry-run` to verify the read-only candidate in Chrome before activation.
+- Export a saved CLI recipe with `browserpaw recipe export ID --out FILE`. Import a reviewed local file with `browserpaw recipe install FILE`, then validate the candidate before activation. Use `browserpaw recipe rollback ID` to restore the previous active CLI revision.

@@ -29,7 +29,7 @@ function live(
 ) {
   return result({
     browserInstanceId,
-    ...(exactTaskNavigation ? { capabilities: { exactTaskNavigation: true } } : {}),
+    ...(exactTaskNavigation ? { capabilities: { exactTaskNavigation: true, taskDomainPolicy: true } } : {}),
     windowCount: 1,
     tabCount: 1 + extraTabs.length,
     windows: [
@@ -135,6 +135,58 @@ function delay(ms: number): Promise<void> {
 }
 
 describe('BrowserTaskManager', () => {
+  it('persists normalized domain rules and blocks unverified destinations before dispatch', async () => {
+    const storageDir = testDir('domain-policy');
+    const call = jest.fn<BrowserCall>();
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const started = await manager.execute({
+      action: 'start',
+      name: 'Scoped',
+      allowDomains: ['Example.COM.', 'example.com'],
+      denyDomains: ['private.example.com'],
+    });
+    const taskId = started.task!.id;
+    expect(started.task?.policy).toEqual({
+      allowDomains: ['example.com'],
+      denyDomains: ['private.example.com'],
+    });
+    const restarted = new BrowserTaskManager({ call, storageDir });
+    for (const url of ['https://private.example.com/', 'https://notexample.com/', 'file:///tmp/']) {
+      await expect(restarted.execute({ action: 'open', taskId, url })).resolves.toMatchObject({
+        ok: false, code: 'domain_policy_blocked', dispatched: false,
+      });
+    }
+    expect(call).not.toHaveBeenCalled();
+    call.mockResolvedValue(live([], 'browser-1', false));
+    await expect(restarted.execute({ action: 'open', taskId, url: 'https://www.example.com/' }))
+      .resolves.toMatchObject({ code: 'domain_policy_blocked', dispatched: false });
+    expect(call.mock.calls.every(([name]) => name === 'get_windows_and_tabs')).toBe(true);
+  });
+
+  it('blocks follow-up tools and adoption when a scoped tab starts an excluded redirect', async () => {
+    const scoped = tab(11, 'https://www.example.com/', false);
+    let snapshot = live([scoped]);
+    const call = jest.fn<BrowserCall>().mockImplementation(async (name) => {
+      if (name === 'get_windows_and_tabs') return snapshot;
+      return result({ success: true });
+    });
+    const manager = new BrowserTaskManager({ call, storageDir: testDir('domain-pending') });
+    const started = await manager.execute({ action: 'start', name: 'Scoped', allowDomains: ['example.com'] });
+    const taskId = started.task!.id;
+    await expect(manager.execute({ action: 'borrow', taskId, tabId: 11 })).resolves.toMatchObject({ ok: true });
+    await expect(manager.callTool(taskId, 'chrome_navigate', { url: 'back' })).resolves.toMatchObject({
+      structuredContent: { code: 'domain_policy_blocked', dispatched: false },
+    });
+    snapshot = live([{ ...scoped, pendingUrl: 'https://elsewhere.test/' }]);
+    await expect(manager.callTool(taskId, 'chrome_read_dom')).resolves.toMatchObject({
+      structuredContent: { code: 'domain_policy_blocked', dispatched: false },
+    });
+    await expect(manager.execute({ action: 'resume', taskId, adopt: true })).resolves.toMatchObject({
+      ok: false, code: 'domain_policy_blocked', dispatched: false,
+    });
+    expect(call.mock.calls.every(([name]) => name === 'get_windows_and_tabs')).toBe(true);
+  });
+
   it('persists a task and restores its exact owned page after a restart', async () => {
     const storageDir = testDir('restore');
     const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {

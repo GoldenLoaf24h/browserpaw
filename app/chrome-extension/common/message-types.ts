@@ -10,6 +10,29 @@ export const BACKGROUND_MESSAGE_TYPES = {
   SERVER_STATUS_CHANGED: 'server_status_changed',
 } as const;
 
+export const NATIVE_CONNECTION_STATUS_KEY = 'nativeConnectionStatus';
+
+export type NativeConnectionIssue =
+  | 'host_missing'
+  | 'host_forbidden'
+  | 'host_start_failed'
+  | 'native_messaging_unavailable'
+  | 'native_disconnected'
+  | 'handshake_identity_mismatch'
+  | 'handshake_timeout'
+  | 'server_stopped'
+  | 'manual_disconnect';
+
+export interface NativeConnectionStatus {
+  connected: boolean;
+  serverStatus: {
+    isRunning: boolean;
+    port?: number;
+    lastUpdated: number;
+    issue?: NativeConnectionIssue;
+  };
+}
+
 // Tool action message types (for chrome.runtime.sendMessage)
 export const TOOL_MESSAGE_TYPES = {
   // Screenshot related

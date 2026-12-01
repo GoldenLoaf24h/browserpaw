@@ -99,4 +99,36 @@ describe('task execution document guard', () => {
     expect(execute).toHaveBeenCalledTimes(1);
     expect(result.isError).toBe(false);
   });
+
+  it('blocks a redirect that appeared after native preflight', async () => {
+    chromeStub().webNavigation.getFrame = vi.fn(async () => ({
+      documentId: 'doc-a', url: 'https://sub.example.com/',
+    }));
+    chromeStub().tabs.get = vi.fn(async () => ({
+      id: guard.tabId, url: 'https://sub.example.com/', pendingUrl: 'https://private.example.com/',
+    }));
+    const { handleCallTool } = await import('../entrypoints/background/tools');
+    const response = await handleCallTool(
+      { name: TOOL_NAMES.BROWSER.JAVASCRIPT, args: { code: 'return 1;' } },
+      { taskExecutionGuard: { ...guard, domainPolicy: { allowDomains: ['example.com'], denyDomains: ['private.example.com'] } } },
+    );
+    expect(response.isError).toBe(true);
+    const text = response.content[0].type === 'text' ? response.content[0].text : '';
+    expect(JSON.parse(text)).toMatchObject({
+      code: 'domain_policy_blocked', dispatched: false,
+    });
+  });
+
+  it('rejects an excluded task open before asking Chrome to create the tab', async () => {
+    const { navigateTool } = await import('../entrypoints/background/tools/browser/common');
+    const response = await navigateTool.execute({
+      url: 'https://example.com.invalid/',
+      newTab: true,
+      taskDomainPolicy: { allowDomains: ['example.com'], denyDomains: [] },
+    });
+    expect(response.isError).toBe(true);
+    const text = response.content[0].type === 'text' ? response.content[0].text : '';
+    expect(JSON.parse(text)).toMatchObject({ code: 'domain_policy_blocked', dispatched: false });
+    expect(chromeStub().tabs.create).not.toHaveBeenCalled();
+  });
 });

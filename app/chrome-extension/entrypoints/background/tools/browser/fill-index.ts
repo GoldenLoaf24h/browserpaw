@@ -1,7 +1,8 @@
 import { type ToolCallContext, ToolResult } from '@/common/tool-handler';
 import { throwIfAborted } from '@/utils/action-abort';
+import { startActionNetworkObservation } from '@/utils/passive-network-observation';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES, formatErrorForAgent } from 'chrome-mcp-shared';
+import { TOOL_NAMES, formatErrorForAgent, type CaptureNetworkOptions } from 'chrome-mcp-shared';
 import { executeInPage } from './in-page-engine';
 import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
 import { waitForPageSettle } from '@/utils/action-watchdog';
@@ -52,6 +53,9 @@ export interface FillIndexParams {
   windowId?: number;
   waitForSettle?: boolean;
   settleTimeoutMs?: number;
+  waitForNetworkQuiescence?: boolean;
+  quiescenceTimeoutMs?: number;
+  captureNetwork?: CaptureNetworkOptions;
   includeDelta?: boolean;
   sessionId?: string;
   sessionContext?: string;
@@ -91,6 +95,7 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
     const sidForWarning = args.sessionId || args.sessionContext;
     const hadPreexistingBinding = sessionTabAffinity.hasBinding(sidForWarning);
 
+    let disposeNetworkObservation: (() => void) | undefined;
     try {
       const tab = await this.resolveAffinityTab({
         tabId: args.tabId,
@@ -133,6 +138,8 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
                 ? undefined
                 : `input routed to active tab (tabId=${targetTabId}); pass explicit tabId to target another tab`;
 
+          const network = startActionNetworkObservation(targetTabId, args, context?.signal);
+          disposeNetworkObservation = network.dispose;
           const fillResult = await performPhysicalFill({
             expectedGuard: args.expectedGuard,
             tabId: targetTabId,
@@ -186,6 +193,10 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
             ...fillResult,
             interaction: fillResult.interaction ?? inferFillInteraction(fillResult),
           };
+          const networkSettled = await network.waitForQuiet();
+          if (networkSettled !== undefined) outcome.networkSettled = networkSettled;
+          const networkResult = await network.waitForResult();
+          if (networkResult) outcome.networkResult = networkResult;
 
           const shouldWaitSettle =
             args.waitForSettle ||
@@ -333,6 +344,8 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
         ),
         (error as any)?.receipt,
       );
+    } finally {
+      disposeNetworkObservation?.();
     }
   }
 }

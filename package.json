@@ -1,6 +1,6 @@
 {
   "name": "browserpaw-workspace",
-  "version": "5.0.1",
+  "version": "5.1.0",
   "description": "BrowserPaw Chrome automation CLI, extension, and Agent Skill",
   "private": true,
   "author": "hangye",
@@ -35,7 +35,7 @@
     "test": "pnpm -r test",
     "test:e2e": "node test/live/chrome-cli.mjs",
     "docs:commands": "node scripts/gen-commands-doc.mjs",
-    "lint": "eslint scripts test/live test/package-smoke.mjs app/native-server/src app/native-server/scripts app/chrome-extension packages/shared/src --max-warnings=0",
+    "lint": "node node_modules/eslint/bin/eslint.js scripts test/live test/package-smoke.mjs app/native-server/src app/native-server/scripts app/chrome-extension packages/shared/src plugins --max-warnings=0",
     "lint:fix": "pnpm -r lint:fix",
     "format": "pnpm -r format",
     "clean:dist": "node scripts/clean.js dist",

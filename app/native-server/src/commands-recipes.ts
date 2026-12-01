@@ -1,5 +1,4 @@
-import { rm } from 'node:fs/promises';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseCommand, type CallToolResult, type ParsedCommand } from 'chrome-mcp-shared';
 import { tryParseCallResult } from './browser-tasks';
@@ -8,21 +7,22 @@ import { commandFailed } from './command-result';
 import { argumentCount, CommandError } from './command-utils';
 import { recipeSteps, type BatchDispatch } from './commands-batch';
 import { executeSavedRecipe } from './commands-recipe-runner';
+import { recipeCandidateReceipt } from './recipe-offline';
 import {
+  activateRecipeCandidate,
   browserPawHome,
   candidateRecipeFilePath,
   coerceWorkflowInputs,
   expandRecipeSteps,
-  formatRunCommand,
   inspectLearnedWorkflow,
   isVerifiedSkillPayload,
-  loadLearnedWorkflows,
   parseRecipeKeyValues,
   patchSavedRecipe,
+  removeSavedRecipe,
+  saveRecipeCandidate,
   savedRecipeFilePath,
   savedRecipeInputs,
   schemaToInputSpecs,
-  serializeSavedRecipe,
   showLearnedWorkflow,
   skillsDirectory,
   syncLearnedRouting,
@@ -169,45 +169,16 @@ export async function dispatchRecipe(
         };
       }
       const homeDir = browserPawHome();
-      let validated: SavedRecipe;
-      let path: string;
       try {
-        validated = validateSavedRecipe({ ...(input as Fields), status: 'candidate' });
-        path = candidateRecipeFilePath(validated.id, homeDir);
+        const saved = saveRecipeCandidate(input, homeDir);
+        return {
+          content: [],
+          structuredContent: recipeCandidateReceipt(saved.recipe, saved.file, homeDir),
+        };
       } catch (error) {
+        if (error instanceof CommandError) throw error;
         throw new CommandError(error instanceof Error ? error.message : String(error));
       }
-      const skillCollision = loadLearnedWorkflows(homeDir, { includeCandidates: true }).find(
-        (workflow) => workflow.id === validated.id && workflow.kind === 'skill',
-      );
-      if (skillCollision)
-        throw new CommandError(
-          `Recipe ID ${validated.id} is already used by a built-in or active Skill. Choose a distinct ID such as ${validated.id}-recipe and save again.`,
-          'recipe_id_conflict',
-        );
-      let serialized: string;
-      try {
-        serialized = serializeSavedRecipe(validated);
-      } catch (error) {
-        throw new CommandError(error instanceof Error ? error.message : String(error));
-      }
-      const { ensureDirectory, atomicWrite } = require('./cli-files.cjs');
-      ensureDirectory(join(homeDir, 'recipes'));
-      atomicWrite(path, serialized);
-      const routing = syncLearnedRouting(homeDir);
-      return {
-        content: [],
-        structuredContent: {
-          id: validated.id,
-          kind: 'recipe',
-          status: 'candidate',
-          path,
-          command: formatRunCommand(validated.id, savedRecipeInputs(validated)),
-          learnedCount: routing.workflowCount,
-          routingSynced: routing.syncedSkillPaths,
-          next: `Run browserpaw recipe validate ${validated.id} after reviewing the candidate.`,
-        },
-      };
     }
     case 'recipe patch': {
       argumentCount(command, 3, Infinity);
@@ -306,7 +277,8 @@ export async function dispatchRecipe(
       const readOnly = steps.every((step) => {
         const parsed = parseCommand(step);
         return (
-          ['open', 'observe', 'text', 'find', 'wait', 'screenshot'].includes(parsed.name) &&
+          (['open', 'observe', 'text', 'find', 'wait', 'screenshot'].includes(parsed.name) ||
+            (parsed.name === 'nav' && /^https?:\/\//i.test(parsed.operands[0] ?? ''))) &&
           parsed.options.out === undefined
         );
       });
@@ -350,12 +322,7 @@ export async function dispatchRecipe(
           isError: true,
         };
       }
-      const current = showLearnedWorkflow(first, homeDir)?.definition as SavedRecipe | undefined;
-      if (
-        !existsSync(candidatePath) ||
-        JSON.stringify({ ...current, updatedAt: undefined }) !==
-          JSON.stringify({ ...definition, updatedAt: undefined })
-      ) {
+      if (!activateRecipeCandidate(definition, homeDir)) {
         return {
           content: [],
           structuredContent: {
@@ -367,16 +334,6 @@ export async function dispatchRecipe(
           isError: true,
         };
       }
-      let activeRecipe: string;
-      try {
-        activeRecipe = serializeSavedRecipe({ ...definition, status: 'active' });
-      } catch (error) {
-        throw new CommandError(error instanceof Error ? error.message : String(error));
-      }
-      const { ensureDirectory, atomicWrite } = require('./cli-files.cjs');
-      ensureDirectory(join(homeDir, 'recipes'));
-      atomicWrite(savedRecipeFilePath(first, homeDir), activeRecipe);
-      rmSync(candidatePath, { force: true });
       const routing = syncLearnedRouting(homeDir);
       const data = tryParseCallResult(result) ?? {};
       return {
@@ -410,14 +367,14 @@ export async function dispatchRecipe(
         if (commandFailed(disabled)) return disabled;
         removedKind = 'skill';
       } else if (hadSavedRecipe || hadCandidate) {
-        await rm(filePath, { force: true });
+        removeSavedRecipe(first, homeDir);
         removedKind = 'recipe';
       } else if (existsSync(join(skillsDirectory(homeDir), `${first}.json`))) {
         const disabled = await run('chrome_skill', { action: 'disable', id: first });
         if (commandFailed(disabled)) return disabled;
         removedKind = 'skill';
       }
-      if (hadCandidate) await rm(candidatePath, { force: true });
+      if (hadCandidate && removedKind === 'skill') removeSavedRecipe(first, homeDir, true);
       const routing = syncLearnedRouting(homeDir);
       return {
         content: [],

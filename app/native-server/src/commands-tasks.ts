@@ -13,7 +13,12 @@ export function dispatchTask(
     case 'task start':
       argumentCount(command, 1);
       if (taskId) throw new CommandError('Task start creates a new task. Omit --task.');
-      return task('start', { name: first, goal: options.goal });
+      return task('start', {
+        name: first,
+        goal: options.goal,
+        ...(options['allow-domain'] ? { allowDomains: options['allow-domain'] } : {}),
+        ...(options['deny-domain'] ? { denyDomains: options['deny-domain'] } : {}),
+      });
     case 'task list':
       argumentCount(command, 0);
       return task('list');

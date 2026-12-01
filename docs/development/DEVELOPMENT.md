@@ -31,7 +31,7 @@ Chrome MV3 extension reloads commonly appear to fail or keep serving old UI (for
 3. **v4 vs. v5 Native Host identity mismatch**:
    - v4 registered `com.chromemcp.nativehost` (port `12306`), whereas v5 registers `com.browserpaw.nativehost` (port `12307`). A v5 extension without its registered host shows **Offline**.
 4. **Upgrades use a manual browser step**:
-   - Setup refreshes the Native Host and base Skills. It prepares the bundled extension on first installation. For later releases, users download and unpack the matching ZIP, then load or reload it in Chrome. Close open popups and DevTools before reloading, and refresh existing test tabs when verifying updated content scripts.
+   - Setup refreshes the Native Host, base Skills, and a managed unpacked extension when a verified bundle is available. Separately managed extension directories are updated with the matching ZIP. Close open popups and DevTools before reloading, and refresh existing test tabs when verifying updated content scripts.
 5. **Mandatory live `buildId` verification**:
    - Disk copy logs and clicking Reload are never sufficient acceptance evidence. Always follow the full reload loop:
      1. For local development, run `pnpm build`, then deploy to the actual loaded folder with `pnpm build:deploy && pnpm verify:delivery`. For a released build, use the extension ZIP for the matching CLI version.

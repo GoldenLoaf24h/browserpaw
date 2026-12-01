@@ -1,6 +1,12 @@
 import { createErrorResponse, type ToolCallContext } from '@/common/tool-handler';
 import { ERROR_MESSAGES } from '@/common/constants';
-import { formatErrorForAgent, TOOL_NAMES, TOOL_SCHEMAS } from 'chrome-mcp-shared';
+import {
+  assertTaskDomainUrl,
+  formatErrorForAgent,
+  TaskDomainPolicyError,
+  TOOL_NAMES,
+  TOOL_SCHEMAS,
+} from 'chrome-mcp-shared';
 import * as browserTools from './browser';
 import { tabFaviconManager } from './browser/tab-favicon';
 import { logUnexpectedToolError } from '@/utils/restricted-url';
@@ -36,7 +42,10 @@ type TaskExecutionGuard = NonNullable<ToolCallContext['taskExecutionGuard']>;
  * excluded because chrome_navigate validates taskNavigationTarget itself and
  * must be allowed to replace the document.
  */
-export async function assertTaskExecutionGuard(guard: TaskExecutionGuard): Promise<void> {
+export async function assertTaskExecutionGuard(
+  guard: TaskExecutionGuard,
+  frameId?: number,
+): Promise<void> {
   if (
     !Number.isInteger(guard.tabId) ||
     guard.tabId <= 0 ||
@@ -58,7 +67,10 @@ export async function assertTaskExecutionGuard(guard: TaskExecutionGuard): Promi
     throw new Error('Browser instance changed since task preflight');
   }
 
-  if (typeof chrome === 'undefined') return;
+  if (typeof chrome === 'undefined') {
+    if (guard.domainPolicy !== undefined) throw new TaskDomainPolicyError();
+    return;
+  }
 
   const getFrame = chrome.webNavigation?.getFrame;
   if (typeof getFrame === 'function') {
@@ -74,8 +86,21 @@ export async function assertTaskExecutionGuard(guard: TaskExecutionGuard): Promi
     if (frame.documentId !== guard.documentId) {
       throw new Error('Main frame document changed since task preflight');
     }
+    if (guard.domainPolicy !== undefined) {
+      assertTaskDomainUrl(guard.domainPolicy, frame.url);
+      const tab = await chrome.tabs.get(guard.tabId);
+      if (!tab) throw new TaskDomainPolicyError();
+      assertTaskDomainUrl(guard.domainPolicy, tab.url);
+      if (tab.pendingUrl) assertTaskDomainUrl(guard.domainPolicy, tab.pendingUrl);
+      if (frameId !== undefined && frameId !== 0) {
+        const target = await chrome.webNavigation.getFrame({ tabId: guard.tabId, frameId });
+        assertTaskDomainUrl(guard.domainPolicy, target?.url);
+      }
+    }
     return;
   }
+
+  if (guard.domainPolicy !== undefined) throw new TaskDomainPolicyError();
 
   if (typeof chrome.tabs?.get === 'function') {
     try {
@@ -158,12 +183,15 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
 
     if (context?.taskExecutionGuard && param.name !== TOOL_NAMES.BROWSER.NAVIGATE) {
       try {
-        await assertTaskExecutionGuard(context.taskExecutionGuard);
+        await assertTaskExecutionGuard(context.taskExecutionGuard, args.frameId);
       } catch (guardError) {
         return createErrorResponse(
           JSON.stringify({
             success: false,
-            code: 'document_changed',
+            code: guardError instanceof TaskDomainPolicyError ? guardError.code : 'document_changed',
+            ...(guardError instanceof TaskDomainPolicyError
+              ? { status: 'blocked', dispatched: false, retry: false }
+              : {}),
             reason: `Refusing to execute ${param.name}: ${
               guardError instanceof Error ? guardError.message : String(guardError)
             }`,
@@ -190,7 +218,7 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
         } catch {}
       }
     }
-    if (targetTabId) {
+    if (targetTabId && context?.taskExecutionGuard?.domainPolicy === undefined && args.taskDomainPolicy === undefined) {
       tabFaviconManager.markTabActive(targetTabId);
     }
     return result;

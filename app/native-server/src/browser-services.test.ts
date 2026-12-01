@@ -20,6 +20,22 @@ describe('Native task and skill entry points', () => {
   const data = (value: { content: Array<{ type: string; text?: string }> }) =>
     JSON.parse(value.content[0].text!);
 
+  it('accepts task domain flags through the Native service schema', async () => {
+    const call = jest.fn();
+    const service = createBrowserServices(call, root);
+    const result = await service.execute('chrome_task', {
+      action: 'start',
+      name: 'scoped-task',
+      allowDomains: ['example.test'],
+      denyDomains: ['admin.example.test'],
+    });
+    expect(data(result).task.policy).toEqual({
+      allowDomains: ['example.test'],
+      denyDomains: ['admin.example.test'],
+    });
+    expect(call).not.toHaveBeenCalled();
+  });
+
   it.each(['run', 'validate'])(
     'rejects existing tab selection for a skill %s before opening a page',
     async (action) => {

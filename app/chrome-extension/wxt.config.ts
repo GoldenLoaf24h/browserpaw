@@ -33,6 +33,12 @@ function buildDefines(mode: string) {
 export default defineConfig({
   modules: ['@wxt-dev/module-vue'],
   hooks: {
+    'vite:build:extendConfig': (_entrypoints, config) => {
+      config.define = { ...config.define, ...buildDefines(config.mode ?? 'production') };
+    },
+    'vite:devServer:extendConfig': (config) => {
+      config.define = { ...config.define, ...buildDefines(config.mode ?? 'development') };
+    },
     'entrypoints:resolved': (wxt, entrypoints) => {
       const helper = entrypoints.find((entry) => entry.name === 'accessibility-tree-helper');
       if (helper) helper.outputDir = resolve(wxt.config.outDir, 'inject-scripts');
@@ -113,11 +119,10 @@ export default defineConfig({
       // external stylesheet (assets/*.css) and Vue patches style via
       // CSSOM (style.setProperty), which does not need inline style elements.
       extension_pages:
-        "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; style-src 'self'; img-src 'self' data: blob:;",
+        "script-src 'self'; object-src 'self'; style-src 'self'; img-src 'self' data: blob:;",
     },
   },
   vite: (env) => ({
-    define: buildDefines(env.mode),
     plugins: [
       // TailwindCSS v4 Vite plugin – no PostCSS config required
       tailwindcss(),

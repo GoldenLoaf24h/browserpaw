@@ -3,7 +3,7 @@ import { tabGroupManager } from './tab-group-manager';
 import { tabFaviconManager } from './tab-favicon';
 import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES } from 'chrome-mcp-shared';
+import { assertTaskDomainUrl, TaskDomainPolicyError, TOOL_NAMES, type TaskDomainPolicy } from 'chrome-mcp-shared';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { isPopupUrl } from '@/utils/popup-guard';
 import { waitForPageSettle } from '@/utils/action-watchdog';
@@ -46,6 +46,7 @@ interface NavigateToolParams {
   groupColor?: 'grey' | 'blue' | 'red' | 'yellow' | 'green' | 'pink' | 'purple' | 'cyan' | 'orange';
   autoGroup?: boolean;
   dismissOverlays?: boolean;
+  taskDomainPolicy?: TaskDomainPolicy;
 }
 
 export function hasIpOrCustomPort(urlStr: string): boolean {
@@ -85,6 +86,12 @@ class NavigateTool extends BaseBrowserToolExecutor {
       if (!frame?.documentId || frame.documentId !== target.documentId) {
         throw new Error(`Refusing to navigate tab ${tabId}: document identity changed`);
       }
+      if (target.domainPolicy !== undefined) {
+        assertTaskDomainUrl(target.domainPolicy, frame.url);
+        const tab = await chrome.tabs.get(tabId);
+        assertTaskDomainUrl(target.domainPolicy, tab.url);
+        if (tab.pendingUrl) assertTaskDomainUrl(target.domainPolicy, tab.pendingUrl);
+      }
     }
     context?.signal?.throwIfAborted();
     if (typeof chrome === 'undefined' || !chrome.tabs?.onUpdated?.addListener) {
@@ -122,11 +129,13 @@ class NavigateTool extends BaseBrowserToolExecutor {
       if (cleanup) cleanup();
     }
 
-    await waitForPageSettle(tabId, { timeoutMs: 1500, quietPeriodMs: 100 }).catch(() => {});
-    void tabFaviconManager.markTabActive(tabId);
+    if (target?.domainPolicy === undefined) {
+      await waitForPageSettle(tabId, { timeoutMs: 1500, quietPeriodMs: 100 }).catch(() => {});
+      void tabFaviconManager.markTabActive(tabId);
+    }
   }
 
-  private async waitForTabNavigationComplete(tabId: number, timeoutMs = 15000): Promise<void> {
+  private async waitForTabNavigationComplete(tabId: number, scoped = false): Promise<void> {
     if (typeof chrome === 'undefined' || !chrome.tabs?.onUpdated?.addListener) {
       return;
     }
@@ -145,7 +154,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
           const timer = setTimeout(() => {
             if (cleanup) cleanup();
             resolve();
-          }, timeoutMs);
+          }, 15000);
           cleanup = () => {
             clearTimeout(timer);
             try {
@@ -155,8 +164,10 @@ class NavigateTool extends BaseBrowserToolExecutor {
         });
       }
 
-      await waitForPageSettle(tabId, { timeoutMs: 1500, quietPeriodMs: 100 }).catch(() => {});
-      void tabFaviconManager.markTabActive(tabId);
+      if (!scoped) {
+        await waitForPageSettle(tabId, { timeoutMs: 1500, quietPeriodMs: 100 }).catch(() => {});
+        void tabFaviconManager.markTabActive(tabId);
+      }
     } catch {
       // Non-blocking fallback
     }
@@ -185,6 +196,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
   async execute(args: NavigateToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const { newWindow = false, width, height, refresh = false, tabId, background, windowId } = args;
     const taskNavigation = context?.taskNavigationTarget;
+    const domainPolicy = taskNavigation ? taskNavigation.domainPolicy : args.taskDomainPolicy;
     if (
       taskNavigation &&
       (typeof tabId !== 'number' ||
@@ -209,6 +221,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
     const sessionId = (args as any)?.sessionId || (args as any)?.sessionContext;
 
     try {
+      if (domainPolicy !== undefined && !refresh) assertTaskDomainUrl(domainPolicy, url);
       // Handle refresh option first
       if (refresh) {
         console.log('Refreshing current active tab');
@@ -229,9 +242,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
             })
             .catch(() => {});
         }
-        await tabFaviconManager.setAgentFavicon(targetTabId).catch(() => {});
+        if (domainPolicy === undefined) await tabFaviconManager.setAgentFavicon(targetTabId).catch(() => {});
 
-        if (args.dismissOverlays) {
+        if (args.dismissOverlays && domainPolicy === undefined) {
           try {
             const dismissRes = await executeInPage(
               { tabId: targetTabId },
@@ -563,9 +576,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
               })
               .catch(() => {});
           }
-          await tabFaviconManager.setAgentFavicon(existingTab.id).catch(() => {});
+          if (domainPolicy === undefined) await tabFaviconManager.setAgentFavicon(existingTab.id).catch(() => {});
 
-          if (args.dismissOverlays) {
+          if (args.dismissOverlays && domainPolicy === undefined) {
             try {
               const dismissRes = await executeInPage(
                 { tabId: existingTab.id },
@@ -661,9 +674,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
                 })
                 .catch(() => {});
             }
-            await tabFaviconManager.setAgentFavicon(firstTab.id).catch(() => {});
-            await this.waitForTabNavigationComplete(firstTab.id);
-            if (args.dismissOverlays) {
+            if (domainPolicy === undefined) await tabFaviconManager.setAgentFavicon(firstTab.id).catch(() => {});
+            await this.waitForTabNavigationComplete(firstTab.id, domainPolicy !== undefined);
+            if (args.dismissOverlays && domainPolicy === undefined) {
               try {
                 const dismissRes = await executeInPage(
                   { tabId: firstTab.id },
@@ -750,9 +763,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
                 })
                 .catch(() => {});
             }
-            await tabFaviconManager.setAgentFavicon(newTab.id).catch(() => {});
-            await this.waitForTabNavigationComplete(newTab.id);
-            if (args.dismissOverlays) {
+            if (domainPolicy === undefined) await tabFaviconManager.setAgentFavicon(newTab.id).catch(() => {});
+            await this.waitForTabNavigationComplete(newTab.id, domainPolicy !== undefined);
+            if (args.dismissOverlays && domainPolicy === undefined) {
               try {
                 const dismissRes = await executeInPage(
                   { tabId: newTab.id },
@@ -851,6 +864,11 @@ class NavigateTool extends BaseBrowserToolExecutor {
       // If all attempts fail, return a generic error
       return createErrorResponse('Failed to open URL: Unknown error occurred');
     } catch (error) {
+      if (error instanceof TaskDomainPolicyError) {
+        return createErrorResponse(JSON.stringify({
+          success: false, code: error.code, status: 'blocked', dispatched: false, retry: false, error: error.message,
+        }));
+      }
       if (chrome.runtime?.lastError) {
         console.error(`Chrome API Error: ${chrome.runtime.lastError.message}`, error);
         return createErrorResponse(`Chrome API Error: ${chrome.runtime.lastError.message}`);

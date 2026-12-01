@@ -2,6 +2,7 @@ import type {
   CallToolResult,
   TextContent,
   ImageContent,
+  TaskExecutionGuard,
   TaskNavigationTarget,
 } from 'chrome-mcp-shared';
 
@@ -14,7 +15,7 @@ export interface ToolCallContext {
   taskId?: string;
   signal?: AbortSignal;
   taskNavigationTarget?: TaskNavigationTarget;
-  taskExecutionGuard?: { tabId: number; documentId: string; browserInstanceId: string };
+  taskExecutionGuard?: TaskExecutionGuard;
 }
 
 export interface ToolExecutor {

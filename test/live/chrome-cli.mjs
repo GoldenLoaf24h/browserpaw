@@ -99,6 +99,13 @@ const fixture = createServer((request, response) => {
     response.setHeader('content-type', 'application/json');
     return response.end(JSON.stringify({ fixture: 'native-response' }));
   }
+  if (/^\/(?:click|fill|wait)-network\?/.test(request.url)) {
+    setTimeout(() => {
+      response.writeHead(201, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      response.end('{"token":"fixture-body-value"}');
+    }, 150);
+    return;
+  }
   if (request.url === '/recipe-target') {
     response.setHeader('content-type', 'text/html; charset=utf-8');
     return response.end(
@@ -332,6 +339,87 @@ async function setPopupWindowMode(cdp, extensionId, mode) {
   }
 }
 
+async function verifyConnectionGuidance(cdp, extensionId, extensionVersion, hostPid) {
+  const targets = [];
+  try {
+    for (const page of ['popup.html', 'options.html']) {
+      const target = await cdp.request('Target.createTarget', {
+        url: `chrome-extension://${extensionId}/${page}`,
+      });
+      const context = { targetId: target.targetId, page };
+      targets.push(context);
+      const { sessionId } = await cdp.request('Target.attachToTarget', {
+        targetId: target.targetId,
+        flatten: true,
+      });
+      context.sessionId = sessionId;
+      const deadline = Date.now() + 8000;
+      let connected = false;
+      while (Date.now() < deadline) {
+        const result = await cdp.request(
+          'Runtime.evaluate',
+          {
+            expression: `document.querySelector('main')?.innerText.includes(${JSON.stringify(
+              `v${extensionVersion}`,
+            )}) && [...document.querySelectorAll('[role="status"]')].some((node) => node.textContent.trim() === 'Connected')`,
+            returnByValue: true,
+          },
+          sessionId,
+        );
+        if (result.result?.value === true) {
+          connected = true;
+          break;
+        }
+        await delay(100);
+      }
+      assert.ok(connected, `${page} did not show the live connection and extension version.`);
+      await cdp.request(
+        'Runtime.evaluate',
+        {
+          expression: `globalThis.browserPawDisconnectEvidence = new Promise((resolve) => {
+            const observer = new MutationObserver(() => {
+              const main = document.querySelector('main');
+              const text = main?.innerText || '';
+              if (!text.includes('The BrowserPaw Native Host disconnected.')) return;
+              clearTimeout(timeout);
+              observer.disconnect();
+              resolve(text);
+            });
+            const timeout = setTimeout(() => {
+              observer.disconnect();
+              resolve('');
+            }, 6000);
+            observer.observe(document.querySelector('main'), {
+              childList: true,
+              characterData: true,
+              subtree: true,
+            });
+          }); void 0`,
+        },
+        sessionId,
+      );
+    }
+    process.kill(hostPid);
+    for (const { sessionId, page } of targets) {
+      const result = await cdp.request(
+        'Runtime.evaluate',
+        {
+          expression: 'globalThis.browserPawDisconnectEvidence',
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      assert.match(result.result?.value || '', /Offline[\s\S]*browserpaw doctor --fix/, page);
+      report.checks.push(`${page}-disconnect-guidance`);
+    }
+  } finally {
+    for (const { targetId } of targets) {
+      await cdp.request('Target.closeTarget', { targetId }).catch(() => {});
+    }
+  }
+}
+
 try {
   if (!process.env.BROWSERPAW_TEST_CLI) {
     execFileSync(process.execPath, [resolve('app/native-server/scripts/pack-assets.cjs')], {
@@ -375,6 +463,28 @@ try {
           .replace(defaultPort, defaultPort.replace('12307', String(testPort))),
       );
     }
+    const isolatedExtension = join(isolated, 'extension');
+    const identityHash = createHash('sha256')
+      .update(`${sourceProvenance.identityHash}:${testHost}:${testPort}`)
+      .digest('hex');
+    const buildId = `paw-${identityHash.slice(0, 12)}`;
+    const engineVersion = `inpage-${identityHash.slice(0, 16)}`;
+    const originalEngineVersion = `inpage-${sourceProvenance.identityHash.slice(0, 16)}`;
+    const artifacts = { ...sourceProvenance.artifacts };
+    for (const relativePath of Object.keys(artifacts).filter((path) => path.endsWith('.js'))) {
+      const file = join(isolatedExtension, relativePath);
+      const previousText = await readFile(file, 'utf8');
+      const nextText = previousText
+        .replaceAll(sourceProvenance.buildId, buildId)
+        .replaceAll(originalEngineVersion, engineVersion);
+      if (nextText !== previousText) await writeFile(file, nextText);
+      artifacts[relativePath] = createHash('sha256').update(nextText).digest('hex');
+    }
+    await writeFile(
+      join(isolatedExtension, 'browserpaw-build.json'),
+      JSON.stringify({ ...sourceProvenance, identityHash, buildId, artifacts }, null, 2) + '\n',
+    );
+    report.isolatedBuildId = buildId;
     env.BROWSERPAW_PORT = String(testPort);
     report.isolatedHostName = testHost;
     report.isolatedPort = testPort;
@@ -486,6 +596,33 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
     window.tabs.some((tab) => tab.tabId === external.tabId),
   )?.windowId;
   assert.ok(borrowedWindowId, 'Missing the Chrome-started fixture window.');
+  const scopedTask = await run('task-domain-start', [
+    'task',
+    'start',
+    'Domain-scoped fixture',
+    '--allow-domain',
+    '127.0.0.1',
+    '--deny-domain',
+    'excluded.invalid',
+  ]);
+  const domainContext = ['--task', scopedTask.task.id];
+  const blockedOpen = await run(
+    'task-domain-open-blocked',
+    ['open', 'https://excluded.invalid/', ...domainContext],
+    1,
+  );
+  assert.equal(blockedOpen.error.code, 'domain_policy_blocked');
+  assert.equal(blockedOpen.data.dispatched, false);
+  await run('task-domain-open-allowed', ['open', url + '/recipe-target', ...domainContext]);
+  const blockedNavigation = await run(
+    'task-domain-navigation-blocked',
+    ['nav', 'https://excluded.invalid/', ...domainContext],
+    1,
+  );
+  assert.equal(blockedNavigation.error.code, 'domain_policy_blocked');
+  const scopedPage = await run('task-domain-observe', ['observe', ...domainContext]);
+  assert.equal(scopedPage.tabUrl, url + '/recipe-target');
+  await run('task-domain-finish', ['task', 'finish', ...domainContext]);
   const start = await run('task-start', ['task', 'start', 'CLI acceptance']);
   const taskId = start.task.id;
   const task = (label, args, code) => run(label, [...args, '--task', taskId], code);
@@ -646,6 +783,64 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   assert.equal(JSON.parse(responseBodyBytes).fixture, 'native-response');
   assert.equal(responseBody.file.bytes, responseBodyBytes.byteLength);
   await task('network-body-stop', ['network', 'stop']);
+  await task('mount-network-controls', [
+    'eval',
+    `(() => {
+      const fixture = document.createElement('section');
+      fixture.id = 'network-controls';
+      const button = document.createElement('button');
+      button.id = 'click-network';
+      button.textContent = 'Send fixture request';
+      button.onclick = () => void fetch('/click-network?token=fixture-query-value');
+      const input = document.createElement('input');
+      input.id = 'fill-network';
+      input.addEventListener('input', () => {
+        if (input.value === 'network sample') void fetch('/fill-network?token=fixture-query-value');
+      });
+      fixture.append(button, input);
+      document.body.prepend(fixture);
+    })()`,
+  ]);
+  for (const action of ['click', 'fill']) {
+    const result = await task(`${action}-network-settle`, [
+      action,
+      `css:#${action}-network`,
+      ...(action === 'fill' ? ['network sample'] : []),
+      '--wait-network',
+      '--network-timeout',
+      '2000',
+      '--capture-network',
+    ]);
+    assert.equal(result.networkSettled, true);
+    assert.equal(result.networkResult.url, `${url}/${action}-network`);
+    assert.equal(result.networkResult.status, 201);
+    assert.equal(result.networkResult.metadataOnly, true);
+    assert.equal(result.networkResult.data, null);
+  }
+  await task('schedule-network-response', [
+    'eval',
+    `(() => {
+      const send = () => void fetch('/wait-network?token=fixture-query-value');
+      globalThis.fixtureResponseTimer = setInterval(send, 250);
+      setTimeout(() => clearInterval(globalThis.fixtureResponseTimer), 5000);
+    })()`,
+  ]);
+  const responseWait = await task('wait-for-network-response', [
+    'wait',
+    '--response',
+    '/wait-network[?]/',
+    '--status',
+    '201',
+    '--timeout',
+    '5000',
+  ]);
+  assert.equal(responseWait.url, url + '/wait-network');
+  assert.equal(responseWait.status, 201);
+  assert.ok(responseWait.timingMs >= 0);
+  await task('unmount-network-controls', [
+    'eval',
+    'clearInterval(globalThis.fixtureResponseTimer); document.querySelector("#network-controls").remove()',
+  ]);
   await task('emulate-viewport', ['emulate', '--viewport', '420x700']);
   const viewport = await task('emulate-read-width', ['eval', 'innerWidth']);
   assert.equal(Number(viewport.result), 420);
@@ -1046,6 +1241,25 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   assert.equal(preservedOtherTab?.url, url + '/borrowed');
   assert.equal(preservedOtherTab?.title, 'BrowserPaw test');
   await run('recipe-tab-remove', ['recipe', 'rm', 'tab-open-read']);
+  const recording = await run('recipe-record-task', ['task', 'start', 'Recipe recording']);
+  const recordingScope = ['--task', recording.task.id];
+  await run('recipe-record-start', ['recipe', 'record', 'start', ...recordingScope]);
+  await run('recipe-record-open', ['open', url + '/recipe-target', ...recordingScope]);
+  await run('recipe-record-text', ['text', ...recordingScope]);
+  const recorded = await run('recipe-record-candidate', [
+    'recipe', 'record', ...recordingScope, '--id', 'recorded-fixture',
+  ]);
+  assert.equal(recorded.status, 'candidate');
+  assert.equal(recorded.recordedSteps, 2);
+  await run('recipe-record-task-finish', ['task', 'finish', ...recordingScope]);
+  const linted = await run('recipe-record-lint', ['recipe', 'lint', 'recorded-fixture']);
+  assert.equal(linted.valid, true);
+  const input = `url_1=${url}/recipe-target`;
+  await run('recipe-record-dry-run', ['recipe', 'validate', 'recorded-fixture', '--dry-run', input]);
+  await run('recipe-record-validate', ['recipe', 'validate', 'recorded-fixture', input]);
+  const replayed = await run('recipe-record-replay', ['recipe', 'run', 'recorded-fixture', input]);
+  assert.match(JSON.stringify(replayed), /Recipe Target Heading/);
+  await run('recipe-record-remove', ['recipe', 'rm', 'recorded-fixture']);
   await run('nav-after-recipe-tab', ['nav', url, ...tab]);
   await run('dialog-trigger', ['click', 'css:#dialog', ...tab], [0, 1, 4]);
   await run('dialog-accept', ['dialog', 'accept', ...tab]);
@@ -1090,6 +1304,7 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
     url + '/cleanup-target',
   ]);
   await run('unowned-close', ['tab', 'close', String(unownedCloseTarget.tabId)]);
+  await verifyConnectionGuidance(loaded, setup.extensionId, report.extensionVersion, restarted.pid);
 }
 
 async function teardown() {

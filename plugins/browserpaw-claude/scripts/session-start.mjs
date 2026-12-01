@@ -95,8 +95,14 @@ export function buildSessionContext(env = process.env, platform = process.platfo
   if (cliPath) {
     lines.push(`BrowserPaw CLI is available at ${cliPath}.`);
   } else {
+    let packageSpec = 'browserpaw';
+    try {
+      const file = new URL('../.claude-plugin/plugin.json', import.meta.url);
+      const { version } = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (/^\d+\.\d+\.\d+(?:-[\da-z.-]+)?$/i.test(version)) packageSpec += `@${version}`;
+    } catch {}
     lines.push(
-      'BrowserPaw CLI (`browserpaw`) was not found on PATH. Install with `npm install -g browserpaw@5.0.1 && browserpaw setup --no-skill` (or use `npx --yes browserpaw@5.0.1`) and load the Chrome extension.',
+      `BrowserPaw CLI (\`browserpaw\`) was not found on PATH. Install with \`npm install -g ${packageSpec} && browserpaw setup --no-skill\` (or use \`npx --yes ${packageSpec}\`) and load the Chrome extension.`,
     );
   }
 

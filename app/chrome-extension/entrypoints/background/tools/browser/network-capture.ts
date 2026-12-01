@@ -1,4 +1,8 @@
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
+import {
+  responsePatternMatcher,
+  startPassiveNetworkObservation,
+} from '@/utils/passive-network-observation';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { networkCaptureStartTool, networkCaptureStopTool } from './network-capture-web-request';
@@ -7,7 +11,7 @@ import { networkDebuggerStartTool, networkDebuggerStopTool } from './network-cap
 type NetworkCaptureBackend = 'webRequest' | 'debugger';
 
 interface NetworkCaptureToolParams {
-  action: 'start' | 'stop' | 'status' | 'list' | 'show' | 'clear';
+  action: 'start' | 'stop' | 'status' | 'list' | 'show' | 'clear' | 'wait';
   needResponseBody?: boolean;
   url?: string;
   tabId?: number;
@@ -19,6 +23,8 @@ interface NetworkCaptureToolParams {
   requestUrlPattern?: string;
   method?: string;
   status?: number;
+  responsePattern?: string;
+  timeoutMs?: number;
   resourceType?: string;
   limit?: number;
   requestId?: string;
@@ -82,11 +88,11 @@ function captureBackend(tabId: number): NetworkCaptureBackend | undefined {
 class NetworkCaptureTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.NETWORK_CAPTURE;
 
-  async execute(args: NetworkCaptureToolParams): Promise<ToolResult> {
+  async execute(args: NetworkCaptureToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const action = args?.action;
-    if (!['start', 'stop', 'status', 'list', 'show', 'clear'].includes(action)) {
+    if (!['start', 'stop', 'status', 'list', 'show', 'clear', 'wait'].includes(action)) {
       return createErrorResponse(
-        'Parameter [action] must be start, stop, status, list, show, or clear',
+        'Parameter [action] must be start, stop, status, list, show, clear, or wait',
       );
     }
 
@@ -99,6 +105,44 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
     const sessionId = args.sessionId || args.sessionContext;
     const tab = await this.resolveAffinityTab({ tabId: args.tabId, sessionId });
     if (typeof tab.id !== 'number') return createErrorResponse('No target tab.');
+    if (action === 'wait') {
+      if (
+        args.status !== undefined &&
+        (!Number.isInteger(args.status) || args.status < 100 || args.status > 599)
+      )
+        return createErrorResponse('HTTP status must be an integer from 100 to 599.');
+      const timeoutMs = args.timeoutMs ?? 10000;
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000)
+        return createErrorResponse('Response timeout must be an integer from 1 to 300000.');
+      let matches: (url: string) => boolean;
+      try {
+        matches = responsePatternMatcher(args.responsePattern ?? '');
+      } catch (error) {
+        return createErrorResponse(
+          error instanceof Error ? error.message : 'Invalid response pattern.',
+        );
+      }
+      const observer = startPassiveNetworkObservation(
+        tab.id,
+        (response) =>
+          (args.status === undefined || response.statusCode === args.status) &&
+          matches(response.url),
+      );
+      try {
+        if (!observer.available)
+          return createErrorResponse('Network response observation is unavailable.');
+        const response = await observer.waitForResponse(timeoutMs, context?.signal);
+        if (!response) return createErrorResponse('Wait for a network response timed out.');
+        const result = { matched: true, conditionMet: true, ...response };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          structuredContent: result,
+          isError: false,
+        };
+      } finally {
+        observer.dispose();
+      }
+    }
     const capture = tabCaptureSessions.get(tab.id);
     if (capture && capture.sessionId !== sessionId)
       return createErrorResponse('Capture belongs to another task.');

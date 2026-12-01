@@ -42,6 +42,7 @@ export function taskInventory(task: BrowserTask): BrowserTaskInventory {
     ...(task.browserInstanceId ? { browserInstanceId: task.browserInstanceId } : {}),
     status: task.status,
     maxPages: task.maxPages,
+    ...(task.policy ? { policy: task.policy } : {}),
     ...(task.currentTabId !== undefined ? { currentTabId: task.currentTabId } : {}),
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { GITHUB_REPO_URL } from 'chrome-mcp-shared';
-import { BACKGROUND_MESSAGE_TYPES } from '@/common/message-types';
+import { useConnectionStatus } from '@/common/connection-status';
 import { checkExtensionVersionUpdate } from '@/utils/version-checker';
 
 declare const __BROWSERPAW_BUILD_ID__: string;
@@ -37,7 +37,8 @@ const statusLabels = {
   offline: 'Offline',
   unavailable: 'Unavailable',
 };
-const status = ref<keyof typeof statusLabels>('checking');
+const { status, reason, repairCommand } = useConnectionStatus();
+const copyMessage = ref('');
 const preferences = ref<Preferences | null>();
 const saving = ref(false);
 const saveFailed = ref(false);
@@ -45,30 +46,15 @@ const controlsDisabled = computed(() => !preferences.value || saving.value);
 const hasUpdate = ref(false);
 // Stay still until the stored state is painted, so indicators do not slide in from defaults.
 const settled = ref(false);
-let statusRead = 0;
 let preferencesRead = 0;
-let inFlightStatusReads = 0;
-let pollTimer: ReturnType<typeof setInterval> | undefined;
 let settleTimer: ReturnType<typeof setTimeout> | undefined;
 
-async function refreshStatus() {
-  const read = ++statusRead;
-  inFlightStatusReads++;
+async function copyRepairCommand() {
   try {
-    const reply = await chrome.runtime.sendMessage({
-      type: BACKGROUND_MESSAGE_TYPES.GET_SERVER_STATUS,
-    });
-    if (read !== statusRead) return;
-    status.value =
-      reply?.success === true
-        ? reply.connected === true && reply.serverStatus?.isRunning === true
-          ? 'online'
-          : 'offline'
-        : 'unavailable';
+    await navigator.clipboard.writeText(repairCommand.value);
+    copyMessage.value = 'Copied';
   } catch {
-    if (read === statusRead) status.value = 'unavailable';
-  } finally {
-    inFlightStatusReads = Math.max(0, inFlightStatusReads - 1);
+    copyMessage.value = 'Select the command to copy it';
   }
 }
 
@@ -117,16 +103,6 @@ function handleStorageChange(changes: Record<string, chrome.storage.StorageChang
   }
 }
 
-function handleRuntimeMessage(message: { type?: string }) {
-  if (message?.type === BACKGROUND_MESSAGE_TYPES.SERVER_STATUS_CHANGED) void refreshStatus();
-}
-
-function handleVisibilityChange() {
-  if (!document.hidden) {
-    void refreshStatus();
-  }
-}
-
 function resolveReleaseUrl(candidate?: string): string {
   if (typeof candidate === 'string' && candidate.startsWith(`${GITHUB_REPO_URL}/releases/`)) {
     return candidate;
@@ -152,29 +128,16 @@ onMounted(() => {
     settleTimer = undefined;
     settled.value = true;
   }, 80);
-  chrome.runtime.onMessage.addListener(handleRuntimeMessage);
   chrome.storage.onChanged.addListener(handleStorageChange);
-  document.addEventListener('visibilitychange', handleVisibilityChange);
-  void refreshStatus();
   void readPreferences();
   void checkForUpdate();
-  pollTimer = setInterval(() => {
-    if (document.hidden || inFlightStatusReads > 0) return;
-    void refreshStatus();
-  }, 3000);
 });
 
 onUnmounted(() => {
-  chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
   chrome.storage.onChanged.removeListener(handleStorageChange);
-  document.removeEventListener('visibilitychange', handleVisibilityChange);
   if (settleTimer !== undefined) {
     clearTimeout(settleTimer);
     settleTimer = undefined;
-  }
-  if (pollTimer !== undefined) {
-    clearInterval(pollTimer);
-    pollTimer = undefined;
   }
 });
 </script>
@@ -185,6 +148,16 @@ onUnmounted(() => {
       <h1>BrowserPaw</h1>
       <span class="connection" :class="status" role="status">{{ statusLabels[status] }}</span>
     </header>
+
+    <section v-if="reason" class="connection-help" aria-label="Connection help">
+      <p role="status">{{ reason }}</p>
+      <code>{{ repairCommand }}</code>
+      <div class="help-actions">
+        <button type="button" @click="copyRepairCommand">Copy command</button>
+        <a href="/options.html" target="_blank" rel="noopener noreferrer">Setup guide</a>
+      </div>
+      <p v-if="copyMessage" role="status">{{ copyMessage }}</p>
+    </section>
 
     <fieldset
       class="controls"
@@ -275,6 +248,14 @@ onUnmounted(() => {
         <i-lucide-github aria-hidden="true" />
         <i-lucide-star class="star" aria-hidden="true" />
       </a>
+      <a
+        v-if="!reason"
+        class="setup-link"
+        href="/options.html"
+        target="_blank"
+        rel="noopener noreferrer"
+        >Setup guide</a
+      >
       <a
         v-if="hasUpdate"
         class="version update"

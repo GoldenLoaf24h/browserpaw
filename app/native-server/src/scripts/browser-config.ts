@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { HOST_NAME } from './constant';
 
 export enum BrowserType {
@@ -197,6 +197,81 @@ export function getBrowserConfig(browser: BrowserType): BrowserConfig {
   };
 }
 
+export function assertSystemRuntimePaths(targets: readonly string[]): void {
+  if (os.platform() === 'win32') {
+    const protectedRoot = path.resolve(process.env.ProgramFiles || 'C:\\Program Files');
+    if (
+      targets.some((target) => {
+        const relative = path.relative(protectedRoot, target);
+        return (
+          !relative ||
+          relative === '..' ||
+          relative.startsWith('..' + path.sep) ||
+          path.isAbsolute(relative)
+        );
+      })
+    )
+      throw new Error('--system requires BROWSERPAW_HOME and Node under Program Files.');
+    const program = [
+      "$ErrorActionPreference = 'Stop'",
+      "$trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')",
+      'foreach ($target in (ConvertFrom-Json $env:BROWSERPAW_SYSTEM_RUNTIME_CHECK)) {',
+      '  while ($target -and -not (Test-Path -LiteralPath $target)) { $target = Split-Path -Parent $target }',
+      '  while ($target) {',
+      '    $acl = Get-Acl -LiteralPath $target',
+      '    if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { exit 2 }',
+      '    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {',
+      "      if ($rule.AccessControlType -eq 'Allow' -and -not ($rule.PropagationFlags -band 2) -and ($rule.FileSystemRights -band 0xd0156) -and $trusted -notcontains $rule.IdentityReference.Value) { exit 3 }",
+      '    }',
+      '    if ($target -eq $env:BROWSERPAW_SYSTEM_RUNTIME_ROOT) { break }',
+      '    $target = Split-Path -Parent $target',
+      '  }',
+      '}',
+    ].join('\n');
+    try {
+      execFileSync(
+        path.join(
+          process.env.SystemRoot || 'C:\\Windows',
+          'System32',
+          'WindowsPowerShell',
+          'v1.0',
+          'powershell.exe',
+        ),
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-EncodedCommand',
+          Buffer.from(program, 'utf16le').toString('base64'),
+        ],
+        {
+          env: {
+            ...process.env,
+            BROWSERPAW_SYSTEM_RUNTIME_CHECK: JSON.stringify(targets),
+            BROWSERPAW_SYSTEM_RUNTIME_ROOT: protectedRoot,
+          },
+          stdio: 'pipe',
+          windowsHide: true,
+          timeout: 10000,
+        },
+      );
+    } catch {
+      throw new Error('--system requires runtime paths writable only by Windows administrators.');
+    }
+    return;
+  }
+  for (const target of targets) {
+    let current = path.resolve(target);
+    for (;;) {
+      const entry = fs.statSync(current, { throwIfNoEntry: false });
+      if (entry && (entry.uid !== 0 || entry.mode & 0o022))
+        throw new Error(`--system requires root-owned runtime paths: ${current}`);
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+}
+
 /**
  * Detect installed browsers on the system
  */
@@ -213,7 +288,10 @@ export function detectInstalledBrowsers(): BrowserType[] {
 
     for (const browser of browsers) {
       try {
-        execSync(`reg query "${browser.registryPath}" 2>nul`, { stdio: 'pipe' });
+        execFileSync('reg.exe', ['query', browser.registryPath], {
+          stdio: 'pipe',
+          windowsHide: true,
+        });
         detectedBrowsers.push(browser.type);
       } catch {
         // Browser not installed
@@ -241,7 +319,7 @@ export function detectInstalledBrowsers(): BrowserType[] {
     for (const browser of browsers) {
       for (const cmd of browser.commands) {
         try {
-          execSync(`which ${cmd} 2>/dev/null`, { stdio: 'pipe' });
+          execFileSync('which', [cmd], { stdio: 'pipe' });
           detectedBrowsers.push(browser.type);
           break; // Found one command, no need to check others
         } catch {

@@ -5,21 +5,15 @@ description: Control the user's Chrome or Chromium through the BrowserPaw CLI an
 
 # BrowserPaw
 
-Run `browserpaw status` to confirm the host and extension are connected. Use `browserpaw search KEYWORD` to find a command offline and `browserpaw help COMMAND` to check its syntax. If setup is needed, use [troubleshooting](references/TROUBLESHOOTING.md).
+Run `browserpaw status` to confirm the host and extension are connected. Use `browserpaw search KEYWORD` to find a command offline and `browserpaw help COMMAND` to check its syntax. For setup, upgrades, or npx, use [troubleshooting](references/TROUBLESHOOTING.md).
 
 For browser history, bookmarks, or site storage, use `browserpaw help data` and [browser data](references/browser-data.md). For network, performance, or CDP work, use `browserpaw help debug` and [debugging](references/debugging.md).
 
-When invoked on demand, the CLI checks npm every 24 hours, installs verified updates under `~/.browserpaw/cli-versions/`, and refreshes the host, bundled recipes, and managed Skills (`BROWSERPAW_NO_AUTO_UPDATE=1` / `BROWSERPAW_NO_UPDATE_CHECK=1` opt out). If auto-update is disabled and stderr reports an update, mention it once after finishing the task before running `browserpaw setup`. Same-major CLI updates (`5.0.x` with extension `>= 5.0.0`) stay compatible without requiring an extension reload; `browserpaw status` reports `extensionUpdateAvailable` or incompatibility for manual updates in `chrome://extensions`. Update plugin-bundled Skills via their Agent's plugin manager.
+## Learned Workflows
 
-For an npx-only installation, use `npx --yes browserpaw@5.0.1` in place of `browserpaw` throughout.
+Before browsing manually, use `browserpaw recipe find <query> --url <url>` for live discovery from `~/.browserpaw`. Inspect inputs with `browserpaw recipe show ID` and run matching workflows with `browserpaw recipe run ID key=value...`. Use `recipe list --all` to find candidates.
 
-## Learned Workflows & Auto-Routing (`~/.browserpaw`)
-
-Before manually browsing a site, check any synced `Learned Workflows` table or run `browserpaw recipe find <query> --url <url>` / `browserpaw recipe list` (offline against `~/.browserpaw`). Trusted bundled read-only skills appear by default with status `bundled` (no `--all` needed); unvalidated custom or proposed candidates require `recipe list --all` and `browserpaw recipe validate ID`. When a recipe matches, inspect inputs with `browserpaw recipe show ID` if needed and run `browserpaw recipe run ID key=value...` directly.
-
-First `browserpaw recipe run ID ...` on a `bundled` skill auto-validates and activates it; newer bundled revisions auto-upgrade with rollback on validation failure, preserving user-created, disabled, and pinned skills. For custom or repaired candidates (`recipe list --all`), run `browserpaw recipe validate ID` once with Chrome connected. Only verified read-only workflows auto-activate; write-capable candidates remain manual.
-
-When you solve a repeatable site workflow that has no learned entry yet (such as a site search or structured page reader), save it into `~/.browserpaw` with `browserpaw recipe save FILE` including `id`, `name`, `description`, `domains`, `keywords`, `inputs`, and `steps` (or propose a verified read-only skill). Saving creates a candidate, which remains discoverable through `recipe list --all` but does not enter automatic routing until validation. Repair one failing step with `browserpaw recipe patch ID --step INDEX -- ARGS...`; the candidate revision is written separately, so a failed repair or validation preserves the active workflow. A failed recipe returns `failedStepIndex`, `failedStep`, `completedSteps`, and a bounded page summary when a temporary task remains available. Never store passwords, cookies, tokens, tab IDs, or observed refs in saved recipes.
+Save or repair repeatable workflows as candidates, then validate read-only steps before activation. See the [recipe contract](references/recipe-contract.md) for authoring and recovery. Keep credentials, tab IDs, and observed refs out of recipes.
 
 ## Interactive Browser Tasks
 
@@ -35,6 +29,8 @@ browserpaw task finish --task TASK_ID
 Use the returned task ID throughout. A task owns pages it opens and preserves borrowed pages. To work on a specific existing page, choose its ID from `browserpaw tabs`, then use `--tab ID` or `task borrow ID --task TASK_ID`. Use `task release` to hand back a page.
 
 Use current observed refs or strict CSS, text, role, and label targets. When a frame ID is known, pass `--frame ID` to a frame-aware action. Observe again after navigation, DOM replacement, or an ambiguous target. For multiline input, use `fill TARGET --input FILE` or pass the literal string after `--`.
+
+For virtualized infinite lists such as X timelines or bookmarks, advance with incremental `scroll --down` steps instead of `--bottom` or large `--by` jumps, and collect and deduplicate visible items after each step so off-screen unmounted rows are not skipped.
 
 Read screenshots with the local image viewer using the returned file path. For coordinates, use `click @X,Y --capture ID` from the current screenshot and the same tab. Use a fresh capture after geometry or page changes.
 

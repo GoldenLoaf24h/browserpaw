@@ -1,6 +1,8 @@
 import { type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import {
+  assertTaskDomainUrl,
+  TaskDomainPolicyError,
   TOOL_NAMES,
   type BatchActionItem,
   type BatchActionResult,
@@ -38,6 +40,7 @@ import {
 } from '@/utils/screenshot-validity';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { startActionNetworkCapture } from '@/utils/action-network-capture';
+import { startActionNetworkObservation } from '@/utils/passive-network-observation';
 import { performPhysicalFill } from './fill-core';
 import { withActionReceipt } from '@/utils/action-receipt';
 import { throwIfAborted, waitWithAbort } from '@/utils/action-abort';
@@ -240,6 +243,12 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
             const frame = await chrome.webNavigation
               ?.getFrame?.({ tabId, frameId: 0 })
               .catch(() => undefined);
+            if (executionGuard?.domainPolicy !== undefined) {
+              const current = await chrome.tabs.get(tabId);
+              assertTaskDomainUrl(executionGuard.domainPolicy, frame?.url);
+              assertTaskDomainUrl(executionGuard.domainPolicy, current?.url);
+              if (current?.pendingUrl) assertTaskDomainUrl(executionGuard.domainPolicy, current.pendingUrl);
+            }
             const observed = navigationWatch?.state;
             if (
               observed?.status === 'pending' ||
@@ -292,14 +301,14 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
             isMac = platform?.os === 'mac';
           } catch {}
 
-          const batchNetCapture = startActionNetworkCapture(tabId, args.captureNetwork);
-          disposeBatchCapture = batchNetCapture.dispose;
-
           const preSignature = await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
             .then((r) => r?.[0]?.result)
             .catch(() => null);
 
           await ensureSnapshotBaseline(tabId, args.includeDelta);
+
+          const batchNetCapture = startActionNetworkObservation(tabId, args, signal);
+          disposeBatchCapture = batchNetCapture.dispose;
 
           actionsLoop: for (let i = 0; i < actions.length; i++) {
             if (signal?.aborted) {
@@ -1267,6 +1276,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                 (stepErr as any)?.status === 'timeout';
               if (stepErr instanceof BatchDocumentChangedError)
                 interruptionCode = 'document_changed';
+              else if (stepErr instanceof TaskDomainPolicyError)
+                interruptionCode = stepErr.code;
               else if (stepErr instanceof BatchPointerTargetError)
                 interruptionCode = 'pointer_target';
               else if (signal?.aborted) interruptionCode = 'cancelled';
@@ -1315,18 +1326,14 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
               )
                 break;
               interruptedReason = error instanceof Error ? error.message : String(error);
-              interruptionCode = signal?.aborted ? 'cancelled' : 'document_changed';
+              interruptionCode = error instanceof TaskDomainPolicyError
+                ? error.code
+                : signal?.aborted ? 'cancelled' : 'document_changed';
               break;
             }
           }
 
-          let networkSettled: boolean | undefined;
-          if (!interruptionCode && args.waitForNetworkQuiescence) {
-            networkSettled = await waitForNetworkQuiescence(
-              tabId,
-              args.quiescenceTimeoutMs || 2000,
-            );
-          }
+          const networkSettled = interruptedReason ? undefined : await batchNetCapture.waitForQuiet();
 
           let batchSettle: any = undefined;
           if (!interruptionCode && args.waitForSettle) {

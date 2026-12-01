@@ -1,5 +1,10 @@
 import { formatErrorForAgent, NativeMessageType } from 'chrome-mcp-shared';
-import { BACKGROUND_MESSAGE_TYPES } from '@/common/message-types';
+import {
+  BACKGROUND_MESSAGE_TYPES,
+  NATIVE_CONNECTION_STATUS_KEY,
+  type NativeConnectionIssue,
+  type NativeConnectionStatus,
+} from '@/common/message-types';
 import { NATIVE_HOST, STORAGE_KEYS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '@/common/constants';
 import { handleCallTool } from './tools';
 import { acquireKeepalive } from './keepalive-manager';
@@ -124,6 +129,7 @@ interface ServerStatus {
   port?: number;
   token?: string;
   lastUpdated: number;
+  issue?: NativeConnectionIssue;
 }
 
 let currentServerStatus: ServerStatus = {
@@ -163,15 +169,37 @@ async function loadServerStatus(): Promise<ServerStatus> {
 /**
  * Broadcast server status change to all listeners
  */
-function broadcastServerStatusChange(status: ServerStatus): void {
-  chrome.runtime
-    .sendMessage({
+function publicConnectionStatus(): NativeConnectionStatus {
+  const { isRunning, port, lastUpdated, issue } = currentServerStatus;
+  const connected = nativePort !== null;
+  return {
+    connected,
+    serverStatus: { isRunning: connected && isRunning, port, lastUpdated, issue },
+  };
+}
+
+async function broadcastServerStatusChange(): Promise<void> {
+  const payload = publicConnectionStatus();
+  try {
+    await chrome.storage.session.set({ [NATIVE_CONNECTION_STATUS_KEY]: payload });
+  } catch {}
+  try {
+    await chrome.runtime.sendMessage({
       type: BACKGROUND_MESSAGE_TYPES.SERVER_STATUS_CHANGED,
-      payload: status,
-    })
-    .catch(() => {
-      // Ignore errors if no listeners are present
+      payload,
     });
+  } catch {}
+}
+
+function nativeConnectionIssue(error: unknown): NativeConnectionIssue {
+  const message = error instanceof Error ? error.message : error;
+  if (typeof message !== 'string') return 'native_disconnected';
+  if (/specified native messaging host not found/i.test(message)) return 'host_missing';
+  if (/access to the specified native messaging host is forbidden/i.test(message)) {
+    return 'host_forbidden';
+  }
+  if (/failed to start native messaging host/i.test(message)) return 'host_start_failed';
+  return 'native_disconnected';
 }
 
 // ==================== Port Normalization ====================
@@ -349,19 +377,20 @@ function scheduleReconnect(reason: string): void {
 /**
  * Mark server as stopped and broadcast the change.
  */
-async function markServerStopped(reason: string): Promise<void> {
+async function markServerStopped(issue: NativeConnectionIssue): Promise<void> {
   currentServerStatus = {
     isRunning: false,
     port: currentServerStatus.port,
     lastUpdated: Date.now(),
+    issue,
   };
   try {
     await saveServerStatus(currentServerStatus);
   } catch {
     // Ignore
   }
-  broadcastServerStatusChange(currentServerStatus);
-  console.debug(`${LOG_PREFIX} Server marked stopped (${reason})`);
+  void broadcastServerStatusChange();
+  console.debug(`${LOG_PREFIX} Server marked stopped (${issue})`);
 }
 
 // ==================== Core Ensure Function ====================
@@ -410,7 +439,7 @@ export async function ensureNativeConnected(
       try {
         wedgedPort.disconnect();
       } catch {}
-      await markServerStopped('wedged_port_replaced');
+      await markServerStopped('handshake_timeout');
     }
 
     // Get the port to use
@@ -470,6 +499,7 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
   }
 
   if (typeof chrome === 'undefined' || typeof chrome.runtime?.connectNative !== 'function') {
+    if (typeof chrome !== 'undefined') void markServerStopped('native_messaging_unavailable');
     return false;
   }
 
@@ -510,7 +540,7 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
       await saveServerStatus(nextStatus);
       if (!isCurrentPort()) return;
       currentServerStatus = nextStatus;
-      broadcastServerStatusChange(currentServerStatus);
+      void broadcastServerStatusChange();
       resetReconnectState();
     };
 
@@ -803,19 +833,20 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
             await saveServerStatus(nextStatus);
             if (!isCurrentPort()) return;
             currentServerStatus = nextStatus;
-            broadcastServerStatusChange(currentServerStatus);
+            void broadcastServerStatusChange();
           }
         } else if (message.type === NativeMessageType.SERVER_STOPPED) {
           clearHandshakeTimer();
-          const nextStatus = {
+          const nextStatus: ServerStatus = {
             isRunning: false,
             port: currentServerStatus.port, // Keep last known port for reconnection
             lastUpdated: Date.now(),
+            issue: 'server_stopped',
           };
           await saveServerStatus(nextStatus);
           if (!isCurrentPort()) return;
           currentServerStatus = nextStatus;
-          broadcastServerStatusChange(currentServerStatus);
+          void broadcastServerStatusChange();
           console.log(SUCCESS_MESSAGES.SERVER_STOPPED);
         } else if (
           message.type === NativeMessageType.ERROR_FROM_NATIVE_HOST ||
@@ -890,7 +921,8 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
     connectedPort.onDisconnect.addListener(() => {
       if (!isCurrentPort()) return;
       clearHandshakeTimer();
-      console.warn(ERROR_MESSAGES.NATIVE_DISCONNECTED, chrome.runtime.lastError);
+      const issue = nativeConnectionIssue(chrome.runtime.lastError?.message);
+      console.warn(ERROR_MESSAGES.NATIVE_DISCONNECTED, issue);
       nativePort = null;
 
       // Fail and clean up all pending file operations immediately
@@ -913,7 +945,7 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
       activeToolCalls.clear();
 
       // Mark server as stopped since native host disconnection means server is down
-      void markServerStopped('native_port_disconnected');
+      void markServerStopped(issue);
 
       // Handle reconnection based on disconnect reason
       if (manualDisconnect) {
@@ -935,8 +967,11 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
     // Chrome may return a Port but disconnect immediately if native host is missing.
     return true;
   } catch (error) {
-    console.warn(ERROR_MESSAGES.NATIVE_CONNECTION_FAILED, error);
+    const detectedIssue = nativeConnectionIssue(error);
+    const issue = detectedIssue === 'native_disconnected' ? 'host_start_failed' : detectedIssue;
+    console.warn(ERROR_MESSAGES.NATIVE_CONNECTION_FAILED, issue);
     nativePort = null;
+    void markServerStopped(issue);
     return false;
   }
 }
@@ -945,10 +980,13 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
  * Initialize native host listeners and load initial state
  */
 export const initNativeHostListener = () => {
+  const initialStatus = currentServerStatus;
   // Initialize server status from storage
   loadServerStatus()
     .then((status) => {
-      currentServerStatus = status;
+      if (currentServerStatus !== initialStatus) return;
+      currentServerStatus = { ...status, isRunning: false };
+      void broadcastServerStatusChange();
     })
     .catch((error) => {
       console.error(ERROR_MESSAGES.SERVER_STATUS_LOAD_FAILED, error);
@@ -1083,8 +1121,7 @@ export const initNativeHostListener = () => {
     if (message.type === BACKGROUND_MESSAGE_TYPES.GET_SERVER_STATUS) {
       sendResponse({
         success: true,
-        serverStatus: currentServerStatus,
-        connected: nativePort !== null,
+        ...publicConnectionStatus(),
       });
       return true;
     }
@@ -1103,13 +1140,12 @@ export const initNativeHostListener = () => {
                 lastUpdated: Date.now(),
               };
               await saveServerStatus(currentServerStatus);
-              broadcastServerStatusChange(currentServerStatus);
+              void broadcastServerStatusChange();
             }
           }
           sendResponse({
             success: true,
-            serverStatus: currentServerStatus,
-            connected: nativePort !== null,
+            ...publicConnectionStatus(),
           });
         })
         .catch((error) => {
@@ -1117,8 +1153,7 @@ export const initNativeHostListener = () => {
           sendResponse({
             success: false,
             error: ERROR_MESSAGES.SERVER_STATUS_LOAD_FAILED,
-            serverStatus: currentServerStatus,
-            connected: nativePort !== null,
+            ...publicConnectionStatus(),
           });
         });
       return true;

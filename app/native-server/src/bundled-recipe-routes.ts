@@ -66,6 +66,26 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
     { hosts: github, paths: ['/search?q={{query}}&type=repositories'] },
     { hosts: ['api.github.com'], paths: ['/search/repositories?q={{query}}'] },
   ],
+  'mdn-search': [
+    {
+      hosts: ['developer.mozilla.org'],
+      paths: ['/en-US/search?q={{query}}', '/api/v1/search?q={{query}}'],
+    },
+  ],
+  'npm-compare': [
+    { hosts: ['npmjs.com'], paths: ['/package/{{package}}', '/package/{{scope}}/{{package}}'] },
+    {
+      hosts: ['registry.npmjs.org'],
+      paths: ['/{{package}}/latest', '/{{scope}}/{{package}}/latest'],
+    },
+    {
+      hosts: ['api.npmjs.org'],
+      paths: [
+        '/downloads/point/last-week/{{package}}',
+        '/downloads/point/last-week/{{scope}}/{{package}}',
+      ],
+    },
+  ],
   'reddit-post-read': [{ hosts: reddit, paths: ['/r/{{subreddit}}/comments/{{postId}}/**'] }],
   'reddit-subreddit-posts': [
     {

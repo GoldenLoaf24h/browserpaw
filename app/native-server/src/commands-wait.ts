@@ -2,7 +2,7 @@ import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
 import { tryParseCallResult } from './browser-tasks';
 import type { CommandContext } from './command-context';
 import { commandFailed } from './command-result';
-import { argumentCount, CommandError } from './command-utils';
+import { argumentCount, CommandError, integer } from './command-utils';
 
 export interface UrlExpectationMatch {
   matched: boolean;
@@ -100,8 +100,39 @@ export async function dispatchWait(
   const [first] = command.operands;
   const { run, batchAction, target, frameId, timeoutMs } = context;
   argumentCount(command, 0, 1);
-  if ([first, options.text, options.url].filter((part) => part !== undefined).length !== 1)
-    throw new CommandError('Provide one target, --text TEXT, or --url URL.');
+  if (
+    [first, options.text, options.url, options.response].filter((part) => part !== undefined)
+      .length !== 1
+  )
+    throw new CommandError('Provide one target, --text TEXT, --url URL, or --response PATTERN.');
+  if (options.status !== undefined && options.response === undefined)
+    throw new CommandError('--status requires --response.');
+  if (options.response !== undefined) {
+    if (options.gone || frameId !== undefined)
+      throw new CommandError(
+        '--response waits for a tab-level response and cannot use --gone or --frame.',
+      );
+    const pattern = options.response;
+    if (typeof pattern !== 'string' || !pattern.trim() || pattern.length > 256)
+      throw new CommandError('Response pattern must have 1 to 256 characters.');
+    if (pattern.startsWith('/') && pattern.endsWith('/') && pattern.length >= 2) {
+      const expression = pattern.slice(1, -1);
+      if (!expression) throw new CommandError('Response regular expression cannot be empty.');
+      try {
+        void new RegExp(expression);
+      } catch {
+        throw new CommandError('Invalid response regular expression.');
+      }
+    }
+    return run('chrome_network_capture', {
+      action: 'wait',
+      responsePattern: pattern,
+      ...(options.status === undefined
+        ? {}
+        : { status: integer(options.status, 'HTTP status', 100, 599) }),
+      timeoutMs: timeoutMs ?? 10000,
+    });
+  }
   if (first) {
     return batchAction({
       type: 'assert',

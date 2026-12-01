@@ -27,6 +27,13 @@ export function argumentCount(command: ParsedCommand, minimum: number, maximum =
     throw new CommandError(`Incorrect operands. Run browserpaw help ${command.name}.`);
 }
 
+export function isOfflineRecipeCommand(command: ParsedCommand): boolean {
+  return (
+    ['recipe lint', 'recipe export', 'recipe install', 'recipe rollback'].includes(command.name) ||
+    (command.name === 'recipe validate' && command.options['dry-run'] === true)
+  );
+}
+
 const STANDALONE_COMMANDS = new Set([
   'setup',
   'status',
@@ -38,6 +45,7 @@ const STANDALONE_COMMANDS = new Set([
 ]);
 
 export function assertBatchStep({ name, options }: ParsedCommand): void {
+  if (options.reveal) throw new CommandError('--reveal is available only on direct commands.');
   if (
     STANDALONE_COMMANDS.has(name) ||
     isProfileCommand(name) ||
