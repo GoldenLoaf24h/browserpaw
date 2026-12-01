@@ -11,6 +11,11 @@ import {
 } from './index-state';
 import { collapseNestedLocatorMatches, isLocatorCandidateVisible } from './locators';
 import { inPageFindSmartScrollTarget } from './smart-scroll';
+import {
+  computeOverlapSafeScrollStep,
+  isVirtualizedScrollContainer,
+  measureUnoccludedScrollSpan,
+} from './virtualized-scroll';
 
 const MAX_STEPS = 1000;
 const MAX_STEP_PX = 100_000;
@@ -108,27 +113,67 @@ export async function inPageScrollUntilFound(
     container = matches[0];
   }
 
-  const containerVisibleHeight = () => {
+  const measureEffectiveSpan = () => {
+    const win =
+      container?.ownerDocument?.defaultView ??
+      (typeof window !== 'undefined' ? window : (globalThis as any).window);
+    const viewportWidth = win?.innerWidth || 800;
+    const viewportHeight = win?.innerHeight || 600;
+
     if (!container) {
-      return typeof window !== 'undefined' ? window.innerHeight || 600 : 600;
+      const span = win
+        ? measureUnoccludedScrollSpan(
+            null,
+            { left: 0, top: 0, width: viewportWidth, height: viewportHeight },
+            win,
+          )
+        : { height: viewportHeight };
+      return span.height || viewportHeight;
     }
+
     const rect =
       typeof container.getBoundingClientRect === 'function'
         ? container.getBoundingClientRect()
         : null;
-    const viewportHeight = typeof window !== 'undefined' ? window.innerHeight || 600 : 600;
-    const clippedHeight = rect
-      ? Math.max(0, Math.min(rect.bottom, viewportHeight) - Math.max(rect.top, 0))
-      : 0;
-    return Math.max(
+    const clippedTop = rect ? Math.max(0, rect.top) : 0;
+    const clippedBottom = rect ? Math.min(rect.bottom, viewportHeight) : 0;
+    const clippedHeight = Math.max(0, clippedBottom - clippedTop);
+    const rawHeight = Math.max(
       1,
       Math.min(container.clientHeight || 0, clippedHeight || container.clientHeight || 0),
     );
+    if (!win) return rawHeight;
+
+    const spanBox =
+      rect && clippedHeight > 0
+        ? {
+            left: Math.max(0, rect.left),
+            top: clippedTop,
+            width: Math.max(1, Math.min(rect.right, viewportWidth) - Math.max(0, rect.left)),
+            height: rawHeight,
+          }
+        : {
+            left: 0,
+            top: 0,
+            width: Math.max(1, container.clientWidth || viewportWidth),
+            height: rawHeight,
+          };
+    const span = measureUnoccludedScrollSpan(container, spanBox, win);
+    return Math.max(1, Math.min(rawHeight, span.height || rawHeight));
   };
 
-  const stepPx =
+  const computeDefaultStepPx = () => {
+    const doc = container?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const isVirtualized = doc ? isVirtualizedScrollContainer(container ?? null, doc) : false;
+    return Math.max(
+      40,
+      computeOverlapSafeScrollStep(measureEffectiveSpan(), isVirtualized, 'default'),
+    );
+  };
+
+  let stepPx =
     options?.stepPx === undefined
-      ? Math.max(40, Math.round(containerVisibleHeight() * 0.8))
+      ? computeDefaultStepPx()
       : Math.min(Math.max(1, options.stepPx), MAX_STEP_PX);
 
   const expectedRole = options?.role?.trim().toLowerCase();
@@ -386,6 +431,9 @@ export async function inPageScrollUntilFound(
               const candidate = querySelectorDeep(smart.selector);
               if (candidate instanceof HTMLElement) {
                 container = candidate;
+                if (options?.stepPx === undefined) {
+                  stepPx = computeDefaultStepPx();
+                }
                 lastPos = getScrollPos();
                 lastSnapshot = contentSnapshot();
                 lastMutationCount = mutationCount;

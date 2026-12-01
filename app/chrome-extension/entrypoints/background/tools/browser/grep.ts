@@ -282,8 +282,8 @@ export class GrepTool extends BaseBrowserToolExecutor {
               {
                 query: args.query,
                 isRegex: args.isRegex,
-                maxSteps: args.maxSteps ?? 10,
-                stepPx: args.stepPx ?? 800,
+                maxSteps: args.maxSteps ?? 16,
+                ...(args.stepPx !== undefined ? { stepPx: args.stepPx } : {}),
               },
             ],
             20000,

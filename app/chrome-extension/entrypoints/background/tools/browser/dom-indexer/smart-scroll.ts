@@ -4,6 +4,7 @@ import { findIndexedElement } from './index-state';
 import { computeInteractionScope } from './modal-scope';
 import { deepElementFromPoint } from './pointer-reachability';
 import { indexElement } from './index-state';
+import { isVirtualizedScrollContainer, measureUnoccludedScrollSpan } from './virtualized-scroll';
 
 export type SmartScrollDirection = 'down' | 'up' | 'left' | 'right' | 'top' | 'bottom';
 
@@ -25,6 +26,9 @@ export interface SmartScrollTargetInfo {
   scrollHeight: number;
   clientWidth: number;
   clientHeight: number;
+  unoccludedWidth?: number;
+  unoccludedHeight?: number;
+  isVirtualized?: boolean;
   canScrollDown: boolean;
   canScrollUp: boolean;
   canScrollRight: boolean;
@@ -364,6 +368,12 @@ export function inPageFindSmartScrollTarget(options?: {
     const clientHeight = el.clientHeight || 0;
     const clientWidth = el.clientWidth || 0;
     const horizontal = horizontalScrollRemaining(el, scrollLeft, scrollWidth, clientWidth);
+    const spanBox = clipped
+      ? { left: clipped.left, top: clipped.top, width: clipped.width, height: clipped.height }
+      : { left: 0, top: 0, width: clientWidth, height: clientHeight };
+    const win = el.ownerDocument?.defaultView ?? window;
+    const unoccluded = measureUnoccludedScrollSpan(el, spanBox, win);
+    const isVirtualized = isVirtualizedScrollContainer(el, el.ownerDocument ?? document);
     return {
       found: true,
       isWindow: false,
@@ -380,6 +390,9 @@ export function inPageFindSmartScrollTarget(options?: {
       scrollHeight,
       clientWidth,
       clientHeight,
+      unoccludedWidth: unoccluded.width || clientWidth,
+      unoccludedHeight: unoccluded.height || clientHeight,
+      isVirtualized,
       canScrollDown: scrollTop + clientHeight < scrollHeight - 0.5,
       canScrollUp: scrollTop > 0.5,
       canScrollRight: horizontal.right > 0.5,
@@ -390,11 +403,20 @@ export function inPageFindSmartScrollTarget(options?: {
   };
 
   const buildWindowInfo = (): SmartScrollTargetInfo => {
-    const { doc, scrollX, scrollY, clientWidth, clientHeight, scrollWidth, scrollHeight } =
+    const { win, doc, scrollX, scrollY, clientWidth, clientHeight, scrollWidth, scrollHeight } =
       windowMetrics();
     const horizontal = horizontalScrollRemaining(doc, scrollX, scrollWidth, clientWidth);
     const canScrollDown = scrollY + clientHeight < scrollHeight - 0.5;
     const canScrollUp = scrollY > 0.5;
+    const unoccluded = measureUnoccludedScrollSpan(
+      null,
+      { left: 0, top: 0, width: clientWidth, height: clientHeight },
+      win,
+    );
+    const isVirtualized = isVirtualizedScrollContainer(
+      null,
+      doc?.ownerDocument ?? win?.document ?? document,
+    );
     return {
       found: true,
       isWindow: true,
@@ -409,6 +431,9 @@ export function inPageFindSmartScrollTarget(options?: {
       scrollHeight,
       clientWidth,
       clientHeight,
+      unoccludedWidth: unoccluded.width || clientWidth,
+      unoccludedHeight: unoccluded.height || clientHeight,
+      isVirtualized,
       canScrollDown,
       canScrollUp,
       canScrollRight: horizontal.right > 0.5,

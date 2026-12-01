@@ -13,6 +13,7 @@ import { waitForPageSettle } from '@/utils/action-watchdog';
 import { executeInPage } from './in-page-engine';
 import { scrollUntilFoundTool, type ScrollUntilFoundParams } from './scroll-until-found';
 import type { SmartScrollDirection, SmartScrollTargetInfo } from './dom-indexer/smart-scroll';
+import { computeOverlapSafeScrollStep } from './dom-indexer/virtualized-scroll';
 import { parseUnifiedCoordinate, type PolymorphicCoordinate } from '@/utils/coordinate-parser';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { animateAgentCursor } from './agent-cursor';
@@ -163,8 +164,21 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
         const performEdgeJump = edgeScroll && (!hasExplicitAmount || args.toEdge === true);
 
         let pixelDistance: number;
-        const refHeight = target.isWindow ? target.height : target.clientHeight;
-        const refWidth = target.isWindow ? target.width : target.clientWidth;
+        const refHeight =
+          target.unoccludedHeight && target.unoccludedHeight > 0
+            ? target.unoccludedHeight
+            : target.isWindow
+              ? target.height
+              : target.clientHeight;
+        const refWidth =
+          target.unoccludedWidth && target.unoccludedWidth > 0
+            ? target.unoccludedWidth
+            : target.isWindow
+              ? target.width
+              : target.clientWidth;
+        const axisSpan =
+          axisDirection === 'left' || axisDirection === 'right' ? refWidth : refHeight;
+        const isVirtualized = Boolean(target.isVirtualized);
 
         if (performEdgeJump) {
           pixelDistance =
@@ -175,18 +189,16 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
                   Math.round(target.scrollHeight - target.clientHeight - target.scrollTop),
                 );
         } else if (args.amount === 'half_page') {
-          pixelDistance = Math.round(
-            (axisDirection === 'left' || axisDirection === 'right' ? refWidth : refHeight) * 0.5,
-          );
-        } else if (args.amount === 'page' || args.amount === undefined) {
-          pixelDistance = Math.round(
-            (axisDirection === 'left' || axisDirection === 'right' ? refWidth : refHeight) * 0.85,
-          );
+          pixelDistance = computeOverlapSafeScrollStep(axisSpan, isVirtualized, 'half_page');
+        } else if (args.amount === 'page') {
+          pixelDistance = computeOverlapSafeScrollStep(axisSpan, isVirtualized, 'page');
+        } else if (args.amount === undefined) {
+          pixelDistance = computeOverlapSafeScrollStep(axisSpan, isVirtualized, 'default');
         } else {
           pixelDistance =
             Number.isFinite(parsedAmount) && parsedAmount > 0
               ? parsedAmount
-              : Math.round(refHeight * 0.85);
+              : computeOverlapSafeScrollStep(axisSpan, isVirtualized, 'default');
         }
 
         let deltaX = 0;
@@ -464,6 +476,7 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
                     tagName: target.tagName,
                     selector: target.selector,
                     coordinate: { x: target.x, y: target.y },
+                    ...(target.isVirtualized ? { isVirtualized: true } : {}),
                   },
                   container: {
                     scrollTop: currentScrollTop,
