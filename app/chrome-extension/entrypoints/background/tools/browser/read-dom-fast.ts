@@ -46,6 +46,7 @@ export async function readFastDOM(
     viewportThreshold: args.viewportThreshold,
     viewportOnly: args.viewportOnly,
     activeViewportOnly: args.activeViewportOnly,
+    mainOnly: args.mainOnly,
     isolateModal: args.isolateModal,
     limit: args.limit,
     maxTextLength: args.maxTextLength,

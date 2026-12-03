@@ -7,6 +7,7 @@ import {
   type BatchActionItem,
   type BatchActionResult,
   type CaptureNetworkOptions,
+  type RecordedLocator,
 } from 'chrome-mcp-shared';
 import { parseElementIndex } from './dom-indexer/index-state';
 import { DIAGNOSTIC_REFRESH_GUIDANCE } from './dom-indexer/inpage-diagnostics';
@@ -19,7 +20,6 @@ import {
   raceCdp as raceCdpBatch,
   DialogOpenedError,
   createDialogInterruptResponse,
-  createMousePressGuard,
   isCdpOutcomeUncertainError,
 } from '@/utils/race-cdp';
 import { resolveTargetLocation, formatLocatorDiagnostics } from './unified-locator';
@@ -38,7 +38,6 @@ import {
   ensureScreenshotValidityHydrated,
   validateScreenshotCoordinateBinding,
 } from '@/utils/screenshot-validity';
-import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { startActionNetworkCapture } from '@/utils/action-network-capture';
 import { startActionNetworkObservation } from '@/utils/passive-network-observation';
 import { performPhysicalFill } from './fill-core';
@@ -47,7 +46,6 @@ import {
   unverifiedNativeChoice,
   verifyNativeChoiceCommitment,
 } from './interact-pointer';
-import { withActionReceipt } from '@/utils/action-receipt';
 import { throwIfAborted, waitWithAbort } from '@/utils/action-abort';
 import { watchActionNavigation } from '@/utils/action-navigation';
 import { snapshotCacheManager } from '@/utils/snapshot-cache-manager';
@@ -56,6 +54,15 @@ import {
   makeInteractionOutcome,
 } from '@/utils/interaction-outcome';
 import { pressBatchKey } from './batch-key-actions';
+import {
+  captureRecordedLocator,
+  dispatchActionPress,
+  hasTrustedActionClick,
+  readPointerEvidence,
+  runBrowserAction,
+  sampleActionSignature,
+  settleBrowserAction,
+} from './action-pipeline';
 import {
   evaluateBatchAssertion,
   extractBatchValue,
@@ -227,373 +234,387 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
       const tabId = tab.id;
       tabFaviconManager.markTabActive(tabId);
 
-      return await sessionTabAffinity.runSerialized(tabId, () =>
-        withActionReceipt(tabId, async () => {
-          const executionGuard = context?.taskExecutionGuard;
-          const trackDocument =
-            executionGuard !== undefined ||
-            (actions.length > 1 && typeof chrome.webNavigation?.getFrame === 'function');
-          const navigationWatch = trackDocument ? watchActionNavigation(tabId) : undefined;
-          stopDocumentWatch = navigationWatch?.stop;
-          let expectedDocumentId = executionGuard?.documentId;
-          let observedNavigation: ReturnType<typeof watchActionNavigation>['state'];
-          const assertBatchDocument = async () => {
-            throwIfAborted(signal, 'before a batch action');
-            if (!trackDocument) return;
-            if (executionGuard && executionGuard.tabId !== tabId) {
-              throw new BatchDocumentChangedError(
-                'Resolved batch tab differs from the guarded tab',
-              );
-            }
-            const frame = await chrome.webNavigation
-              ?.getFrame?.({ tabId, frameId: 0 })
-              .catch(() => undefined);
-            if (executionGuard?.domainPolicy !== undefined) {
-              const current = await chrome.tabs.get(tabId);
-              assertTaskDomainUrl(executionGuard.domainPolicy, frame?.url);
-              assertTaskDomainUrl(executionGuard.domainPolicy, current?.url);
-              if (current?.pendingUrl) assertTaskDomainUrl(executionGuard.domainPolicy, current.pendingUrl);
-            }
-            const observed = navigationWatch?.state;
+      return await runBrowserAction(tabId, async () => {
+        const executionGuard = context?.taskExecutionGuard;
+        const trackDocument =
+          executionGuard !== undefined ||
+          (actions.length > 1 && typeof chrome.webNavigation?.getFrame === 'function');
+        const navigationWatch = trackDocument ? watchActionNavigation(tabId) : undefined;
+        stopDocumentWatch = navigationWatch?.stop;
+        let expectedDocumentId = executionGuard?.documentId;
+        let observedNavigation: ReturnType<typeof watchActionNavigation>['state'];
+        const assertBatchDocument = async () => {
+          throwIfAborted(signal, 'before a batch action');
+          if (!trackDocument) return;
+          if (executionGuard && executionGuard.tabId !== tabId) {
+            throw new BatchDocumentChangedError('Resolved batch tab differs from the guarded tab');
+          }
+          const frame = await chrome.webNavigation
+            ?.getFrame?.({ tabId, frameId: 0 })
+            .catch(() => undefined);
+          if (executionGuard?.domainPolicy !== undefined) {
+            const current = await chrome.tabs.get(tabId);
+            assertTaskDomainUrl(executionGuard.domainPolicy, frame?.url);
+            assertTaskDomainUrl(executionGuard.domainPolicy, current?.url);
+            if (current?.pendingUrl)
+              assertTaskDomainUrl(executionGuard.domainPolicy, current.pendingUrl);
+          }
+          const observed = navigationWatch?.state;
+          if (
+            observed?.status === 'pending' ||
+            (expectedDocumentId && frame?.documentId && frame.documentId !== expectedDocumentId)
+          ) {
+            observedNavigation =
+              observed?.status === 'pending'
+                ? observed
+                : { status: 'committed', documentId: frame!.documentId! };
+            throw new BatchDocumentChangedError('The main document changed during the batch');
+          }
+          if (
+            !frame?.documentId ||
+            (frame.documentLifecycle && frame.documentLifecycle !== 'active')
+          ) {
+            throw new BatchDocumentChangedError('The current main document could not be verified');
+          }
+          expectedDocumentId ??= frame.documentId;
+        };
+        const initialUrl = tab.url || '';
+        const actionResults: Array<{
+          actionIndex: number;
+          success: boolean;
+          status?: 'success' | 'failed' | 'unknown';
+          retry?: boolean;
+          requestDispatched?: boolean;
+          error?: string;
+          occludedBy?: string;
+          output?: any;
+        }> = [];
+        const extractedData: Record<string, string> = {};
+        const assertions: Array<{
+          actionIndex: number;
+          passed: boolean;
+          condition?: string;
+          error?: string;
+        }> = [];
+        let interruptedReason: string | undefined;
+        let unknownOutcome = false;
+        let dialogInterrupt: DialogOpenedError | undefined;
+        let dispatchedActions = 0;
+        let interruptionCode: string | undefined;
+        let spaDriftNotice: string | undefined;
+        let recordedLocator: RecordedLocator | undefined;
+        let recordedClickDelivered = false;
+
+        let isMac = false;
+        try {
+          const platform = await chrome.runtime.getPlatformInfo();
+          isMac = platform?.os === 'mac';
+        } catch {}
+
+        const preSignature = await sampleActionSignature(tabId);
+
+        await ensureSnapshotBaseline(tabId, args.includeDelta);
+
+        const batchNetCapture = startActionNetworkObservation(tabId, args, signal);
+        disposeBatchCapture = batchNetCapture.dispose;
+
+        actionsLoop: for (let i = 0; i < actions.length; i++) {
+          if (signal?.aborted) {
+            interruptedReason = 'Batch cancelled before the next step';
+            interruptionCode = 'cancelled';
+            break;
+          }
+          const item = actions[i];
+          let stepDispatchedCount = 0;
+          if (item && typeof item === 'object') {
             if (
-              observed?.status === 'pending' ||
-              (expectedDocumentId && frame?.documentId && frame.documentId !== expectedDocumentId)
+              typeof (item as any).index === 'string' &&
+              /^-?\d+$/.test((item as any).index.trim())
             ) {
-              observedNavigation =
-                observed?.status === 'pending'
-                  ? observed
-                  : { status: 'committed', documentId: frame!.documentId! };
-              throw new BatchDocumentChangedError('The main document changed during the batch');
+              item.index = parseInt((item as any).index.trim(), 10);
             }
-            if (
-              !frame?.documentId ||
-              (frame.documentLifecycle && frame.documentLifecycle !== 'active')
-            ) {
-              throw new BatchDocumentChangedError(
-                'The current main document could not be verified',
-              );
+            if (typeof (item as any).pressEnter === 'string') {
+              item.pressEnter = (item as any).pressEnter.trim() === 'true';
             }
-            expectedDocumentId ??= frame.documentId;
-          };
-          const initialUrl = tab.url || '';
-          const actionResults: Array<{
-            actionIndex: number;
-            success: boolean;
-            status?: 'success' | 'failed' | 'unknown';
-            retry?: boolean;
-            requestDispatched?: boolean;
-            error?: string;
-            occludedBy?: string;
-            output?: any;
-          }> = [];
-          const extractedData: Record<string, string> = {};
-          const assertions: Array<{
-            actionIndex: number;
-            passed: boolean;
-            condition?: string;
-            error?: string;
-          }> = [];
-          let interruptedReason: string | undefined;
-          let unknownOutcome = false;
-          let dialogInterrupt: DialogOpenedError | undefined;
-          let dispatchedActions = 0;
-          let interruptionCode: string | undefined;
-          let spaDriftNotice: string | undefined;
-
-          let isMac = false;
-          try {
-            const platform = await chrome.runtime.getPlatformInfo();
-            isMac = platform?.os === 'mac';
-          } catch {}
-
-          const preSignature = await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
-            .then((r) => r?.[0]?.result)
-            .catch(() => null);
-
-          await ensureSnapshotBaseline(tabId, args.includeDelta);
-
-          const batchNetCapture = startActionNetworkObservation(tabId, args, signal);
-          disposeBatchCapture = batchNetCapture.dispose;
-
-          actionsLoop: for (let i = 0; i < actions.length; i++) {
-            if (signal?.aborted) {
-              interruptedReason = 'Batch cancelled before the next step';
-              interruptionCode = 'cancelled';
-              break;
+            if (typeof (item as any).submit === 'string') {
+              (item as any).submit = (item as any).submit.trim() === 'true';
             }
-            const item = actions[i];
-            let stepDispatchedCount = 0;
-            if (item && typeof item === 'object') {
-              if (
-                typeof (item as any).index === 'string' &&
-                /^-?\d+$/.test((item as any).index.trim())
-              ) {
-                item.index = parseInt((item as any).index.trim(), 10);
-              }
-              if (typeof (item as any).pressEnter === 'string') {
-                item.pressEnter = (item as any).pressEnter.trim() === 'true';
-              }
-              if (typeof (item as any).submit === 'string') {
-                (item as any).submit = (item as any).submit.trim() === 'true';
-              }
-              if (typeof (item as any).clear === 'string') {
-                item.clear = (item as any).clear.trim() === 'true';
-              }
+            if (typeof (item as any).clear === 'string') {
+              item.clear = (item as any).clear.trim() === 'true';
             }
-            // Runtime URL drift guard: verify URL has not navigated to a different origin
-            const currentTab = await chrome.tabs.get(tabId).catch(() => null);
-            if (!currentTab) {
-              interruptedReason = `Tab was closed during batch execution`;
+          }
+          // Runtime URL drift guard: verify URL has not navigated to a different origin
+          const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+          if (!currentTab) {
+            interruptedReason = `Tab was closed during batch execution`;
+            batchNetCapture.dispose();
+            break;
+          }
+          if (currentTab.url !== initialUrl) {
+            let sameOrigin = false;
+            try {
+              const initOrigin = new URL(initialUrl).origin;
+              const curOrigin = currentTab.url ? new URL(currentTab.url).origin : '';
+              if (initOrigin === curOrigin && curOrigin !== '') {
+                sameOrigin = true;
+              }
+            } catch {}
+
+            if (!sameOrigin) {
+              interruptedReason = `Page URL changed or tab navigated to different origin during batch execution (from "${initialUrl}" to "${currentTab.url}")`;
               batchNetCapture.dispose();
               break;
+            } else {
+              // SPA path/hash navigation within the same origin: do not abort
+              spaDriftNotice = `SPA navigation detected within origin (from "${initialUrl}" to "${currentTab.url}")`;
             }
-            if (currentTab.url !== initialUrl) {
-              let sameOrigin = false;
-              try {
-                const initOrigin = new URL(initialUrl).origin;
-                const curOrigin = currentTab.url ? new URL(currentTab.url).origin : '';
-                if (initOrigin === curOrigin && curOrigin !== '') {
-                  sameOrigin = true;
-                }
-              } catch {}
+          }
 
-              if (!sameOrigin) {
-                interruptedReason = `Page URL changed or tab navigated to different origin during batch execution (from "${initialUrl}" to "${currentTab.url}")`;
-                batchNetCapture.dispose();
-                break;
-              } else {
-                // SPA path/hash navigation within the same origin: do not abort
-                spaDriftNotice = `SPA navigation detected within origin (from "${initialUrl}" to "${currentTab.url}")`;
-              }
+          const itemNetCapture = startActionNetworkCapture(tabId, item.captureNetwork);
+          try {
+            // Precise scheduling: optional absolute epoch-ms deadline per action
+            if (typeof item.at === 'number' && item.at > Date.now()) {
+              await waitWithAbort(
+                item.at! - Date.now(),
+                signal,
+                'while waiting for a batch action',
+              );
             }
 
-            const itemNetCapture = startActionNetworkCapture(tabId, item.captureNetwork);
-            try {
-              // Precise scheduling: optional absolute epoch-ms deadline per action
-              if (typeof item.at === 'number' && item.at > Date.now()) {
-                await waitWithAbort(
-                  item.at! - Date.now(),
-                  signal,
-                  'while waiting for a batch action',
+            await assertBatchDocument();
+            if (isMutatingBatchAction(item.type)) mutationAttempted = true;
+            let stepOutput: any;
+
+            switch (item.type) {
+              case 'click':
+              case 'double_click':
+              case 'right_click':
+              case 'hover': {
+                const rawCoord =
+                  item.coordinate ??
+                  (item as any).coordinates ??
+                  (typeof item.x === 'number' && typeof item.y === 'number'
+                    ? { x: item.x, y: item.y }
+                    : undefined);
+                const locatorItem = item as LocatorBatchActionItem;
+                const hasNonCoordLocator = Boolean(
+                  item.ref !== undefined ||
+                  item.index !== undefined ||
+                  item.selector ||
+                  locatorItem.targetText ||
+                  item.text ||
+                  locatorItem.role ||
+                  locatorItem.label,
                 );
-              }
+                const coordinateOnlyAction = Boolean(rawCoord) && !hasNonCoordLocator;
+                const actionCoordinateSpace = item.coordinateSpace ?? args.coordinateSpace;
+                const actionCaptureId = item.captureId ?? args.captureId;
+                const wantsScreenshotCoord =
+                  actionCoordinateSpace === 'screenshot' || Boolean(actionCaptureId);
+                if (rawCoord || wantsScreenshotCoord) {
+                  await Promise.all([
+                    screenshotContextManager.ensureHydrated(),
+                    ensureScreenshotValidityHydrated(),
+                  ]);
+                }
+                if ((wantsScreenshotCoord || coordinateOnlyAction) && currentTab.url) {
+                  const originErr = screenshotOriginViolation(tabId, currentTab.url, item.type);
+                  if (originErr) {
+                    throw Object.assign(new Error(originErr), { requestDispatched: false });
+                  }
+                }
 
-              await assertBatchDocument();
-              if (isMutatingBatchAction(item.type)) mutationAttempted = true;
-              let stepOutput: any;
+                let loc = await resolveTargetLocation(tabId, {
+                  ref: item.ref ?? item.index,
+                  selector: item.selector,
+                  text: locatorItem.targetText ?? item.text,
+                  targetText: locatorItem.targetText,
+                  role: locatorItem.role,
+                  label: locatorItem.label,
+                  exact: locatorItem.exact,
+                  frameId: item.frameId,
+                  coordinate: rawCoord,
+                  coordinateSpace: actionCoordinateSpace,
+                  captureId: actionCaptureId,
+                  operation: 'click',
+                  taskId: context?.taskId,
+                  signal,
+                  deadlineAt:
+                    (item as any)?.deadlineAt ??
+                    (item as any)?.deadline ??
+                    (args as any)?.deadlineAt ??
+                    (args as any)?.deadline,
+                } as any);
 
-              switch (item.type) {
-                case 'click':
-                case 'double_click':
-                case 'right_click':
-                case 'hover': {
-                  const rawCoord =
-                    item.coordinate ??
-                    (item as any).coordinates ??
-                    (typeof item.x === 'number' && typeof item.y === 'number'
-                      ? { x: item.x, y: item.y }
-                      : undefined);
-                  const locatorItem = item as LocatorBatchActionItem;
-                  const hasNonCoordLocator = Boolean(
-                    item.ref !== undefined ||
-                    item.index !== undefined ||
-                    item.selector ||
-                    locatorItem.targetText ||
-                    item.text ||
-                    locatorItem.role ||
-                    locatorItem.label,
+                if (!loc.success) {
+                  throw Object.assign(
+                    new Error(
+                      loc.error ||
+                        `Action ${i} of type '${item.type}' target not found. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
+                    ),
+                    { locator: loc, requestDispatched: false },
                   );
-                  const coordinateOnlyAction = Boolean(rawCoord) && !hasNonCoordLocator;
-                  const actionCoordinateSpace = item.coordinateSpace ?? args.coordinateSpace;
-                  const actionCaptureId = item.captureId ?? args.captureId;
-                  const wantsScreenshotCoord =
-                    actionCoordinateSpace === 'screenshot' || Boolean(actionCaptureId);
-                  if (rawCoord || wantsScreenshotCoord) {
-                    await Promise.all([
-                      screenshotContextManager.ensureHydrated(),
-                      ensureScreenshotValidityHydrated(),
-                    ]);
-                  }
-                  if ((wantsScreenshotCoord || coordinateOnlyAction) && currentTab.url) {
-                    const originErr = screenshotOriginViolation(tabId, currentTab.url, item.type);
-                    if (originErr) {
-                      throw Object.assign(new Error(originErr), { requestDispatched: false });
-                    }
-                  }
+                }
+                assertBatchRefScope(tabId, item.ref ?? item.index, loc);
 
-                  let loc = await resolveTargetLocation(tabId, {
-                    ref: item.ref ?? item.index,
-                    selector: item.selector,
-                    text: locatorItem.targetText ?? item.text,
-                    targetText: locatorItem.targetText,
-                    role: locatorItem.role,
-                    label: locatorItem.label,
-                    exact: locatorItem.exact,
-                    frameId: item.frameId,
-                    coordinate: rawCoord,
-                    coordinateSpace: actionCoordinateSpace,
-                    captureId: actionCaptureId,
-                    operation: 'click',
-                    taskId: context?.taskId,
-                    signal,
-                    deadlineAt:
-                      (item as any)?.deadlineAt ??
-                      (item as any)?.deadline ??
-                      (args as any)?.deadlineAt ??
-                      (args as any)?.deadline,
-                  } as any);
+                if (loc.resolutionPath === 'coordinate' && currentTab.url) {
+                  const originErr = screenshotOriginViolation(tabId, currentTab.url, item.type);
+                  if (originErr) {
+                    throw Object.assign(new Error(originErr), { requestDispatched: false });
+                  }
+                }
 
-                  if (!loc.success) {
-                    throw Object.assign(
-                      new Error(
-                        loc.error ||
-                          `Action ${i} of type '${item.type}' target not found. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-                      ),
-                      { locator: loc, requestDispatched: false },
+                const targetIndex = loc.resolutionPath === 'coordinate' ? undefined : loc.index;
+                if (typeof targetIndex === 'number') {
+                  const ready = (
+                    await executeInPage(
+                      loc.frameId ? { tabId, frameIds: [loc.frameId] } : { tabId },
+                      'inPageWaitForActionable',
+                      [targetIndex, item.type],
+                    )
+                  )?.[0]?.result;
+                  if (!ready?.success) {
+                    throw Object.assign(new Error(ready?.error || 'Target is not actionable'), {
+                      requestDispatched: false,
+                    });
+                  }
+                  loc = { ...loc, ...ready };
+                }
+
+                let targetX = loc.x;
+                let targetY = loc.y;
+                const targetFrameId = loc.frameId ?? 0;
+                const pointerScope = targetFrameId
+                  ? { tabId, frameIds: [targetFrameId] }
+                  : { tabId };
+                const pointerRef = item.ref ?? targetIndex;
+                let pointerDocumentId: string | undefined;
+                let pointerFrameId: number | undefined;
+                let pointerPointToken: string | undefined;
+                let nativeChoice: NativeChoiceExpectation | undefined;
+                const coordinatePressAction =
+                  coordinateOnlyAction &&
+                  (item.type === 'click' ||
+                    item.type === 'double_click' ||
+                    item.type === 'right_click');
+                const verifyPointer = async (point?: { x: number; y: number }) => {
+                  const targetLabel =
+                    pointerRef !== undefined
+                      ? `Target [${pointerRef}]`
+                      : `Coordinate (${point?.x ?? '?'}, ${point?.y ?? '?'})`;
+                  let match;
+                  try {
+                    match = await readPointerEvidence(
+                      pointerScope,
+                      item.type,
+                      pointerRef,
+                      point,
+                      pointerPointToken,
+                    );
+                  } catch {
+                    throw new BatchPointerTargetError(
+                      'unverified',
+                      `${targetLabel} reachability check failed. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
                     );
                   }
-                  assertBatchRefScope(tabId, item.ref ?? item.index, loc);
-
-                  if (loc.resolutionPath === 'coordinate' && currentTab.url) {
-                    const originErr = screenshotOriginViolation(tabId, currentTab.url, item.type);
-                    if (originErr) {
-                      throw Object.assign(new Error(originErr), { requestDispatched: false });
-                    }
+                  if (pointerDocumentId && match?.documentId !== pointerDocumentId) {
+                    throw new BatchDocumentChangedError('The target frame document changed');
                   }
-
-                  const targetIndex = loc.resolutionPath === 'coordinate' ? undefined : loc.index;
-                  if (typeof targetIndex === 'number') {
-                    const ready = (
-                      await executeInPage(
-                        loc.frameId ? { tabId, frameIds: [loc.frameId] } : { tabId },
-                        'inPageWaitForActionable',
-                        [targetIndex, item.type],
-                      )
-                    )?.[0]?.result;
-                    if (!ready?.success) {
-                      throw Object.assign(new Error(ready?.error || 'Target is not actionable'), {
-                        requestDispatched: false,
-                      });
-                    }
-                    loc = { ...loc, ...ready };
-                  }
-
-                  let targetX = loc.x;
-                  let targetY = loc.y;
-                  const targetFrameId = loc.frameId ?? 0;
-                  const pointerScope = targetFrameId
-                    ? { tabId, frameIds: [targetFrameId] }
-                    : { tabId };
-                  const pointerRef = item.ref ?? targetIndex;
-                  let pointerDocumentId: string | undefined;
-                  let pointerPointToken: string | undefined;
-                  let nativeChoice: NativeChoiceExpectation | undefined;
-                  const coordinatePressAction =
-                    coordinateOnlyAction &&
-                    (item.type === 'click' ||
-                      item.type === 'double_click' ||
-                      item.type === 'right_click');
-                  const verifyPointer = async (point?: { x: number; y: number }) => {
-                    const targetLabel =
-                      pointerRef !== undefined
-                        ? `Target [${pointerRef}]`
-                        : `Coordinate (${point?.x ?? '?'}, ${point?.y ?? '?'})`;
-                    let results;
-                    try {
-                      results = await executeInPage(pointerScope, 'inPageCheckOcclusion', [
-                        {
-                          kind: item.type,
-                          detailed: true,
-                          ...(pointerRef !== undefined ? { node: pointerRef } : {}),
-                          ...(pointerPointToken ? { pointToken: pointerPointToken } : {}),
-                          ...(point ? { point } : {}),
-                        },
-                      ]);
-                    } catch {
-                      throw new BatchPointerTargetError(
-                        'unverified',
-                        `${targetLabel} reachability check failed. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-                      );
-                    }
-                    const match =
-                      results.length === 1 && !results[0].error ? results[0] : undefined;
-                    if (pointerDocumentId && match?.documentId !== pointerDocumentId) {
-                      throw new BatchDocumentChangedError('The target frame document changed');
-                    }
-                    const hit = match?.result;
-                    if (hit === true && point) {
-                      pointerDocumentId ??= match?.documentId;
-                      nativeChoice = undefined;
-                      return { ...point };
-                    }
-                    if (
-                      !hit ||
-                      !Number.isFinite(hit.x) ||
-                      !Number.isFinite(hit.y) ||
-                      (point && (point.x !== hit.x || point.y !== hit.y))
-                    ) {
-                      const reason = hit?.reason ?? 'unverified';
-                      const occludedBy =
-                        typeof hit?.occludedBy === 'string' ? hit.occludedBy : undefined;
-                      const detail = occludedBy ? ` by ${occludedBy}` : '';
-                      const explanation =
-                        typeof hit?.detail === 'string' && hit.detail ? ` (${hit.detail})` : '';
-                      throw new BatchPointerTargetError(
-                        reason,
-                        `${targetLabel} could not be reached (${reason}${detail}${explanation}). ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-                        occludedBy,
-                      );
-                    }
+                  const hit = match?.result;
+                  if (hit === true && point) {
                     pointerDocumentId ??= match?.documentId;
-                    nativeChoice = hit.nativeChoice;
-                    if (typeof hit.pointToken === 'string') pointerPointToken = hit.pointToken;
-                    return { x: hit.x as number, y: hit.y as number };
-                  };
-                  let localPoint =
-                    pointerRef === undefined
-                      ? {
-                          x: targetX - (loc.frameOffsetX || 0),
-                          y: targetY - (loc.frameOffsetY || 0),
-                        }
-                      : await verifyPointer();
-                  if (coordinatePressAction) {
-                    localPoint = await verifyPointer(localPoint);
+                    nativeChoice = undefined;
+                    return { ...point };
                   }
-                  if (!coordinateOnlyAction && pointerRef === undefined) {
-                    throw new Error('Resolved pointer target has no live element reference');
+                  if (
+                    !hit ||
+                    !Number.isFinite(hit.x) ||
+                    !Number.isFinite(hit.y) ||
+                    (point && (point.x !== hit.x || point.y !== hit.y))
+                  ) {
+                    const reason = hit?.reason ?? 'unverified';
+                    const occludedBy =
+                      typeof hit?.occludedBy === 'string' ? hit.occludedBy : undefined;
+                    const detail = occludedBy ? ` by ${occludedBy}` : '';
+                    const explanation =
+                      typeof hit?.detail === 'string' && hit.detail ? ` (${hit.detail})` : '';
+                    throw new BatchPointerTargetError(
+                      reason,
+                      `${targetLabel} could not be reached (${reason}${detail}${explanation}). ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
+                      occludedBy,
+                    );
                   }
-
-                  ({ x: targetX, y: targetY } = await projectFramePoint(
-                    tabId,
-                    targetFrameId,
-                    localPoint,
-                  ));
-                  const finalizePointer = async () => {
-                    await assertBatchDocument();
-                    if (pointerRef !== undefined || coordinatePressAction) {
-                      localPoint = await verifyPointer(localPoint);
-                      if (targetFrameId !== 0) {
-                        ({ x: targetX, y: targetY } = await projectFramePoint(
-                          tabId,
-                          targetFrameId,
-                          localPoint,
-                        ));
-                      } else {
-                        targetX = localPoint.x;
-                        targetY = localPoint.y;
+                  pointerDocumentId ??= match?.documentId;
+                  pointerFrameId ??= match?.frameId;
+                  nativeChoice = hit.nativeChoice;
+                  if (typeof hit.pointToken === 'string') pointerPointToken = hit.pointToken;
+                  return { x: hit.x as number, y: hit.y as number };
+                };
+                let localPoint =
+                  pointerRef === undefined
+                    ? {
+                        x: targetX - (loc.frameOffsetX || 0),
+                        y: targetY - (loc.frameOffsetY || 0),
                       }
-                    }
-                    throwIfAborted(signal, 'before a batch pointer action');
-                  };
+                    : await verifyPointer();
+                if (coordinatePressAction) {
+                  localPoint = await verifyPointer(localPoint);
+                }
+                if (!coordinateOnlyAction && pointerRef === undefined) {
+                  throw new Error('Resolved pointer target has no live element reference');
+                }
+                if (
+                  context?.recordLocator &&
+                  actions.length === 1 &&
+                  item.type === 'click' &&
+                  targetFrameId === 0 &&
+                  !coordinateOnlyAction &&
+                  pointerRef !== undefined
+                ) {
+                  recordedLocator = await captureRecordedLocator(
+                    tabId,
+                    pointerRef,
+                    pointerFrameId,
+                    pointerDocumentId,
+                  );
+                }
+                const recordingTarget =
+                  recordedLocator && pointerDocumentId
+                    ? { tabId, documentIds: [pointerDocumentId] }
+                    : undefined;
 
-                  const batchActNote = formatAgentCursorAction(item.type, loc);
-                  await animateAgentCursor(tabId, targetX, targetY, {
-                    waitForArrival: true,
-                    timeoutMs: 350,
-                    actionNote: batchActNote,
-                  });
-                  let usedNativeCDP = false;
-                  await cdpSessionManager.withSession(tabId, 'batch-actions-mouse', async () => {
+                ({ x: targetX, y: targetY } = await projectFramePoint(
+                  tabId,
+                  targetFrameId,
+                  localPoint,
+                ));
+                const finalizePointer = async () => {
+                  await assertBatchDocument();
+                  if (pointerRef !== undefined || coordinatePressAction) {
+                    localPoint = await verifyPointer(localPoint);
+                    if (targetFrameId !== 0) {
+                      ({ x: targetX, y: targetY } = await projectFramePoint(
+                        tabId,
+                        targetFrameId,
+                        localPoint,
+                      ));
+                    } else {
+                      targetX = localPoint.x;
+                      targetY = localPoint.y;
+                    }
+                  }
+                  throwIfAborted(signal, 'before a batch pointer action');
+                };
+
+                const batchActNote = formatAgentCursorAction(item.type, loc);
+                await animateAgentCursor(tabId, targetX, targetY, {
+                  waitForArrival: true,
+                  timeoutMs: 350,
+                  actionNote: batchActNote,
+                });
+                let usedNativeCDP = false;
+                await cdpSessionManager
+                  .withSession(tabId, 'batch-actions-mouse', async () => {
                     await assertBatchDocument();
                     // Humanized micro-trajectory (bounded tightly within proximity window)
                     const startX = Math.max(0, targetX - (15 + Math.floor(Math.random() * 15)));
@@ -610,96 +631,70 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
 
                     if (item.type === 'click') {
                       await animateAgentCursorClick(tabId, targetX, targetY, batchActNote);
+                      if (recordingTarget) {
+                        const [probe] =
+                          (await executeInPage(recordingTarget, 'inPageArmDeliveryProbe', [
+                            ['click'],
+                          ]).catch(() => [])) ?? [];
+                        if (probe?.result?.armed !== true) recordedLocator = undefined;
+                      }
                       await finalizePointer();
-                      const clickGuard = createMousePressGuard(
+                      await dispatchActionPress(
                         (eventParams) =>
                           raceCdpBatch(tabId, 'Input.dispatchMouseEvent', eventParams),
                         {
-                          type: 'mouseReleased',
-                          x: targetX,
-                          y: targetY,
-                          button: 'left',
-                          buttons: 0,
-                          clickCount: 1,
-                        },
-                      );
-                      try {
-                        await clickGuard.press({
                           type: 'mousePressed',
                           x: targetX,
                           y: targetY,
                           button: 'left',
                           buttons: 1,
                           clickCount: 1,
-                        });
-                        stepDispatchedCount++;
-                        await new Promise((r) => setTimeout(r, 35));
-                        await clickGuard.release();
-                        usedNativeCDP = true;
-                      } finally {
-                        await clickGuard.compensate();
-                      }
+                        },
+                        async () => {
+                          stepDispatchedCount++;
+                          await new Promise((resolve) => setTimeout(resolve, 35));
+                        },
+                      );
+                      usedNativeCDP = true;
                     } else if (item.type === 'double_click') {
                       await animateAgentCursorClick(tabId, targetX, targetY, batchActNote);
                       await finalizePointer();
-                      const firstClickGuard = createMousePressGuard(
+                      await dispatchActionPress(
                         (eventParams) =>
                           raceCdpBatch(tabId, 'Input.dispatchMouseEvent', eventParams),
                         {
-                          type: 'mouseReleased',
-                          x: targetX,
-                          y: targetY,
-                          button: 'left',
-                          buttons: 0,
-                          clickCount: 1,
-                        },
-                      );
-                      try {
-                        await firstClickGuard.press({
                           type: 'mousePressed',
                           x: targetX,
                           y: targetY,
                           button: 'left',
                           buttons: 1,
                           clickCount: 1,
-                        });
-                        stepDispatchedCount++;
-                        await new Promise((r) => setTimeout(r, 35));
-                        await firstClickGuard.release();
-                      } finally {
-                        await firstClickGuard.compensate();
-                      }
+                        },
+                        async () => {
+                          stepDispatchedCount++;
+                          await new Promise((resolve) => setTimeout(resolve, 35));
+                        },
+                      );
                       await new Promise((r) => setTimeout(r, 40));
                       await animateAgentCursorClick(tabId, targetX, targetY, batchActNote);
                       await finalizePointer();
-                      const secondClickGuard = createMousePressGuard(
+                      await dispatchActionPress(
                         (eventParams) =>
                           raceCdpBatch(tabId, 'Input.dispatchMouseEvent', eventParams),
                         {
-                          type: 'mouseReleased',
-                          x: targetX,
-                          y: targetY,
-                          button: 'left',
-                          buttons: 0,
-                          clickCount: 2,
-                        },
-                      );
-                      try {
-                        await secondClickGuard.press({
                           type: 'mousePressed',
                           x: targetX,
                           y: targetY,
                           button: 'left',
                           buttons: 1,
                           clickCount: 2,
-                        });
-                        stepDispatchedCount++;
-                        await new Promise((r) => setTimeout(r, 35));
-                        await secondClickGuard.release();
-                        usedNativeCDP = true;
-                      } finally {
-                        await secondClickGuard.compensate();
-                      }
+                        },
+                        async () => {
+                          stepDispatchedCount++;
+                          await new Promise((resolve) => setTimeout(resolve, 35));
+                        },
+                      );
+                      usedNativeCDP = true;
                     } else if (item.type === 'hover') {
                       usedNativeCDP = true;
                     } else if (item.type === 'right_click') {
@@ -719,792 +714,808 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                         ]);
                       }
                     }
+                  })
+                  .finally(async () => {
+                    if (!recordingTarget) return;
+                    const [probe] =
+                      (await executeInPage(recordingTarget, 'inPageReadDeliveryProbe', [
+                        true,
+                      ]).catch(() => [])) ?? [];
+                    recordedClickDelivered = hasTrustedActionClick(probe?.result?.hits);
                   });
 
-                  const choiceCommitted =
-                    item.type === 'click' && nativeChoice && pointerRef !== undefined
-                      ? await verifyNativeChoiceCommitment(
-                          tabId,
-                          pointerRef,
-                          pointerDocumentId,
-                          nativeChoice,
-                        )
-                      : undefined;
-                  if (choiceCommitted === false) {
-                    throw Object.assign(new Error(unverifiedNativeChoice), {
-                      status: 'unknown',
-                    });
-                  }
-                  stepOutput = {
-                    x: targetX,
-                    y: targetY,
-                    action: item.type,
-                    [item.type]: true,
-                    ...(choiceCommitted === true ? { committed: true } : {}),
-                    tagName: loc.tagName,
-                    text: loc.text,
-                    isTrusted: usedNativeCDP,
-                    ...formatLocatorDiagnostics(loc),
-                  };
-                  break;
+                const choiceCommitted =
+                  item.type === 'click' && nativeChoice && pointerRef !== undefined
+                    ? await verifyNativeChoiceCommitment(
+                        tabId,
+                        pointerRef,
+                        pointerDocumentId,
+                        nativeChoice,
+                      )
+                    : undefined;
+                if (choiceCommitted === false) {
+                  throw Object.assign(new Error(unverifiedNativeChoice), {
+                    status: 'unknown',
+                  });
                 }
+                recordedClickDelivered ||= choiceCommitted === true;
+                stepOutput = {
+                  x: targetX,
+                  y: targetY,
+                  action: item.type,
+                  [item.type]: true,
+                  ...(choiceCommitted === true ? { committed: true } : {}),
+                  tagName: loc.tagName,
+                  text: loc.text,
+                  isTrusted: usedNativeCDP,
+                  ...formatLocatorDiagnostics(loc),
+                };
+                break;
+              }
 
-                case 'fill': {
-                  const locatorItem = item as LocatorBatchActionItem;
-                  const hasSemanticTarget = Boolean(
-                    locatorItem.targetText || locatorItem.role || locatorItem.label,
+              case 'fill': {
+                const locatorItem = item as LocatorBatchActionItem;
+                const hasSemanticTarget = Boolean(
+                  locatorItem.targetText || locatorItem.role || locatorItem.label,
+                );
+                if (
+                  typeof item.index !== 'number' &&
+                  typeof item.ref === 'undefined' &&
+                  !item.selector &&
+                  !hasSemanticTarget
+                ) {
+                  throw new Error(
+                    `Action ${i} of type 'fill' requires ref/index, selector, targetText, role, or label`,
                   );
-                  if (
-                    typeof item.index !== 'number' &&
-                    typeof item.ref === 'undefined' &&
-                    !item.selector &&
-                    !hasSemanticTarget
-                  ) {
-                    throw new Error(
-                      `Action ${i} of type 'fill' requires ref/index, selector, targetText, role, or label`,
-                    );
-                  }
-                  let targetRef = item.ref ?? item.index ?? item.selector;
-                  let targetFrameId = item.frameId;
-                  let fillLoc: any;
-                  if (hasSemanticTarget) {
-                    fillLoc = await resolveTargetLocation(tabId, {
-                      ref: item.ref ?? item.index,
-                      selector: item.selector,
-                      targetText: locatorItem.targetText,
-                      role: locatorItem.role,
-                      label: locatorItem.label,
-                      exact: locatorItem.exact,
-                      frameId: item.frameId,
-                      operation: 'fill',
-                      taskId: context?.taskId,
-                      signal,
-                      deadlineAt:
-                        (item as any)?.deadlineAt ??
-                        (item as any)?.deadline ??
-                        (args as any)?.deadlineAt ??
-                        (args as any)?.deadline,
-                    } as any);
-                    if (!fillLoc.success) {
-                      throw Object.assign(
-                        new Error(
-                          fillLoc.error ||
-                            `Action ${i} of type 'fill' target not found. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-                        ),
-                        { locator: fillLoc, requestDispatched: false },
-                      );
-                    }
-                    assertBatchRefScope(tabId, item.ref ?? item.index, fillLoc);
-                    targetRef = fillLoc.index ?? targetRef;
-                    targetFrameId = fillLoc.frameId ?? targetFrameId;
-                  }
-                  if (targetRef === undefined || targetRef === null) {
-                    throw new Error(`Action ${i} of type 'fill' resolved no durable target index`);
-                  }
-                  const text = String(
-                    item.value ?? (locatorItem.targetText !== undefined ? '' : (item.text ?? '')),
-                  );
-
-                  if (i > 0) {
-                    // Dynamic settling: allow framework DOM mutations / re-render from preceding action to settle
-                    await waitWithAbort(60, signal, 'before a fill action');
-                  }
-
-                  await assertBatchDocument();
-                  const fillRes = await performPhysicalFill({
-                    tabId,
-                    target: targetRef!,
-                    text,
-                    selectValues: item.selectValues,
-                    clear: item.clear,
-                    pressEnter: item.pressEnter,
-                    submit: item.submit,
-                    submitTarget: item.submitTarget,
+                }
+                let targetRef = item.ref ?? item.index ?? item.selector;
+                let targetFrameId = item.frameId;
+                let fillLoc: any;
+                if (hasSemanticTarget) {
+                  fillLoc = await resolveTargetLocation(tabId, {
+                    ref: item.ref ?? item.index,
+                    selector: item.selector,
+                    targetText: locatorItem.targetText,
+                    role: locatorItem.role,
+                    label: locatorItem.label,
+                    exact: locatorItem.exact,
+                    frameId: item.frameId,
+                    operation: 'fill',
                     taskId: context?.taskId,
-                    preferComposer: item.preferComposer,
-                    sessionId: args.sessionId,
-                    sessionContext: args.sessionContext,
-                    frameId: targetFrameId,
                     signal,
                     deadlineAt:
                       (item as any)?.deadlineAt ??
                       (item as any)?.deadline ??
                       (args as any)?.deadlineAt ??
                       (args as any)?.deadline,
-                  });
-
-                  if (!fillRes.success || fillRes.committed === false) {
-                    const status =
-                      fillRes.status === 'unknown' || fillRes.submitResult?.status === 'unknown'
-                        ? 'unknown'
-                        : fillRes.status === 'timeout'
-                          ? 'timeout'
-                          : 'failed';
+                  } as any);
+                  if (!fillLoc.success) {
                     throw Object.assign(
                       new Error(
-                        fillRes.error ||
-                          fillRes.diagnostics ||
-                          `Fill failed on [${targetRef}]. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
+                        fillLoc.error ||
+                          `Action ${i} of type 'fill' target not found. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
                       ),
-                      {
-                        status,
-                        retry: status === 'unknown' ? false : undefined,
-                        committed: fillRes.committed,
-                        receipt: fillRes.receipt,
-                        output: fillRes,
-                        ...(fillLoc ? { locator: fillLoc } : {}),
-                      },
+                      { locator: fillLoc, requestDispatched: false },
                     );
                   }
+                  assertBatchRefScope(tabId, item.ref ?? item.index, fillLoc);
+                  targetRef = fillLoc.index ?? targetRef;
+                  targetFrameId = fillLoc.frameId ?? targetFrameId;
+                }
+                if (targetRef === undefined || targetRef === null) {
+                  throw new Error(`Action ${i} of type 'fill' resolved no durable target index`);
+                }
+                const text = String(
+                  item.value ?? (locatorItem.targetText !== undefined ? '' : (item.text ?? '')),
+                );
 
-                  stepOutput = {
-                    success: fillRes.submitResult?.status !== 'unknown',
-                    committed: true,
-                    status: fillRes.submitResult?.status,
-                    ...(fillRes.submitResult ? { submitResult: fillRes.submitResult } : {}),
-                    index: fillRes.index,
-                    ref: fillRes.ref,
-                    selector: fillRes.selector,
-                    filledText: text,
-                    isTrusted: fillRes.isTrusted,
-                    method: fillRes.method,
-                    tagName: fillRes.tagName,
-                    isComposer: fillRes.isComposer,
-                    isEditor: fillRes.isEditor,
-                    isSearch: fillRes.isSearch,
-                    ...(fillRes.interaction ? { interaction: fillRes.interaction } : {}),
-                    submitButtonState: fillRes.submitButtonState,
-                    ...(fillRes.submitted
-                      ? {
-                          submitted: true,
-                          submitMethod: fillRes.submitMethod,
-                        }
-                      : {}),
-                    ...(fillRes.disambiguationWarning
-                      ? { disambiguationWarning: fillRes.disambiguationWarning }
-                      : {}),
-                    ...(fillLoc ? formatLocatorDiagnostics(fillLoc) : {}),
-                  };
-                  break;
+                if (i > 0) {
+                  // Dynamic settling: allow framework DOM mutations / re-render from preceding action to settle
+                  await waitWithAbort(60, signal, 'before a fill action');
                 }
 
-                case 'fill_form': {
-                  const fields = (item as any).fields;
-                  if (!Array.isArray(fields) || fields.length === 0) {
-                    throw new Error(
-                      `Action ${i} of type 'fill_form' requires non-empty 'fields' array`,
-                    );
-                  }
-                  const fillFormResults: any[] = [];
-                  for (let f = 0; f < fields.length; f++) {
-                    const field = fields[f];
-                    const target = field.ref ?? field.index ?? field.selector;
-                    const textVal = String(field.value ?? field.text ?? '');
-                    if (!target) {
-                      fillFormResults.push({
-                        fieldIndex: f,
-                        success: false,
-                        error: 'Field locator failed: missing ref, index, or selector',
-                      });
-                      continue;
-                    }
-                    if (f > 0) {
-                      // Dynamic settling: allow framework DOM mutations / re-render from previous field to settle
-                      await new Promise((r) => setTimeout(r, 60));
-                    }
-                    try {
-                      await assertBatchDocument();
-                      const fillRes = await performPhysicalFill({
-                        tabId,
-                        target,
-                        text: textVal,
-                        clear: field.clear,
-                        selector: field.selector,
-                        ref: field.ref ?? field.index,
-                        sessionId: args.sessionId,
-                        sessionContext: args.sessionContext,
-                        frameId: field.frameId,
-                        signal,
-                        deadlineAt:
-                          (field as any)?.deadlineAt ??
-                          (field as any)?.deadline ??
-                          (args as any)?.deadlineAt ??
-                          (args as any)?.deadline,
-                      });
-                      fillFormResults.push({
-                        fieldIndex: f,
-                        success: fillRes.success && fillRes.committed !== false,
-                        status: fillRes.submitResult?.status === 'unknown' ? 'unknown' : undefined,
-                        committed: fillRes.committed,
-                        ref: field.ref ?? field.index,
-                        selector: field.selector,
-                        resolutionPath: fillRes.resolutionPath,
-                        submitResult: fillRes.submitResult,
-                        ...(fillRes.interaction ? { interaction: fillRes.interaction } : {}),
-                        error: fillRes.error || fillRes.diagnostics,
-                      });
-                    } catch (fillErr) {
-                      if (fillErr instanceof BatchDocumentChangedError) {
-                        throw Object.assign(fillErr, { output: { fields: fillFormResults } });
-                      }
-                      if (fillErr instanceof DialogOpenedError) {
-                        Object.assign(fillErr, { output: { fields: fillFormResults } });
-                        throw fillErr;
-                      }
-                      if (isCdpOutcomeUncertainError(fillErr)) {
-                        throw fillErr;
-                      }
-                      fillFormResults.push({
-                        fieldIndex: f,
-                        success: false,
-                        ref: field.ref ?? field.index,
-                        selector: field.selector,
-                        error: String(fillErr instanceof Error ? fillErr.message : fillErr),
-                      });
-                    }
-                  }
-                  const allFieldsPassed = fillFormResults.every((r) => r.success);
-                  stepOutput = {
-                    success: allFieldsPassed,
-                    fields: fillFormResults,
-                  };
-                  if (
-                    fillFormResults.some(
-                      (r) => r.status === 'unknown' || r.submitResult?.status === 'unknown',
-                    )
-                  ) {
-                    throw Object.assign(
-                      new Error(
-                        `Batch fill_form outcome unknown on at least one field; stopping to avoid replay`,
-                      ),
-                      { status: 'unknown', retry: false, output: stepOutput },
-                    );
-                  }
-                  if (!allFieldsPassed && item.abortOnFailure !== false) {
-                    const failedDesc = fillFormResults
-                      .filter((r) => !r.success)
-                      .map((r) => `field ${r.fieldIndex} [${r.ref ?? r.selector}]: ${r.error}`)
-                      .join('; ');
-                    throw Object.assign(
-                      new Error(
-                        `Batch fill_form failed on ${failedDesc}. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-                      ),
-                      { output: stepOutput },
-                    );
-                  }
-                  break;
-                }
-
-                case 'scroll': {
-                  const targetRef = item.ref ?? item.index;
-                  let targetIndex: number | undefined;
-                  if (targetRef !== undefined && targetRef !== null) {
-                    const parsed = parseElementIndex(targetRef);
-                    if (!parsed) {
-                      throw new Error(`Invalid index or ref format: ${targetRef}`);
-                    }
-                    targetIndex = parsed.numericIndex;
-                  }
-
-                  if (typeof targetIndex === 'number' && targetIndex > 0) {
-                    const initialScrollTarget =
-                      item.frameId !== undefined ? { tabId, frameIds: [item.frameId] } : { tabId };
-                    const scrollRes = await executeInPage(
-                      initialScrollTarget,
-                      'inPageScrollToIndex',
-                      [targetIndex],
-                    );
-                    let scrolled = Boolean(scrollRes?.[0]?.result);
-                    if (!scrolled) {
-                      const frameTarget =
-                        item.frameId !== undefined
-                          ? { tabId, frameIds: [item.frameId] }
-                          : { tabId, allFrames: true };
-                      const frameResults = await executeInPage(frameTarget, 'inPageScrollToIndex', [
-                        targetIndex,
-                      ]);
-                      scrolled = Boolean(frameResults.some((r) => r.result));
-                    }
-                    if (!scrolled) {
-                      throw new Error(
-                        `Element with index [${targetIndex}] not found for scroll. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-                      );
-                    }
-                    stepOutput = { scrolledIndex: targetIndex };
-                    break;
-                  }
-
-                  const rawAmount = Math.abs(item.amount ?? 500);
-                  // Honour all four directions. Previously deltaX was hard-coded to 0
-                  // and only up/down were mapped, so horizontal scrolls silently
-                  // turned into vertical ones.
-                  const isHorizontal = item.direction === 'left' || item.direction === 'right';
-                  const amount =
-                    item.direction === 'up' || item.direction === 'left' ? -rawAmount : rawAmount;
-                  const deltaX = isHorizontal ? amount : 0;
-                  const deltaY = isHorizontal ? 0 : amount;
-                  let cdpScrolled = false;
-                  try {
-                    const rawCoord =
-                      item.coordinate ??
-                      (item as any).coordinates ??
-                      (typeof item.x === 'number' && typeof item.y === 'number'
-                        ? { x: item.x, y: item.y }
-                        : undefined);
-                    const scrollCoordinateSpace = item.coordinateSpace ?? args.coordinateSpace;
-                    const scrollCaptureId = item.captureId ?? args.captureId;
-                    const scrollUsesScreenshotSpace =
-                      scrollCoordinateSpace === 'screenshot' || Boolean(scrollCaptureId);
-                    if (rawCoord || scrollUsesScreenshotSpace) {
-                      await Promise.all([
-                        screenshotContextManager.ensureHydrated(),
-                        ensureScreenshotValidityHydrated(),
-                      ]);
-                    }
-                    if (scrollUsesScreenshotSpace) {
-                      const binding = await validateScreenshotCoordinateBinding({
-                        tabId,
-                        captureId: scrollCaptureId,
-                        coordinateSpace: scrollCoordinateSpace,
-                      });
-                      if (binding.error) {
-                        throw Object.assign(new Error(binding.error), {
-                          requestDispatched: false,
-                          scrollGuardViolation: true,
-                        });
-                      }
-                    }
-                    if ((rawCoord || scrollUsesScreenshotSpace) && currentTab.url) {
-                      const originErr = screenshotOriginViolation(tabId, currentTab.url, 'scroll');
-                      if (originErr) {
-                        throw Object.assign(new Error(originErr), {
-                          requestDispatched: false,
-                          scrollGuardViolation: true,
-                        });
-                      }
-                    }
-                    const parsedCoord = rawCoord
-                      ? parseUnifiedCoordinate(rawCoord, { tabId })
-                      : null;
-                    const scrollX = parsedCoord?.x ?? 500;
-                    const scrollY = parsedCoord?.y ?? 400;
-                    const scrollDir = item.direction || 'down';
-                    const scrollNote =
-                      (item as any).note ||
-                      (item as any).actionNote ||
-                      (scrollDir === 'up' ? 'Scrolling back up' : 'Scrolling down timeline');
-                    await animateAgentCursor(tabId, scrollX, scrollY, {
-                      waitForArrival: true,
-                      timeoutMs: 350,
-                      actionNote: scrollNote,
-                    });
-                    await cdpSessionManager.withSession(tabId, 'batch-actions-scroll', async () => {
-                      const STEPS = Math.abs(deltaY || deltaX) > 400 ? 14 : 10;
-                      const stepDelayMs = 18;
-                      let accumulatedX = 0;
-                      let accumulatedY = 0;
-                      for (let s = 1; s <= STEPS; s++) {
-                        const progress = 0.5 * (1 - Math.cos((Math.PI * s) / STEPS));
-                        const targetX = Math.round(deltaX * progress);
-                        const targetY = Math.round(deltaY * progress);
-                        const stepX = targetX - accumulatedX;
-                        const stepY = targetY - accumulatedY;
-                        accumulatedX += stepX;
-                        accumulatedY += stepY;
-                        if (stepX !== 0 || stepY !== 0) {
-                          await raceCdpBatch(tabId, 'Input.dispatchMouseEvent', {
-                            type: 'mouseWheel',
-                            x: scrollX,
-                            y: scrollY,
-                            deltaX: stepX,
-                            deltaY: stepY,
-                          });
-                        }
-                        if (s < STEPS) await new Promise((r) => setTimeout(r, stepDelayMs));
-                      }
-                      cdpScrolled = true;
-                    });
-                  } catch (scrollErr) {
-                    if (scrollErr instanceof DialogOpenedError) {
-                      throw scrollErr;
-                    }
-                    if ((scrollErr as any)?.scrollGuardViolation) {
-                      throw scrollErr;
-                    }
-                    // An unacknowledged wheel may already have scrolled; fail the
-                    // step instead of issuing a second, cumulative scroll.
-                    if (isCdpOutcomeUncertainError(scrollErr)) {
-                      throw scrollErr;
-                    }
-                  }
-
-                  if (!cdpScrolled) {
-                    await this.safeExecuteScript(tabId, {
-                      target: { tabId },
-                      func: (dx, dy) => {
-                        window.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
-                      },
-                      args: [deltaX, deltaY],
-                    });
-                    await new Promise((r) => setTimeout(r, 120));
-                  } else {
-                    await new Promise((r) => setTimeout(r, 60));
-                  }
-                  stepOutput = {
-                    scrolled: amount,
-                    direction: item.direction ?? 'down',
-                    deltaX,
-                    deltaY,
-                    method: cdpScrolled ? 'cdp_wheel' : 'window_scroll_by',
-                  };
-                  break;
-                }
-
-                case 'wait': {
-                  const waitMs = Math.min(item.durationMs ?? 500, 10000);
-                  await waitWithAbort(waitMs, signal, 'during a batch wait');
-                  stepOutput = { waitedMs: waitMs };
-                  break;
-                }
-
-                case 'key':
-                case 'press_key': {
-                  stepOutput = await pressBatchKey(tabId, item, signal);
-                  break;
-                }
-
-                case 'assert': {
-                  const { assertion, output, abortError } = await evaluateBatchAssertion(
-                    this.safeExecuteScript.bind(this),
-                    tabId,
-                    item,
-                    i,
-                    signal,
+                await assertBatchDocument();
+                const fillRes = await performPhysicalFill({
+                  tabId,
+                  target: targetRef!,
+                  text,
+                  selectValues: item.selectValues,
+                  clear: item.clear,
+                  pressEnter: item.pressEnter,
+                  submit: item.submit,
+                  submitTarget: item.submitTarget,
+                  taskId: context?.taskId,
+                  preferComposer: item.preferComposer,
+                  sessionId: args.sessionId,
+                  sessionContext: args.sessionContext,
+                  frameId: targetFrameId,
+                  signal,
+                  recordLocator: context?.recordLocator && actions.length === 1,
+                  deadlineAt:
                     (item as any)?.deadlineAt ??
-                      (item as any)?.deadline ??
-                      (args as any)?.deadlineAt ??
-                      (args as any)?.deadline,
-                  );
-                  assertions.push(assertion);
-                  if (abortError !== undefined) throw new Error(abortError);
-                  stepOutput = output;
-                  break;
-                }
-
-                case 'extract': {
-                  const output = await extractBatchValue(
-                    this.safeExecuteScript.bind(this),
-                    tabId,
-                    item,
-                    i,
-                  );
-                  extractedData[output.variableName] = output.value;
-                  stepOutput = output;
-                  break;
-                }
-
-                default:
-                  throw new Error(`Unsupported batch action type: ${(item as any).type}`);
-              }
-
-              const stepStatus = stepOutput?.status ?? stepOutput?.submitResult?.status;
-              stepDispatchedCount = Math.max(
-                stepDispatchedCount,
-                dispatchedCountForOutput(item.type, stepOutput),
-              );
-              if (stepStatus === 'unknown') {
-                itemNetCapture.dispose();
-                batchNetCapture.dispose();
-                unknownOutcome = true;
-                unclassifiedUnknownOutcome = true;
-                dispatchedActions += Math.max(1, stepDispatchedCount);
-                actionResults.push({
-                  actionIndex: i,
-                  success: false,
-                  status: 'unknown',
-                  retry: false,
-                  requestDispatched: stepDispatchedCount > 0,
-                  error:
-                    stepOutput?.message ||
-                    stepOutput?.submitResult?.message ||
-                    `Action ${i} (${item.type}) outcome unknown`,
-                  output: stepOutput,
+                    (item as any)?.deadline ??
+                    (args as any)?.deadlineAt ??
+                    (args as any)?.deadline,
                 });
-                interruptedReason = `Action ${i} (${item.type}) outcome unknown; batch stopped to avoid replay`;
-                break actionsLoop;
-              }
 
-              if (item.waitForNetworkQuiescence) {
-                const qTimeout = item.quiescenceTimeoutMs || args.quiescenceTimeoutMs || 2000;
-                const netSettled = await waitForNetworkQuiescence(tabId, qTimeout);
-                if (typeof stepOutput === 'object' && stepOutput !== null) {
-                  stepOutput.networkSettled = netSettled;
+                if (!fillRes.success || fillRes.committed === false) {
+                  const status =
+                    fillRes.status === 'unknown' || fillRes.submitResult?.status === 'unknown'
+                      ? 'unknown'
+                      : fillRes.status === 'timeout'
+                        ? 'timeout'
+                        : 'failed';
+                  throw Object.assign(
+                    new Error(
+                      fillRes.error ||
+                        fillRes.diagnostics ||
+                        `Fill failed on [${targetRef}]. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
+                    ),
+                    {
+                      status,
+                      retry: status === 'unknown' ? false : undefined,
+                      committed: fillRes.committed,
+                      receipt: fillRes.receipt,
+                      output: fillRes,
+                      ...(fillLoc ? { locator: fillLoc } : {}),
+                    },
+                  );
                 }
-              }
+                recordedLocator = fillRes.recordedLocator;
 
-              if (item.waitForSettle) {
-                const itemSettle = await waitForPageSettle(tabId, {
-                  timeoutMs: item.settleTimeoutMs,
-                });
-                if (typeof stepOutput === 'object' && stepOutput !== null) {
-                  stepOutput.settle = itemSettle;
-                }
-              }
-
-              const itemNetResult = await itemNetCapture.waitForResult();
-              if (itemNetResult) {
                 stepOutput = {
-                  ...(typeof stepOutput === 'object' && stepOutput !== null ? stepOutput : {}),
-                  networkResult: itemNetResult,
+                  success: fillRes.submitResult?.status !== 'unknown',
+                  committed: true,
+                  status: fillRes.submitResult?.status,
+                  ...(fillRes.submitResult ? { submitResult: fillRes.submitResult } : {}),
+                  index: fillRes.index,
+                  ref: fillRes.ref,
+                  selector: fillRes.selector,
+                  filledText: text,
+                  isTrusted: fillRes.isTrusted,
+                  method: fillRes.method,
+                  tagName: fillRes.tagName,
+                  isComposer: fillRes.isComposer,
+                  isEditor: fillRes.isEditor,
+                  isSearch: fillRes.isSearch,
+                  ...(fillRes.interaction ? { interaction: fillRes.interaction } : {}),
+                  submitButtonState: fillRes.submitButtonState,
+                  ...(fillRes.submitted
+                    ? {
+                        submitted: true,
+                        submitMethod: fillRes.submitMethod,
+                      }
+                    : {}),
+                  ...(fillRes.disambiguationWarning
+                    ? { disambiguationWarning: fillRes.disambiguationWarning }
+                    : {}),
+                  ...(fillLoc ? formatLocatorDiagnostics(fillLoc) : {}),
                 };
-              }
-
-              actionResults.push({
-                actionIndex: i,
-                success: stepOutput?.success !== false && stepOutput?.passed !== false,
-                status:
-                  stepOutput?.success === false || stepOutput?.passed === false
-                    ? 'failed'
-                    : 'success',
-                requestDispatched: stepDispatchedCount > 0,
-                output: stepOutput,
-              });
-              dispatchedActions += stepDispatchedCount;
-              if (actionResults.at(-1)?.success) completedSteps++;
-            } catch (stepErr) {
-              itemNetCapture.dispose();
-              batchNetCapture.dispose();
-              if (stepErr instanceof DialogOpenedError) {
-                dialogInterrupt = stepErr;
-                const dialogDispatchUnknown = stepErr.dispatchStage !== 'before';
-                stepDispatchedCount =
-                  isMutatingBatchAction(item.type) && stepErr.dispatchStage !== 'before' ? 1 : 0;
-                dispatchedActions += stepDispatchedCount;
-                if (dialogDispatchUnknown) unknownOutcome = true;
-                actionResults.push({
-                  actionIndex: i,
-                  success: false,
-                  status: dialogDispatchUnknown ? 'unknown' : 'failed',
-                  retry: dialogDispatchUnknown ? false : undefined,
-                  requestDispatched: stepDispatchedCount > 0,
-                  error: `Dialog opened: ${stepErr.dialog.message}`,
-                  ...((stepErr as any)?.output ? { output: (stepErr as any).output } : {}),
-                });
-                interruptedReason = `Dialog opened during action ${i} (${item.type}); batch stopped for handoff`;
                 break;
               }
-              const uncertain =
-                isCdpOutcomeUncertainError(stepErr) ||
-                (stepErr as any)?.status === 'unknown' ||
-                (stepErr as any)?.status === 'timeout';
-              if (stepErr instanceof BatchDocumentChangedError)
-                interruptionCode = 'document_changed';
-              else if (stepErr instanceof TaskDomainPolicyError)
-                interruptionCode = stepErr.code;
-              else if (stepErr instanceof BatchPointerTargetError)
-                interruptionCode = 'pointer_target';
-              else if (signal?.aborted) interruptionCode = 'cancelled';
-              else if ((stepErr as any)?.code === 'stale_ref') interruptionCode = 'stale_ref';
-              if (uncertain) unknownOutcome = true;
-              if (uncertain) unclassifiedUnknownOutcome = true;
-              stepDispatchedCount = Math.max(
-                stepDispatchedCount,
-                dispatchedCountForOutput(item.type, (stepErr as any)?.output),
-                uncertain && isMutatingBatchAction(item.type) ? 1 : 0,
-                (stepErr as any)?.committed === true ? 1 : 0,
-              );
-              dispatchedActions += stepDispatchedCount;
-              const locatorDiag = formatLocatorDiagnostics((stepErr as any)?.locator);
+
+              case 'fill_form': {
+                const fields = (item as any).fields;
+                if (!Array.isArray(fields) || fields.length === 0) {
+                  throw new Error(
+                    `Action ${i} of type 'fill_form' requires non-empty 'fields' array`,
+                  );
+                }
+                const fillFormResults: any[] = [];
+                for (let f = 0; f < fields.length; f++) {
+                  const field = fields[f];
+                  const target = field.ref ?? field.index ?? field.selector;
+                  const textVal = String(field.value ?? field.text ?? '');
+                  if (!target) {
+                    fillFormResults.push({
+                      fieldIndex: f,
+                      success: false,
+                      error: 'Field locator failed: missing ref, index, or selector',
+                    });
+                    continue;
+                  }
+                  if (f > 0) {
+                    // Dynamic settling: allow framework DOM mutations / re-render from previous field to settle
+                    await new Promise((r) => setTimeout(r, 60));
+                  }
+                  try {
+                    await assertBatchDocument();
+                    const fillRes = await performPhysicalFill({
+                      tabId,
+                      target,
+                      text: textVal,
+                      clear: field.clear,
+                      selector: field.selector,
+                      ref: field.ref ?? field.index,
+                      sessionId: args.sessionId,
+                      sessionContext: args.sessionContext,
+                      frameId: field.frameId,
+                      signal,
+                      deadlineAt:
+                        (field as any)?.deadlineAt ??
+                        (field as any)?.deadline ??
+                        (args as any)?.deadlineAt ??
+                        (args as any)?.deadline,
+                    });
+                    fillFormResults.push({
+                      fieldIndex: f,
+                      success: fillRes.success && fillRes.committed !== false,
+                      status: fillRes.submitResult?.status === 'unknown' ? 'unknown' : undefined,
+                      committed: fillRes.committed,
+                      ref: field.ref ?? field.index,
+                      selector: field.selector,
+                      resolutionPath: fillRes.resolutionPath,
+                      submitResult: fillRes.submitResult,
+                      ...(fillRes.interaction ? { interaction: fillRes.interaction } : {}),
+                      error: fillRes.error || fillRes.diagnostics,
+                    });
+                  } catch (fillErr) {
+                    if (fillErr instanceof BatchDocumentChangedError) {
+                      throw Object.assign(fillErr, { output: { fields: fillFormResults } });
+                    }
+                    if (fillErr instanceof DialogOpenedError) {
+                      Object.assign(fillErr, { output: { fields: fillFormResults } });
+                      throw fillErr;
+                    }
+                    if (isCdpOutcomeUncertainError(fillErr)) {
+                      throw fillErr;
+                    }
+                    fillFormResults.push({
+                      fieldIndex: f,
+                      success: false,
+                      ref: field.ref ?? field.index,
+                      selector: field.selector,
+                      error: String(fillErr instanceof Error ? fillErr.message : fillErr),
+                    });
+                  }
+                }
+                const allFieldsPassed = fillFormResults.every((r) => r.success);
+                stepOutput = {
+                  success: allFieldsPassed,
+                  fields: fillFormResults,
+                };
+                if (
+                  fillFormResults.some(
+                    (r) => r.status === 'unknown' || r.submitResult?.status === 'unknown',
+                  )
+                ) {
+                  throw Object.assign(
+                    new Error(
+                      `Batch fill_form outcome unknown on at least one field; stopping to avoid replay`,
+                    ),
+                    { status: 'unknown', retry: false, output: stepOutput },
+                  );
+                }
+                if (!allFieldsPassed && item.abortOnFailure !== false) {
+                  const failedDesc = fillFormResults
+                    .filter((r) => !r.success)
+                    .map((r) => `field ${r.fieldIndex} [${r.ref ?? r.selector}]: ${r.error}`)
+                    .join('; ');
+                  throw Object.assign(
+                    new Error(
+                      `Batch fill_form failed on ${failedDesc}. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
+                    ),
+                    { output: stepOutput },
+                  );
+                }
+                break;
+              }
+
+              case 'scroll': {
+                const targetRef = item.ref ?? item.index;
+                let targetIndex: number | undefined;
+                if (targetRef !== undefined && targetRef !== null) {
+                  const parsed = parseElementIndex(targetRef);
+                  if (!parsed) {
+                    throw new Error(`Invalid index or ref format: ${targetRef}`);
+                  }
+                  targetIndex = parsed.numericIndex;
+                }
+
+                if (typeof targetIndex === 'number' && targetIndex > 0) {
+                  const initialScrollTarget =
+                    item.frameId !== undefined ? { tabId, frameIds: [item.frameId] } : { tabId };
+                  const scrollRes = await executeInPage(
+                    initialScrollTarget,
+                    'inPageScrollToIndex',
+                    [targetIndex],
+                  );
+                  let scrolled = Boolean(scrollRes?.[0]?.result);
+                  if (!scrolled) {
+                    const frameTarget =
+                      item.frameId !== undefined
+                        ? { tabId, frameIds: [item.frameId] }
+                        : { tabId, allFrames: true };
+                    const frameResults = await executeInPage(frameTarget, 'inPageScrollToIndex', [
+                      targetIndex,
+                    ]);
+                    scrolled = Boolean(frameResults.some((r) => r.result));
+                  }
+                  if (!scrolled) {
+                    throw new Error(
+                      `Element with index [${targetIndex}] not found for scroll. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
+                    );
+                  }
+                  stepOutput = { scrolledIndex: targetIndex };
+                  break;
+                }
+
+                const rawAmount = Math.abs(item.amount ?? 500);
+                // Honour all four directions. Previously deltaX was hard-coded to 0
+                // and only up/down were mapped, so horizontal scrolls silently
+                // turned into vertical ones.
+                const isHorizontal = item.direction === 'left' || item.direction === 'right';
+                const amount =
+                  item.direction === 'up' || item.direction === 'left' ? -rawAmount : rawAmount;
+                const deltaX = isHorizontal ? amount : 0;
+                const deltaY = isHorizontal ? 0 : amount;
+                let cdpScrolled = false;
+                try {
+                  const rawCoord =
+                    item.coordinate ??
+                    (item as any).coordinates ??
+                    (typeof item.x === 'number' && typeof item.y === 'number'
+                      ? { x: item.x, y: item.y }
+                      : undefined);
+                  const scrollCoordinateSpace = item.coordinateSpace ?? args.coordinateSpace;
+                  const scrollCaptureId = item.captureId ?? args.captureId;
+                  const scrollUsesScreenshotSpace =
+                    scrollCoordinateSpace === 'screenshot' || Boolean(scrollCaptureId);
+                  if (rawCoord || scrollUsesScreenshotSpace) {
+                    await Promise.all([
+                      screenshotContextManager.ensureHydrated(),
+                      ensureScreenshotValidityHydrated(),
+                    ]);
+                  }
+                  if (scrollUsesScreenshotSpace) {
+                    const binding = await validateScreenshotCoordinateBinding({
+                      tabId,
+                      captureId: scrollCaptureId,
+                      coordinateSpace: scrollCoordinateSpace,
+                    });
+                    if (binding.error) {
+                      throw Object.assign(new Error(binding.error), {
+                        requestDispatched: false,
+                        scrollGuardViolation: true,
+                      });
+                    }
+                  }
+                  if ((rawCoord || scrollUsesScreenshotSpace) && currentTab.url) {
+                    const originErr = screenshotOriginViolation(tabId, currentTab.url, 'scroll');
+                    if (originErr) {
+                      throw Object.assign(new Error(originErr), {
+                        requestDispatched: false,
+                        scrollGuardViolation: true,
+                      });
+                    }
+                  }
+                  const parsedCoord = rawCoord ? parseUnifiedCoordinate(rawCoord, { tabId }) : null;
+                  const scrollX = parsedCoord?.x ?? 500;
+                  const scrollY = parsedCoord?.y ?? 400;
+                  const scrollDir = item.direction || 'down';
+                  const scrollNote =
+                    (item as any).note ||
+                    (item as any).actionNote ||
+                    (scrollDir === 'up' ? 'Scrolling back up' : 'Scrolling down timeline');
+                  await animateAgentCursor(tabId, scrollX, scrollY, {
+                    waitForArrival: true,
+                    timeoutMs: 350,
+                    actionNote: scrollNote,
+                  });
+                  await cdpSessionManager.withSession(tabId, 'batch-actions-scroll', async () => {
+                    const STEPS = Math.abs(deltaY || deltaX) > 400 ? 14 : 10;
+                    const stepDelayMs = 18;
+                    let accumulatedX = 0;
+                    let accumulatedY = 0;
+                    for (let s = 1; s <= STEPS; s++) {
+                      const progress = 0.5 * (1 - Math.cos((Math.PI * s) / STEPS));
+                      const targetX = Math.round(deltaX * progress);
+                      const targetY = Math.round(deltaY * progress);
+                      const stepX = targetX - accumulatedX;
+                      const stepY = targetY - accumulatedY;
+                      accumulatedX += stepX;
+                      accumulatedY += stepY;
+                      if (stepX !== 0 || stepY !== 0) {
+                        await raceCdpBatch(tabId, 'Input.dispatchMouseEvent', {
+                          type: 'mouseWheel',
+                          x: scrollX,
+                          y: scrollY,
+                          deltaX: stepX,
+                          deltaY: stepY,
+                        });
+                      }
+                      if (s < STEPS) await new Promise((r) => setTimeout(r, stepDelayMs));
+                    }
+                    cdpScrolled = true;
+                  });
+                } catch (scrollErr) {
+                  if (scrollErr instanceof DialogOpenedError) {
+                    throw scrollErr;
+                  }
+                  if ((scrollErr as any)?.scrollGuardViolation) {
+                    throw scrollErr;
+                  }
+                  // An unacknowledged wheel may already have scrolled; fail the
+                  // step instead of issuing a second, cumulative scroll.
+                  if (isCdpOutcomeUncertainError(scrollErr)) {
+                    throw scrollErr;
+                  }
+                }
+
+                if (!cdpScrolled) {
+                  await this.safeExecuteScript(tabId, {
+                    target: { tabId },
+                    func: (dx, dy) => {
+                      window.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
+                    },
+                    args: [deltaX, deltaY],
+                  });
+                  await new Promise((r) => setTimeout(r, 120));
+                } else {
+                  await new Promise((r) => setTimeout(r, 60));
+                }
+                stepOutput = {
+                  scrolled: amount,
+                  direction: item.direction ?? 'down',
+                  deltaX,
+                  deltaY,
+                  method: cdpScrolled ? 'cdp_wheel' : 'window_scroll_by',
+                };
+                break;
+              }
+
+              case 'wait': {
+                const waitMs = Math.min(item.durationMs ?? 500, 10000);
+                await waitWithAbort(waitMs, signal, 'during a batch wait');
+                stepOutput = { waitedMs: waitMs };
+                break;
+              }
+
+              case 'key':
+              case 'press_key': {
+                stepOutput = await pressBatchKey(tabId, item, signal);
+                break;
+              }
+
+              case 'assert': {
+                const { assertion, output, abortError } = await evaluateBatchAssertion(
+                  this.safeExecuteScript.bind(this),
+                  tabId,
+                  item,
+                  i,
+                  signal,
+                  (item as any)?.deadlineAt ??
+                    (item as any)?.deadline ??
+                    (args as any)?.deadlineAt ??
+                    (args as any)?.deadline,
+                );
+                assertions.push(assertion);
+                if (abortError !== undefined) throw new Error(abortError);
+                stepOutput = output;
+                break;
+              }
+
+              case 'extract': {
+                const output = await extractBatchValue(
+                  this.safeExecuteScript.bind(this),
+                  tabId,
+                  item,
+                  i,
+                );
+                extractedData[output.variableName] = output.value;
+                stepOutput = output;
+                break;
+              }
+
+              default:
+                throw new Error(`Unsupported batch action type: ${(item as any).type}`);
+            }
+
+            const stepStatus = stepOutput?.status ?? stepOutput?.submitResult?.status;
+            stepDispatchedCount = Math.max(
+              stepDispatchedCount,
+              dispatchedCountForOutput(item.type, stepOutput),
+            );
+            if (stepStatus === 'unknown') {
+              itemNetCapture.dispose();
+              batchNetCapture.dispose();
+              unknownOutcome = true;
+              unclassifiedUnknownOutcome = true;
+              dispatchedActions += Math.max(1, stepDispatchedCount);
               actionResults.push({
                 actionIndex: i,
                 success: false,
-                status: uncertain ? 'unknown' : 'failed',
-                retry: uncertain ? false : undefined,
+                status: 'unknown',
+                retry: false,
                 requestDispatched: stepDispatchedCount > 0,
-                error: stepErr instanceof Error ? stepErr.message : String(stepErr),
-                ...(typeof (stepErr as any)?.occludedBy === 'string'
-                  ? { occludedBy: (stepErr as any).occludedBy }
-                  : {}),
-                ...((stepErr as any)?.output ? { output: (stepErr as any).output } : {}),
-                ...locatorDiag,
+                error:
+                  stepOutput?.message ||
+                  stepOutput?.submitResult?.message ||
+                  `Action ${i} (${item.type}) outcome unknown`,
+                output: stepOutput,
               });
-              interruptedReason = interruptionCode
-                ? stepErr instanceof Error
-                  ? stepErr.message
-                  : String(stepErr)
-                : uncertain
-                  ? `Action ${i} (${item.type}) outcome unknown; batch stopped to avoid replay`
-                  : `Action ${i} (${item.type}) failed`;
-              break;
+              interruptedReason = `Action ${i} (${item.type}) outcome unknown; batch stopped to avoid replay`;
+              break actionsLoop;
             }
-            try {
-              await assertBatchDocument();
-            } catch (error) {
-              if (
-                error instanceof BatchDocumentChangedError &&
-                observedNavigation &&
-                stepDispatchedCount > 0 &&
-                i === actions.length - 1 &&
-                completedSteps === actions.length
-              )
-                break;
-              interruptedReason = error instanceof Error ? error.message : String(error);
-              interruptionCode = error instanceof TaskDomainPolicyError
-                ? error.code
-                : signal?.aborted ? 'cancelled' : 'document_changed';
-              break;
+
+            if (item.waitForNetworkQuiescence) {
+              const qTimeout = item.quiescenceTimeoutMs || args.quiescenceTimeoutMs || 2000;
+              const netSettled = await waitForNetworkQuiescence(tabId, qTimeout);
+              if (typeof stepOutput === 'object' && stepOutput !== null) {
+                stepOutput.networkSettled = netSettled;
+              }
             }
-          }
 
-          const networkSettled = interruptedReason ? undefined : await batchNetCapture.waitForQuiet();
+            if (item.waitForSettle) {
+              const itemSettle = await waitForPageSettle(tabId, {
+                timeoutMs: item.settleTimeoutMs,
+              });
+              if (typeof stepOutput === 'object' && stepOutput !== null) {
+                stepOutput.settle = itemSettle;
+              }
+            }
 
-          let batchSettle: any = undefined;
-          if (!interruptionCode && args.waitForSettle) {
-            batchSettle = await waitForPageSettle(tabId, { timeoutMs: args.settleTimeoutMs });
-          }
+            const itemNetResult = await itemNetCapture.waitForResult();
+            if (itemNetResult) {
+              stepOutput = {
+                ...(typeof stepOutput === 'object' && stepOutput !== null ? stepOutput : {}),
+                networkResult: itemNetResult,
+              };
+            }
 
-          const delta = interruptionCode
-            ? undefined
-            : await captureDeltaIfRequested(tabId, args.includeDelta);
-
-          let currentUrl = initialUrl;
-          try {
-            const updatedTab = await chrome.tabs.get(tabId);
-            currentUrl = updatedTab.url || initialUrl;
-          } catch {}
-          const urlChanged = Boolean(initialUrl && currentUrl && initialUrl !== currentUrl);
-
-          if (interruptedReason) {
+            actionResults.push({
+              actionIndex: i,
+              success: stepOutput?.success !== false && stepOutput?.passed !== false,
+              status:
+                stepOutput?.success === false || stepOutput?.passed === false
+                  ? 'failed'
+                  : 'success',
+              requestDispatched: stepDispatchedCount > 0,
+              output: stepOutput,
+            });
+            dispatchedActions += stepDispatchedCount;
+            if (actionResults.at(-1)?.success) completedSteps++;
+          } catch (stepErr) {
+            itemNetCapture.dispose();
             batchNetCapture.dispose();
+            if (stepErr instanceof DialogOpenedError) {
+              dialogInterrupt = stepErr;
+              const dialogDispatchUnknown = stepErr.dispatchStage !== 'before';
+              stepDispatchedCount =
+                isMutatingBatchAction(item.type) && stepErr.dispatchStage !== 'before' ? 1 : 0;
+              dispatchedActions += stepDispatchedCount;
+              if (dialogDispatchUnknown) unknownOutcome = true;
+              actionResults.push({
+                actionIndex: i,
+                success: false,
+                status: dialogDispatchUnknown ? 'unknown' : 'failed',
+                retry: dialogDispatchUnknown ? false : undefined,
+                requestDispatched: stepDispatchedCount > 0,
+                error: `Dialog opened: ${stepErr.dialog.message}`,
+                ...((stepErr as any)?.output ? { output: (stepErr as any).output } : {}),
+              });
+              interruptedReason = `Dialog opened during action ${i} (${item.type}); batch stopped for handoff`;
+              break;
+            }
+            const uncertain =
+              isCdpOutcomeUncertainError(stepErr) ||
+              (stepErr as any)?.status === 'unknown' ||
+              (stepErr as any)?.status === 'timeout';
+            if (stepErr instanceof BatchDocumentChangedError) interruptionCode = 'document_changed';
+            else if (stepErr instanceof TaskDomainPolicyError) interruptionCode = stepErr.code;
+            else if (stepErr instanceof BatchPointerTargetError)
+              interruptionCode = 'pointer_target';
+            else if (signal?.aborted) interruptionCode = 'cancelled';
+            else if ((stepErr as any)?.code === 'stale_ref') interruptionCode = 'stale_ref';
+            if (uncertain) unknownOutcome = true;
+            if (uncertain) unclassifiedUnknownOutcome = true;
+            stepDispatchedCount = Math.max(
+              stepDispatchedCount,
+              dispatchedCountForOutput(item.type, (stepErr as any)?.output),
+              uncertain && isMutatingBatchAction(item.type) ? 1 : 0,
+              (stepErr as any)?.committed === true ? 1 : 0,
+            );
+            dispatchedActions += stepDispatchedCount;
+            const locatorDiag = formatLocatorDiagnostics((stepErr as any)?.locator);
+            actionResults.push({
+              actionIndex: i,
+              success: false,
+              status: uncertain ? 'unknown' : 'failed',
+              retry: uncertain ? false : undefined,
+              requestDispatched: stepDispatchedCount > 0,
+              error: stepErr instanceof Error ? stepErr.message : String(stepErr),
+              ...(typeof (stepErr as any)?.occludedBy === 'string'
+                ? { occludedBy: (stepErr as any).occludedBy }
+                : {}),
+              ...((stepErr as any)?.output ? { output: (stepErr as any).output } : {}),
+              ...locatorDiag,
+            });
+            interruptedReason = interruptionCode
+              ? stepErr instanceof Error
+                ? stepErr.message
+                : String(stepErr)
+              : uncertain
+                ? `Action ${i} (${item.type}) outcome unknown; batch stopped to avoid replay`
+                : `Action ${i} (${item.type}) failed`;
+            break;
           }
-          const batchNetResult = await batchNetCapture.waitForResult();
+          try {
+            await assertBatchDocument();
+          } catch (error) {
+            if (
+              error instanceof BatchDocumentChangedError &&
+              observedNavigation &&
+              stepDispatchedCount > 0 &&
+              i === actions.length - 1 &&
+              completedSteps === actions.length
+            )
+              break;
+            interruptedReason = error instanceof Error ? error.message : String(error);
+            interruptionCode =
+              error instanceof TaskDomainPolicyError
+                ? error.code
+                : signal?.aborted
+                  ? 'cancelled'
+                  : 'document_changed';
+            break;
+          }
+        }
 
-          const postSignature = interruptionCode
-            ? null
-            : await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
-                .then((r) => r?.[0]?.result)
-                .catch(() => null);
-          const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
+        const { networkSettled, settleResult: batchSettle } = await settleBrowserAction(
+          tabId,
+          interruptedReason ? { waitForQuiet: () => undefined } : batchNetCapture,
+          !interruptionCode && args.waitForSettle ? { timeoutMs: args.settleTimeoutMs } : undefined,
+        );
 
-          const totalCompleted = completedSteps;
-          const executedActions = actionResults.length;
-          const requestedAssertions = actions.filter((action) => action.type === 'assert').length;
-          const occludedBy = actionResults.find((result) => result.occludedBy)?.occludedBy;
-          const batchResult: BatchActionResult & {
-            spaDriftNotice?: string;
-            networkSettled?: boolean;
-            perceptiveDelta?: any;
-            status?: 'success' | 'partial' | 'unknown' | 'blocked' | 'cancelled';
-            partial?: boolean;
-            retry?: boolean;
-            requestDispatched?: boolean;
-            executedActions?: number;
-            occludedBy?: string;
-          } = {
-            success: !interruptionCode && totalCompleted === actions.length,
-            status: unknownOutcome
-              ? 'unknown'
-              : interruptionCode === 'cancelled'
-                ? 'cancelled'
-                : interruptionCode && totalCompleted === 0 && dispatchedActions === 0
-                  ? 'blocked'
-                  : !interruptionCode && totalCompleted === actions.length
-                    ? 'success'
-                    : 'partial',
-            partial: totalCompleted < actions.length,
-            ...(unknownOutcome ? { retry: false } : {}),
-            executedActions,
-            completedActions: totalCompleted,
-            totalActions: actions.length,
-            urlChanged,
-            previousUrl: initialUrl,
-            currentUrl,
-            completedSteps,
-            totalSteps: actions.length,
-            ...(interruptionCode ? { code: interruptionCode, error: interruptedReason } : {}),
-            ...(occludedBy ? { occludedBy } : {}),
-            ...(observedNavigation ? { navigation: observedNavigation } : {}),
-            results: actionResults,
+        const delta = interruptionCode
+          ? undefined
+          : await captureDeltaIfRequested(tabId, args.includeDelta);
+
+        let currentUrl = initialUrl;
+        try {
+          const updatedTab = await chrome.tabs.get(tabId);
+          currentUrl = updatedTab.url || initialUrl;
+        } catch {}
+        const urlChanged = Boolean(initialUrl && currentUrl && initialUrl !== currentUrl);
+
+        if (interruptedReason) {
+          batchNetCapture.dispose();
+        }
+        const batchNetResult = await batchNetCapture.waitForResult();
+
+        const postSignature = interruptionCode ? null : await sampleActionSignature(tabId);
+        const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
+
+        const totalCompleted = completedSteps;
+        const executedActions = actionResults.length;
+        const requestedAssertions = actions.filter((action) => action.type === 'assert').length;
+        const occludedBy = actionResults.find((result) => result.occludedBy)?.occludedBy;
+        const batchResult: BatchActionResult & {
+          spaDriftNotice?: string;
+          networkSettled?: boolean;
+          perceptiveDelta?: any;
+          status?: 'success' | 'partial' | 'unknown' | 'blocked' | 'cancelled';
+          partial?: boolean;
+          retry?: boolean;
+          requestDispatched?: boolean;
+          executedActions?: number;
+          occludedBy?: string;
+          recordedLocator?: RecordedLocator;
+        } = {
+          success: !interruptionCode && totalCompleted === actions.length,
+          status: unknownOutcome
+            ? 'unknown'
+            : interruptionCode === 'cancelled'
+              ? 'cancelled'
+              : interruptionCode && totalCompleted === 0 && dispatchedActions === 0
+                ? 'blocked'
+                : !interruptionCode && totalCompleted === actions.length
+                  ? 'success'
+                  : 'partial',
+          partial: totalCompleted < actions.length,
+          ...(unknownOutcome ? { retry: false } : {}),
+          executedActions,
+          completedActions: totalCompleted,
+          totalActions: actions.length,
+          urlChanged,
+          previousUrl: initialUrl,
+          currentUrl,
+          completedSteps,
+          totalSteps: actions.length,
+          ...(interruptionCode ? { code: interruptionCode, error: interruptedReason } : {}),
+          ...(recordedLocator &&
+          !interruptionCode &&
+          !unknownOutcome &&
+          !dialogInterrupt &&
+          totalCompleted === actions.length &&
+          observedNavigation?.status !== 'pending' &&
+          (actions[0]?.type !== 'click' ||
+            recordedClickDelivered ||
+            observedNavigation?.status === 'committed')
+            ? { recordedLocator }
+            : {}),
+          ...(occludedBy ? { occludedBy } : {}),
+          ...(observedNavigation ? { navigation: observedNavigation } : {}),
+          results: actionResults,
+          interruptedReason,
+          settle: batchSettle,
+          spaDriftNotice,
+          ...(batchNetResult ? { networkResult: batchNetResult } : {}),
+          ...(typeof networkSettled === 'boolean' ? { networkSettled } : {}),
+          ...(Object.keys(extractedData).length > 0 ? { extractedData } : {}),
+          ...(assertions.length > 0 ? { assertions } : {}),
+          ...(delta ? { delta } : {}),
+          ...(perceptiveDelta ? { perceptiveDelta } : {}),
+          interaction: makeInteractionOutcome(
+            unknownOutcome ? 'unknown' : dispatchedActions > 0 ? 'dispatched' : 'not_dispatched',
+            requestedAssertions === 0
+              ? 'not_requested'
+              : assertions.length === requestedAssertions &&
+                  assertions.every((assertion) => assertion.passed)
+                ? 'verified'
+                : 'failed',
             interruptedReason,
-            settle: batchSettle,
-            spaDriftNotice,
-            ...(batchNetResult ? { networkResult: batchNetResult } : {}),
-            ...(typeof networkSettled === 'boolean' ? { networkSettled } : {}),
-            ...(Object.keys(extractedData).length > 0 ? { extractedData } : {}),
-            ...(assertions.length > 0 ? { assertions } : {}),
-            ...(delta ? { delta } : {}),
-            ...(perceptiveDelta ? { perceptiveDelta } : {}),
-            interaction: makeInteractionOutcome(
-              unknownOutcome ? 'unknown' : dispatchedActions > 0 ? 'dispatched' : 'not_dispatched',
-              requestedAssertions === 0
-                ? 'not_requested'
-                : assertions.length === requestedAssertions &&
-                    assertions.every((assertion) => assertion.passed)
-                  ? 'verified'
-                  : 'failed',
-              interruptedReason,
-              dispatchedActions,
-            ),
-            requestDispatched: dispatchedActions > 0,
-            ...(!(totalCompleted === actions.length && !unknownOutcome) ? { retry: false } : {}),
-          };
+            dispatchedActions,
+          ),
+          requestDispatched: dispatchedActions > 0,
+          ...(!(totalCompleted === actions.length && !unknownOutcome) ? { retry: false } : {}),
+        };
 
-          if (dialogInterrupt) {
-            const interruptResult = createDialogInterruptResponse(dialogInterrupt);
-            const dialogPayload = JSON.parse((interruptResult.content[0] as any).text);
-            const dialogInteraction = dialogPayload.interaction;
-            const assertionsIncomplete =
-              requestedAssertions > 0 && assertions.length < requestedAssertions;
-            const interactionStatus = unknownOutcome
-              ? ('unknown' as const)
-              : dispatchedActions > 0
-                ? ('dispatched' as const)
-                : ('not_dispatched' as const);
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    ...batchResult,
-                    ...dialogPayload,
-                    status: unknownOutcome ? 'unknown' : 'partial',
-                    retry: false,
-                    requestDispatched:
-                      dispatchedActions > 0 || dialogInterrupt.dispatchStage !== 'before',
-                    interruptedReason,
-                    interaction: {
-                      execution: {
-                        status: interactionStatus,
-                        reason: dialogInteraction?.execution?.reason ?? 'dialog_opened',
-                        dispatchedCount: dispatchedActions,
-                      },
-                      verification: assertionsIncomplete
-                        ? {
-                            status: 'failed' as const,
-                            reason: 'assertions_not_completed',
-                          }
-                        : (dialogInteraction?.verification ?? {
-                            status: 'not_requested' as const,
-                          }),
-                    },
-                  }),
-                },
-              ],
-              isError: false,
-            };
-          }
-
+        if (dialogInterrupt) {
+          const interruptResult = createDialogInterruptResponse(dialogInterrupt);
+          const dialogPayload = JSON.parse((interruptResult.content[0] as any).text);
+          const dialogInteraction = dialogPayload.interaction;
+          const assertionsIncomplete =
+            requestedAssertions > 0 && assertions.length < requestedAssertions;
+          const interactionStatus = unknownOutcome
+            ? ('unknown' as const)
+            : dispatchedActions > 0
+              ? ('dispatched' as const)
+              : ('not_dispatched' as const);
           return {
             content: [
               {
                 type: 'text',
-                text: JSON.stringify(batchResult),
+                text: JSON.stringify({
+                  ...batchResult,
+                  ...dialogPayload,
+                  status: unknownOutcome ? 'unknown' : 'partial',
+                  retry: false,
+                  requestDispatched:
+                    dispatchedActions > 0 || dialogInterrupt.dispatchStage !== 'before',
+                  interruptedReason,
+                  interaction: {
+                    execution: {
+                      status: interactionStatus,
+                      reason: dialogInteraction?.execution?.reason ?? 'dialog_opened',
+                      dispatchedCount: dispatchedActions,
+                    },
+                    verification: assertionsIncomplete
+                      ? {
+                          status: 'failed' as const,
+                          reason: 'assertions_not_completed',
+                        }
+                      : (dialogInteraction?.verification ?? {
+                          status: 'not_requested' as const,
+                        }),
+                  },
+                }),
               },
             ],
-            isError: !batchResult.success,
+            isError: false,
           };
-        }),
-      );
+        }
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(batchResult),
+            },
+          ],
+          isError: !batchResult.success,
+        };
+      });
     } catch (error) {
       if (error instanceof DialogOpenedError) {
         return createDialogInterruptResponse(error);

@@ -26,6 +26,12 @@ export interface ReadDOMParams {
   viewportOnly?: boolean;
   activeViewportOnly?: boolean;
   /**
+   * Prefer the visible main landmark, or exclude page chrome regions
+   * (nav/aside/footer) when no main landmark exists. Active modals,
+   * file inputs, labels, and aria-controls bindings are preserved.
+   */
+  mainOnly?: boolean;
+  /**
    * CSS selector to scope parsing to a specific container/element (e.g. "#main-cart").
    * Only descendants and self within matching containers are indexed.
    */

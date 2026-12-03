@@ -1,6 +1,6 @@
 import { BaseBrowserToolExecutor } from '../base-browser';
 import {
-  TOOL_NAMES,
+  INTERNAL_TOOL_NAMES,
   type ScrollUntilFoundOptions,
   type ScrollUntilFoundResult,
 } from 'chrome-mcp-shared';
@@ -16,7 +16,7 @@ export interface ScrollUntilFoundParams extends ScrollUntilFoundOptions {
 }
 
 export class ScrollUntilFoundTool extends BaseBrowserToolExecutor {
-  name = TOOL_NAMES.BROWSER.SCROLL_UNTIL_FOUND;
+  name = INTERNAL_TOOL_NAMES.SCROLL_UNTIL_FOUND;
 
   async execute(args: ScrollUntilFoundParams): Promise<ToolResult> {
     const query = args?.query?.trim();

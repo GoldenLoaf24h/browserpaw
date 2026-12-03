@@ -57,6 +57,7 @@ export async function readStandardDOM(
       'compact' | 'html',
     viewportOnly: args.viewportOnly,
     activeViewportOnly: args.activeViewportOnly,
+    mainOnly: args.mainOnly,
     selector: effectiveSelector,
     scope: args.scope,
     exclude: args.exclude,

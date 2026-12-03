@@ -1,5 +1,6 @@
 import { projectFramePoint } from '@/utils/frame-coordinates';
 import { executeInPage } from './in-page-engine';
+import { readPointerEvidence } from './action-pipeline';
 import type { InteractIndexParams } from './interact-index';
 
 export interface NativeChoiceExpectation {
@@ -50,17 +51,9 @@ export function createPointerTargetVerifier(
       typeof index === 'number'
         ? `Element [${index}]`
         : `Coordinate (${point?.x ?? '?'}, ${point?.y ?? '?'})`;
-    const check: Record<string, unknown> = {
-      kind: action,
-      detailed: true,
-      ...(typeof index === 'number' ? { node: index } : {}),
-      ...(pointToken ? { pointToken } : {}),
-      ...(point ? { point } : {}),
-    };
     let result;
     try {
-      const results = await executeInPage(targetScope, 'inPageCheckOcclusion', [check]);
-      if (results.length === 1 && !results[0].error) result = results[0];
+      result = await readPointerEvidence(targetScope, action, index, point, pointToken);
     } catch {
       throw new PointerTargetError(
         'target_unverified',
@@ -76,7 +69,13 @@ export function createPointerTargetVerifier(
     const hit = result?.result;
     if (hit === true && point) {
       targetDocumentId ??= result?.documentId;
-      return { ...point, pointToken, documentId: result?.documentId, nativeChoice: undefined };
+      return {
+        ...point,
+        pointToken,
+        frameId: result?.frameId,
+        documentId: result?.documentId,
+        nativeChoice: undefined,
+      };
     }
     if (
       hit &&
@@ -89,6 +88,7 @@ export function createPointerTargetVerifier(
         x: hit.x as number,
         y: hit.y as number,
         pointToken: typeof hit.pointToken === 'string' ? hit.pointToken : pointToken,
+        frameId: result?.frameId,
         documentId: result?.documentId,
         nativeChoice: hit.nativeChoice as NativeChoiceExpectation | undefined,
       };

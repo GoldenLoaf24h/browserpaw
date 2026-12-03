@@ -92,6 +92,13 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
   }
   if (el.attributes?.placeholder) parts.push(`placeholder="${el.attributes.placeholder}"`);
   if (tag === 'input' && inputType === 'password') parts.push('type="password"');
+  if (tag === 'input' && inputType === 'file') {
+    parts.push('type="file"');
+    if (el.attributes?.accept) {
+      parts.push(`accept="${compactValue(el.attributes.accept)}"`);
+    }
+    if (el.attributes?.multiple !== undefined) parts.push('multiple');
+  }
   if (tag === 'a' && el.attributes?.href) parts.push(`href="${el.attributes.href}"`);
   if (el.value !== undefined && el.value !== '') {
     const isSensitive =
@@ -145,6 +152,15 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
     parts.push(`current=${current}`);
   }
   if (el.attributes?.['aria-expanded']) parts.push(`expanded=${el.attributes['aria-expanded']}`);
+  if (el.attributes?.['aria-controls']) {
+    parts.push(`aria-controls="${compactValue(el.attributes['aria-controls'])}"`);
+  }
+  if (el.attributes?.['aria-owns']) {
+    parts.push(`aria-owns="${compactValue(el.attributes['aria-owns'])}"`);
+  }
+  if (el.attributes?.['data-testid']) {
+    parts.push(`data-testid="${compactValue(el.attributes['data-testid'])}"`);
+  }
   if (el.attributes?.focused === 'true') parts.push('focused');
 
   if (frameId !== undefined && frameId !== 0 && frameId !== '0') {

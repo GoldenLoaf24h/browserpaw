@@ -19,6 +19,7 @@ const LOG_PREFIX = '[NativeHost]';
 
 let nativePort: chrome.runtime.Port | null = null;
 const activeToolCalls = new Map<string, AbortController>();
+const managementCallbacks = new Map<string, (response: any) => void>();
 export const HOST_NAME = NATIVE_HOST.NAME;
 
 // ==================== Reconnect Configuration ====================
@@ -470,6 +471,15 @@ export { safePostMessage, MAX_NATIVE_MESSAGE_BYTES, ChunkReassembler };
 export type FileOperationResponseCallback = (response: any) => void;
 const fileOperationCallbacks = new Map<string, FileOperationResponseCallback>();
 
+function rejectManagementCallbacks(response: Record<string, unknown>): void {
+  for (const callback of [...managementCallbacks.values()]) {
+    try {
+      callback(response);
+    } catch {}
+  }
+  managementCallbacks.clear();
+}
+
 export function sendFileOperationToNative(
   message: { type: string; requestId: string; payload: any },
   callback?: FileOperationResponseCallback,
@@ -678,6 +688,7 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
               signal: controller.signal,
               taskNavigationTarget: message.payload?.taskNavigationTarget,
               taskExecutionGuard: message.payload?.taskExecutionGuard,
+              ...(message.payload?.args?._recordLocator === true ? { recordLocator: true } : {}),
               taskId:
                 typeof message.payload?.args?._taskId === 'string'
                   ? message.payload.args._taskId
@@ -768,6 +779,21 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
           setTimeout(() => {
             if (isCurrentPort()) chrome.runtime.reload();
           }, 100);
+        } else if (message.type === NativeMessageType.MANAGEMENT_OPERATION_RESPONSE) {
+          const requestId = message.responseToRequestId;
+          if (typeof requestId === 'string') {
+            const callback = managementCallbacks.get(requestId);
+            if (callback) {
+              managementCallbacks.delete(requestId);
+              callback(
+                message.payload ?? {
+                  ok: false,
+                  code: 'native_no_response',
+                  error: 'BrowserPaw Native Host returned no management response.',
+                },
+              );
+            }
+          }
         } else if (message.type === NativeMessageType.SERVER_STARTED) {
           const reportedPort = normalizePort(message.payload?.port);
           const reportedInstanceId = normalizeInstanceId(message.payload?.instanceId);
@@ -937,6 +963,12 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
       }
       fileOperationCallbacks.clear();
 
+      rejectManagementCallbacks({
+        ok: false,
+        code: 'native_disconnected',
+        error: 'Native host disconnected',
+      });
+
       for (const controller of activeToolCalls.values()) {
         try {
           controller.abort();
@@ -1001,15 +1033,85 @@ export const initNativeHostListener = () => {
   });
 
   // Auto-connect on extension install/update
-  chrome.runtime.onInstalled.addListener(() => {
+  chrome.runtime.onInstalled.addListener((details) => {
     void ensureNativeConnected('onInstalled').catch(() => {});
+    if (details?.reason !== 'install') return;
+    void (async () => {
+      try {
+        const values = await chrome.storage.local.get(['welcomeCompleted', 'welcomeAutoOpened']);
+        if (values.welcomeCompleted || values.welcomeAutoOpened) return;
+        await chrome.storage.local.set({ welcomeAutoOpened: true });
+        await chrome.tabs?.create?.({ url: chrome.runtime.getURL('options.html?welcome=1') });
+      } catch {
+        // The setup page is optional; installation must still succeed.
+      }
+    })();
   });
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    // Validate sender: strictly reject messages from content scripts (which have _sender.tab) or external extensions
-    if (_sender.id !== chrome.runtime.id || _sender.tab) {
-      return false;
+    if (_sender.id !== chrome.runtime.id) return false;
+
+    if (message?.type === NativeMessageType.MANAGEMENT_OPERATION) {
+      const senderPage = _sender.url?.split(/[?#]/, 1)[0];
+      if (_sender.frameId !== 0 || senderPage !== chrome.runtime.getURL('options.html')) {
+        return false;
+      }
+
+      (async () => {
+        if (!nativePort) {
+          await ensureNativeConnected('management_operation');
+        }
+        if (!nativePort) {
+          sendResponse({
+            ok: false,
+            code: 'native_disconnected',
+            error: 'BrowserPaw Native Host is disconnected.',
+          });
+          return;
+        }
+
+        const requestId = `management-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+        const timer = setTimeout(() => {
+          if (!managementCallbacks.delete(requestId)) return;
+          sendResponse({
+            ok: false,
+            code: 'native_timeout',
+            error: 'BrowserPaw Native Host did not respond in time.',
+          });
+        }, 15_000);
+        managementCallbacks.set(requestId, (response) => {
+          clearTimeout(timer);
+          sendResponse(response);
+        });
+        const posted = safePostMessage(
+          nativePort,
+          {
+            type: NativeMessageType.MANAGEMENT_OPERATION,
+            requestId,
+            payload: message.payload,
+          },
+          requestId,
+        );
+        if (!posted) {
+          managementCallbacks.delete(requestId);
+          clearTimeout(timer);
+          sendResponse({
+            ok: false,
+            code: 'native_send_failed',
+            error: 'BrowserPaw Native Host could not accept the management request.',
+          });
+        }
+      })().catch((error) => {
+        sendResponse({
+          ok: false,
+          code: 'management_failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+      return true;
     }
+
+    if (_sender.tab) return false;
 
     // Allow UI to call tools directly
     if (message && message.type === 'call_tool' && message.name) {
@@ -1095,6 +1197,11 @@ export const initNativeHostListener = () => {
             } catch {}
           }
           fileOperationCallbacks.clear();
+          rejectManagementCallbacks({
+            ok: false,
+            code: 'native_disconnected',
+            error: 'Native host disconnected',
+          });
           for (const controller of activeToolCalls.values()) {
             try {
               controller.abort();

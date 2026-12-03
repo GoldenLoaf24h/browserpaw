@@ -228,9 +228,10 @@ function extractReturnValue(remoteObject?: CDPRemoteObject): unknown {
 
 function remoteEvaluationMeta(remoteObject?: CDPRemoteObject): EvaluationResultMeta | undefined {
   if (remoteObject?.type === 'bigint') return { valueType: 'bigint', structuralTruncated: false };
-  const type = remoteObject?.subtype === 'node'
-    ? 'DOM node'
-    : remoteObject?.className ?? remoteObject?.subtype;
+  const type =
+    remoteObject?.subtype === 'node'
+      ? 'DOM node'
+      : (remoteObject?.className ?? remoteObject?.subtype);
   if (!type || ['Object', 'Array', 'array', 'null'].includes(type)) return undefined;
   const known = ['Map', 'Set', 'Date', 'RegExp', 'Error', 'DOM node'].includes(type)
     ? type
@@ -436,7 +437,7 @@ async function executeViaCdp(
     return formatEvaluationResult(
       'cdp',
       remoteMeta?.unsupportedType
-        ? response?.result?.description ?? `[${remoteMeta.unsupportedType}]`
+        ? (response?.result?.description ?? `[${remoteMeta.unsupportedType}]`)
         : extractReturnValue(response?.result),
       options.maxOutputBytes,
       remoteMeta,
@@ -562,7 +563,9 @@ async function executeViaScripting(
             ? Object.getPrototypeOf(async function () {}).constructor
             : Function;
           const fn = new FnCtor(fullBody);
-          const encode = resultEncoder ? new Function(`return (${resultEncoder})`)() : (value: unknown) => value;
+          const encode = resultEncoder
+            ? new Function(`return (${resultEncoder})`)()
+            : (value: unknown) => value;
           const raw = fn();
           const isThenable =
             raw !== null &&
@@ -714,7 +717,10 @@ async function executeViaScripting(
       const failure: ExecutionFailure = {
         ok: false,
         engine: 'scripting',
-        error: { kind: error instanceof TaskCancelledError ? 'cancelled' : 'timeout', message: error.message },
+        error: {
+          kind: error instanceof TaskCancelledError ? 'cancelled' : 'timeout',
+          message: error.message,
+        },
       };
       return execution.dispatched ? markOutcomeUnknown(failure) : failure;
     }
@@ -1026,8 +1032,11 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
       const warnings: string[] = [];
       let previousUrl = frameId === 0 ? tab.url : undefined;
       if (targetFrameId !== undefined) {
-        const frame = await withTimeout(readEvaluationFrame(tabId, frameId), remainingMs(), signal)
-          .catch(() => undefined);
+        const frame = await withTimeout(
+          readEvaluationFrame(tabId, frameId),
+          remainingMs(),
+          signal,
+        ).catch(() => undefined);
         previousUrl = frame?.url;
       }
       const snapshot =
@@ -1095,7 +1104,13 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
           targetFrameId,
         );
 
-        if (!result.ok && result.error.kind === 'debugger_conflict' && !signal?.aborted && remainingMs()) {
+        if (
+          !__BROWSERPAW_CWS_BUILD__ &&
+          !result.ok &&
+          result.error.kind === 'debugger_conflict' &&
+          !signal?.aborted &&
+          remainingMs()
+        ) {
           warnings.push(
             'Debugger is busy (DevTools or another extension attached). Falling back to chrome.scripting.executeScript (runs in MAIN world).',
           );
@@ -1110,13 +1125,23 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         let effects: EvaluationEffects | undefined;
         if (watcher && (result.ok || result.dispatched)) {
           const activeWatcher: ReturnType<typeof watchActionNavigation> = watcher;
-          const canWaitForStart = args.allowNavigation === true ||
-            (!result.ok && result.status === 'unknown' && /context|navigat/i.test(result.error.message));
+          const canWaitForStart =
+            args.allowNavigation === true ||
+            (!result.ok &&
+              result.status === 'unknown' &&
+              /context|navigat/i.test(result.error.message));
           try {
             assertEvaluationReady(deadline, signal);
             effects = await withTimeout(
               observeEvaluationEffects(
-                tabId, frameId, previousUrl, activeWatcher, remainingMs, canWaitForStart, signal, snapshot,
+                tabId,
+                frameId,
+                previousUrl,
+                activeWatcher,
+                remainingMs,
+                canWaitForStart,
+                signal,
+                snapshot,
               ),
               remainingMs(),
               signal,
@@ -1129,8 +1154,22 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
           }
         }
         return result.ok
-          ? buildJavaScriptSuccessResponse(tabId, result, startTime, warnings, refBridgeDiagnostic, effects)
-          : buildJavaScriptErrorResponse(tabId, result, startTime, warnings, refBridgeDiagnostic, effects);
+          ? buildJavaScriptSuccessResponse(
+              tabId,
+              result,
+              startTime,
+              warnings,
+              refBridgeDiagnostic,
+              effects,
+            )
+          : buildJavaScriptErrorResponse(
+              tabId,
+              result,
+              startTime,
+              warnings,
+              refBridgeDiagnostic,
+              effects,
+            );
       } finally {
         watcher?.stop();
         await clearRefBridge();

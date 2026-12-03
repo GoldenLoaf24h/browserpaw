@@ -116,6 +116,7 @@ export {
   inPageLocateByRole,
   inPageLocateBySelector,
   inPageLocateByText,
+  inPageRecordLocator,
   type LocateByLabelOptions,
   type LocateByRoleOptions,
   type LocateByTextOptions,

@@ -51,4 +51,36 @@ describe('DoctorTool buildId and verbose reporting', () => {
     expect(result.isError).toBe(false);
     expect(JSON.parse(result.content[0].text).agentControlEnabled).toBe(false);
   });
+
+  it('reports persistent pause even when the session permits tools', async () => {
+    vi.mocked(chrome.storage.local.get).mockResolvedValue({ agentPausePersistent: true });
+    const result = await doctorTool.execute({});
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      agentControlEnabled: false,
+      checks: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'Agent Automation Switch',
+          detail: expect.stringContaining('Paused across browser restarts'),
+        }),
+      ]),
+    });
+  });
+
+  it('leaves diagnostics available when the stored policy is invalid', async () => {
+    vi.mocked(chrome.storage.local.get).mockResolvedValue({
+      agentSitePolicy: { mode: 'allowlist', hosts: ['https://example.test'] },
+    });
+    const result = await doctorTool.execute({});
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      agentControlEnabled: false,
+      checks: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'Agent Automation Switch',
+          detail: expect.stringContaining('Unavailable'),
+        }),
+      ]),
+    });
+  });
 });

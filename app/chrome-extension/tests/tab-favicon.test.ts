@@ -117,6 +117,8 @@ describe('TabFaviconManager (Glowing Agent Favicon & Clean Restoration)', () => 
     const { tabFaviconManager } =
       await import('../entrypoints/background/tools/browser/tab-favicon');
     const globalSpy = vi.spyOn(tabFaviconManager, 'markTabActive');
+    vi.mocked(chrome.storage.local.get).mockResolvedValue({});
+    vi.mocked(chrome.storage.session.get).mockResolvedValue({});
 
     (chrome.tabs as any).query = vi
       .fn()

@@ -1,4 +1,10 @@
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
+import {
+  AgentSitePolicyError,
+  agentSitePolicyResult,
+  assertAgentSiteTab,
+  type AgentSitePolicy,
+} from '@/common/agent-policy';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
@@ -166,7 +172,7 @@ function formatDebuggerConflictMessage(tabId: number, originalMessage: string): 
 class ConsoleTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.CONSOLE;
 
-  async execute(args: ConsoleToolParams): Promise<ToolResult> {
+  async execute(args: ConsoleToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const {
       url,
       tabId,
@@ -186,6 +192,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
 
     let targetTab: chrome.tabs.Tab;
     let targetTabId: number | undefined;
+    let createdTab: chrome.tabs.Tab | undefined;
 
     // Guard against popup.html
     if (url && isPopupUrl(url)) {
@@ -212,7 +219,15 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         targetTab = t;
       } else if (url) {
         // Navigate to the specified URL (background by default)
-        targetTab = await this.navigateToUrl(url, background !== false, windowId);
+        targetTab = await this.navigateToUrl(
+          url,
+          background !== false,
+          windowId,
+          context?.agentSitePolicy,
+          (tab) => {
+            createdTab = tab;
+          },
+        );
       } else {
         // ARCH-05: Use session TabAffinity resolution
         targetTab = await this.resolveAffinityTab({ windowId, sessionId });
@@ -223,6 +238,10 @@ class ConsoleTool extends BaseBrowserToolExecutor {
       }
 
       targetTabId = targetTab.id;
+      if (context?.agentSitePolicy) {
+        const current = await chrome.tabs.get(targetTabId).catch(() => undefined);
+        assertAgentSiteTab(context.agentSitePolicy, current);
+      }
 
       // Determine mode: buffer param is alias for mode="buffer"
       const resolvedMode: ConsoleMode =
@@ -361,6 +380,10 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         isError: false,
       };
     } catch (error: unknown) {
+      if (error instanceof AgentSitePolicyError)
+        return agentSitePolicyResult(error, Boolean(createdTab), {
+          ...(createdTab && { created: true, tabId: createdTab.id, windowId: createdTab.windowId }),
+        });
       console.error('ConsoleTool: Critical error during execute:', error);
       const msg = error instanceof Error ? error.message : String(error);
       if (typeof targetTabId === 'number' && isDebuggerConflictError(error)) {
@@ -374,6 +397,8 @@ class ConsoleTool extends BaseBrowserToolExecutor {
     url: string,
     background = true,
     windowId?: number,
+    policy?: AgentSitePolicy,
+    onCreated?: (tab: chrome.tabs.Tab) => void,
   ): Promise<chrome.tabs.Tab> {
     if (isPopupUrl(url)) {
       throw new Error(
@@ -385,6 +410,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
 
     if (existingTabs.length > 0 && existingTabs[0]?.id) {
       const tab = existingTabs[0];
+      if (policy) assertAgentSiteTab(policy, tab);
       if (background === false) {
         // Activate the existing tab only if background is explicitly false
         await chrome.tabs.update(tab.id!, { active: true });
@@ -396,6 +422,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
       const createInfo: chrome.tabs.CreateProperties = { url, active: background === false };
       if (typeof windowId === 'number') createInfo.windowId = windowId;
       const newTab = await chrome.tabs.create(createInfo);
+      onCreated?.(newTab);
       // Wait for tab to be ready
       await this.waitForTabReady(newTab.id!);
       return newTab;

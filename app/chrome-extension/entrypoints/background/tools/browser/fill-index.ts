@@ -3,9 +3,7 @@ import { throwIfAborted } from '@/utils/action-abort';
 import { startActionNetworkObservation } from '@/utils/passive-network-observation';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES, formatErrorForAgent, type CaptureNetworkOptions } from 'chrome-mcp-shared';
-import { executeInPage } from './in-page-engine';
 import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
-import { waitForPageSettle } from '@/utils/action-watchdog';
 import {
   raceCdp,
   DialogOpenedError,
@@ -22,12 +20,13 @@ import {
 import { tabFaviconManager } from './tab-favicon';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
 import { performPhysicalFill } from './fill-core';
-import { withActionReceipt, attachActionReceipt } from '@/utils/action-receipt';
+import { attachActionReceipt } from '@/utils/action-receipt';
 import {
   createInteractionErrorResponse,
   inferFillInteraction,
   makeInteractionOutcome,
 } from '@/utils/interaction-outcome';
+import { runBrowserAction, sampleActionSignature, settleBrowserAction } from './action-pipeline';
 
 export interface FillIndexParams {
   expectedGuard?: unknown[];
@@ -111,199 +110,187 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
       }
       const targetTabId: number = tab.id;
 
-      return await sessionTabAffinity.runSerialized(targetTabId, () =>
-        withActionReceipt(targetTabId, async () => {
-          throwIfAborted(context?.signal, 'before fill index');
-          const previousUrl = tab.url || '';
-          tabFaviconManager.markTabActive(targetTabId);
+      return await runBrowserAction(targetTabId, async () => {
+        throwIfAborted(context?.signal, 'before fill index');
+        const previousUrl = tab.url || '';
+        tabFaviconManager.markTabActive(targetTabId);
 
-          const preSignature = await executeInPage(
-            { tabId: targetTabId },
-            'inPageDetectPerceptiveSignature',
-            [],
-          )
-            .then((r) => r?.[0]?.result)
-            .catch(() => null);
+        const preSignature = await sampleActionSignature(targetTabId);
 
-          await ensureSnapshotBaseline(
-            targetTabId,
-            !args.expectedGuard && args.includeDelta !== false,
-          );
+        await ensureSnapshotBaseline(
+          targetTabId,
+          !args.expectedGuard && args.includeDelta !== false,
+        );
 
-          // D3 (TESTING-NOTES #19): surface active-tab fallback in the response.
-          const fillIdxAffinityWarning =
-            typeof args.tabId === 'number'
+        // D3 (TESTING-NOTES #19): surface active-tab fallback in the response.
+        const fillIdxAffinityWarning =
+          typeof args.tabId === 'number'
+            ? undefined
+            : hadPreexistingBinding
               ? undefined
-              : hadPreexistingBinding
-                ? undefined
-                : `input routed to active tab (tabId=${targetTabId}); pass explicit tabId to target another tab`;
+              : `input routed to active tab (tabId=${targetTabId}); pass explicit tabId to target another tab`;
 
-          const network = startActionNetworkObservation(targetTabId, args, context?.signal);
-          disposeNetworkObservation = network.dispose;
-          const fillResult = await performPhysicalFill({
-            expectedGuard: args.expectedGuard,
-            tabId: targetTabId,
-            target: args.index,
-            frameId: args.frameId,
-            text: textToFill,
-            selectValues: args.selectValues,
-            clear: args.clear,
-            pressEnter: args.pressEnter,
-            submit: args.submit,
-            submitTarget: args.submitTarget,
-            taskId: context?.taskId,
-            sessionId: args.sessionId,
-            sessionContext: args.sessionContext,
-            signal: context?.signal,
-            deadlineAt: (args as any)?.deadlineAt ?? (args as any)?.deadline,
-          });
+        const network = startActionNetworkObservation(targetTabId, args, context?.signal);
+        disposeNetworkObservation = network.dispose;
+        const fillResult = await performPhysicalFill({
+          expectedGuard: args.expectedGuard,
+          tabId: targetTabId,
+          target: args.index,
+          frameId: args.frameId,
+          text: textToFill,
+          selectValues: args.selectValues,
+          clear: args.clear,
+          pressEnter: args.pressEnter,
+          submit: args.submit,
+          submitTarget: args.submitTarget,
+          taskId: context?.taskId,
+          sessionId: args.sessionId,
+          sessionContext: args.sessionContext,
+          signal: context?.signal,
+          recordLocator: context?.recordLocator,
+          deadlineAt: (args as any)?.deadlineAt ?? (args as any)?.deadline,
+        });
 
-          if (!fillResult.success || fillResult.committed === false) {
-            const status =
-              fillResult.status === 'unknown' || fillResult.submitResult?.status === 'unknown'
-                ? 'unknown'
-                : fillResult.status === 'timeout'
-                  ? 'timeout'
-                  : 'failed';
-            const payload = {
-              ...fillResult,
-              success: false,
-              status,
-              ...(fillResult.committed === true
-                ? { partial: true, completedSteps: 1, failedStep: 'follow_up_action' }
-                : {}),
-              retry: status === 'unknown' ? false : undefined,
-              committed: fillResult.committed,
-              interaction: fillResult.interaction ?? inferFillInteraction(fillResult),
-              error:
-                fillResult.error ||
-                fillResult.diagnostics ||
-                `Failed to commit text into element with index [${args.index}]`,
-            };
-            return attachActionReceipt(
-              {
-                content: [{ type: 'text', text: JSON.stringify(payload) }],
-                isError: true,
-              },
-              fillResult.receipt,
-            );
-          }
-
-          const outcome: any = {
+        if (!fillResult.success || fillResult.committed === false) {
+          const status =
+            fillResult.status === 'unknown' || fillResult.submitResult?.status === 'unknown'
+              ? 'unknown'
+              : fillResult.status === 'timeout'
+                ? 'timeout'
+                : 'failed';
+          const payload = {
             ...fillResult,
+            success: false,
+            status,
+            ...(fillResult.committed === true
+              ? { partial: true, completedSteps: 1, failedStep: 'follow_up_action' }
+              : {}),
+            retry: status === 'unknown' ? false : undefined,
+            committed: fillResult.committed,
             interaction: fillResult.interaction ?? inferFillInteraction(fillResult),
+            error:
+              fillResult.error ||
+              fillResult.diagnostics ||
+              `Failed to commit text into element with index [${args.index}]`,
           };
-          const networkSettled = await network.waitForQuiet();
-          if (networkSettled !== undefined) outcome.networkSettled = networkSettled;
-          const networkResult = await network.waitForResult();
-          if (networkResult) outcome.networkResult = networkResult;
+          return attachActionReceipt(
+            {
+              content: [{ type: 'text', text: JSON.stringify(payload) }],
+              isError: true,
+            },
+            fillResult.receipt,
+          );
+        }
 
-          const shouldWaitSettle =
-            args.waitForSettle ||
-            (args.pressEnter === true && args.waitForSettle !== false) ||
-            (args.submit === true && args.waitForSettle !== false);
-          if (shouldWaitSettle) {
-            const settleResult = await waitForPageSettle(targetTabId, {
-              timeoutMs: args.settleTimeoutMs,
-              action: { kind: 'fill', node: args.index },
-            });
-            (outcome as any).settle = settleResult;
+        const outcome: any = {
+          ...fillResult,
+          interaction: fillResult.interaction ?? inferFillInteraction(fillResult),
+        };
+        const shouldWaitSettle =
+          args.waitForSettle ||
+          (args.pressEnter === true && args.waitForSettle !== false) ||
+          (args.submit === true && args.waitForSettle !== false);
+        const { networkSettled, settleResult } = await settleBrowserAction(
+          targetTabId,
+          network,
+          shouldWaitSettle
+            ? { timeoutMs: args.settleTimeoutMs, action: { kind: 'fill', node: args.index } }
+            : undefined,
+          async () => {
+            const networkResult = await network.waitForResult();
+            if (networkResult) outcome.networkResult = networkResult;
+          },
+        );
+        if (networkSettled !== undefined) outcome.networkSettled = networkSettled;
+        if (settleResult) outcome.settle = settleResult;
+
+        if (fillIdxAffinityWarning) {
+          (outcome as any).affinityWarning = fillIdxAffinityWarning;
+        }
+
+        const observation =
+          !args.expectedGuard && args.includeDelta !== false
+            ? await captureChainedSnapshot(targetTabId, previousUrl, {
+                maxItems: 10,
+                delayMs: 80,
+                frameId: args.frameId,
+              })
+            : undefined;
+        const chainedSnapshot = observation?.summary;
+        const delta = args.includeDelta === true ? observation?.delta : undefined;
+        if (chainedSnapshot) {
+          (outcome as any).chainedSnapshot = chainedSnapshot;
+        }
+        if (delta) {
+          (outcome as any).delta = delta;
+        }
+
+        let currentUrl = previousUrl;
+        try {
+          const updatedTab = await chrome.tabs.get(targetTabId);
+          currentUrl = updatedTab.url || previousUrl;
+        } catch {}
+        const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
+
+        // Submission belongs to fill-core; an unchanged URL does not prove Enter failed.
+        const submitOutcomeUnknown =
+          outcome.submitResult?.status === 'unknown' || outcome.status === 'unknown';
+
+        (outcome as any).urlChanged = urlChanged;
+        (outcome as any).previousUrl = previousUrl;
+        (outcome as any).currentUrl = currentUrl;
+
+        const postSignature = await sampleActionSignature(targetTabId);
+        const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
+        if (perceptiveDelta) {
+          (outcome as any).perceptiveDelta = perceptiveDelta;
+        }
+        if (args.expectedGuard) {
+          outcome.goalObservation = await captureGoalObservation(
+            targetTabId,
+            args.sessionId || args.sessionContext,
+          );
+        }
+
+        (outcome as any).pressEnter = args.pressEnter === true;
+        if (args.pressEnter === true) {
+          (outcome as any).pressEnterDispatched =
+            outcome.pressEnterDispatched === true &&
+            !submitOutcomeUnknown &&
+            outcome.submitResult?.status !== 'blocked';
+        }
+
+        if (
+          outcome.submitButtonState?.found &&
+          typeof (outcome.submitButtonState as any).index === 'number'
+        ) {
+          const btnIdx = (outcome.submitButtonState as any).index;
+          const btnTxt = outcome.submitButtonState.text;
+          (outcome as any).submitButtonIndex = btnIdx;
+          if (btnTxt) {
+            (outcome as any).submitButtonText = btnTxt;
           }
+        }
 
-          if (fillIdxAffinityWarning) {
-            (outcome as any).affinityWarning = fillIdxAffinityWarning;
+        const seen = new WeakSet();
+        const safeText = JSON.stringify(outcome, (_key, value) => {
+          if (typeof value === 'object' && value !== null) {
+            if (seen.has(value)) return '[Circular]';
+            seen.add(value);
           }
+          return value;
+        });
 
-          const observation =
-            !args.expectedGuard && args.includeDelta !== false
-              ? await captureChainedSnapshot(targetTabId, previousUrl, {
-                  maxItems: 10,
-                  delayMs: 80,
-                  frameId: args.frameId,
-                })
-              : undefined;
-          const chainedSnapshot = observation?.summary;
-          const delta = args.includeDelta === true ? observation?.delta : undefined;
-          if (chainedSnapshot) {
-            (outcome as any).chainedSnapshot = chainedSnapshot;
-          }
-          if (delta) {
-            (outcome as any).delta = delta;
-          }
-
-          let currentUrl = previousUrl;
-          try {
-            const updatedTab = await chrome.tabs.get(targetTabId);
-            currentUrl = updatedTab.url || previousUrl;
-          } catch {}
-          const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
-
-          // Submission belongs to fill-core; an unchanged URL does not prove Enter failed.
-          const submitOutcomeUnknown =
-            outcome.submitResult?.status === 'unknown' || outcome.status === 'unknown';
-
-          (outcome as any).urlChanged = urlChanged;
-          (outcome as any).previousUrl = previousUrl;
-          (outcome as any).currentUrl = currentUrl;
-
-          const postSignature = await executeInPage(
-            { tabId: targetTabId },
-            'inPageDetectPerceptiveSignature',
-            [],
-          )
-            .then((r) => r?.[0]?.result)
-            .catch(() => null);
-          const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
-          if (perceptiveDelta) {
-            (outcome as any).perceptiveDelta = perceptiveDelta;
-          }
-          if (args.expectedGuard) {
-            outcome.goalObservation = await captureGoalObservation(
-              targetTabId,
-              args.sessionId || args.sessionContext,
-            );
-          }
-
-          (outcome as any).pressEnter = args.pressEnter === true;
-          if (args.pressEnter === true) {
-            (outcome as any).pressEnterDispatched =
-              outcome.pressEnterDispatched === true &&
-              !submitOutcomeUnknown &&
-              outcome.submitResult?.status !== 'blocked';
-          }
-
-          if (
-            outcome.submitButtonState?.found &&
-            typeof (outcome.submitButtonState as any).index === 'number'
-          ) {
-            const btnIdx = (outcome.submitButtonState as any).index;
-            const btnTxt = outcome.submitButtonState.text;
-            (outcome as any).submitButtonIndex = btnIdx;
-            if (btnTxt) {
-              (outcome as any).submitButtonText = btnTxt;
-            }
-          }
-
-          const seen = new WeakSet();
-          const safeText = JSON.stringify(outcome, (_key, value) => {
-            if (typeof value === 'object' && value !== null) {
-              if (seen.has(value)) return '[Circular]';
-              seen.add(value);
-            }
-            return value;
-          });
-
-          return {
-            content: [
-              {
-                type: 'text',
-                text: safeText,
-              },
-            ],
-            isError: false,
-          };
-        }),
-      );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: safeText,
+            },
+          ],
+          isError: false,
+        };
+      });
     } catch (error) {
       if ((error as any)?.status === 'blocked' && (error as any)?.requestDispatched === false) {
         return attachActionReceipt(

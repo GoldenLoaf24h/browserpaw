@@ -150,4 +150,46 @@ describe('getBy locator execution contract', () => {
       }),
     );
   });
+
+  it('forwards semantic multi-select values to the same verified fill engine', async () => {
+    vi.spyOn(locator, 'resolveTargetLocation').mockResolvedValue({
+      success: true,
+      x: 12,
+      y: 18,
+      resolutionPath: 'role',
+      index: 33,
+      tagName: 'select',
+      text: 'Colors',
+      frameId: 0,
+    });
+    const fill = vi.spyOn(fillCore, 'performPhysicalFill').mockResolvedValue({
+      success: true,
+      committed: true,
+      filledText: 'green, blue',
+      isTrusted: false,
+      method: 'widget_native',
+    });
+    const result = await batchActionsTool.execute({
+      tabId: 20,
+      actions: [
+        {
+          type: 'fill',
+          role: 'listbox',
+          targetText: 'Colors',
+          value: 'green',
+          selectValues: ['green', 'blue'],
+          frameId: 0,
+        } as any,
+      ],
+    });
+    expect(result.isError).toBe(false);
+    expect(fill).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: 33,
+        text: 'green',
+        selectValues: ['green', 'blue'],
+        frameId: 0,
+      }),
+    );
+  });
 });

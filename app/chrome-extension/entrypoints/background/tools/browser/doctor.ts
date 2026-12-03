@@ -2,6 +2,7 @@ import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { STORAGE_KEYS, NATIVE_HOST } from '@/common/constants';
+import { readAgentControl } from '@/common/agent-policy';
 
 interface DoctorParams {
   verbose?: boolean;
@@ -16,12 +17,14 @@ class DoctorTool extends BaseBrowserToolExecutor {
 
   async execute(args: DoctorParams): Promise<ToolResult> {
     try {
-      const windowMode =
-        (await chrome.storage.local.get('agentWindowMode'))?.agentWindowMode || 'tab';
-      const cursorMode =
-        (await chrome.storage.local.get('agentCursorMode'))?.agentCursorMode || 'always';
+      const [preferences, control] = await Promise.all([
+        chrome.storage.local.get(['agentWindowMode', 'agentCursorMode']).catch(() => undefined),
+        readAgentControl().catch(() => undefined),
+      ]);
+      const windowMode = preferences?.agentWindowMode || 'tab';
+      const cursorMode = preferences?.agentCursorMode || 'always';
       const controlEnabled =
-        (await chrome.storage.session.get('agentControlEnabled'))?.agentControlEnabled !== false;
+        control !== undefined && !control.persistentPaused && !control.sessionPaused;
 
       // Check Native Server port connectivity
       let serverPort: number = NATIVE_HOST.DEFAULT_PORT;
@@ -71,7 +74,13 @@ class DoctorTool extends BaseBrowserToolExecutor {
         {
           name: 'Agent Automation Switch',
           status: controlEnabled ? 'pass' : 'warn',
-          detail: controlEnabled ? 'Enabled' : 'Disabled via popup toggle',
+          detail: !control
+            ? 'Unavailable. Browser tools are paused until control settings can be verified.'
+            : control.persistentPaused
+              ? 'Paused across browser restarts. Resume in extension options.'
+              : control.sessionPaused
+                ? 'Paused for this browser session. Resume in the extension popup.'
+                : 'Enabled',
         },
         {
           name: 'Virtual Cursor Engine',

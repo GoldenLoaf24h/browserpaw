@@ -17,7 +17,7 @@ export interface BrowserLocatorOptions extends UnifiedLocatorOptions {
   captureId?: string;
   deadlineAt?: number;
   signal?: AbortSignal;
-  operation?: 'click' | 'fill' | 'press' | 'locate';
+  operation?: 'click' | 'fill' | 'press' | 'locate' | 'upload';
 }
 
 export type BrowserLocatorResult = Omit<UnifiedLocatorResult, 'resolutionPath'> & {
@@ -106,7 +106,7 @@ export function matchesLocatorRole(
 
 export function isCandidateEligibleForOperation(
   el: any,
-  operation?: 'click' | 'fill' | 'press' | 'locate',
+  operation?: 'click' | 'fill' | 'press' | 'locate' | 'upload',
 ): boolean {
   const tag = String(el.tagName || '')
     .toLowerCase()

@@ -6,18 +6,15 @@ import {
 import { throwIfAborted, waitWithAbort, TaskCancelledError } from '../../../../utils/action-abort';
 import { watchActionNavigation } from '../../../../utils/action-navigation';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES, type CaptureNetworkOptions } from 'chrome-mcp-shared';
+import { TOOL_NAMES, type CaptureNetworkOptions, type RecordedLocator } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '../../../../utils/cdp-session-manager';
 import {
   raceCdp,
   DialogOpenedError,
   createDialogInterruptResponse,
-  createMousePressGuard,
-  dispatchMousePressRelease,
   isCdpOutcomeUncertainError,
 } from '../../../../utils/race-cdp';
 import { executeInPage } from './in-page-engine';
-import { waitForPageSettle } from '../../../../utils/action-watchdog';
 import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
 import { screenshotContextManager, scaleCoordinates } from '../../../../utils/screenshot-context';
 import { screenshotOriginViolation } from '../../../../utils/screenshot-guard';
@@ -43,7 +40,7 @@ import {
 import { tabFaviconManager } from './tab-favicon';
 import { startActionNetworkObservation } from '../../../../utils/passive-network-observation';
 import { projectFramePoint } from '../../../../utils/frame-coordinates';
-import { withActionReceipt, attachActionReceipt } from '../../../../utils/action-receipt';
+import { attachActionReceipt } from '../../../../utils/action-receipt';
 import { assertObservedTarget } from '../../../../utils/observed-target-guard';
 import {
   createInteractionErrorResponse,
@@ -61,6 +58,14 @@ import {
   verifyNativeChoiceCommitment,
 } from './interact-pointer';
 import { blockedError, normalizeInteractionFailure, pointerFailure } from './interact-result';
+import {
+  captureRecordedLocator,
+  dispatchActionPress,
+  hasTrustedActionClick,
+  runBrowserAction,
+  sampleActionSignature,
+  settleBrowserAction,
+} from './action-pipeline';
 
 export interface InteractIndexParams {
   expectedGuard?: unknown[];
@@ -211,9 +216,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         const initialBindingError = await validateCaptureBinding();
         if (initialBindingError) return createErrorResponse(initialBindingError);
 
-        const preSignature = await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
-          .then((r) => r?.[0]?.result)
-          .catch(() => null);
+        const preSignature = await sampleActionSignature(tabId);
 
         await ensureSnapshotBaseline(tabId, !args.expectedGuard && args.includeDelta !== false);
 
@@ -386,34 +389,23 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               for (const pt of scaledPoints) {
                 throwIfAborted(signal, 'before sequence click press');
                 await assertCaptureBinding();
-                const pointGuard = createMousePressGuard(
+                await dispatchActionPress(
                   (params) => {
                     actionDispatched = true;
                     return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
                   },
                   {
-                    type: 'mouseReleased',
-                    x: pt.x,
-                    y: pt.y,
-                    button: 'left',
-                    buttons: 0,
-                    clickCount: 1,
-                  },
-                );
-                try {
-                  await pointGuard.press({
                     type: 'mousePressed',
                     x: pt.x,
                     y: pt.y,
                     button: 'left',
                     buttons: 1,
                     clickCount: 1,
-                  });
-                  dispatched++;
-                  await pointGuard.release();
-                } finally {
-                  await pointGuard.compensate();
-                }
+                  },
+                  async () => {
+                    dispatched++;
+                  },
+                );
                 if (dispatched < scaledPoints.length) {
                   await new Promise((r) => setTimeout(r, interval));
                 }
@@ -505,6 +497,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         let tagName: string | undefined;
         let text: string | undefined;
         let targetFrameId: number | undefined;
+        let recordedLocator: RecordedLocator | undefined;
         let coordResult: any = undefined;
         let isFallback = false;
         let isSelectOptionInteracted = false;
@@ -512,7 +505,9 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         let coordWarning: string | undefined = undefined;
         let dragStartProjection: { x: number; y: number; isDocumentSpace?: boolean } | undefined;
         let dragPoints: Array<{ x: number; y: number }> | undefined;
-        const choiceVerification: { target?: { expected: NativeChoiceExpectation; documentId?: string } } = {};
+        const choiceVerification: {
+          target?: { expected: NativeChoiceExpectation; documentId?: string };
+        } = {};
 
         if (hasPath || (hasCoord && !hasIndex)) {
           const projected = projectCoord(hasPath ? args.path![0] : args.coordinate!);
@@ -699,6 +694,21 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         if (indexedPress) {
           try {
             const verified = await readVerifiedPoint();
+            if (
+              context?.recordLocator &&
+              action === 'click' &&
+              (args.button === undefined || args.button === 'left') &&
+              !hasCoord &&
+              !isScreenshotSpace &&
+              args.index !== undefined
+            ) {
+              recordedLocator = await captureRecordedLocator(
+                tabId,
+                args.index,
+                verified.frameId,
+                verified.documentId,
+              );
+            }
             localPoint = { x: verified.x, y: verified.y };
             ({ x, y } = targetFrameId
               ? await projectFramePoint(tabId, targetFrameId, localPoint)
@@ -970,17 +980,9 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   }
 
                   await beforePress();
-                  const clickGuard = createMousePressGuard(dispatchPointerEvent, {
-                    type: 'mouseReleased',
-                    x,
-                    y,
-                    button: clickButton,
-                    buttons: 0,
-                    clickCount: 1,
-                    modifiers: modifierMask,
-                  });
-                  try {
-                    await clickGuard.press({
+                  await dispatchActionPress(
+                    dispatchPointerEvent,
+                    {
                       type: 'mousePressed',
                       x,
                       y,
@@ -988,30 +990,20 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       buttons: clickButtons,
                       clickCount: 1,
                       modifiers: modifierMask,
-                    });
-                    // Animate cursor ONLY after successful press
-                    await animateAgentCursorClick(tabId, x, y, actNote);
-                    const clickHoldMs = Math.max(35, Math.min(3000, args.holdMs ?? 45));
-                    await waitWithAbort(clickHoldMs, signal, 'during click hold');
-                    await clickGuard.release();
-                  } finally {
-                    await clickGuard.compensate();
-                  }
+                    },
+                    async () => {
+                      await animateAgentCursorClick(tabId, x, y, actNote);
+                      const clickHoldMs = Math.max(35, Math.min(3000, args.holdMs ?? 45));
+                      await waitWithAbort(clickHoldMs, signal, 'during click hold');
+                    },
+                  );
                 } else if (action === 'double_click') {
                   await animateAgentCursorClick(tabId, x, y, actNote);
                   // First click
                   await beforePress();
-                  const firstClickGuard = createMousePressGuard(dispatchPointerEvent, {
-                    type: 'mouseReleased',
-                    x,
-                    y,
-                    button: clickButton,
-                    buttons: 0,
-                    clickCount: 1,
-                    modifiers: modifierMask,
-                  });
-                  try {
-                    await firstClickGuard.press({
+                  await dispatchActionPress(
+                    dispatchPointerEvent,
+                    {
                       type: 'mousePressed',
                       x,
                       y,
@@ -1019,18 +1011,15 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       buttons: clickButtons,
                       clickCount: 1,
                       modifiers: modifierMask,
-                    });
-                    await waitWithAbort(45, signal, 'during double_click first hold');
-                    await firstClickGuard.release();
-                  } finally {
-                    await firstClickGuard.compensate();
-                  }
+                    },
+                    () => waitWithAbort(45, signal, 'during double_click first hold'),
+                  );
                   // Inter-click pause for OS double-click recognition
                   await waitWithAbort(60, signal, 'between double_click presses');
                   // Second click with clickCount: 2
                   await animateAgentCursorClick(tabId, x, y, actNote);
                   await beforePress();
-                  await dispatchMousePressRelease(dispatchPointerEvent, {
+                  await dispatchActionPress(dispatchPointerEvent, {
                     type: 'mousePressed',
                     x,
                     y,
@@ -1060,17 +1049,8 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   } catch {}
 
                   await beforePress();
-                  const rightClickGuard = createMousePressGuard(dispatchPointerEvent, {
-                    type: 'mouseReleased',
-                    x,
-                    y,
-                    button: 'right',
-                    buttons: 0,
-                    clickCount: 1,
-                    modifiers: modifierMask,
-                  });
                   try {
-                    await rightClickGuard.press({
+                    await dispatchActionPress(dispatchPointerEvent, {
                       type: 'mousePressed',
                       x,
                       y,
@@ -1079,9 +1059,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       clickCount: 1,
                       modifiers: modifierMask,
                     });
-                    await rightClickGuard.release();
                   } finally {
-                    await rightClickGuard.compensate();
                     if (contextMenuProbeArmed) {
                       try {
                         const probe = (
@@ -1163,15 +1141,13 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         }
 
         // 3. Action Settle & Auto-Wait Watchdog
-        let settleResult: any = undefined;
-        const networkSettled = await netCapture.waitForQuiet();
-
-        if (args.waitForSettle) {
-          settleResult = await waitForPageSettle(tabId, {
-            timeoutMs: args.settleTimeoutMs,
-            action: { kind: action, node: args.index },
-          });
-        }
+        const { networkSettled, settleResult } = await settleBrowserAction(
+          tabId,
+          netCapture,
+          args.waitForSettle
+            ? { timeoutMs: args.settleTimeoutMs, action: { kind: action, node: args.index } }
+            : undefined,
+        );
 
         // D1: read back the delivery probe. Only meaningful when armed and the
         // action used native CDP (synthetic fallback fires the same listeners
@@ -1179,6 +1155,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         // If native CDP click delivery is uncertain, return verifiable diagnostic
         // hints without blind synthetic re-dispatch (avoids double submission / toggle bounce).
         let deliveryVerified: boolean | undefined;
+        let recordedClickDelivered = false;
         let deliveryHits: any[] | undefined;
         let deliveryWarning: string | undefined;
         if (probeArmed && usedNativeCDP) {
@@ -1186,6 +1163,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             const probe = (await executeInPage(targetScope, 'inPageReadDeliveryProbe', [true]))?.[0]
               ?.result;
             deliveryVerified = Boolean(probe?.delivered);
+            recordedClickDelivered = hasTrustedActionClick(probe?.hits);
             if (!deliveryVerified) {
               deliveryHits = probe?.hits ?? [];
               deliveryWarning =
@@ -1224,11 +1202,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               })
             : undefined;
 
-        const postSignature = canObserve
-          ? await executeInPage({ tabId }, 'inPageDetectPerceptiveSignature', [])
-              .then((r) => r?.[0]?.result)
-              .catch(() => null)
-          : null;
+        const postSignature = canObserve ? await sampleActionSignature(tabId) : null;
 
         const goalObservation =
           canObserve && args.expectedGuard
@@ -1280,6 +1254,14 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                     choiceCommitted === false ? 'checked_state_unverified' : undefined,
                   ),
                   ...(choiceCommitted === undefined ? {} : { committed: choiceCommitted }),
+                  ...(recordedLocator &&
+                  !navigationPending &&
+                  choiceCommitted !== false &&
+                  (recordedClickDelivered ||
+                    choiceCommitted === true ||
+                    navigation?.status === 'committed')
+                    ? { recordedLocator }
+                    : {}),
                   ...(choiceCommitted === false
                     ? {
                         status: 'unknown',
@@ -1355,11 +1337,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
       };
 
       try {
-        const result = args.skipLock
-          ? await withActionReceipt(tabId, runAction)
-          : await sessionTabAffinity.runSerialized(tabId, () =>
-              withActionReceipt(tabId, runAction),
-            );
+        const result = await runBrowserAction(tabId, runAction, args.skipLock);
         return normalizeInteractionFailure(result, actionDispatched);
       } finally {
         // Every exit path must release the tracker, otherwise its navigation and tab

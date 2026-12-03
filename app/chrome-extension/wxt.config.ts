@@ -15,22 +15,27 @@ config({ path: resolve(process.cwd(), '.env.local') });
 const CHROME_EXTENSION_KEY =
   process.env.CHROME_EXTENSION_KEY ??
   'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjeRNSo9KPde+/H7G9RyKcjZsPTRC3sBfdTRHndgSIFJaeM5WDZRF5xgEmkeW66x6oEr4IeOcWNMbIL8Z33c4kX3PzObV6GyhiaISwSJLfBL3awnFJ1+sQj4lPcAiwpC3ppTTXX7teuDGp0tmxGQlZVS/zHDJqa4xW9AUd02JkCgQ3NLVAzlAwFaqEkNteG1A7SKNExfrVmdm6BAy0HSNFgmgvM76CRP/kUWl9vYOsQHKslCBC56WnUTKAsGaNE7RCKmLIH12LfCMwE7fXkK81Jar7iltUGm8AXUwRL0XJay1+6XqMwgqb4NPF1P4aAKoeNb4kWb1QkDhf1UG/wNaawIDAQAB';
+const IS_CWS_BUILD = process.env.BROWSERPAW_CWS_BUILD === '1';
+const CWS_MANIFEST_DESCRIPTION =
+  'Local AI agent bridge for Chrome: automate tabs, inspect pages, run read-only workflows, and control site access locally.';
 const repoRoot = resolve(__dirname, '../..');
 
 function buildDefines(mode: string) {
   const { buildId, identityHash } = createBuildInfo({
     repoRoot,
-    extensionKey: CHROME_EXTENSION_KEY,
+    extensionKey: IS_CWS_BUILD ? '' : CHROME_EXTENSION_KEY,
     buildMode: mode === 'production' ? 'production' : 'development',
   });
   return {
     __BROWSERPAW_BUILD_ID__: JSON.stringify(buildId),
     __BROWSERPAW_INPAGE_ENGINE_VERSION__: JSON.stringify(`inpage-${identityHash.slice(0, 16)}`),
+    __BROWSERPAW_CWS_BUILD__: JSON.stringify(IS_CWS_BUILD),
   };
 }
 
 // See https://wxt.dev/api/config.html
 export default defineConfig({
+  ...(IS_CWS_BUILD ? { outDir: '.wxt/cws-output' } : {}),
   modules: ['@wxt-dev/module-vue'],
   hooks: {
     'vite:build:extendConfig': (_entrypoints, config) => {
@@ -52,6 +57,7 @@ export default defineConfig({
       const { outDir } = wxt.config;
       copyFileSync(resolve(__dirname, 'LICENSE'), resolve(outDir, 'LICENSE'));
       copyFileSync(resolve(repoRoot, 'NOTICE'), resolve(outDir, 'NOTICE'));
+      if (IS_CWS_BUILD) return;
       const manifest = JSON.parse(readFileSync(resolve(outDir, 'manifest.json'), 'utf8'));
       writeBuildProvenance(
         outDir,
@@ -79,9 +85,9 @@ export default defineConfig({
   },
   manifest: {
     // Use environment variable for the key, fallback to undefined if not set
-    key: CHROME_EXTENSION_KEY,
-    name: 'browserpaw',
-    description: 'Control your own browser with Agent.',
+    ...(IS_CWS_BUILD ? {} : { key: CHROME_EXTENSION_KEY }),
+    name: IS_CWS_BUILD ? 'BrowserPaw' : 'browserpaw',
+    description: IS_CWS_BUILD ? CWS_MANIFEST_DESCRIPTION : 'Control your own browser with Agent.',
     permissions: [
       'nativeMessaging',
       'tabs',
@@ -151,15 +157,14 @@ export default defineConfig({
       }) as any,
     ],
     build: {
-      // Target ES6 compatibility for build outputs
-      target: 'es2015',
+      target: 'es2022',
       // Generate sourcemaps in non-production environments
       sourcemap: env.mode !== 'production',
       // Disable gzip size reporting to prevent slow compression on large bundles
       reportCompressedSize: false,
       // Warn when chunk size exceeds 1500kb
       chunkSizeWarningLimit: 1500,
-      minify: false,
+      minify: env.mode === 'production' ? 'esbuild' : false,
     },
   }),
 });

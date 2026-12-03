@@ -86,7 +86,10 @@ describe('CloseTabsTool (chrome_close_tabs)', () => {
     vi.spyOn(browserIdentity, 'getBrowserInstanceId').mockResolvedValue('browser-1');
 
     const expectedTabs = [{ tabId: 304, documentId: 'doc-304', browserInstanceId: 'browser-1' }];
-    const res = await closeTabsTool.execute({ tabIds: [304], expectedTabs });
+    const res = await closeTabsTool.execute(
+      { tabIds: [304], expectedTabs },
+      { agentSitePolicy: { mode: 'blocklist', hosts: ['owned.example'] } },
+    );
 
     expect(res.isError).toBe(false);
     expect(mockTabsRemove).toHaveBeenCalledWith([304]);
@@ -147,7 +150,9 @@ describe('CloseTabsTool (chrome_close_tabs)', () => {
           resolveRemove = resolve;
         }),
     );
-    (chrome.tabs as any).get = vi.fn().mockResolvedValue({ id: 501, url: 'https://reddit.com/submit' });
+    (chrome.tabs as any).get = vi
+      .fn()
+      .mockResolvedValue({ id: 501, url: 'https://reddit.com/submit' });
     (chrome.tabs as any).remove = mockTabsRemove;
     vi.spyOn(cdpSessionManager, 'sendFrameCommand').mockImplementation(
       async (_tabId, _sessionId, method, params: any) => {
@@ -176,7 +181,9 @@ describe('CloseTabsTool (chrome_close_tabs)', () => {
   it('times out cleanly instead of hanging forever when tab removal stays blocked', async () => {
     vi.useFakeTimers();
     try {
-      (chrome.tabs as any).get = vi.fn().mockResolvedValue({ id: 502, url: 'https://reddit.com/submit' });
+      (chrome.tabs as any).get = vi
+        .fn()
+        .mockResolvedValue({ id: 502, url: 'https://reddit.com/submit' });
       (chrome.tabs as any).remove = vi.fn().mockImplementation(() => new Promise(() => {}));
       vi.spyOn(cdpSessionManager, 'isAttached').mockReturnValue(true);
       vi.spyOn(cdpSessionManager, 'sendFrameCommand').mockResolvedValue({});

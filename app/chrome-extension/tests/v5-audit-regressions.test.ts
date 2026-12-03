@@ -376,6 +376,63 @@ describe('interaction outcome and contextmenu fallback', () => {
   });
 
   it.each([
+    { requested: true, trusted: true, locatorDocument: 'original', recorded: true },
+    { requested: true, trusted: false, locatorDocument: 'original', recorded: false },
+    { requested: true, trusted: true, locatorDocument: 'replacement', recorded: false },
+    { requested: false, trusted: true, locatorDocument: 'original', recorded: false },
+  ])(
+    'records only an opted-in trusted click with a locator from the original document ($requested, $trusted, $locatorDocument)',
+    async ({ requested, trusted, locatorDocument, recorded }) => {
+      const locator = { role: 'button', text: 'Save', exact: true };
+      const executeInPage = vi.spyOn(inPageEngine, 'executeInPage').mockImplementation(
+        async (_target, entrypoint) =>
+          [
+            {
+              frameId: 0,
+              documentId: entrypoint === 'inPageRecordLocator' ? locatorDocument : 'original',
+              result:
+                entrypoint === 'inPageRecordLocator'
+                  ? locator
+                  : entrypoint === 'inPageReadDeliveryProbe'
+                    ? { delivered: true, hits: [{ type: 'click', isTrusted: trusted }] }
+                    : { success: true, x: 120, y: 140, tagName: 'button', armed: true },
+            },
+          ] as any,
+      );
+      const dispatch = vi.spyOn(raceCdpModule, 'raceCdp').mockResolvedValue({} as any);
+      const action = interactIndexTool.execute(
+        { tabId, index: 1, includeDelta: false, skipLock: true },
+        { recordLocator: requested },
+      );
+      await vi.runAllTimersAsync();
+      const result = await action;
+      expect(result.isError).toBe(false);
+      expect(JSON.parse(result.content[0].text as string).recordedLocator).toEqual(
+        recorded ? locator : undefined,
+      );
+      const probeIndex = executeInPage.mock.calls.findIndex(
+        ([, name]) => name === 'inPageRecordLocator',
+      );
+      if (requested) {
+        expect(executeInPage.mock.calls[probeIndex]?.slice(0, 3)).toEqual([
+          { tabId, documentIds: ['original'] },
+          'inPageRecordLocator',
+          [1],
+        ]);
+        const pressIndex = dispatch.mock.calls.findIndex(
+          ([, , params]) => params?.type === 'mousePressed',
+        );
+        expect(pressIndex).toBeGreaterThanOrEqual(0);
+        expect(executeInPage.mock.invocationCallOrder[probeIndex]).toBeLessThan(
+          dispatch.mock.invocationCallOrder[pressIndex],
+        );
+      } else {
+        expect(probeIndex).toBe(-1);
+      }
+    },
+  );
+
+  it.each([
     [true, 0],
     [false, 1],
   ])(

@@ -16,7 +16,7 @@ import {
 } from '../entrypoints/background/tools/browser/dom-indexer';
 import { inPageCheckOcclusion } from '../entrypoints/background/tools/browser/fast-snapshot';
 import { javascriptTool } from '../entrypoints/background/tools/browser/javascript';
-import { TOOL_NAMES, TOOL_SCHEMAS } from 'chrome-mcp-shared';
+import { INTERNAL_TOOL_NAMES, TOOL_SCHEMAS } from 'chrome-mcp-shared';
 import { scrollUntilFoundTool } from '../entrypoints/background/tools/browser/scroll-until-found';
 
 describe('BrowserPaw Backlog Defects & Universal Architectural Fixes', () => {
@@ -29,7 +29,7 @@ describe('BrowserPaw Backlog Defects & Universal Architectural Fixes', () => {
   describe('1. P0: Client-Side Auto-Scroll (inPageScrollUntilFound & scroll_until_found)', () => {
     it('keeps the former standalone scroll operation outside the bridge', () => {
       expect(
-        TOOL_SCHEMAS.some((schema) => schema.name === TOOL_NAMES.BROWSER.SCROLL_UNTIL_FOUND),
+        TOOL_SCHEMAS.some((schema) => schema.name === INTERNAL_TOOL_NAMES.SCROLL_UNTIL_FOUND),
       ).toBe(false);
     });
 

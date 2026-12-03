@@ -406,12 +406,11 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     );
     const batchSrc = fs.readFileSync(batchPath, 'utf-8').replace(/\r\n/g, '\n');
     const batchDblMatch = batchSrc.match(
-      /else if \(item\.type === 'double_click'\)[\s\S]*?clickCount: 2/,
+      /else if \(item\.type === 'double_click'\)[\s\S]*?(?=} else if \(item\.type === 'hover'\))/,
     );
     expect(batchDblMatch).toBeTruthy();
     expect(batchDblMatch![0].match(/await animateAgentCursorClick\(/g)?.length).toBe(2);
-    // Double click second click must enforce 35ms physical hold
-    expect(batchDblMatch![0]).toContain('setTimeout(r, 35)');
+    expect(batchDblMatch![0].match(/setTimeout\(\w+, 35\)/g)).toHaveLength(2);
 
     // 3. interaction.ts ClickTool
     const interactionPath = path.resolve(

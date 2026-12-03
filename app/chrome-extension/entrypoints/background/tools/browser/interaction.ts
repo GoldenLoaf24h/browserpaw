@@ -1,7 +1,7 @@
 import type { ToolCallContext, ToolResult } from '@/common/tool-handler';
 import { throwIfAborted } from '@/utils/action-abort';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES, type UnifiedLocatorResult } from 'chrome-mcp-shared';
+import { INTERNAL_TOOL_NAMES, type UnifiedLocatorResult } from 'chrome-mcp-shared';
 import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
 import { TIMEOUTS, ERROR_MESSAGES } from '@/common/constants';
 import { resolveTargetLocation, formatLocatorDiagnostics } from './unified-locator';
@@ -140,7 +140,7 @@ function blockedInteraction(message: string, reason: string): ToolResult {
  * Tool for clicking elements on web pages
  */
 class ClickTool extends BaseBrowserToolExecutor {
-  name = TOOL_NAMES.BROWSER.CLICK;
+  name = INTERNAL_TOOL_NAMES.CLICK;
 
   /**
    * Execute click operation

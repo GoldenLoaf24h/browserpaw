@@ -1,4 +1,5 @@
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
+import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import {
@@ -99,7 +100,7 @@ async function savePdfTemp(base64: string, fileName: string) {
 }
 
 class DebugTool extends BaseBrowserToolExecutor {
-  name = 'chrome_debug';
+  name = TOOL_NAMES.BROWSER.DEBUG;
 
   async execute(args: DebugParams): Promise<ToolResult> {
     const sessionId = args?.sessionId || args?.sessionContext;
@@ -200,10 +201,7 @@ class DebugTool extends BaseBrowserToolExecutor {
       }
       if (args.action === 'emulate' || args.action === 'emulate_reset') {
         const reset = args.action === 'emulate_reset';
-        const sendEmulationCommand = async (
-          method: string,
-          params?: Record<string, unknown>,
-        ) => {
+        const sendEmulationCommand = async (method: string, params?: Record<string, unknown>) => {
           try {
             await cdpSessionManager.sendCommand(tabId, method, params);
           } catch (error) {
@@ -218,8 +216,7 @@ class DebugTool extends BaseBrowserToolExecutor {
           args.height !== undefined ||
           args.deviceScaleFactor !== undefined
         ) {
-          if (reset)
-            await sendEmulationCommand('Emulation.clearDeviceMetricsOverride');
+          if (reset) await sendEmulationCommand('Emulation.clearDeviceMetricsOverride');
           else
             await sendEmulationCommand('Emulation.setDeviceMetricsOverride', {
               width: args.width ?? tab.width ?? 1280,

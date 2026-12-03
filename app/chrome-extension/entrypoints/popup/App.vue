@@ -1,45 +1,55 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { GITHUB_REPO_URL } from 'chrome-mcp-shared';
+import { readAgentControl } from '@/common/agent-policy';
 import { useConnectionStatus } from '@/common/connection-status';
+import { useI18n } from '@/common/i18n';
 import { checkExtensionVersionUpdate } from '@/utils/version-checker';
 
 declare const __BROWSERPAW_BUILD_ID__: string;
+declare const __BROWSERPAW_CWS_BUILD__: boolean;
 
 const buildId = __BROWSERPAW_BUILD_ID__;
 const version = chrome.runtime.getManifest().version;
 const DEFAULT_RELEASE_URL = GITHUB_REPO_URL + '/releases/latest';
 const releaseUrl = ref(DEFAULT_RELEASE_URL);
 const cursorIconUrl = chrome.runtime.getURL('images/cursor-chat.png');
-const windowHint =
-  'Tab: Works quietly in color-grouped tabs in your current window.\nWindow: Opens a separate dedicated OS window for agent tasks.';
-const cursorOptions = [
-  { value: 'off', label: 'Off' },
-  { value: 'auto', label: 'Auto' },
-  { value: 'always', label: 'Always' },
-] as const;
-const windowOptions = [
-  { value: 'tab', label: 'Tab' },
-  { value: 'window', label: 'Window' },
-] as const;
+const { t } = useI18n();
 
-type CursorMode = (typeof cursorOptions)[number]['value'];
-type WindowMode = (typeof windowOptions)[number]['value'];
+const statusLabels = computed(() => ({
+  checking: t('popupStatusChecking'),
+  online: t('popupStatusOnline'),
+  offline: t('popupStatusOffline'),
+  unavailable: t('popupStatusUnavailable'),
+}));
+const cursorOptions = computed(
+  () =>
+    [
+      { value: 'off', label: t('cursorOff') },
+      { value: 'auto', label: t('cursorAuto') },
+      { value: 'always', label: t('cursorAlways') },
+    ] as const,
+);
+const windowOptions = computed(
+  () =>
+    [
+      { value: 'tab', label: t('windowTab') },
+      { value: 'window', label: t('windowWindow') },
+    ] as const,
+);
+
+type CursorMode = 'off' | 'auto' | 'always';
+type WindowMode = 'tab' | 'window';
 type Preferences = {
   agentControlEnabled: boolean;
   agentCursorMode: CursorMode;
   agentWindowMode: WindowMode;
 };
+type AgentControl = Awaited<ReturnType<typeof readAgentControl>>;
 
-const statusLabels = {
-  checking: 'Checking',
-  online: 'Connected',
-  offline: 'Offline',
-  unavailable: 'Unavailable',
-};
 const { status, reason, repairCommand } = useConnectionStatus();
 const copyMessage = ref('');
-const preferences = ref<Preferences | null>();
+const preferences = ref<(Preferences & AgentControl) | null>();
 const saving = ref(false);
 const saveFailed = ref(false);
 const controlsDisabled = computed(() => !preferences.value || saving.value);
@@ -52,22 +62,23 @@ let settleTimer: ReturnType<typeof setTimeout> | undefined;
 async function copyRepairCommand() {
   try {
     await navigator.clipboard.writeText(repairCommand.value);
-    copyMessage.value = 'Copied';
+    copyMessage.value = t('copiedCommand');
   } catch {
-    copyMessage.value = 'Select the command to copy it';
+    copyMessage.value = t('selectCommand');
   }
 }
 
 async function readPreferences() {
   const read = ++preferencesRead;
   try {
-    const [session, local] = await Promise.all([
-      chrome.storage.session.get('agentControlEnabled'),
+    const [control, local] = await Promise.all([
+      readAgentControl(),
       chrome.storage.local.get(['agentCursorMode', 'agentWindowMode']),
     ]);
     if (read !== preferencesRead) return;
     preferences.value = {
-      agentControlEnabled: session.agentControlEnabled !== false,
+      ...control,
+      agentControlEnabled: !control.sessionPaused && !control.persistentPaused,
       agentCursorMode:
         local.agentCursorMode === 'off' || local.agentCursorMode === 'auto'
           ? local.agentCursorMode
@@ -81,6 +92,7 @@ async function readPreferences() {
 
 async function savePreference<Key extends keyof Preferences>(key: Key, value: Preferences[Key]) {
   if (controlsDisabled.value || preferences.value?.[key] === value) return;
+  if (key === 'agentControlEnabled' && preferences.value?.persistentPaused) return;
   saving.value = true;
   saveFailed.value = false;
   const storage = key === 'agentControlEnabled' ? chrome.storage.session : chrome.storage.local;
@@ -97,7 +109,11 @@ async function savePreference<Key extends keyof Preferences>(key: Key, value: Pr
 function handleStorageChange(changes: Record<string, chrome.storage.StorageChange>, area: string) {
   if (
     (area === 'session' && changes.agentControlEnabled) ||
-    (area === 'local' && (changes.agentCursorMode || changes.agentWindowMode))
+    (area === 'local' &&
+      (changes.agentCursorMode ||
+        changes.agentWindowMode ||
+        changes.agentPausePersistent ||
+        changes.agentSitePolicy))
   ) {
     void readPreferences();
   }
@@ -111,6 +127,11 @@ function resolveReleaseUrl(candidate?: string): string {
 }
 
 async function checkForUpdate() {
+  if (__BROWSERPAW_CWS_BUILD__ || chrome.runtime.getManifest().update_url) {
+    hasUpdate.value = false;
+    releaseUrl.value = DEFAULT_RELEASE_URL;
+    return;
+  }
   try {
     const result = await checkExtensionVersionUpdate();
     hasUpdate.value = result.hasUpdate;
@@ -145,28 +166,28 @@ onUnmounted(() => {
 <template>
   <main class="popup-shell" :class="{ settled }" :data-build-id="buildId">
     <header class="header">
-      <h1>BrowserPaw</h1>
+      <h1>{{ t('appName') }}</h1>
       <span class="connection" :class="status" role="status">{{ statusLabels[status] }}</span>
     </header>
 
-    <section v-if="reason" class="connection-help" aria-label="Connection help">
+    <section v-if="reason" class="connection-help" :aria-label="t('connectionHelp')">
       <p role="status">{{ reason }}</p>
       <code>{{ repairCommand }}</code>
       <div class="help-actions">
-        <button type="button" @click="copyRepairCommand">Copy command</button>
-        <a href="/options.html" target="_blank" rel="noopener noreferrer">Setup guide</a>
+        <button type="button" @click="copyRepairCommand">{{ t('copyCommand') }}</button>
+        <a href="/options.html" target="_blank" rel="noopener noreferrer">{{ t('setupGuide') }}</a>
       </div>
-      <p v-if="copyMessage" role="status">{{ copyMessage }}</p>
+      <p v-if="copyMessage" class="copy-status" role="status">{{ copyMessage }}</p>
     </section>
 
     <fieldset
       class="controls"
-      aria-label="Browser settings"
+      :aria-label="t('browserSettings')"
       :class="{ pending: !preferences }"
       :disabled="controlsDisabled"
     >
       <div class="row">
-        <span id="agent-control" class="label">Agent Control</span>
+        <span id="agent-control" class="label">{{ t('agentControl') }}</span>
         <button
           type="button"
           class="switch"
@@ -174,23 +195,37 @@ onUnmounted(() => {
           role="switch"
           aria-labelledby="agent-control"
           :aria-checked="preferences?.agentControlEnabled"
+          :aria-describedby="
+            preferences?.agentControlEnabled === false ? 'pause-status' : undefined
+          "
+          :disabled="preferences?.persistentPaused"
           @click="savePreference('agentControlEnabled', !preferences?.agentControlEnabled)"
         >
           <span class="knob"></span>
         </button>
       </div>
 
+      <div
+        v-if="preferences?.agentControlEnabled === false"
+        id="pause-status"
+        class="pause-note"
+        role="status"
+      >
+        <template v-if="preferences.persistentPaused">
+          {{ t('pausePersistent') }}
+          <a href="/options.html#agent-control-settings" target="_blank" rel="noopener noreferrer">
+            {{ t('managePause') }}
+          </a>
+        </template>
+        <template v-else>{{ t('pausedSession') }}</template>
+      </div>
+
       <div class="mode-row">
         <div class="mode-header">
-          <span id="cursor-mode" class="label">Agent Cursor</span>
-          <img
-            class="cursor-hint"
-            :src="cursorIconUrl"
-            alt=""
-            title="Agent Cursor: Virtual mouse pointer for visual browser automation"
-          />
+          <span id="cursor-mode" class="label">{{ t('agentCursor') }}</span>
+          <img class="cursor-hint" :src="cursorIconUrl" alt="" :title="t('cursorHint')" />
         </div>
-        <div class="segments" role="group" aria-labelledby="cursor-mode">
+        <div class="segments" role="group" :aria-labelledby="'cursor-mode'">
           <span
             class="indicator three"
             :class="preferences?.agentCursorMode ?? 'always'"
@@ -210,10 +245,10 @@ onUnmounted(() => {
 
       <div class="mode-row">
         <div class="mode-header">
-          <span id="window-mode" class="label">Window Mode</span>
-          <span class="info" :title="windowHint">i</span>
+          <span id="window-mode" class="label">{{ t('windowMode') }}</span>
+          <span class="info" :title="t('windowHint')">i</span>
         </div>
-        <div class="segments" role="group" aria-labelledby="window-mode">
+        <div class="segments" role="group" :aria-labelledby="'window-mode'">
           <span
             class="indicator two"
             :class="preferences?.agentWindowMode ?? 'tab'"
@@ -233,7 +268,7 @@ onUnmounted(() => {
     </fieldset>
 
     <p v-if="saveFailed || preferences === null" class="error" role="alert">
-      {{ saveFailed ? "Couldn't save settings." : 'Settings unavailable.' }}
+      {{ saveFailed ? t('saveFailed') : t('settingsUnavailable') }}
     </p>
 
     <footer class="footer">
@@ -242,31 +277,37 @@ onUnmounted(() => {
         :href="GITHUB_REPO_URL"
         target="_blank"
         rel="noopener noreferrer"
-        title="Star BrowserPaw on GitHub"
-        aria-label="Star BrowserPaw on GitHub"
+        :title="t('starGithub')"
+        :aria-label="t('starGithub')"
       >
         <i-lucide-github aria-hidden="true" />
         <i-lucide-star class="star" aria-hidden="true" />
       </a>
-      <a
-        v-if="!reason"
-        class="setup-link"
-        href="/options.html"
-        target="_blank"
-        rel="noopener noreferrer"
-        >Setup guide</a
-      >
       <a
         v-if="hasUpdate"
         class="version update"
         :href="releaseUrl"
         target="_blank"
         rel="noopener noreferrer"
-        title="Extension update available — open release"
-        :aria-label="'v' + version + ' · Extension update available — open release'"
+        :title="t('updateAvailable')"
+        :aria-label="'v' + version + ' · ' + t('updateAvailable')"
         >v{{ version }}</a
       >
       <span v-else class="version">v{{ version }}</span>
+      <a
+        class="settings-btn"
+        href="/options.html"
+        target="_blank"
+        rel="noopener noreferrer"
+        :aria-label="t('settings')"
+        :title="t('settings')"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 7h10M18 7h2M4 17h2M10 17h10" />
+          <circle cx="16" cy="7" r="2.2" />
+          <circle cx="8" cy="17" r="2.2" />
+        </svg>
+      </a>
     </footer>
   </main>
 </template>

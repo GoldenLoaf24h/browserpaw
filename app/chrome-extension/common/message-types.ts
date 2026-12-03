@@ -74,31 +74,3 @@ export const TOOL_MESSAGE_TYPES = {
 export type BackgroundMessageType =
   (typeof BACKGROUND_MESSAGE_TYPES)[keyof typeof BACKGROUND_MESSAGE_TYPES];
 export type ToolMessageType = (typeof TOOL_MESSAGE_TYPES)[keyof typeof TOOL_MESSAGE_TYPES];
-
-// Legacy enum for backward compatibility
-export enum SendMessageType {
-  // Screenshot related message types
-  ScreenshotPreparePageForCapture = 'preparePageForCapture',
-  ScreenshotGetPageDetails = 'getPageDetails',
-  ScreenshotGetElementDetails = 'getElementDetails',
-  ScreenshotScrollPage = 'scrollPage',
-  ScreenshotResetPageAfterCapture = 'resetPageAfterCapture',
-
-  // Web content fetching related message types
-  WebFetcherGetHtmlContent = 'getHtmlContent',
-  WebFetcherGetTextContent = 'getTextContent',
-
-  // Click related message types
-  ClickElement = 'clickElement',
-
-  // Input filling related message types
-  FillElement = 'fillElement',
-
-  // Interactive elements related message types
-
-  // Network request capture related message types
-  NetworkSendRequest = 'sendPureNetworkRequest',
-
-  // Keyboard event related message types
-  SimulateKeyboard = 'simulateKeyboard',
-}

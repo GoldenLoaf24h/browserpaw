@@ -5,6 +5,9 @@ import { defineConfig } from 'vitest/config';
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
 
 export default defineConfig({
+  define: {
+    __BROWSERPAW_CWS_BUILD__: false,
+  },
   resolve: {
     alias: {
       // Match WXT's path aliases from .wxt/tsconfig.json

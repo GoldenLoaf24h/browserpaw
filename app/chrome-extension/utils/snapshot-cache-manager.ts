@@ -22,6 +22,7 @@ export function snapshotObservationKey(options: Record<string, unknown> = {}): s
     options.viewportThreshold ?? 1000,
     options.viewportOnly ?? false,
     options.activeViewportOnly ?? false,
+    options.mainOnly ?? false,
     typeof options.maxTextLength === 'number' && options.maxTextLength > 0
       ? options.maxTextLength
       : 120,

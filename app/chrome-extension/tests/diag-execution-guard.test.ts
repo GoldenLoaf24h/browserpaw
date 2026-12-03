@@ -17,6 +17,7 @@ describe('task execution document guard', () => {
   beforeEach(() => {
     vi.resetModules();
     const chrome = chromeStub();
+    chrome.storage.local.get = vi.fn().mockResolvedValue({});
     chrome.storage.session.get = vi.fn(async (key: unknown) => {
       if (key === 'agentControlEnabled') return { agentControlEnabled: true };
       if (key === 'browserpaw_browser_instance_id') {
@@ -102,20 +103,29 @@ describe('task execution document guard', () => {
 
   it('blocks a redirect that appeared after native preflight', async () => {
     chromeStub().webNavigation.getFrame = vi.fn(async () => ({
-      documentId: 'doc-a', url: 'https://sub.example.com/',
+      documentId: 'doc-a',
+      url: 'https://sub.example.com/',
     }));
     chromeStub().tabs.get = vi.fn(async () => ({
-      id: guard.tabId, url: 'https://sub.example.com/', pendingUrl: 'https://private.example.com/',
+      id: guard.tabId,
+      url: 'https://sub.example.com/',
+      pendingUrl: 'https://private.example.com/',
     }));
     const { handleCallTool } = await import('../entrypoints/background/tools');
     const response = await handleCallTool(
       { name: TOOL_NAMES.BROWSER.JAVASCRIPT, args: { code: 'return 1;' } },
-      { taskExecutionGuard: { ...guard, domainPolicy: { allowDomains: ['example.com'], denyDomains: ['private.example.com'] } } },
+      {
+        taskExecutionGuard: {
+          ...guard,
+          domainPolicy: { allowDomains: ['example.com'], denyDomains: ['private.example.com'] },
+        },
+      },
     );
     expect(response.isError).toBe(true);
     const text = response.content[0].type === 'text' ? response.content[0].text : '';
     expect(JSON.parse(text)).toMatchObject({
-      code: 'domain_policy_blocked', dispatched: false,
+      code: 'domain_policy_blocked',
+      dispatched: false,
     });
   });
 

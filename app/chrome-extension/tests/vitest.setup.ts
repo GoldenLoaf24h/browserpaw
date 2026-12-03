@@ -13,6 +13,7 @@ if (typeof globalThis.chrome === 'undefined') {
   (globalThis as unknown as { chrome: object }).chrome = {
     runtime: {
       id: 'test-extension-id',
+      getURL: vi.fn((value: string) => `chrome-extension://test-extension-id/${value}`),
       sendMessage: vi.fn().mockResolvedValue(undefined),
       onMessage: {
         addListener: vi.fn(),
@@ -36,6 +37,14 @@ if (typeof globalThis.chrome === 'undefined') {
         set: vi.fn().mockResolvedValue(undefined),
         remove: vi.fn().mockResolvedValue(undefined),
       },
+      onChanged: {
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      },
+    },
+    action: {
+      getUserSettings: vi.fn().mockResolvedValue({ isOnToolbar: true }),
+      openPopup: vi.fn().mockResolvedValue(undefined),
     },
     tabs: {
       query: vi.fn().mockResolvedValue([]),

@@ -1,0 +1,91 @@
+:root {
+  --motion-press: 130ms;
+  --motion-fast: 160ms;
+  --motion-control: 210ms;
+  --motion-panel: 240ms;
+  --motion-sheet: 340ms;
+  --motion-spring: 260ms;
+  --motion-close: 180ms;
+  --motion-close-fast: 140ms;
+  --motion-fade-reduced: 120ms;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-enter: cubic-bezier(0.23, 1, 0.32, 1);
+  --motion-exit: cubic-bezier(0.23, 1, 0.32, 1);
+  --motion-crisp: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-settle: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --motion-elastic: cubic-bezier(0.22, 1.16, 0.36, 1);
+}
+
+@supports (animation-timing-function: linear(0, 1)) {
+  :root {
+    /* Critically damped Apple-calibrated UI spring (zero overshoot). */
+    --motion-crisp: linear(
+      0,
+      0.25 7%,
+      0.51 15%,
+      0.72 24%,
+      0.855 34%,
+      0.932 45%,
+      0.972 57%,
+      0.991 70%,
+      0.998 84%,
+      1
+    );
+    /* Gentle settle spring for tactile indicators. */
+    --motion-settle: linear(
+      0,
+      0.22 8%,
+      0.54 16%,
+      0.81 24%,
+      0.96 33%,
+      1.032 42%,
+      1.035 50%,
+      1.018 59%,
+      1.005 69%,
+      0.999 79%,
+      0.999 89%,
+      1
+    );
+    /* Restrained bounce reserved for rare / earned moments only. */
+    --motion-elastic: linear(
+      0,
+      0.24 8%,
+      0.58 16%,
+      0.86 24%,
+      1.012 34%,
+      1.026 44%,
+      1.016 56%,
+      1.004 70%,
+      1 85%,
+      1
+    );
+    --motion-enter: linear(
+      0,
+      0.2 8%,
+      0.47 17%,
+      0.69 26%,
+      0.84 36%,
+      0.928 47%,
+      0.971 58%,
+      0.99 71%,
+      0.998 85%,
+      1
+    );
+    --motion-exit: linear(0, 0.28 10%, 0.58 24%, 0.8 41%, 0.92 60%, 0.98 79%, 1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-press: 1ms;
+    --motion-fast: 1ms;
+    --motion-control: 1ms;
+    --motion-panel: 1ms;
+    --motion-sheet: 1ms;
+    --motion-spring: 1ms;
+    --motion-close: 1ms;
+    --motion-close-fast: 1ms;
+  }
+}

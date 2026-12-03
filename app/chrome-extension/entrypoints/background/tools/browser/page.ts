@@ -1,4 +1,6 @@
-import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
+import { assertAgentSiteTab } from '@/common/agent-policy';
+import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { BaseBrowserToolExecutor, raceInjection } from '../base-browser';
 import { executeInPage } from './in-page-engine';
 import { scrubUrl } from '@/utils/url-sanitizer';
@@ -24,15 +26,26 @@ function positiveInteger(value: unknown, label: string, minimum = 1): number {
 }
 
 export class PageTool extends BaseBrowserToolExecutor {
-  name = 'chrome_page';
+  name = TOOL_NAMES.BROWSER.PAGE;
 
-  async execute(args: PageToolParams): Promise<ToolResult> {
+  async execute(args: PageToolParams, context?: ToolCallContext): Promise<ToolResult> {
     try {
       if (args.action === 'tabs_search') {
         const query = args.query?.trim().toLowerCase();
         if (!query) return createErrorResponse('Enter text to search.');
         const tabs = await chrome.tabs.query({});
-        const eligible = tabs.filter(
+        const policy = context?.agentSitePolicy;
+        const visibleTabs = policy
+          ? tabs.filter((tab) => {
+              try {
+                assertAgentSiteTab(policy, tab);
+                return true;
+              } catch {
+                return false;
+              }
+            })
+          : tabs;
+        const eligible = visibleTabs.filter(
           (tab) => !tab.discarded && /^https?:\/\//i.test(tab.url ?? ''),
         );
         const scanned = eligible.slice(0, 50);
@@ -43,6 +56,7 @@ export class PageTool extends BaseBrowserToolExecutor {
             scanned.slice(i, i + 6).map(async (tab) => {
               if (!tab.id) return;
               try {
+                if (policy) assertAgentSiteTab(policy, await chrome.tabs.get(tab.id));
                 const [execution] = await raceInjection(
                   chrome.scripting.executeScript({
                     target: { tabId: tab.id },
@@ -64,7 +78,7 @@ export class PageTool extends BaseBrowserToolExecutor {
             }),
           );
         }
-        const matches = tabs.flatMap((tab) => {
+        const matches = visibleTabs.flatMap((tab) => {
           if (!tab.id) return [];
           const url = scrubUrl(tab.url ?? '');
           const snippet = snippets.get(tab.id);

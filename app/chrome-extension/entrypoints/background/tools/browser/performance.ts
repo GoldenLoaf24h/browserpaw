@@ -1,6 +1,6 @@
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES } from 'chrome-mcp-shared';
+import { INTERNAL_TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { sendFileOperationToNative, cancelFileOperation } from '../../native-host';
 
@@ -555,7 +555,7 @@ async function stopAndFinalizeTrace(
  * Start performance trace
  */
 class PerformanceStartTraceTool extends BaseBrowserToolExecutor {
-  name = TOOL_NAMES.BROWSER.PERFORMANCE_START_TRACE;
+  name = INTERNAL_TOOL_NAMES.PERFORMANCE_START_TRACE;
 
   async execute(args: StartTraceParams): Promise<ToolResult> {
     const { reload = false, autoStop = false, durationMs = 5000 } = args || {};
@@ -670,7 +670,7 @@ class PerformanceStartTraceTool extends BaseBrowserToolExecutor {
  * Stop performance trace
  */
 class PerformanceStopTraceTool extends BaseBrowserToolExecutor {
-  name = TOOL_NAMES.BROWSER.PERFORMANCE_STOP_TRACE;
+  name = INTERNAL_TOOL_NAMES.PERFORMANCE_STOP_TRACE;
 
   async execute(args: StopTraceParams): Promise<ToolResult> {
     const { saveToDownloads = true, filenamePrefix } = args || {};
@@ -795,7 +795,7 @@ class PerformanceStopTraceTool extends BaseBrowserToolExecutor {
  * pragmatic first step returning basic metrics and a quick event histogram.
  */
 class PerformanceAnalyzeInsightTool extends BaseBrowserToolExecutor {
-  name = TOOL_NAMES.BROWSER.PERFORMANCE_ANALYZE_INSIGHT;
+  name = INTERNAL_TOOL_NAMES.PERFORMANCE_ANALYZE_INSIGHT;
 
   async execute(args: AnalyzeInsightParams & { timeoutMs?: number }): Promise<ToolResult> {
     const { insightName } = args || {};

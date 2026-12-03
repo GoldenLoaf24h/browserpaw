@@ -96,19 +96,16 @@ describe('W2 & BUG-11 Regression Tests', () => {
   });
 
   describe('BUG-11: argument coercion respects schema types and preserves string fields', () => {
-    it('preserves text "false" as a string', async () => {
+    beforeEach(() => {
       (globalThis as any).chrome = {
         storage: {
-          session: {
-            get: vi.fn().mockResolvedValue({ agentControlEnabled: true }),
-          },
-        },
-        bookmarks: {
-          remove: vi.fn().mockResolvedValue(undefined),
-          get: vi.fn().mockResolvedValue([{ id: '007', title: 'Test' }]),
+          local: { get: vi.fn().mockResolvedValue({}) },
+          session: { get: vi.fn().mockResolvedValue({ agentControlEnabled: true }) },
         },
       };
+    });
 
+    it('preserves text "false" as a string', async () => {
       let capturedFillArgs: any = null;
       const fillModule = await import('../entrypoints/background/tools/browser/fill-index');
       vi.spyOn(fillModule.fillIndexTool, 'execute').mockImplementation(async (args: any) => {
@@ -163,6 +160,7 @@ describe('W2 & BUG-11 Regression Tests', () => {
     it('overrides caller-supplied args.sessionId and args.sessionContext with trusted param.sessionId', async () => {
       (globalThis as any).chrome = {
         storage: {
+          local: { get: vi.fn().mockResolvedValue({}) },
           session: {
             get: vi.fn().mockResolvedValue({ agentControlEnabled: true }),
           },
@@ -196,6 +194,7 @@ describe('W2 & BUG-11 Regression Tests', () => {
     it('fails closed for all tools when storage read throws', async () => {
       (globalThis as any).chrome = {
         storage: {
+          local: { get: vi.fn().mockResolvedValue({}) },
           session: {
             get: vi.fn().mockRejectedValue(new Error('Storage access failed')),
           },

@@ -249,6 +249,61 @@ describe('clear:false appends through the real DOM fill functions', () => {
     expect(select.value).toBe('US');
   });
 
+  it.each([
+    { record: true, readback: true, mutationDocument: 'doc', recorded: true },
+    { record: true, readback: false, mutationDocument: 'doc', recorded: false },
+    { record: true, readback: true, mutationDocument: 'replacement', recorded: false },
+    { record: false, readback: true, mutationDocument: 'doc', recorded: false },
+  ])(
+    'records a select only after opted-in commitment in the same document ($record, $readback, $mutationDocument)',
+    async ({ record, readback, mutationDocument, recorded }) => {
+      const select = document.createElement('select');
+      select.id = 'region-choice';
+      select.innerHTML =
+        '<option value="local">Local</option><option value="global">Global</option>';
+      Object.defineProperty(select, 'selectedOptions', {
+        get: () => Array.from(select.options).filter((option) => option.selected),
+      });
+      attachBox(select);
+      document.body.append(select);
+      getIsolatedIndexMap().set(6, select);
+      const executeInPage = vi
+        .spyOn(inPageEngine, 'executeInPage')
+        .mockImplementation(async (scope, entrypoint, args) => {
+          const result = await dispatchRealInPage(scope, entrypoint, args);
+          if (entrypoint === 'inPageFillIndex') result[0].documentId = mutationDocument;
+          if (entrypoint === 'inPageVerifyInputCommitment' && !readback)
+            result[0].result = { committed: false };
+          return result;
+        });
+
+      const receipt = await performPhysicalFill({
+        tabId,
+        target: 6,
+        text: 'global',
+        selectValues: ['global'],
+        recordLocator: record,
+      });
+
+      expect(receipt, JSON.stringify(receipt)).toMatchObject({ committed: readback });
+      expect(receipt.recordedLocator).toEqual(
+        recorded ? { selector: '#region-choice' } : undefined,
+      );
+      expect(select.value).toBe('global');
+      const locator = executeInPage.mock.calls.findIndex(
+        ([, name]) => name === 'inPageRecordLocator',
+      );
+      const mutation = executeInPage.mock.calls.findIndex(([, name]) => name === 'inPageFillIndex');
+      expect(mutation).toBeGreaterThanOrEqual(0);
+      if (record) {
+        expect(executeInPage.mock.calls[locator]?.[0]).toEqual({ tabId, documentIds: ['doc'] });
+        expect(locator).toBeLessThan(mutation);
+      } else {
+        expect(locator).toBe(-1);
+      }
+    },
+  );
+
   it.each(['checkbox', 'radio'] as const)(
     'notifies delegated listeners once per real %s state change',
     (type) => {

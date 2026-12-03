@@ -54,12 +54,6 @@ export const SUCCESS_MESSAGES = {
   SERVER_STOPPED: 'Server stopped successfully',
 } as const;
 
-// External Links
-export const LINKS = {
-  TROUBLESHOOTING:
-    'https://github.com/GoldenLoaf24h/browserpaw/blob/master/docs/TROUBLESHOOTING.md',
-} as const;
-
 // File Extensions and MIME Types
 export const FILE_TYPES = {
   STATIC_EXTENSIONS: [
@@ -212,13 +206,4 @@ export const STORAGE_KEYS = {
   SERVER_STATUS: 'serverStatus',
   NATIVE_SERVER_PORT: 'nativeServerPort',
   NATIVE_AUTO_CONNECT_ENABLED: 'nativeAutoConnectEnabled',
-  USER_PREFERENCES: 'userPreferences',
-  // Record & Replay storage keys
-  RR_FLOWS: 'rr_flows',
-  RR_RUNS: 'rr_runs',
-  RR_PUBLISHED: 'rr_published_flows',
-  RR_SCHEDULES: 'rr_schedules',
-  RR_TRIGGERS: 'rr_triggers',
-  // Persistent recording state (guards resume across navigations/service worker restarts)
-  RR_RECORDING_STATE: 'rr_recording_state',
 } as const;

@@ -6,7 +6,6 @@ import {
   raceCdp,
   DialogOpenedError,
   StalePageError,
-  createMousePressGuard,
   isCdpOutcomeUncertainError,
 } from '@/utils/race-cdp';
 import {
@@ -15,7 +14,7 @@ import {
   formatAgentCursorAction,
 } from './agent-cursor';
 import { projectFramePoint } from '@/utils/frame-coordinates';
-import { withActionReceipt, type ActionReceipt } from '@/utils/action-receipt';
+import type { ActionReceipt } from '@/utils/action-receipt';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
 import { resolveTargetLocation } from './unified-locator';
 import { sessionTabAffinity, type TabHandoverInfo } from '@/utils/session-tab-affinity';
@@ -25,7 +24,8 @@ import { snapshotCacheManager } from '@/utils/snapshot-cache-manager';
 import { throwIfAborted, TaskCancelledError } from '@/utils/action-abort';
 import { assertObservedTarget } from '@/utils/observed-target-guard';
 import { inferFillInteraction } from '@/utils/interaction-outcome';
-import type { InteractionOutcome } from 'chrome-mcp-shared';
+import type { InteractionOutcome, RecordedLocator } from 'chrome-mcp-shared';
+import { captureRecordedLocator, dispatchActionPress, runBrowserAction } from './action-pipeline';
 export { getNativeValueSetter } from './fast-snapshot';
 
 export class FocusVerificationError extends Error {
@@ -65,10 +65,12 @@ export interface PhysicalFillOptions {
   frameId?: number;
   deadlineAt?: number;
   signal?: AbortSignal;
+  recordLocator?: boolean;
 }
 
 export interface PhysicalFillResult {
   interaction?: InteractionOutcome;
+  recordedLocator?: RecordedLocator;
   success: boolean;
   committed: boolean;
   index?: number;
@@ -281,8 +283,10 @@ export async function performPhysicalFill(
       : null;
 
   try {
-    const result = await withActionReceipt(options.tabId, () =>
-      runPhysicalFill(options, handoverTracker),
+    const result = await runBrowserAction(
+      options.tabId,
+      () => runPhysicalFill(options, handoverTracker),
+      true,
     );
     return { ...result, interaction: inferFillInteraction(result) };
   } catch (error) {
@@ -359,6 +363,9 @@ async function runPhysicalFill(
         clear !== false,
         ...(enter || selectValues ? [enter, ...(selectValues ? [selectValues] : [])] : []),
       ]);
+      if (recordedLocator && mutation?.documentId !== recordingDocumentId) {
+        recordedLocator = undefined;
+      }
       const outcome = mutation?.result;
       if (typeof outcome?.success !== 'boolean') {
         return unknown('No indexed fill result was returned. Inspect the field before retrying.');
@@ -429,6 +436,8 @@ async function runPhysicalFill(
   let resolutionPath: string | undefined;
   let resolutionError: string | undefined;
   let disambiguationWarning: string | undefined;
+  let recordedLocator: RecordedLocator | undefined;
+  let recordingDocumentId: string | undefined;
 
   if (numericIndex === undefined && !selectorOrRef && !effectiveSelector && options.coordinate) {
     const hitScope =
@@ -612,13 +621,14 @@ async function runPhysicalFill(
   }
 
   if (coords?.success && typeof numericIndex === 'number') {
-    const ready = (
+    const readiness = (
       await executeWithBudget(
         targetFrameId ? { tabId, frameIds: [targetFrameId] } : { tabId },
         'inPageWaitForActionable',
         [numericIndex, 'fill'],
       )
-    )?.[0]?.result;
+    )?.[0];
+    const ready = readiness?.result;
     if (!ready?.success) {
       return {
         success: false,
@@ -630,6 +640,16 @@ async function runPhysicalFill(
       };
     }
     coords = { ...coords, ...ready };
+    if (options.recordLocator && !options.coordinate && targetFrameId === 0) {
+      recordingDocumentId = readiness?.documentId;
+      recordedLocator = await captureRecordedLocator(
+        tabId,
+        numericIndex,
+        readiness?.frameId,
+        recordingDocumentId,
+        nestedTimeout(deadlineAt),
+      );
+    }
     targetX = coords.x;
     targetY = coords.y;
     if (targetFrameId !== 0) {
@@ -702,6 +722,9 @@ async function runPhysicalFill(
           'inPageSelectCustomCombobox',
           [numericIndex, undefined, textToFill, selectValues !== undefined],
         );
+        if (recordedLocator && res?.[0]?.documentId !== recordingDocumentId) {
+          recordedLocator = undefined;
+        }
         comboRes = res?.[0]?.result;
       } catch (error) {
         rethrowIfDeadlineOrUncertain(error, deadlineAt, 'during combobox selection');
@@ -752,6 +775,9 @@ async function runPhysicalFill(
           resObj.tabHandover = handover;
         }
       }
+      if (recordedLocator && resObj.success && resObj.committed) {
+        resObj.recordedLocator = recordedLocator;
+      }
       return resObj;
     }
 
@@ -797,6 +823,9 @@ async function runPhysicalFill(
       if (handover) {
         resObj.tabHandover = handover;
       }
+    }
+    if (recordedLocator && resObj.success && resObj.committed) {
+      resObj.recordedLocator = recordedLocator;
     }
     return resObj;
   }
@@ -877,6 +906,7 @@ async function runPhysicalFill(
               typeof freshLoc.x === 'number' &&
               typeof freshLoc.y === 'number'
             ) {
+              recordedLocator = undefined;
               targetX = freshLoc.x;
               targetY = freshLoc.y;
               if (typeof freshLoc.index === 'number') numericIndex = freshLoc.index;
@@ -960,7 +990,7 @@ async function runPhysicalFill(
         // Mouse click to focus
         await animateAgentCursorClick(tabId, targetX, targetY, fillNote);
         let focusPressDispatched = false;
-        const focusGuard = createMousePressGuard(
+        await dispatchActionPress(
           async (eventParams) => {
             if (eventParams.type === 'mousePressed') {
               await assertObservedTarget(tabId, numericIndex, targetFrameId, options.expectedGuard);
@@ -971,40 +1001,31 @@ async function runPhysicalFill(
             return raceInput(tabId, 'Input.dispatchMouseEvent', eventParams);
           },
           {
-            type: 'mouseReleased',
-            x: targetX,
-            y: targetY,
-            button: 'left',
-            buttons: 0,
-            clickCount: 1,
-          },
-        );
-        try {
-          await focusGuard.press({
             type: 'mousePressed',
             x: targetX,
             y: targetY,
             button: 'left',
             buttons: 1,
             clickCount: 1,
-          });
-          await delayWithinBudget(35, deadlineAt);
-          await focusGuard.release();
-        } finally {
-          await focusGuard.compensate();
-        }
+          },
+          () => delayWithinBudget(35, deadlineAt),
+        );
 
         // Click settling pause for composers
         await delayWithinBudget(50, deadlineAt);
 
         // Active Element Focus Guard: strictly verify via in-page check that document.activeElement is target
-        const focusCheck = (
+        const focusEvidence = (
           await executeWithBudget(
             targetFrameId !== 0 ? { tabId, frameIds: [targetFrameId] } : { tabId },
             'inPageVerifyActiveElement',
             [numericIndex, effectiveSelector || selectorOrRef],
           )
-        )?.[0]?.result;
+        )?.[0];
+        const focusCheck = focusEvidence?.result;
+        if (recordedLocator && focusEvidence?.documentId !== recordingDocumentId) {
+          recordedLocator = undefined;
+        }
 
         if (focusCheck && focusCheck.isFocused === false) {
           throw new FocusVerificationError(
@@ -1072,6 +1093,9 @@ async function runPhysicalFill(
               [numericIndex, expectedCommitment],
             );
             verification = vRes?.[0]?.result;
+            if (recordedLocator && vRes?.[0]?.documentId !== recordingDocumentId) {
+              recordedLocator = undefined;
+            }
           } catch (verifyErr) {
             rethrowIfDeadlineOrUncertain(
               verifyErr,
@@ -1097,6 +1121,9 @@ async function runPhysicalFill(
               );
               if (retryRes?.[0]?.result) {
                 verification = retryRes[0].result;
+                if (recordedLocator && retryRes[0].documentId !== recordingDocumentId) {
+                  recordedLocator = undefined;
+                }
               }
             } catch (retryErr) {
               rethrowIfDeadlineOrUncertain(
@@ -1347,6 +1374,9 @@ async function runPhysicalFill(
     }
   }
 
+  if (recordedLocator && resObj.success && resObj.committed) {
+    resObj.recordedLocator = recordedLocator;
+  }
   return resObj;
 }
 

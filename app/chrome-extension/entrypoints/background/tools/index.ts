@@ -11,6 +11,16 @@ import * as browserTools from './browser';
 import { tabFaviconManager } from './browser/tab-favicon';
 import { logUnexpectedToolError } from '@/utils/restricted-url';
 import { getBrowserInstanceId } from '@/utils/browser-identity';
+import {
+  AgentSitePolicyError,
+  agentSitePolicyResult,
+  assertAgentSiteFrames,
+  assertAgentSiteTab,
+  assertAgentSiteUrl,
+  readAgentControl,
+  type AgentSitePolicy,
+} from '@/common/agent-policy';
+import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 
 const tools = { ...browserTools } as any;
 // Only schemas declared in TOOL_SCHEMAS are callable. Some modules export
@@ -147,15 +157,193 @@ function coerceArgsWithSchema(argsObj: Record<string, any>, properties: Record<s
   }
 }
 
+const browserToolsByName = TOOL_NAMES.BROWSER;
+const profileTools = new Set<string>([
+  browserToolsByName.GET_WINDOWS_AND_TABS,
+  browserToolsByName.HISTORY,
+  browserToolsByName.BOOKMARKS,
+  browserToolsByName.DOWNLOADS,
+  browserToolsByName.TAB_GROUP_LIST,
+]);
+
+const wideFrameTools = new Set<string>([
+  browserToolsByName.READ_DOM,
+  browserToolsByName.GREP,
+  browserToolsByName.SCREENSHOT,
+  browserToolsByName.INSPECT_MEDIA,
+  browserToolsByName.CONSOLE,
+  browserToolsByName.CDP_EXECUTE,
+]);
+
+const implicitFrameTools = new Set<string>([
+  browserToolsByName.FILL_INDEX,
+  browserToolsByName.INTERACT_INDEX,
+  browserToolsByName.KEYBOARD,
+  browserToolsByName.FILE_UPLOAD,
+  browserToolsByName.GET_DROPDOWN_OPTIONS,
+]);
+
+function sitePolicyFrames(name: string, args: Record<string, any>): Set<number> | 'all' {
+  const frames = new Set<number>();
+  const includeTarget = (target: { frameId?: unknown } | undefined): boolean => {
+    const frameId = target?.frameId;
+    if (typeof frameId !== 'number' || !Number.isSafeInteger(frameId) || frameId < 0) return false;
+    frames.add(frameId);
+    return true;
+  };
+
+  if (wideFrameTools.has(name)) return 'all';
+  const hasFrame = includeTarget(args);
+  if (implicitFrameTools.has(name) && !hasFrame) return 'all';
+  if (args.submitTarget && !includeTarget(args.submitTarget)) return 'all';
+  if (name === browserToolsByName.BATCH_ACTIONS && Array.isArray(args.actions)) {
+    for (const action of args.actions) {
+      if (!includeTarget(action)) return 'all';
+      if (action?.submitTarget && !includeTarget(action.submitTarget)) return 'all';
+      if (Array.isArray(action?.fields) && !action.fields.every(includeTarget)) return 'all';
+    }
+  }
+  frames.delete(0);
+  return frames;
+}
+
+async function tabForSitePolicy(name: string, args: Record<string, any>) {
+  if (typeof args.tabId === 'number') return chrome.tabs.get(args.tabId);
+  if (name === browserToolsByName.NETWORK_REQUEST && typeof args.tabUrl === 'string') {
+    const [tab] = await chrome.tabs.query({ url: args.tabUrl });
+    return tab;
+  }
+  const sessionId = args.sessionId || args.sessionContext;
+  if (sessionId && name !== browserToolsByName.JAVASCRIPT) {
+    const tab = await sessionTabAffinity.resolveSessionTab(sessionId);
+    if (tab?.id) return tab;
+  }
+  if (typeof args.windowId === 'number' && name !== browserToolsByName.JAVASCRIPT) {
+    const [tab] = await chrome.tabs.query({ active: true, windowId: args.windowId });
+    return tab;
+  }
+  const [lastFocused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (lastFocused?.id) return lastFocused;
+  const [current] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (current?.id) return current;
+  const [active] = await chrome.tabs.query({ active: true });
+  return active;
+}
+
+async function assertToolSitePolicy(
+  policy: AgentSitePolicy,
+  name: string,
+  args: Record<string, any>,
+  context?: ToolCallContext,
+) {
+  const tools = browserToolsByName;
+  if (name === tools.NAVIGATE) return;
+  const assertUrl = (url: unknown) =>
+    assertAgentSiteUrl(policy, typeof url === 'string' ? url : undefined);
+  if (
+    name === tools.NETWORK_REQUEST ||
+    (name === tools.CONSOLE && typeof args.tabId !== 'number' && args.url !== undefined)
+  ) {
+    assertUrl(args.url);
+    if (name === tools.CONSOLE) return;
+  }
+  if (name === tools.HANDLE_DOWNLOAD && args.directUrl !== undefined) {
+    assertUrl(args.directUrl);
+    if (args.tabId === undefined) return;
+  }
+  if (name === tools.HANDLE_DOWNLOAD && args.downloadId !== undefined && args.tabId === undefined)
+    return;
+  if (name === tools.COOKIES) {
+    if (args.url !== undefined) assertUrl(args.url);
+    else if (typeof args.domain === 'string') {
+      if (!/^(?:\.?[\p{L}\p{N}.-]+|\[[\da-f:.]+\])$/iu.test(args.domain))
+        throw new AgentSitePolicyError(
+          'Cookie reads require a verified site under the BrowserPaw site policy.',
+        );
+      assertUrl(`https://${args.domain.replace(/^\./, '')}`);
+    } else if (args.values === true) {
+      throw new AgentSitePolicyError(
+        'Cookie values require a verified site under the BrowserPaw site policy.',
+      );
+    }
+    return;
+  }
+  if (profileTools.has(name)) return;
+
+  if (name === tools.CLOSE_TABS || (name === tools.PAGE && args.action === 'tabs_search')) return;
+  if (name === tools.PAGE && (args.action === 'window_focus' || args.action === 'window_close')) {
+    const tabs = await chrome.tabs.query({ windowId: args.windowId });
+    for (const tab of tabs) assertAgentSiteTab(policy, tab);
+    return;
+  }
+  if (name === tools.TAB_GROUP_CREATE || name === tools.TAB_GROUP_UNGROUP) {
+    for (const tabId of args.tabIds ?? []) assertAgentSiteTab(policy, await chrome.tabs.get(tabId));
+    if (name === tools.TAB_GROUP_CREATE && Number.isSafeInteger(args.groupId) && args.groupId > 0) {
+      const tabs = await chrome.tabs.query({ groupId: args.groupId });
+      for (const tab of tabs) assertAgentSiteTab(policy, tab);
+    }
+    return;
+  }
+  if (name === tools.TAB_GROUP_UPDATE || name === tools.TAB_GROUP_CLOSE) {
+    const tabs = await chrome.tabs.query({ groupId: args.groupId });
+    for (const tab of tabs) assertAgentSiteTab(policy, tab);
+    return;
+  }
+
+  if (name === tools.CDP_EXECUTE) {
+    if (args.method === 'Target.getTargets') return;
+    if (
+      args.target?.targetId ||
+      args.target?.sessionId ||
+      args.params?.targetId ||
+      args.params?.sessionId ||
+      args.method?.startsWith('Target.')
+    )
+      throw new AgentSitePolicyError(
+        'The selected CDP target cannot be verified against the BrowserPaw site policy.',
+      );
+    if (typeof args.target?.tabId === 'number') args.tabId = args.target.tabId;
+    if (args.params?.url !== undefined) assertUrl(args.params.url);
+    if (args.method === 'Page.navigateToHistoryEntry' || args.method === 'Target.closeTarget')
+      throw new AgentSitePolicyError(
+        'The destination cannot be verified against the BrowserPaw site policy.',
+      );
+  }
+  if (name === tools.JAVASCRIPT && args.contextId !== undefined)
+    throw new AgentSitePolicyError(
+      'The selected execution context cannot be verified against the BrowserPaw site policy.',
+    );
+
+  const tab = await tabForSitePolicy(name, args);
+  assertAgentSiteTab(policy, tab);
+  if (
+    typeof tab?.id !== 'number' ||
+    (context?.taskExecutionGuard && context.taskExecutionGuard.tabId !== tab.id)
+  )
+    throw new AgentSitePolicyError();
+  args.tabId = tab.id;
+
+  const frames = sitePolicyFrames(name, args);
+  await assertAgentSiteFrames(policy, tab.id, frames);
+  return async () => {
+    assertAgentSiteTab(policy, await chrome.tabs.get(tab.id!));
+    await assertAgentSiteFrames(policy, tab.id!, frames);
+  };
+}
+
 export const handleCallTool = async (param: ToolCallParam, context?: ToolCallContext) => {
+  let sitePolicy: AgentSitePolicy | undefined;
   if (param.name !== TOOL_NAMES.BROWSER.DOCTOR) {
     try {
-      const session = await chrome.storage.session.get('agentControlEnabled');
-      if (session?.agentControlEnabled === false) {
+      const control = await readAgentControl();
+      if (control.persistentPaused || control.sessionPaused) {
         return createErrorResponse(
-          'Agent control is currently paused by the user via the extension popup switch. Please enable the switch in the extension popup to resume browser automation.',
+          control.persistentPaused
+            ? 'Agent control is persistently paused. Resume it in the BrowserPaw extension options.'
+            : 'Agent control is currently paused by the user via the extension popup switch. Please enable the switch in the extension popup to resume browser automation.',
         );
       }
+      sitePolicy = control.sitePolicy;
     } catch {
       return createErrorResponse(
         'Agent control state could not be verified due to storage failure. Actions are blocked to prevent unauthorized automation.',
@@ -172,7 +360,7 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
   const schemaProperties = (schema?.inputSchema as any)?.properties || {};
 
   try {
-    const args = param.args ?? {};
+    const args = { ...(param.args ?? {}) };
     // Strict schema-driven argument coercion: only coerce when explicitly declared as boolean or number/integer
     coerceArgsWithSchema(args, schemaProperties);
 
@@ -188,7 +376,8 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
         return createErrorResponse(
           JSON.stringify({
             success: false,
-            code: guardError instanceof TaskDomainPolicyError ? guardError.code : 'document_changed',
+            code:
+              guardError instanceof TaskDomainPolicyError ? guardError.code : 'document_changed',
             ...(guardError instanceof TaskDomainPolicyError
               ? { status: 'blocked', dispatched: false, retry: false }
               : {}),
@@ -201,7 +390,33 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
       }
     }
 
-    const result = await tool.execute(args, context);
+    let recheckSite: (() => Promise<void>) | undefined;
+    if (sitePolicy !== undefined) {
+      try {
+        recheckSite = await assertToolSitePolicy(sitePolicy, param.name, args, context);
+      } catch (error) {
+        return agentSitePolicyResult(
+          error instanceof AgentSitePolicyError ? error : new AgentSitePolicyError(),
+        );
+      }
+    }
+    const result = await tool.execute(
+      args,
+      sitePolicy === undefined ? context : { ...context, agentSitePolicy: sitePolicy },
+    );
+    try {
+      if (
+        !result.isError &&
+        !(param.name === browserToolsByName.CDP_EXECUTE && args.method === 'Page.close')
+      )
+        await recheckSite?.();
+    } catch (error) {
+      return agentSitePolicyResult(
+        error instanceof AgentSitePolicyError ? error : new AgentSitePolicyError(),
+        true,
+        { tabId: args.tabId },
+      );
+    }
     let targetTabId = typeof args.tabId === 'number' && args.tabId > 0 ? args.tabId : undefined;
     if (!targetTabId && result && typeof result === 'object') {
       if (typeof (result as any).tabId === 'number') {
@@ -218,7 +433,12 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
         } catch {}
       }
     }
-    if (targetTabId && context?.taskExecutionGuard?.domainPolicy === undefined && args.taskDomainPolicy === undefined) {
+    if (
+      targetTabId &&
+      sitePolicy === undefined &&
+      context?.taskExecutionGuard?.domainPolicy === undefined &&
+      args.taskDomainPolicy === undefined
+    ) {
       tabFaviconManager.markTabActive(targetTabId);
     }
     return result;

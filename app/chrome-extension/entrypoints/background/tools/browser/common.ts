@@ -3,13 +3,24 @@ import { tabGroupManager } from './tab-group-manager';
 import { tabFaviconManager } from './tab-favicon';
 import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { assertTaskDomainUrl, TaskDomainPolicyError, TOOL_NAMES, type TaskDomainPolicy } from 'chrome-mcp-shared';
+import {
+  assertTaskDomainUrl,
+  TaskDomainPolicyError,
+  TOOL_NAMES,
+  type TaskDomainPolicy,
+} from 'chrome-mcp-shared';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { isPopupUrl } from '@/utils/popup-guard';
 import { waitForPageSettle } from '@/utils/action-watchdog';
 import { executeInPage } from './in-page-engine';
 import { getBrowserInstanceId } from '@/utils/browser-identity';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import {
+  AgentSitePolicyError,
+  agentSitePolicyResult,
+  assertAgentSiteTab,
+  assertAgentSiteUrl,
+} from '@/common/agent-policy';
 
 export { isPopupUrl };
 
@@ -129,7 +140,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
       if (cleanup) cleanup();
     }
 
-    if (target?.domainPolicy === undefined) {
+    if (target?.domainPolicy === undefined && context?.agentSitePolicy === undefined) {
       await waitForPageSettle(tabId, { timeoutMs: 1500, quietPeriodMs: 100 }).catch(() => {});
       void tabFaviconManager.markTabActive(tabId);
     }
@@ -197,6 +208,27 @@ class NavigateTool extends BaseBrowserToolExecutor {
     const { newWindow = false, width, height, refresh = false, tabId, background, windowId } = args;
     const taskNavigation = context?.taskNavigationTarget;
     const domainPolicy = taskNavigation ? taskNavigation.domainPolicy : args.taskDomainPolicy;
+    const sitePolicy = context?.agentSitePolicy;
+    const scoped = domainPolicy !== undefined || sitePolicy !== undefined;
+    let dispatchReceipt: Record<string, unknown> | undefined;
+    const dispatched = (
+      tab: chrome.tabs.Tab | undefined,
+      created: boolean,
+      createdWindowId?: number,
+    ) => {
+      dispatchReceipt = { created, tabId: tab?.id, windowId: createdWindowId ?? tab?.windowId };
+    };
+    const checkSiteTab = async (targetTabId: number | undefined, initialNavigation = false) => {
+      if (!sitePolicy) return;
+      try {
+        const tab =
+          typeof targetTabId === 'number' ? await chrome.tabs.get(targetTabId) : undefined;
+        assertAgentSiteTab(sitePolicy, tab, initialNavigation);
+        return tab;
+      } catch {
+        throw new AgentSitePolicyError();
+      }
+    };
     if (
       taskNavigation &&
       (typeof tabId !== 'number' ||
@@ -221,6 +253,14 @@ class NavigateTool extends BaseBrowserToolExecutor {
     const sessionId = (args as any)?.sessionId || (args as any)?.sessionContext;
 
     try {
+      if (sitePolicy && !refresh) {
+        if (url === 'back' || url === 'forward') {
+          throw new AgentSitePolicyError(
+            'History navigation has no verifiable destination under the BrowserPaw site policy. Use an explicit URL.',
+          );
+        }
+        assertAgentSiteUrl(sitePolicy, url);
+      }
       if (domainPolicy !== undefined && !refresh) assertTaskDomainUrl(domainPolicy, url);
       // Handle refresh option first
       if (refresh) {
@@ -231,7 +271,16 @@ class NavigateTool extends BaseBrowserToolExecutor {
         }
         const targetTabId = targetTab.id;
 
-        await this.navigateAndWait(targetTabId, () => chrome.tabs.reload(targetTabId), context);
+        await checkSiteTab(targetTabId);
+        await this.navigateAndWait(
+          targetTabId,
+          () => {
+            dispatched(targetTab, false);
+            return chrome.tabs.reload(targetTabId);
+          },
+          context,
+        );
+        await checkSiteTab(targetTabId);
 
         if (autoGroup && typeof targetTab.windowId === 'number') {
           await tabGroupManager
@@ -242,9 +291,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
             })
             .catch(() => {});
         }
-        if (domainPolicy === undefined) await tabFaviconManager.setAgentFavicon(targetTabId).catch(() => {});
+        if (!scoped) await tabFaviconManager.setAgentFavicon(targetTabId).catch(() => {});
 
-        if (args.dismissOverlays && domainPolicy === undefined) {
+        if (args.dismissOverlays && !scoped) {
           try {
             const dismissRes = await executeInPage(
               { tabId: targetTabId },
@@ -550,6 +599,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
           ? null
           : explicitTab || pickBestMatch(url, candidateTabs);
       if (existingTab?.id !== undefined) {
+        await checkSiteTab(existingTab.id);
         if (sessionId && typeof existingTab.id === 'number') {
           sessionTabAffinity.setAffinity(sessionId, existingTab.id);
         }
@@ -561,9 +611,14 @@ class NavigateTool extends BaseBrowserToolExecutor {
           const existingTabId = existingTab.id;
           await this.navigateAndWait(
             existingTabId,
-            () => chrome.tabs.update(existingTabId, { url }),
+            () => {
+              dispatched(existingTab, false);
+              return chrome.tabs.update(existingTabId, { url });
+            },
             context,
           );
+          const verifiedTab = await checkSiteTab(existingTabId);
+          if (verifiedTab) Object.assign(existingTab, verifiedTab);
         }
 
         if (typeof existingTab.id === 'number') {
@@ -576,9 +631,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
               })
               .catch(() => {});
           }
-          if (domainPolicy === undefined) await tabFaviconManager.setAgentFavicon(existingTab.id).catch(() => {});
+          if (!scoped) await tabFaviconManager.setAgentFavicon(existingTab.id).catch(() => {});
 
-          if (args.dismissOverlays && domainPolicy === undefined) {
+          if (args.dismissOverlays && !scoped) {
             try {
               const dismissRes = await executeInPage(
                 { tabId: existingTab.id },
@@ -660,6 +715,12 @@ class NavigateTool extends BaseBrowserToolExecutor {
               firstTab = queried?.[0];
             } catch {}
           }
+          dispatched(firstTab, true, newWindow.id);
+          if (sitePolicy) {
+            if (firstTab?.id) tabGroupManager.registerAgentTab(firstTab.id);
+            if (firstTab?.id) await this.waitForTabNavigationComplete(firstTab.id, true);
+            firstTab = await checkSiteTab(firstTab?.id, true);
+          }
           if (firstTab?.id && sessionId) {
             sessionTabAffinity.setAffinity(sessionId, firstTab.id);
           }
@@ -674,9 +735,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
                 })
                 .catch(() => {});
             }
-            if (domainPolicy === undefined) await tabFaviconManager.setAgentFavicon(firstTab.id).catch(() => {});
-            await this.waitForTabNavigationComplete(firstTab.id, domainPolicy !== undefined);
-            if (args.dismissOverlays && domainPolicy === undefined) {
+            if (!scoped) await tabFaviconManager.setAgentFavicon(firstTab.id).catch(() => {});
+            if (!sitePolicy) await this.waitForTabNavigationComplete(firstTab.id, scoped);
+            if (args.dismissOverlays && !scoped) {
               try {
                 const dismissRes = await executeInPage(
                   { tabId: firstTab.id },
@@ -753,6 +814,11 @@ class NavigateTool extends BaseBrowserToolExecutor {
           } finally {
             tabGroupManager.endAgentTabCreation((newTab! as any)?.id);
           }
+          dispatched(newTab, true, targetWindow.id);
+          if (sitePolicy) {
+            if (newTab.id) await this.waitForTabNavigationComplete(newTab.id, true);
+            newTab = (await checkSiteTab(newTab.id, true)) ?? newTab;
+          }
           if (newTab.id) {
             if (args.autoGroup !== false) {
               await tabGroupManager
@@ -763,9 +829,9 @@ class NavigateTool extends BaseBrowserToolExecutor {
                 })
                 .catch(() => {});
             }
-            if (domainPolicy === undefined) await tabFaviconManager.setAgentFavicon(newTab.id).catch(() => {});
-            await this.waitForTabNavigationComplete(newTab.id, domainPolicy !== undefined);
-            if (args.dismissOverlays && domainPolicy === undefined) {
+            if (!scoped) await tabFaviconManager.setAgentFavicon(newTab.id).catch(() => {});
+            if (!sitePolicy) await this.waitForTabNavigationComplete(newTab.id, scoped);
+            if (args.dismissOverlays && !scoped) {
               try {
                 const dismissRes = await executeInPage(
                   { tabId: newTab.id },
@@ -832,7 +898,12 @@ class NavigateTool extends BaseBrowserToolExecutor {
               if (typeof createdTab.id === 'number')
                 tabGroupManager.registerAgentTab(createdTab.id);
             }
-            const fallbackTab = fallbackWindow.tabs?.[0];
+            let fallbackTab = fallbackWindow.tabs?.[0];
+            dispatched(fallbackTab, true, fallbackWindow.id);
+            if (sitePolicy) {
+              if (fallbackTab?.id) await this.waitForTabNavigationComplete(fallbackTab.id, true);
+              fallbackTab = await checkSiteTab(fallbackTab?.id, true);
+            }
             const fallbackUrl = fallbackTab?.url || (fallbackTab as any)?.pendingUrl || url;
 
             return {
@@ -864,10 +935,19 @@ class NavigateTool extends BaseBrowserToolExecutor {
       // If all attempts fail, return a generic error
       return createErrorResponse('Failed to open URL: Unknown error occurred');
     } catch (error) {
+      if (error instanceof AgentSitePolicyError)
+        return agentSitePolicyResult(error, dispatchReceipt !== undefined, dispatchReceipt);
       if (error instanceof TaskDomainPolicyError) {
-        return createErrorResponse(JSON.stringify({
-          success: false, code: error.code, status: 'blocked', dispatched: false, retry: false, error: error.message,
-        }));
+        return createErrorResponse(
+          JSON.stringify({
+            success: false,
+            code: error.code,
+            status: 'blocked',
+            dispatched: false,
+            retry: false,
+            error: error.message,
+          }),
+        );
       }
       if (chrome.runtime?.lastError) {
         console.error(`Chrome API Error: ${chrome.runtime.lastError.message}`, error);
@@ -904,11 +984,10 @@ interface CloseTabsToolParams {
 class CloseTabsTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.CLOSE_TABS;
 
-  private async removeTabsCleanly(target: number | number[]): Promise<void> {
+  private async removeTabsCleanly(target: number | number[], preservePage = false): Promise<void> {
     const tabIds = Array.isArray(target) ? target : [target];
-    for (const tid of tabIds) {
-      await tabFaviconManager.restoreFavicon(tid).catch(() => {});
-    }
+    if (!preservePage)
+      for (const tid of tabIds) await tabFaviconManager.restoreFavicon(tid).catch(() => {});
     await tabGroupManager.detachManagedTabsBeforeClose(tabIds).catch(() => {});
 
     const tabSet = new Set(tabIds);
@@ -985,7 +1064,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
     }, 150);
   }
 
-  async execute(args: CloseTabsToolParams): Promise<ToolResult> {
+  async execute(args: CloseTabsToolParams, context?: ToolCallContext): Promise<ToolResult> {
     const rawTabIds = args.tabIds ?? (typeof args.tabId === 'number' ? [args.tabId] : undefined);
     const tabIds = Array.isArray(rawTabIds)
       ? rawTabIds
@@ -995,6 +1074,10 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
     const { url } = args;
     const sessionId = args.sessionId || args.sessionContext;
     let urlPattern = url;
+    const sitePolicy = context?.agentSitePolicy;
+    const checkSite = (tab: chrome.tabs.Tab | null) => {
+      if (sitePolicy) assertAgentSiteTab(sitePolicy, tab ?? undefined);
+    };
     console.log(`Attempting to close tabs with options:`, args);
 
     try {
@@ -1004,6 +1087,10 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         );
       }
       if (args.allManagedGroups === true || (args as any).agentGroups === true) {
+        if (sitePolicy)
+          throw new AgentSitePolicyError(
+            'Bulk tab closure has no verified target under the BrowserPaw site policy. Choose explicit tab IDs.',
+          );
         const closedCount = await tabGroupManager.closeAllManagedGroups();
         return {
           content: [
@@ -1145,6 +1232,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
           return createErrorResponse('Found tabs but could not get their IDs');
         }
 
+        for (const tab of tabs) checkSite(tab);
         await this.removeTabsCleanly(tabIdsToClose);
 
         return {
@@ -1246,7 +1334,8 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
           };
         }
 
-        await this.removeTabsCleanly(validTabIds);
+        if (!args.expectedTabs) for (const tab of existingTabs) checkSite(tab);
+        await this.removeTabsCleanly(validTabIds, Boolean(sitePolicy && args.expectedTabs));
 
         return {
           content: [
@@ -1279,7 +1368,10 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         if (!activeTab || !activeTab.id) {
           return createErrorResponse('No active tab found');
         }
+        checkSite(activeTab);
         targetTabId = activeTab.id;
+      } else {
+        checkSite(affinityTab);
       }
 
       await this.removeTabsCleanly(targetTabId);
@@ -1302,6 +1394,7 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
         isError: false,
       };
     } catch (error) {
+      if (error instanceof AgentSitePolicyError) return agentSitePolicyResult(error);
       console.error('Error in CloseTabsTool.execute:', error);
       return createErrorResponse(
         `Error closing tabs: ${error instanceof Error ? error.message : String(error)}`,

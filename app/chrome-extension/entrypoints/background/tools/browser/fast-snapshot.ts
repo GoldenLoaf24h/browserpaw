@@ -55,6 +55,7 @@ export interface FastSnapshotOptions {
   viewportThreshold?: number;
   viewportOnly?: boolean;
   activeViewportOnly?: boolean;
+  mainOnly?: boolean;
   isolateModal?: boolean;
   limit?: number;
   maxTextLength?: number;
@@ -462,6 +463,29 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     }
   }
 
+  const mainOnly = options?.mainOnly === true || (options?.mainOnly as any) === 'true';
+  const mainOnlyActive =
+    mainOnly && !targetSelector && !(isolateModal && interactionScope.modalIsolated);
+  const mainOnlyElement = mainOnlyActive
+    ? querySelectorAllDeep('main, [role="main"]', document).find((element) => {
+        const style = window.getComputedStyle(element);
+        if (style.visibility === 'hidden' || style.display === 'none') return false;
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      })
+    : null;
+  const mainOnlyFallback = mainOnlyActive && !mainOnlyElement;
+  if (mainOnlyFallback) {
+    excludeList.push(
+      'nav',
+      'aside',
+      'footer',
+      '[role="navigation"]',
+      '[role="complementary"]',
+      '[role="contentinfo"]',
+    );
+  }
+
   const matchesExclude = (element: Element): boolean => {
     const seen = new Set<Element>();
     for (let node: Element | null = element; node && !seen.has(node); node = composedParent(node)) {
@@ -473,8 +497,19 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     return false;
   };
 
-  const isExcluded = (e: Element | null): boolean =>
-    !!e && excludeList.length > 0 && matchesExclude(e);
+  const isExcluded = (e: Element | null): boolean => {
+    if (!e || excludeList.length === 0 || !matchesExclude(e)) return false;
+    if (mainOnlyFallback) {
+      try {
+        if (
+          e.matches('input[type="file"], label, [aria-controls], [data-testid]') ||
+          e.closest('label')
+        )
+          return false;
+      } catch {}
+    }
+    return true;
+  };
 
   const ariaDisabled = (element: Element): boolean => {
     const seen = new Set<Element>();
@@ -531,6 +566,8 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
         selectorMatched: false,
       };
     }
+  } else if (mainOnlyActive) {
+    roots = mainOnlyElement ? [mainOnlyElement] : document.body ? [document.body] : [];
   } else {
     roots = isolateModal ? interactionScope.roots : document.body ? [document.body] : [];
   }

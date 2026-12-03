@@ -8,3 +8,4 @@ declare module '*.vue' {
 }
 
 declare const __BROWSERPAW_BUILD_ID__: string;
+declare const __BROWSERPAW_CWS_BUILD__: boolean;

@@ -83,6 +83,10 @@ const PRUNER_ATTRS_TO_KEEP = [
   'aria-required',
   'aria-describedby',
   'aria-errormessage',
+  'aria-controls',
+  'aria-owns',
+  'accept',
+  'for',
   'multiple',
   'size',
 ] as const;
@@ -107,6 +111,7 @@ export function inPageDOMPruner(options?: {
   format?: 'compact' | 'html';
   viewportOnly?: boolean;
   activeViewportOnly?: boolean;
+  mainOnly?: boolean;
   selector?: string;
   scope?: string;
   exclude?: string | string[];
@@ -127,7 +132,8 @@ export function inPageDOMPruner(options?: {
   const frameId = options?.frameId;
   const tableObservationCache = createTableObservationCache();
 
-  const isExcluded = buildExcludeChecker(options?.exclude);
+  const baseIsExcluded = buildExcludeChecker(options?.exclude);
+  const mainOnly = options?.mainOnly === true || (options?.mainOnly as any) === 'true';
   const maxTextLength =
     typeof options?.maxTextLength === 'number' && options.maxTextLength > 0
       ? options.maxTextLength
@@ -205,6 +211,7 @@ export function inPageDOMPruner(options?: {
   let roots: Element[] = [];
   let selectorMatched = false;
   let modalIsolated = false;
+  let restrictToMainContent = false;
   let interactionScope: InteractionScopeInfo | undefined;
 
   const targetSelector = options?.scope || options?.selector;
@@ -235,6 +242,28 @@ export function inPageDOMPruner(options?: {
       roots = [];
       selectorMatched = false;
     }
+  } else if (mainOnly) {
+    interactionScope = computeInteractionScope(window);
+    if (interactionScope.modalIsolated) {
+      roots = interactionScope.roots;
+      modalIsolated = true;
+      selectorMatched = roots.length > 0;
+    } else {
+      const isVisibleMain = (element: Element) => {
+        const style = window.getComputedStyle(element);
+        if (style.visibility === 'hidden' || style.display === 'none') return false;
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const mainElement = querySelectorAllDeep('main, [role="main"]', document).find(isVisibleMain);
+      if (mainElement) {
+        roots = [mainElement];
+      } else if (document.body) {
+        roots = [document.body];
+        restrictToMainContent = true;
+      }
+      selectorMatched = roots.length > 0;
+    }
   } else if (options?.isolateModal !== false) {
     interactionScope = computeInteractionScope(window);
     roots = interactionScope.roots;
@@ -248,6 +277,30 @@ export function inPageDOMPruner(options?: {
     roots = [document.body];
     selectorMatched = true;
   }
+
+  const MAIN_ONLY_CHROME_SELECTOR =
+    'nav, aside, footer, [role="navigation"], [role="complementary"], [role="contentinfo"]';
+  const isExcluded = (element: Element, isRoot = false): boolean => {
+    if (baseIsExcluded(element, isRoot)) return true;
+    if (!restrictToMainContent || !element) return false;
+    try {
+      if (
+        element.matches('input[type="file"], label, [aria-controls], [data-testid]') ||
+        element.closest('label')
+      )
+        return false;
+      if (
+        interactionScope?.modalIsolated &&
+        interactionScope.roots.some(
+          (root) => root === element || root.contains(element) || element.contains(root),
+        )
+      )
+        return false;
+      return Boolean(element.closest(MAIN_ONLY_CHROME_SELECTOR));
+    } catch {
+      return false;
+    }
+  };
 
   const {
     candidates,
