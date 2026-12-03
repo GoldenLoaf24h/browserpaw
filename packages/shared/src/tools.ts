@@ -1,4 +1,5 @@
 import type { Tool } from './operation-types';
+import { MAX_TASK_PAGES } from './constants';
 
 const TASK_ID = { type: 'string' } as const;
 
@@ -37,11 +38,38 @@ const CAPTURE_NETWORK_SCHEMA = {
   required: ['urlPattern'],
 } as const;
 
-const BROWSER_DATA_SCHEMA = {
-  type: 'object' as const,
-  properties: { action: { type: 'string' } },
-  required: ['action'],
+const STRING = { type: 'string' };
+const BOOLEAN = { type: 'boolean' };
+const NUMBER = { type: 'number' };
+const INTEGER = { type: 'integer' };
+const ID = { type: 'integer', minimum: 1 };
+const PAGE_CONTEXT = { tabId: ID, sessionId: STRING, sessionContext: STRING };
+const TAB_GROUP_PROPERTIES = {
+  groupId: ID,
+  title: STRING,
+  color: {
+    type: 'string',
+    enum: ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'],
+  },
+  collapsed: BOOLEAN,
 };
+const TAB_IDS = { type: 'array', items: ID, minItems: 1 };
+
+function actionSchema(actions: string[], properties: Record<string, unknown>): Tool['inputSchema'] {
+  return {
+    type: 'object',
+    properties: { action: { type: 'string', enum: actions }, ...properties },
+    required: ['action'],
+  };
+}
+
+export const INTERNAL_TOOL_NAMES = {
+  CLICK: 'chrome_click_element',
+  SCROLL_UNTIL_FOUND: 'chrome_scroll_until_found',
+  PERFORMANCE_START_TRACE: 'performance_start_trace',
+  PERFORMANCE_STOP_TRACE: 'performance_stop_trace',
+  PERFORMANCE_ANALYZE_INSIGHT: 'performance_analyze_insight',
+} as const;
 
 export const TOOL_NAMES = {
   BROWSER: {
@@ -50,7 +78,6 @@ export const TOOL_NAMES = {
     SCREENSHOT: 'chrome_screenshot',
     CLOSE_TABS: 'chrome_close_tabs',
     SWITCH_TAB: 'chrome_switch_tab',
-    CLICK: 'chrome_click_element',
     NETWORK_CAPTURE: 'chrome_network_capture',
     NETWORK_REQUEST: 'chrome_network_request',
     KEYBOARD: 'chrome_keyboard',
@@ -63,9 +90,8 @@ export const TOOL_NAMES = {
     FILE_UPLOAD: 'chrome_upload_file',
     HANDLE_DIALOG: 'chrome_handle_dialog',
     HANDLE_DOWNLOAD: 'chrome_handle_download',
-    PERFORMANCE_START_TRACE: 'performance_start_trace',
-    PERFORMANCE_STOP_TRACE: 'performance_stop_trace',
-    PERFORMANCE_ANALYZE_INSIGHT: 'performance_analyze_insight',
+    DEBUG: 'chrome_debug',
+    PAGE: 'chrome_page',
     READ_DOM: 'chrome_read_dom',
     INTERACT_INDEX: 'chrome_interact_index',
     FILL_INDEX: 'chrome_fill_index',
@@ -85,7 +111,6 @@ export const TOOL_NAMES = {
     CDP_EXECUTE: 'chrome_cdp_execute',
     GREP: 'chrome_grep',
     DISMISS_OVERLAY: 'chrome_dismiss_overlay',
-    SCROLL_UNTIL_FOUND: 'chrome_scroll_until_found',
   },
   NATIVE: {
     TASK: 'chrome_task',
@@ -94,22 +119,175 @@ export const TOOL_NAMES = {
 };
 
 const schemas: Tool[] = [
-  ...[
-    TOOL_NAMES.BROWSER.HISTORY,
-    TOOL_NAMES.BROWSER.BOOKMARKS,
-    TOOL_NAMES.BROWSER.DOWNLOADS,
-    TOOL_NAMES.BROWSER.COOKIES,
-    TOOL_NAMES.BROWSER.STORAGE,
-    'chrome_debug',
-    'chrome_page',
-    TOOL_NAMES.BROWSER.TAB_GROUP_LIST,
-    TOOL_NAMES.BROWSER.TAB_GROUP_CREATE,
-    TOOL_NAMES.BROWSER.TAB_GROUP_UPDATE,
-    TOOL_NAMES.BROWSER.TAB_GROUP_UNGROUP,
-    TOOL_NAMES.BROWSER.TAB_GROUP_CLOSE,
-    TOOL_NAMES.BROWSER.INSPECT_MEDIA,
-    TOOL_NAMES.BROWSER.DISMISS_OVERLAY,
-  ].map((name) => ({ name, inputSchema: BROWSER_DATA_SCHEMA })),
+  {
+    name: TOOL_NAMES.BROWSER.HISTORY,
+    inputSchema: actionSchema(['search', 'top', 'visits', 'rm'], {
+      since: NUMBER,
+      until: NUMBER,
+      limit: ID,
+      query: STRING,
+      url: STRING,
+      urls: { type: 'array', items: STRING },
+    }),
+  },
+  {
+    name: TOOL_NAMES.BROWSER.BOOKMARKS,
+    inputSchema: actionSchema(
+      ['tree', 'search', 'add', 'mkdir', 'mv', 'rename', 'rm', 'dedupe', 'export'],
+      {
+        folder: STRING,
+        id: STRING,
+        ids: { type: 'array', items: STRING },
+        url: STRING,
+        title: STRING,
+        path: STRING,
+        index: { type: 'integer', minimum: 0 },
+        limit: ID,
+        query: STRING,
+        recursive: BOOLEAN,
+        apply: BOOLEAN,
+        format: { type: 'string', enum: ['html', 'json'] },
+      },
+    ),
+  },
+  {
+    name: TOOL_NAMES.BROWSER.DOWNLOADS,
+    inputSchema: actionSchema(['list', 'reveal', 'rm'], {
+      id: { type: 'integer', minimum: 0 },
+      file: BOOLEAN,
+      limit: ID,
+      state: { type: 'string', enum: ['in_progress', 'interrupted', 'complete'] },
+    }),
+  },
+  {
+    name: TOOL_NAMES.BROWSER.COOKIES,
+    inputSchema: actionSchema(['list', 'set', 'rm'], {
+      url: STRING,
+      domain: STRING,
+      name: STRING,
+      value: STRING,
+      values: BOOLEAN,
+      limit: ID,
+      path: STRING,
+      secure: BOOLEAN,
+      httpOnly: BOOLEAN,
+      sameSite: { type: 'string', enum: ['lax', 'strict', 'no_restriction', 'unspecified'] },
+      expirationDate: NUMBER,
+    }),
+  },
+  {
+    name: TOOL_NAMES.BROWSER.STORAGE,
+    inputSchema: actionSchema(['get', 'set', 'rm', 'clear'], {
+      tabId: ID,
+      area: { type: 'string', enum: ['local', 'session'] },
+      key: STRING,
+      value: STRING,
+    }),
+  },
+  {
+    name: TOOL_NAMES.BROWSER.DEBUG,
+    inputSchema: actionSchema(
+      [
+        'perf_metrics',
+        'perf_trace_start',
+        'perf_trace_stop',
+        'perf_trace_analyze',
+        'emulate',
+        'emulate_reset',
+        'pdf',
+      ],
+      {
+        ...PAGE_CONTEXT,
+        reload: BOOLEAN,
+        autoStop: BOOLEAN,
+        durationMs: NUMBER,
+        insightName: STRING,
+        saveToDownloads: BOOLEAN,
+        filenamePrefix: STRING,
+        width: ID,
+        height: ID,
+        deviceScaleFactor: NUMBER,
+        mobile: BOOLEAN,
+        userAgent: STRING,
+        colorScheme: { type: 'string', enum: ['light', 'dark', 'no-preference'] },
+        timezoneId: STRING,
+        locale: STRING,
+        cpuRate: NUMBER,
+        offline: BOOLEAN,
+        latency: NUMBER,
+        downloadThroughput: NUMBER,
+        uploadThroughput: NUMBER,
+        landscape: BOOLEAN,
+        printBackground: BOOLEAN,
+        paper: STRING,
+        margin: NUMBER,
+        scale: NUMBER,
+        displayHeaderFooter: BOOLEAN,
+        outputPath: STRING,
+      },
+    ),
+  },
+  {
+    name: TOOL_NAMES.BROWSER.PAGE,
+    inputSchema: actionSchema(
+      ['window_focus', 'window_close', 'tab_move', 'text_links', 'tabs_search'],
+      {
+        ...PAGE_CONTEXT,
+        query: STRING,
+        windowId: ID,
+        frameId: { type: 'integer', minimum: 0 },
+        index: { type: 'integer', minimum: 0 },
+        selector: STRING,
+        limit: ID,
+        sameOriginOnly: BOOLEAN,
+      },
+    ),
+  },
+  {
+    name: TOOL_NAMES.BROWSER.TAB_GROUP_LIST,
+    inputSchema: { type: 'object', properties: { windowId: ID, title: STRING } },
+  },
+  {
+    name: TOOL_NAMES.BROWSER.TAB_GROUP_CREATE,
+    inputSchema: {
+      type: 'object',
+      properties: { ...TAB_GROUP_PROPERTIES, tabIds: TAB_IDS, windowId: ID },
+      required: ['tabIds'],
+    },
+  },
+  {
+    name: TOOL_NAMES.BROWSER.TAB_GROUP_UPDATE,
+    inputSchema: { type: 'object', properties: TAB_GROUP_PROPERTIES, required: ['groupId'] },
+  },
+  {
+    name: TOOL_NAMES.BROWSER.TAB_GROUP_UNGROUP,
+    inputSchema: { type: 'object', properties: { tabIds: TAB_IDS }, required: ['tabIds'] },
+  },
+  {
+    name: TOOL_NAMES.BROWSER.TAB_GROUP_CLOSE,
+    inputSchema: { type: 'object', properties: { groupId: ID }, required: ['groupId'] },
+  },
+  {
+    name: TOOL_NAMES.BROWSER.INSPECT_MEDIA,
+    inputSchema: {
+      type: 'object',
+      properties: { ...PAGE_CONTEXT, index: ID, selector: STRING, zoom: NUMBER },
+      anyOf: [{ required: ['index'] }, { required: ['selector'] }],
+    },
+  },
+  {
+    name: TOOL_NAMES.BROWSER.DISMISS_OVERLAY,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...PAGE_CONTEXT,
+        windowId: ID,
+        maxOverlays: INTEGER,
+        waitForSettle: BOOLEAN,
+        settleTimeoutMs: NUMBER,
+      },
+    },
+  },
   {
     name: TOOL_NAMES.NATIVE.TASK,
     inputSchema: {
@@ -128,11 +306,13 @@ const schemas: Tool[] = [
             'handOff',
             'finish',
             'cancel',
+            'prune',
           ],
         },
         taskId: { type: 'string' },
         name: { type: 'string' },
         goal: { type: 'string' },
+        maxPages: { type: 'integer', minimum: 1, maximum: MAX_TASK_PAGES },
         allowDomains: { type: 'array', maxItems: 64, items: { type: 'string' } },
         denyDomains: { type: 'array', maxItems: 64, items: { type: 'string' } },
         url: { type: 'string' },
@@ -142,6 +322,9 @@ const schemas: Tool[] = [
         adopt: { type: 'boolean' },
         observe: { type: 'boolean' },
         confirm: { type: 'boolean' },
+        olderThanHours: { type: 'number', minimum: 1, maximum: 8760 },
+        includeStaleActive: { type: 'boolean' },
+        dryRun: { type: 'boolean' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -319,7 +502,10 @@ const schemas: Tool[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['start', 'stop', 'list', 'show', 'clear', 'status', 'wait'] },
+        action: {
+          type: 'string',
+          enum: ['start', 'stop', 'list', 'show', 'clear', 'status', 'wait'],
+        },
         requestId: { type: 'string' },
         outputPath: { type: 'string' },
         method: { type: 'string' },
@@ -476,6 +662,11 @@ const schemas: Tool[] = [
         selector: { type: 'string' },
         index: { type: 'number' },
         clickTargetIndex: { type: 'number' },
+        role: { type: 'string' },
+        targetText: { type: 'string' },
+        label: { type: 'string' },
+        exact: { type: 'boolean' },
+        click: { type: 'boolean' },
         filePath: { type: 'string' },
         fileUrl: { type: 'string' },
         base64Data: { type: 'string' },
@@ -523,6 +714,7 @@ const schemas: Tool[] = [
         includeDetails: { type: 'boolean' },
         viewportOnly: { type: 'boolean' },
         activeViewportOnly: { type: 'boolean' },
+        mainOnly: { type: 'boolean' },
         format: { type: 'string', enum: ['compact', 'html', 'fast'] },
         fast: { type: 'boolean' },
         legacyVisibility: { type: 'boolean' },
@@ -691,7 +883,7 @@ const schemas: Tool[] = [
               },
               text: { type: 'string' },
               value: { type: 'string' },
-              selectValues: { type: 'array', minItems: 1, maxItems: 1, items: { type: 'string' } },
+              selectValues: { type: 'array', minItems: 1, items: { type: 'string' } },
               key: { type: 'string' },
               coordinate: {
                 oneOf: [

@@ -22,7 +22,7 @@ export const debugCommands = {
   },
   'network list': {
     usage:
-      'network list [--filter PATTERN] [--method METHOD] [--status CODE] [--type TYPE] [--limit N]',
+      'network list [--filter PATTERN] [--method METHOD] [--status CODE] [--type TYPE] [--limit N] [--reveal]',
     summary: 'List captured requests with URL, method, status, type, and result-limit filters.',
     keywords: ['filter network requests', 'HTTP status codes'],
   },

@@ -7,3 +7,4 @@ export * from './version';
 export * from './commands';
 export * from './operation-types';
 export * from './task-domain-policy';
+export * from './management';

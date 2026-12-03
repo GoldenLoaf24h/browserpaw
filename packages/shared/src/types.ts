@@ -23,6 +23,8 @@ export enum NativeMessageType {
   ENSURE_NATIVE = 'ensure_native',
   PING_NATIVE = 'ping_native',
   DISCONNECT_NATIVE = 'disconnect_native',
+  MANAGEMENT_OPERATION = 'management_operation',
+  MANAGEMENT_OPERATION_RESPONSE = 'management_operation_response',
 }
 
 export interface NativeMessage<P = any, E = any> {
@@ -50,6 +52,14 @@ export interface TaskNavigationTarget extends TaskExecutionGuard {
 // ============================================================
 // browser-use DOM Engine & Batch Pipeline Types
 // ============================================================
+
+export interface RecordedLocator {
+  role?: string;
+  text?: string;
+  label?: string;
+  selector?: string;
+  exact?: boolean;
+}
 
 export interface IndexedElement {
   withinFocusScope?: boolean;
@@ -413,7 +423,7 @@ export interface FillFormParams {
 export interface UnifiedLocatorOptions {
   /** Native task scope for process-local semantic judgments. */
   taskId?: string;
-  operation?: 'click' | 'fill' | 'press' | 'locate';
+  operation?: 'click' | 'fill' | 'press' | 'locate' | 'upload';
   frameId?: number;
   ref?: string | number;
   index?: number;

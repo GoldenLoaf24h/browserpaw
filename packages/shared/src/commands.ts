@@ -102,13 +102,23 @@ export const COMMANDS = {
     ...metadata({}, {}),
   },
   observe: {
-    usage: 'observe [--scope CSS|--selector CSS] [--delta] [--max N] [--cursor N]',
+    usage:
+      'observe [--scope CSS|--selector CSS] [--exclude CSS]... [--viewport] [--main] [--delta] [--max N] [--cursor N]',
     summary:
-      'Read page structure, frame IDs, and actionable refs. --selector is an alias for --scope.',
+      'Read page structure, frame IDs, and actionable refs. Use --main/--viewport/--exclude to cut page chrome noise.',
     keywords: ['DOM snapshot', 'inspect elements', '网页结构', '元素定位'],
     ...metadata(
       { task: true, tab: true },
-      { scope: 'value', selector: 'value', delta: 'flag', max: 'value', cursor: 'value' },
+      {
+        scope: 'value',
+        selector: 'value',
+        exclude: 'repeat',
+        viewport: 'flag',
+        main: 'flag',
+        delta: 'flag',
+        max: 'value',
+        cursor: 'value',
+      },
     ),
   },
   find: {
@@ -187,9 +197,10 @@ export const COMMANDS = {
     ...metadata({ task: true, tab: true, frame: true }, { capture: 'value' }),
   },
   upload: {
-    usage: 'upload TARGET FILE...',
-    summary: 'Choose local files for the specified input.',
-    ...metadata({ task: true, tab: true, frame: true }, {}),
+    usage: 'upload TARGET FILE... [--click]',
+    summary: 'Choose local files for a file input or trigger button.',
+    keywords: ['file chooser', 'attachment', 'setInputFiles'],
+    ...metadata({ task: true, tab: true, frame: true }, { click: 'flag' }),
   },
   dialog: {
     usage: 'dialog accept|dismiss [--id ID] [--text TEXT]',
@@ -205,7 +216,8 @@ export const COMMANDS = {
     ),
   },
   eval: {
-    usage: 'eval [CODE] [--file FILE|-] [--timeout MS] [--max-bytes N] [--observe] [--allow-navigation]',
+    usage:
+      'eval [CODE] [--file FILE|-] [--timeout MS] [--max-bytes N] [--observe] [--allow-navigation]',
     summary: 'Evaluate explicit JavaScript in the selected page.',
     keywords: ['execute JavaScript', 'run page script'],
     ...metadata(
@@ -236,14 +248,18 @@ export const COMMANDS = {
     ...metadata({ task: true, tab: true }, { timeout: 'value' }),
   },
   'task start': {
-    usage: 'task start NAME [--goal TEXT] [--allow-domain HOST]... [--deny-domain HOST]...',
+    usage:
+      'task start NAME [--goal TEXT] [--max-pages N] [--allow-domain HOST]... [--deny-domain HOST]...',
     summary: 'Start a durable task and return its ID.',
-    ...metadata({}, { goal: 'value', 'allow-domain': 'repeat', 'deny-domain': 'repeat' }),
+    ...metadata(
+      {},
+      { goal: 'value', 'max-pages': 'value', 'allow-domain': 'repeat', 'deny-domain': 'repeat' },
+    ),
   },
   'task list': { usage: 'task list', summary: 'List local tasks.', ...metadata({}, {}) },
   'task status': {
     usage: 'task status [ID]',
-    summary: 'Inspect task pages and known and uncertain outcomes.',
+    summary: 'Inspect task pages, page budget, domain policy, and known and uncertain outcomes.',
     ...metadata({ task: true }, {}),
   },
   'task resume': {
@@ -262,6 +278,20 @@ export const COMMANDS = {
     usage: 'task cancel',
     summary: 'Stop the task without rolling back dispatched work.',
     ...metadata({ task: true }, {}),
+  },
+  'task prune': {
+    usage: 'task prune [--older-than HOURS] [--include-stale-active] [--dry-run]',
+    summary:
+      'Remove aged terminal tasks and orphaned pending creations without touching live pages.',
+    keywords: ['cleanup tasks', 'stale tasks', '清理任务'],
+    ...metadata(
+      {},
+      {
+        'older-than': 'value',
+        'include-stale-active': 'flag',
+        'dry-run': 'flag',
+      },
+    ),
   },
   'task borrow': {
     usage: 'task borrow ID',
@@ -321,7 +351,7 @@ export const COMMANDS = {
   },
   'recipe record start': {
     usage: 'recipe record start --task ID',
-    summary: 'Start recording verified read-only workflow steps for a task.',
+    summary: 'Start recording verified workflow steps for a task.',
     ...metadata({ task: true }, {}),
   },
   'recipe record stop': {
@@ -335,9 +365,9 @@ export const COMMANDS = {
     ...metadata({ task: true }, { id: 'value', title: 'value' }),
   },
   'recipe export': {
-    usage: 'recipe export ID --out FILE',
+    usage: 'recipe export ID --out FILE [--force]',
     summary: 'Export a locally stored recipe definition.',
-    ...metadata({}, { out: 'value' }),
+    ...metadata({}, { out: 'value', force: 'flag' }),
   },
   'recipe install': {
     usage: 'recipe install FILE',
@@ -499,6 +529,7 @@ const pageAndDataMetadata: Record<
       status: 'value',
       type: 'value',
       limit: 'value',
+      reveal: 'flag',
     },
   },
   'network clear': { context: { task: true, tab: true }, options: {} },
@@ -599,14 +630,6 @@ export function commandLockKeys(
     if (tabId) keys.add(`tab:${tabId}`);
   }
   return [...keys];
-}
-
-export function commandLockKey(options: CommandOptions, name?: string): string | undefined {
-  if (name && isProfileCommand(name)) return 'profile:' + name.split(' ')[0];
-  if (options.task) return `task:${options.task}`;
-  const rawTab = options.tab;
-  const normalizedTab = normalizeTabId(rawTab);
-  return normalizedTab ? `tab:${normalizedTab}` : undefined;
 }
 
 const isCommand = (key: string): key is CommandName =>
@@ -974,6 +997,8 @@ export function commandHelp(topic?: string): string {
       ...(spec.context.tab ? ['--tab ID'] : []),
       ...(spec.context.frame ? ['--frame ID'] : []),
       '--json',
+      '--progress',
+      '--quiet',
     ].join(' ');
     return [
       `browserpaw ${spec.usage}`,
@@ -1001,6 +1026,7 @@ export function commandHelp(topic?: string): string {
     'Run browserpaw status to verify the connection, or browserpaw setup to install.',
     'Workflow: task start → open --task ID → observe --task ID → act → verify → task finish --task ID.',
     'Use --tab ID to select an existing tab, or --task ID for a task page. For scripts, use --json and read the command result under data.',
+    'Long commands print a stage heartbeat to stderr after 5 seconds. Pass --progress to start after 1 second, or --quiet to suppress it.',
     exitHelp,
     'Run browserpaw search KEYWORD to find commands by name, purpose, or option.',
     'Run browserpaw help GROUP for a list, help COMMAND for usage, or help targets for locator syntax.',
