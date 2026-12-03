@@ -827,6 +827,13 @@ export class BrowserSkillStore {
     await this.propose(definition);
   }
 
+  invalidateBundledSkills(): void {
+    this.bundledDefinitionHashes.clear();
+    this.bundledFileCache.clear();
+    this.approvedPrograms.clear();
+    this.approvedPrograms.add(DOM_EXTRACTION_PROGRAM_HASH);
+  }
+
   async loadBundledSkills(directory: string): Promise<void> {
     if (!fs.existsSync(directory)) return;
     if (fs.lstatSync(directory).isSymbolicLink())

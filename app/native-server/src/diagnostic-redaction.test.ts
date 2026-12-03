@@ -19,8 +19,13 @@ describe('diagnostic result redaction', () => {
     expect(JSON.stringify(result)).not.toContain('opaque-fixture');
   });
 
-  it('rejects explicit reveal from replayable command steps', () => {
-    expect(() => assertBatchStep(parseCommand(['storage', 'get', 'token', '--reveal']))).toThrow(
+  it.each(
+    [
+      ['storage', 'get', 'token', '--reveal'],
+      ['network', 'list', '--reveal'],
+    ].map((argv) => [argv]),
+  )('rejects explicit reveal from replayable command steps %j', (argv) => {
+    expect(() => assertBatchStep(parseCommand(argv))).toThrow(
       '--reveal is available only on direct commands.',
     );
   });

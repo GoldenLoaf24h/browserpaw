@@ -91,6 +91,7 @@ export async function callToolInternal(
   sessionId?: string,
   timeoutMs = 120000,
   signal?: AbortSignal,
+  recordLocator = false,
 ): Promise<CallToolResult> {
   const isDownload = name === TOOL_NAMES.BROWSER.HANDLE_DOWNLOAD;
   const downloadId = isDownload ? args.downloadId : undefined;
@@ -114,7 +115,11 @@ export async function callToolInternal(
   }
   if (typeof args.taskId === 'string') {
     services ??= createBrowserServices(extension);
-    return services.tasks.callTool(args.taskId, name, args, sessionId, signal);
+    return services.tasks.callTool(args.taskId, name, args, sessionId, signal, recordLocator);
+  }
+  if ('_recordLocator' in args) {
+    args = { ...args };
+    delete args._recordLocator;
   }
   const sourceDownload = hasDownloadScope && !args.directUrl;
   if (isDownload && !args.directUrl && !sourceDownload && downloadId === undefined) {
@@ -188,7 +193,7 @@ export async function handleBrowserCall(
         code: 'extension_disconnected',
         error: 'Chrome extension is not connected.',
       });
-    return await callToolInternal(name, args, sessionId, 120000, signal);
+    return await callToolInternal(name, args, sessionId, 120000, signal, true);
   } catch (failure) {
     const error = failure as { message?: string; requestDispatched?: boolean };
     return withStructuredPayload(undefined, {

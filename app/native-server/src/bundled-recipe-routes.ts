@@ -5,17 +5,38 @@ interface BundledRecipeRoute {
 }
 
 const bilibili = ['bilibili.com', 'www.bilibili.com', 'm.bilibili.com'];
+const douban = [
+  'douban.com',
+  'www.douban.com',
+  'search.douban.com',
+  'movie.douban.com',
+  'book.douban.com',
+];
 const github = ['github.com'];
+const hackerNews = ['news.ycombinator.com', 'hacker-news.firebaseio.com'];
 const reddit = ['reddit.com', 'www.reddit.com', 'old.reddit.com'];
 const v2ex = ['v2ex.com', 'www.v2ex.com'];
 const x = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
 const youtube = ['youtube.com', 'www.youtube.com', 'm.youtube.com'];
+const zhihu = ['zhihu.com', 'www.zhihu.com'];
 
 export const BUNDLED_RECIPE_ROUTES: Readonly<
   Partial<Record<string, readonly BundledRecipeRoute[]>>
 > = {
+  'arxiv-paper-search': [
+    {
+      hosts: ['arxiv.org', 'export.arxiv.org'],
+      paths: ['/search/?query={{query}}&searchtype=all', '/api/query?search_query=all:{{query}}'],
+    },
+  ],
   'bilibili-popular-videos': [{ hosts: bilibili, paths: ['/v/popular/all'] }],
   'bilibili-video-detail': [{ hosts: bilibili, paths: ['/video/{{bvid}}'] }],
+  'douban-subject-search': [
+    {
+      hosts: douban,
+      paths: ['/search?q={{query}}'],
+    },
+  ],
   'github-issue-thread': [
     {
       hosts: github,
@@ -65,6 +86,17 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
   'github-repo-search': [
     { hosts: github, paths: ['/search?q={{query}}&type=repositories'] },
     { hosts: ['api.github.com'], paths: ['/search/repositories?q={{query}}'] },
+  ],
+  'hackernews-top-stories': [
+    {
+      hosts: hackerNews,
+      paths: [
+        '/news',
+        '/item?id={{storyId}}',
+        '/v0/{{feed}}stories.json',
+        '/v0/item/{{storyId}}.json',
+      ],
+    },
   ],
   'mdn-search': [
     {
@@ -153,5 +185,11 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
   'youtube-video-read': [
     { hosts: youtube, paths: ['/watch?v={{videoId}}'] },
     { hosts: ['youtu.be'], paths: ['/{{videoId}}'] },
+  ],
+  'zhihu-public-search': [
+    {
+      hosts: zhihu,
+      paths: ['/search?type=content&q={{query}}'],
+    },
   ],
 };

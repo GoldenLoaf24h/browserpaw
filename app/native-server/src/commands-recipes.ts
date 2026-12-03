@@ -131,6 +131,7 @@ export async function dispatchRecipe(
               status: 'blocked',
               code: 'skill_unvalidated',
               error: `Skill ${first} is a candidate and has not been validated yet. Run browserpaw recipe validate ${first} first.`,
+              ...(Array.isArray(skillMeta?.warnings) ? { warnings: skillMeta.warnings } : {}),
             },
             isError: true,
           };

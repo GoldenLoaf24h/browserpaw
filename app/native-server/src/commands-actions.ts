@@ -107,8 +107,18 @@ export function dispatchActions(
       argumentCount(command, 0);
       if (options.delta && options.cursor !== undefined)
         throw new CommandError('--cursor requires a full observation. Omit --delta.');
+      if (options.main && (options.scope || options.selector))
+        throw new CommandError('Use --main or --scope/--selector, not both.');
       return run('chrome_read_dom', {
         ...(options.scope ? { selector: String(options.scope).replace(/^css:/, '') } : {}),
+        ...(options.selector
+          ? {
+              selector: String(options.selector).replace(/^css:/, ''),
+            }
+          : {}),
+        ...(options.exclude ? { exclude: options.exclude as string[] } : {}),
+        ...(options.viewport ? { viewportOnly: true } : {}),
+        ...(options.main ? { mainOnly: true } : {}),
         ...(options.max ? { limit: integer(options.max, 'Limit') } : {}),
         ...(options.cursor === undefined ? {} : { cursor: integer(options.cursor, 'Cursor', 0) }),
         ...(options.delta ? { deltaOnly: true } : {}),
@@ -163,11 +173,14 @@ export function dispatchActions(
       if (typeof text !== 'string') throw new CommandError('Fill input must be text.');
       const fields = target(first);
       if (fields.coordinate) throw new CommandError('Fill requires a ref or strict locator.');
-      const fill = { ...fields, text, clear: !options.append };
+      const fill = { ...fields, clear: !options.append };
       const network = networkOptions();
       return fields.index
-        ? run('chrome_fill_index', { ...fill, ...network })
-        : run('chrome_batch_actions', { actions: [{ type: 'fill', ...fill }], ...network });
+        ? run('chrome_fill_index', { ...fill, text, ...network })
+        : run('chrome_batch_actions', {
+            actions: [{ type: 'fill', ...fill, value: text }],
+            ...network,
+          });
     }
     case 'select': {
       argumentCount(command, 1, Infinity);
@@ -181,9 +194,7 @@ export function dispatchActions(
             text: second,
             selectValues,
           })
-        : selectValues.length === 1
-          ? batchAction({ type: 'fill', ...fields, text: second, selectValues })
-          : Promise.reject(new CommandError('Use an observed ref to select multiple values.'));
+        : batchAction({ type: 'fill', ...fields, value: second, selectValues });
     }
     case 'press': {
       argumentCount(command, 1, 2);
@@ -230,11 +241,24 @@ export function dispatchActions(
     }
     case 'upload': {
       argumentCount(command, 2, Infinity);
-      const fields = indexOrSelector(first);
+      const fields = target(first);
+      if ('coordinate' in fields)
+        throw new CommandError('Upload requires a ref or strict locator, not coordinates.');
+      if (
+        fields.index === undefined &&
+        !fields.selector &&
+        !fields.role &&
+        !fields.targetText &&
+        !fields.label
+      )
+        throw new CommandError(
+          'Upload requires a ref, css: selector, role:, text:, or label: target.',
+        );
       return run('chrome_upload_file', {
         ...fields,
         filePaths: command.operands.slice(1),
         multiple: command.operands.length > 2,
+        ...(options.click === true ? { click: true } : {}),
       });
     }
     case 'dialog':

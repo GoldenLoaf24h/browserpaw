@@ -5,7 +5,6 @@ import * as crypto from 'crypto';
 import * as net from 'net';
 import * as http from 'http';
 import * as https from 'https';
-import fetch from 'node-fetch';
 
 import * as dns from 'dns';
 import { FileLeaseStore } from './file-lease-store';
@@ -339,9 +338,60 @@ export function getSafeAgent(parsedUrl: URL): http.Agent | https.Agent {
   return parsedUrl.protocol === 'https:' ? safeHttpsAgent : safeHttpAgent;
 }
 
+interface NativeDownloadResponse {
+  status: number;
+  statusText: string;
+  ok: boolean;
+  headers: { get(name: string): string | null };
+  body: http.IncomingMessage;
+}
+
+/**
+ * Minimal GET client built on Node's native http/https stack. node-fetch@2
+ * pulled whatwg-url/tr46 into the bundled host and emitted a DEP0040 punycode
+ * warning on every invocation; the native client keeps the same SSRF-safe
+ * agent/lookup and manual redirect handling without that dependency.
+ */
+function requestDownload(url: string, signal: AbortSignal): Promise<NativeDownloadResponse> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const request = client.request(
+      parsed,
+      {
+        method: 'GET',
+        agent: getSafeAgent(parsed),
+        signal,
+        headers: {
+          'user-agent': 'BrowserPaw',
+          accept: '*/*',
+        },
+      },
+      (response) => {
+        const status = response.statusCode ?? 0;
+        resolve({
+          status,
+          statusText: response.statusMessage || `HTTP ${status}`,
+          ok: status >= 200 && status < 300,
+          headers: {
+            get(name: string) {
+              const value = response.headers[name.toLowerCase()];
+              return Array.isArray(value) ? value.join(', ') : (value ?? null);
+            },
+          },
+          body: response,
+        });
+      },
+    );
+    request.on('error', reject);
+    request.end();
+  });
+}
+
 export interface FileHandlerOptions {
   tempDir?: string;
   now?: () => number;
+  downloadTimeoutMs?: number;
 }
 
 /**
@@ -351,11 +401,16 @@ export class FileHandler {
   private tempDir: string;
   private leaseStore: FileLeaseStore;
   private now: () => number;
+  private downloadTimeoutMs: number;
 
   constructor(options: FileHandlerOptions = {}) {
     // Create a temp directory for file operations
     this.tempDir = path.resolve(options.tempDir || path.join(os.tmpdir(), 'chrome-mcp-uploads'));
     this.now = options.now || Date.now;
+    this.downloadTimeoutMs =
+      Number.isFinite(options.downloadTimeoutMs) && Number(options.downloadTimeoutMs) > 0
+        ? Number(options.downloadTimeoutMs)
+        : 30000;
     if (!fs.existsSync(this.tempDir)) {
       fs.mkdirSync(this.tempDir, { recursive: true });
     }
@@ -536,7 +591,7 @@ export class FileHandler {
    * Download a file from URL and save to temp directory
    */
   private async downloadFile(fileUrl: string, fileName?: string): Promise<any> {
-    const DOWNLOAD_TIMEOUT_MS = 30000;
+    const DOWNLOAD_TIMEOUT_MS = this.downloadTimeoutMs;
     const controller = new AbortController();
     let response: any;
     let fileStream: ReturnType<typeof fs.createWriteStream> | undefined;
@@ -570,12 +625,7 @@ export class FileHandler {
 
       while (true) {
         await assertSafeDownloadUrl(currentUrl);
-        const parsed = new URL(currentUrl);
-        response = await fetch(currentUrl, {
-          redirect: 'manual',
-          agent: getSafeAgent(parsed),
-          signal: controller.signal,
-        });
+        response = await requestDownload(currentUrl, controller.signal);
         controller.signal.throwIfAborted();
         if ([301, 302, 303, 307, 308].includes(response.status)) {
           try {

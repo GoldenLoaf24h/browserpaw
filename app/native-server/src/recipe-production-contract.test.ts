@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { describe, expect, it, jest } from '@jest/globals';
 import { validator } from './schema-validation';
 import { BrowserSkillStore, type SkillBrowser, type SkillDefinition } from './browser-skills';
@@ -110,6 +111,43 @@ const atomDocument = (xml: string): JsonObject => {
         if (selector === 'link') return { getAttribute: () => link };
         return null;
       },
+    };
+  };
+  return {
+    querySelector: (selector: string) => (selector === 'parsererror' ? null : null),
+    querySelectorAll: (selector: string) =>
+      selector === 'entry'
+        ? Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g), (match) => entry(match[1]))
+        : [],
+  };
+};
+
+const arxivAtomDocument = (xml: string): JsonObject => {
+  const entry = (body: string): JsonObject => {
+    const tag = (name: string): string =>
+      body.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`))?.[1] ?? '';
+    const link = body.match(/<link\b[^>]*\bhref="([^"]*)"/)?.[1] ?? '';
+    return {
+      querySelector: (selector: string) => {
+        if (selector === 'id') return { textContent: tag('id') };
+        if (selector === 'title') return { textContent: tag('title') };
+        if (selector === 'summary') return { textContent: tag('summary') };
+        if (selector === 'published') return { textContent: tag('published') };
+        if (selector === 'updated') return { textContent: tag('updated') };
+        if (selector.startsWith('link')) return { getAttribute: () => link };
+        return null;
+      },
+      querySelectorAll: (selector: string) =>
+        selector === 'author'
+          ? Array.from(body.matchAll(/<author>([\s\S]*?)<\/author>/g), (match) => ({
+              querySelector: (name: string) =>
+                name === 'name'
+                  ? {
+                      textContent: match[1].match(/<name>([\s\S]*?)<\/name>/)?.[1] ?? '',
+                    }
+                  : null,
+            }))
+          : [],
     };
   };
   return {
@@ -496,7 +534,7 @@ describe('bundled recipe production contracts', () => {
       .readdirSync(recipeRoot)
       .filter((name) => name.endsWith('.json'))
       .sort();
-    expect(files.length).toBeGreaterThanOrEqual(17);
+    expect(files.length).toBe(21);
 
     for (const file of files) {
       const def = JSON.parse(
@@ -2589,5 +2627,437 @@ describe('bundled recipe production contracts', () => {
       status: 'ok',
       node: 'python',
     });
+  });
+});
+
+describe('expanded read-only marketplace recipes', () => {
+  const siteLocation = (href: string): JsonObject => {
+    const url = new URL(href);
+    return { ...pageLocation(href), hostname: url.hostname };
+  };
+
+  it('reads Hacker News feeds, explicit empty results, and the visible .athing fallback', async () => {
+    const definition = recipe('hackernews-top-stories');
+    const page = siteLocation('https://news.ycombinator.com/news');
+    const fetch = async (target: string) => {
+      const parsed = new URL(target);
+      if (parsed.pathname === '/v0/topstories.json') return response(target, [101, 102]);
+      if (parsed.pathname === '/v0/item/101.json') {
+        return response(target, {
+          id: 101,
+          title: 'First   story',
+          url: 'https://example.com/first',
+          by: 'alice',
+          score: 42,
+          descendants: 7,
+        });
+      }
+      if (parsed.pathname === '/v0/item/102.json') {
+        return response(target, {
+          id: 102,
+          title: 'Second story',
+          by: 'bob',
+          score: 9,
+          descendants: 3,
+        });
+      }
+      return response(target, {}, false, 404);
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'top', limit: 2 })};\n${definition.steps[0].args.code}`,
+      { location: page, fetch },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      success: true,
+      status: 'ok',
+      feed: 'top',
+      sources: { api: 'https://hacker-news.firebaseio.com/v0/topstories.json' },
+    });
+    expect(output.stories).toEqual([
+      {
+        id: 101,
+        title: 'First story',
+        url: 'https://example.com/first',
+        hnUrl: 'https://news.ycombinator.com/item?id=101',
+        author: 'alice',
+        score: 42,
+        comments: 7,
+      },
+      {
+        id: 102,
+        title: 'Second story',
+        url: 'https://news.ycombinator.com/item?id=102',
+        hnUrl: 'https://news.ycombinator.com/item?id=102',
+        author: 'bob',
+        score: 9,
+        comments: 3,
+      },
+    ]);
+
+    const empty = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'new', limit: 5 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        fetch: async (target) => response(target, []),
+      },
+    );
+    expect(empty).toMatchObject({
+      success: true,
+      status: 'empty',
+      feed: 'new',
+      stories: [],
+    });
+    expect(validator.getValidator(definition.outputSchema)(empty).valid).toBe(true);
+
+    const titleLink = {
+      innerText: 'Fallback story',
+      getAttribute: () => 'https://example.com/fallback',
+    };
+    const subtext = {
+      querySelector: (selector: string) => {
+        if (selector === '.hnuser') return { innerText: 'carol' };
+        if (selector === '.score') return { innerText: '88 points' };
+        return null;
+      },
+      querySelectorAll: (selector: string) =>
+        selector.includes('item?id=') ? [{ innerText: '12 comments' }] : [],
+    };
+    const row = {
+      getAttribute: (name: string) => (name === 'id' ? '202' : null),
+      querySelector: (selector: string) => {
+        if (selector === '.titleline a') return titleLink;
+        if (selector === '.subtext') return subtext;
+        return null;
+      },
+    };
+    const fallback = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'top', limit: 1 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        fetch: async () => {
+          throw new Error('network down');
+        },
+        document: {
+          querySelectorAll: (selector: string) => (selector === '.athing' ? [row] : []),
+        },
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(fallback).valid).toBe(true);
+    expect(fallback).toMatchObject({
+      success: true,
+      status: 'ok',
+      sources: { api: null, page: 'https://news.ycombinator.com/news' },
+      stories: [
+        {
+          id: 202,
+          title: 'Fallback story',
+          url: 'https://example.com/fallback',
+          author: 'carol',
+          score: 88,
+          comments: 12,
+        },
+      ],
+    });
+  });
+
+  it('parses arXiv Atom entries, empty feeds, and rate limits without inventing papers', async () => {
+    const definition = recipe('arxiv-paper-search');
+    const xml = `
+      <feed>
+        <entry>
+          <id>http://arxiv.org/abs/2401.00001v1</id>
+          <title>Browser   automation for everyone</title>
+          <summary>A practical study of browser automation.</summary>
+          <author><name>Alice</name></author>
+          <author><name>Bob</name></author>
+          <published>2026-01-02T03:04:05Z</published>
+          <link rel="alternate" href="http://arxiv.org/abs/2401.00001v1" />
+        </entry>
+      </feed>`;
+    const parser = class {
+      parseFromString(value: string) {
+        return arxivAtomDocument(value);
+      }
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browser automation', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://arxiv.org/search/?query=browser+automation&searchtype=all'),
+        fetch: async (target) => {
+          expect(new URL(target).searchParams.get('search_query')).toBe('all:browser automation');
+          return response(target, xml);
+        },
+        DOMParser: parser,
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      success: true,
+      status: 'ok',
+      query: 'browser automation',
+      papers: [
+        {
+          id: '2401.00001v1',
+          title: 'Browser automation for everyone',
+          summary: 'A practical study of browser automation.',
+          authors: ['Alice', 'Bob'],
+          published: '2026-01-02T03:04:05Z',
+          url: 'https://arxiv.org/abs/2401.00001v1',
+        },
+      ],
+      sources: { page: 'https://arxiv.org/search/?query=browser+automation&searchtype=all' },
+    });
+
+    const empty = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'no such paper', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://arxiv.org/search/?query=no+such+paper&searchtype=all'),
+        fetch: async (target) => response(target, '<feed></feed>'),
+        DOMParser: parser,
+      },
+    );
+    expect(empty).toMatchObject({ success: true, status: 'empty', papers: [] });
+    expect(validator.getValidator(definition.outputSchema)(empty).valid).toBe(true);
+
+    const limited = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browser automation', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://arxiv.org/search/?query=browser+automation&searchtype=all'),
+        fetch: async (target) => response(target, {}, false, 429),
+        DOMParser: parser,
+      },
+    );
+    expect(limited).toMatchObject({ success: false, status: 'rate_limited', httpStatus: 429 });
+  });
+
+  it('reads visible Zhihu cards and reports login or captcha walls cleanly', async () => {
+    const definition = recipe('zhihu-public-search');
+    const card = {
+      className: 'SearchResult-Card',
+      querySelector: (selector: string) => {
+        if (selector === 'h2.ContentItem-title a') {
+          return {
+            innerText: 'How does browser automation work?',
+            getAttribute: () => 'https://www.zhihu.com/question/100/answer/200',
+          };
+        }
+        if (selector === '.RichText') return { innerText: 'A detailed public answer.' };
+        if (selector === '.ContentItem-type, .SearchItem-type') return { innerText: '回答' };
+        return null;
+      },
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({ query: '浏览器自动化', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation(
+          'https://www.zhihu.com/search?type=content&q=%E6%B5%8F%E8%A7%88%E5%99%A8%E8%87%AA%E5%8A%A8%E5%8C%96',
+        ),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: (selector: string) =>
+            selector === 'div.SearchResult-Card' ? [card] : [],
+          querySelector: () => null,
+          body: { innerText: '知乎搜索' },
+        },
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      success: true,
+      status: 'ok',
+      items: [
+        {
+          title: 'How does browser automation work?',
+          url: 'https://www.zhihu.com/question/100/answer/200',
+          excerpt: 'A detailed public answer.',
+          type: 'answer',
+        },
+      ],
+    });
+
+    const empty = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.zhihu.com/search?type=content&q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: '没有找到相关结果' },
+        },
+      },
+    );
+    expect(empty).toMatchObject({ success: true, status: 'empty', items: [] });
+
+    const login = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.zhihu.com/search?type=content&q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: '登录知乎' },
+        },
+      },
+    );
+    expect(login).toMatchObject({ success: false, status: 'requires_auth', requiresLogin: true });
+
+    const captcha = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 3 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.zhihu.com/search?type=content&q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: (selector: string) => (selector.includes('Captcha') ? {} : null),
+          body: { innerText: '安全验证' },
+        },
+      },
+    );
+    expect(captcha).toMatchObject({ success: false, status: 'blocked' });
+  });
+
+  it('reads Douban results, unwraps link2 targets, and reports rate limiting cleanly', async () => {
+    const definition = recipe('douban-subject-search');
+    const card = {
+      querySelector: (selector: string) => {
+        if (selector === 'h3 a') {
+          return {
+            innerText: '三体',
+            getAttribute: () =>
+              'https://www.douban.com/link2/?url=https%3A%2F%2Fbook.douban.com%2Fsubject%2F1084336%2F&query=%E4%B8%89%E4%BD%93',
+          };
+        }
+        if (selector === '.rating_nums') return { innerText: '9.3' };
+        if (selector === '.subject-cast') return { innerText: '刘慈欣 / 重庆出版社 / 2008' };
+        return null;
+      },
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({ query: '三体', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?q=%E4%B8%89%E4%BD%93'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: (selector: string) =>
+            selector === '.result-list .result' ? [card] : [],
+          querySelector: () => null,
+          body: { innerText: '豆瓣搜索' },
+        },
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      success: true,
+      status: 'ok',
+      subjects: [
+        {
+          title: '三体',
+          url: 'https://book.douban.com/subject/1084336/',
+          rating: '9.3',
+          meta: '刘慈欣 / 重庆出版社 / 2008',
+        },
+      ],
+    });
+
+    const empty = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: '没有找到相关条目' },
+        },
+      },
+    );
+    expect(empty).toMatchObject({ success: true, status: 'empty', subjects: [] });
+
+    const limited = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'missing', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?q=missing'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: '检测到有异常请求' },
+        },
+      },
+    );
+    expect(limited).toMatchObject({ success: false, status: 'rate_limited' });
+  });
+
+  it('publishes a 21-entry catalog whose SHA-256 values match the recipe bytes', () => {
+    const catalogPath = path.resolve(
+      __dirname,
+      '../../../skills/browserpaw/assets/marketplace/catalog.json',
+    );
+    const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as JsonObject;
+    expect(catalog.version).toBe(1);
+    expect(catalog.appVersion).toBe('5.1.0');
+    expect(Array.isArray(catalog.plugins)).toBe(true);
+    expect(catalog.plugins).toHaveLength(21);
+
+    const expectedCategories: Record<string, string> = {
+      'x-search-thread': 'social',
+      'x-visible-thread': 'social',
+      'x-profile-posts': 'social',
+      'zhihu-public-search': 'social',
+      'github-repo-search': 'code',
+      'github-repo-readme': 'code',
+      'github-releases': 'code',
+      'github-issue-thread': 'code',
+      'npm-compare': 'code',
+      'bilibili-popular-videos': 'video',
+      'bilibili-video-detail': 'video',
+      'youtube-search-videos': 'video',
+      'youtube-video-read': 'video',
+      'douban-subject-search': 'video',
+      'reddit-subreddit-posts': 'community',
+      'reddit-post-read': 'community',
+      'v2ex-node-topics': 'community',
+      'v2ex-topic-read': 'community',
+      'hackernews-top-stories': 'community',
+      'mdn-search': 'research',
+      'arxiv-paper-search': 'research',
+    };
+    const ids = (catalog.plugins as JsonObject[]).map((entry) => String(entry.id));
+    expect(new Set(ids).size).toBe(21);
+    expect(ids.sort()).toEqual(Object.keys(expectedCategories).sort());
+
+    const expectedKeys = [
+      'category',
+      'description',
+      'descriptionZh',
+      'domains',
+      'iconKey',
+      'id',
+      'name',
+      'nameZh',
+      'recipePath',
+      'sha256',
+      'version',
+    ];
+    for (const entry of catalog.plugins as JsonObject[]) {
+      expect(Object.keys(entry).sort()).toEqual(expectedKeys);
+      expect(entry.category).toBe(expectedCategories[String(entry.id)]);
+      expect(entry.iconKey).toBe(`cat-${entry.category}`);
+      expect(entry.version).toBe('5.1.0');
+      expect(entry.recipePath).toBe(`skills/browserpaw/assets/recipes/${entry.id}.json`);
+      expect(String(entry.nameZh || '')).not.toBe('');
+      expect(String(entry.descriptionZh || '')).not.toBe('');
+
+      const definition = recipe(String(entry.id));
+      expect(entry.name).toBe(definition.name);
+      expect(entry.description).toBe(definition.description);
+      expect(entry.domains).toEqual(definition.domains);
+      const bytes = fs.readFileSync(path.join(recipeRoot, `${entry.id}.json`));
+      expect(entry.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    }
+    expect(Object.keys(PUBLISHED_READ_ONLY_PROGRAMS).sort()).toEqual(ids);
   });
 });

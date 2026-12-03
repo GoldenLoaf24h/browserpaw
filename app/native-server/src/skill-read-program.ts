@@ -207,12 +207,15 @@ export function programHash(code: string): string {
 export const DOM_EXTRACTION_PROGRAM_HASH = programHash(DOM_EXTRACTION_PROGRAM);
 
 export const PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, string>> = Object.freeze({
+  'arxiv-paper-search': '1f6378bf28a7f2148df33f6fdc9e1aaeba11af8d314e4b4dbca74e1aca4f23b4',
   'bilibili-popular-videos': 'ccd894b96de51e1b52d4cf1a0ab5cbe8e1dbe405143c85320369567d0f376954',
   'bilibili-video-detail': '940f9aaeb008fbf3f1d3180cb60c6b0efd6588d74dfbca4cd1384b0a225f94b7',
+  'douban-subject-search': '8cb13fcc166b9364f01f1b216563920bc03efc97db2634dc4d5c8961fd581878',
   'github-issue-thread': '4e2e21ce0247a08544fd7a8ca0bce3ee84cf2e06c0086f02d9e2488b81cb05ef',
   'github-releases': '34bee85d1ab7184f5a065dc61a8faf57e680681f0dd6fb23917bdeb8a6e5b8cd',
   'github-repo-readme': '55d7de67ff423593ce21c586f0650043a50b10b60abe86d2d4835982c91c872f',
   'github-repo-search': 'b27fe5abc092e7a0d38f0fe90eb323c7943967befa50ea85fe0858c7ae104222',
+  'hackernews-top-stories': 'b53a79f0d90f3beaf246337508b2fe971f5558d9052255e46d95d7091f077d30',
   'mdn-search': '71dd52d5cd2e11b63c7de68264197edecec948a56707ced47ff23277ac5b245e',
   'npm-compare': '5785a9129d5c88e4df8a8b25745fa095e163b91eb1ee0477f58081e8a9329401',
   'reddit-post-read': 'a8db61c52d2246b417374436cab2867cf51082c73d45102040ceaec2d8264cbf',
@@ -224,6 +227,7 @@ export const PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, string>> = Ob
   'x-visible-thread': '9db24745e0451e22390001e825e9fd6a229d461d52383b8caa19bea6ebc0f710',
   'youtube-search-videos': 'a088545e157be5be1bcd1ed7148db3d7c6ffd7e7d69ed149fddbf60a2dfd2070',
   'youtube-video-read': 'b0c33f1c76499c2913461e553466a8ff648094990b8677631239b6fe5b11ace5',
+  'zhihu-public-search': 'b7e0f8a85f88573e263892ea57534c9fbb1ee591edbf1b793d97ccfaabfb03ae',
 });
 
 /**

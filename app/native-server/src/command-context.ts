@@ -27,6 +27,7 @@ const withoutPage = new Set([
   'task resume',
   'task finish',
   'task cancel',
+  'task prune',
   'task borrow',
   'task release',
   'tab focus',
@@ -64,7 +65,7 @@ export function createCommandContext(command: ParsedCommand, signal: AbortSignal
   const run: CommandRun = (backend, args = {}, includeContext = true) =>
     handleBrowserCall(backend, { ...(includeContext ? context : {}), ...args }, owner, signal);
   const task = (action: string, args: Fields = {}) => {
-    if (action !== 'start' && action !== 'list' && !taskId)
+    if (action !== 'start' && action !== 'list' && action !== 'prune' && !taskId)
       throw new CommandError('Select a task with --task ID.');
     return handleBrowserCall(
       'chrome_task',

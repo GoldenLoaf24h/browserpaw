@@ -1,19 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import * as http from 'http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import fetch from 'node-fetch';
 import nativeHost from './native-messaging-host';
 import { handleBrowserCall } from './browser-dispatch';
-import { FileHandler, assertNotSensitivePath } from './file-handler';
+import { FileHandler, assertNotSensitivePath, assertSafeUrl } from './file-handler';
 
-jest.mock('node-fetch', () => ({
-  __esModule: true,
-  default: jest.fn(),
-}));
+jest.mock('http', () => {
+  const actual = jest.requireActual<typeof import('http')>('http');
+  return { ...actual, request: jest.fn() };
+});
 
-const fetchMock = jest.mocked(fetch);
 const temporaryDirectories: string[] = [];
 
 function temporaryDirectory(prefix: string): string {
@@ -31,10 +31,6 @@ afterEach(() => {
 });
 
 describe('sensitive upload paths', () => {
-  beforeEach(() => {
-    fetchMock.mockReset();
-  });
-
   it.each([
     '~/.ssh/id_rsa',
     '/home/alice/.ssh/id_rsa',
@@ -111,33 +107,60 @@ describe('sensitive upload paths', () => {
 });
 
 describe('bounded URL downloads', () => {
+  beforeEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('aborts a stalled stream, cleans its partial file, and releases the write stream', async () => {
-    jest.useFakeTimers();
+    expect(jest.isMockFunction(http.request)).toBe(true);
     const directory = temporaryDirectory('browserpaw-download-');
-    const handler = new FileHandler({ tempDir: directory });
+    const handler = new FileHandler({ tempDir: directory, downloadTimeoutMs: 25 });
     const body = new Readable({ read() {} });
+    const destroyBody = jest.spyOn(body, 'destroy');
     body.push(Buffer.from('partial'));
-    fetchMock.mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      headers: new Headers(),
-      body,
-    } as any);
+    jest.mocked(http.request).mockImplementation(((
+      _url: URL,
+      _options: http.RequestOptions,
+      callback: (response: http.IncomingMessage) => void,
+    ) => {
+      const request = new EventEmitter() as http.ClientRequest;
+      request.end = jest.fn(() => request);
+      const response = body as unknown as http.IncomingMessage;
+      Object.assign(response, {
+        statusCode: 200,
+        statusMessage: 'OK',
+        headers: {},
+      });
+      callback(response);
+      return request;
+    }) as typeof http.request);
 
     const resultPromise = handler.handleFileRequest({
       action: 'prepareFile',
-      fileUrl: 'https://93.184.216.34/payload.bin',
+      fileUrl: 'http://93.184.216.34/payload.bin',
       fileName: 'payload.bin',
     });
-    await jest.advanceTimersByTimeAsync(30000);
     const result = await resultPromise;
 
     expect(result).toMatchObject({ success: false });
-    expect(result.error).toContain('Download timed out after 30000ms');
-    expect(body.destroyed).toBe(true);
+    expect(result.error).toContain('Download timed out after 25ms');
+    expect(jest.mocked(http.request)).toHaveBeenCalled();
+    expect(destroyBody).toHaveBeenCalled();
     expect(readdirSync(directory, { recursive: true }).map(String)).not.toContainEqual(
       expect.stringMatching(/payload\.bin$/),
     );
+  });
+
+  it('blocks loopback, private, and local-domain URLs before opening a socket', () => {
+    for (const url of [
+      'http://127.0.0.1/file',
+      'http://[::1]/file',
+      'http://169.254.169.254/latest/meta-data',
+      'http://localhost/file',
+      'http://metadata.google.internal/file',
+      'file:///tmp/payload',
+    ]) {
+      expect(() => assertSafeUrl(url)).toThrow(/SSRF Protection/);
+    }
   });
 });

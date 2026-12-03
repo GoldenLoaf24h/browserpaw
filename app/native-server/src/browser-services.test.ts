@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { CallToolResult } from 'chrome-mcp-shared';
+import { CURRENT_VERSION, type CallToolResult } from 'chrome-mcp-shared';
 import { createBrowserServices } from './browser-services';
 import { BrowserSkillStore } from './browser-skills';
 import { createDomExtractionStep, DOM_EXTRACTION_OUTPUT_SCHEMA } from './skill-read-program';
@@ -159,6 +159,71 @@ describe('Native task and skill entry points', () => {
     } finally {
       load.mockRestore();
     }
+  });
+
+  it('suspends bundled refresh during setup while preserving local records and resumes afterward', async () => {
+    const hostDirectory = path.join(root, 'host');
+    const bundle = path.join(hostDirectory, 'recipes');
+    const marker = path.join(hostDirectory, 'host-version.txt');
+    const pending = path.join(hostDirectory, 'host-sync-pending');
+    fs.mkdirSync(bundle, { recursive: true });
+    fs.writeFileSync(marker, CURRENT_VERSION);
+    const bundledDefinition = JSON.parse(
+      fs.readFileSync(
+        path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes/mdn-search.json'),
+        'utf8',
+      ),
+    );
+    fs.writeFileSync(path.join(bundle, 'mdn-search.json'), JSON.stringify(bundledDefinition));
+    const service = createBrowserServices(jest.fn(), root, bundle);
+    await service.skills.propose({
+      ...bundledDefinition,
+      id: 'local-mdn-search',
+      source: { ...bundledDefinition.source, type: 'agent' },
+      outputSchema: DOM_EXTRACTION_OUTPUT_SCHEMA,
+      steps: [
+        createDomExtractionStep({ fields: [{ name: 'title', selector: 'h1', value: 'text' }] }),
+      ],
+    });
+    await service.execute('chrome_skill', { action: 'list' });
+    expect(
+      data(await service.execute('chrome_skill', { action: 'get', id: 'mdn-search' })),
+    ).toMatchObject({ status: 'candidate', definition: { id: 'mdn-search' } });
+
+    const invalidate = jest.spyOn(service.skills, 'invalidateBundledSkills');
+    fs.writeFileSync(pending, 'pending\n');
+    fs.writeFileSync(path.join(bundle, 'future.json'), 'invalid while updating');
+    expect(await service.execute('chrome_skill', { action: 'list' })).toMatchObject({
+      isError: false,
+      structuredContent: { skills: [], warnings: [{ code: 'bundled_skills_sync_pending' }] },
+    });
+    const local = await service.execute('chrome_skill', { action: 'get', id: 'local-mdn-search' });
+    expect(data(local)).toMatchObject({ id: 'local-mdn-search' });
+    expect(invalidate).toHaveBeenCalled();
+
+    fs.rmSync(pending);
+    fs.writeFileSync(marker, '5.0.0');
+    expect(
+      await service.execute('chrome_skill', {
+        action: 'find',
+        url: 'https://developer.mozilla.org',
+      }),
+    ).toMatchObject({
+      structuredContent: { warnings: [{ code: 'bundled_skills_version_mismatch' }] },
+    });
+    fs.rmSync(path.join(bundle, 'future.json'));
+    fs.writeFileSync(
+      path.join(bundle, 'mdn-search.json'),
+      JSON.stringify({
+        ...bundledDefinition,
+        description: 'Refreshed bundled definition',
+      }),
+    );
+    fs.writeFileSync(marker, CURRENT_VERSION);
+    await service.execute('chrome_skill', { action: 'list' });
+    expect(
+      data(await service.execute('chrome_skill', { action: 'get', id: 'mdn-search' })),
+    ).toMatchObject({ definition: { description: 'Refreshed bundled definition' } });
   });
 
   it('uses canonical recipes when source and dist recipe directories are absent', async () => {

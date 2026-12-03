@@ -95,7 +95,7 @@ const fixture = createServer((request, response) => {
       '<label>Frame input <input id="inner"></label><nav><a href="/frame-link">Frame link</a></nav>',
     );
   }
-  if (request.url === '/debug-json') {
+  if (request.url?.split('?')[0] === '/debug-json') {
     response.setHeader('content-type', 'application/json');
     return response.end(JSON.stringify({ fixture: 'native-response' }));
   }
@@ -111,6 +111,15 @@ const fixture = createServer((request, response) => {
     return response.end(
       '<!doctype html><meta charset="utf-8"><title>Recipe Target Page</title><h1>Recipe Target Heading</h1>',
     );
+  }
+  if (request.url === '/recipe-interactive') {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    return response.end(`<!doctype html><meta charset="utf-8"><title>Interactive Recipe</title>
+      <label>Recipe name <input id="recipe-name"></label>
+      <label>Recipe flavor <select id="recipe-flavor"><option>Vanilla</option><option>Mint</option></select></label>
+      <button onclick="document.querySelector('output').textContent =
+        document.querySelector('input').value + ' / ' + document.querySelector('select').value">Apply recipe</button>
+      <output></output>`);
   }
   if (benchmarkEnabled && serveBenchmarkForm(request, response)) return;
   if (request.url === '/slow-destination') {
@@ -343,8 +352,11 @@ async function verifyConnectionGuidance(cdp, extensionId, extensionVersion, host
   const targets = [];
   try {
     for (const page of ['popup.html', 'options.html']) {
+      const popup = page === 'popup.html';
+      const route = popup ? page : page + '#agent-control-settings';
+      const versionSelector = popup ? '.footer .version' : '.sidebar-brand small';
       const target = await cdp.request('Target.createTarget', {
-        url: `chrome-extension://${extensionId}/${page}`,
+        url: `chrome-extension://${extensionId}/${route}`,
       });
       const context = { targetId: target.targetId, page };
       targets.push(context);
@@ -353,15 +365,16 @@ async function verifyConnectionGuidance(cdp, extensionId, extensionVersion, host
         flatten: true,
       });
       context.sessionId = sessionId;
+      await cdp.request('Runtime.enable', {}, sessionId);
       const deadline = Date.now() + 8000;
       let connected = false;
       while (Date.now() < deadline) {
         const result = await cdp.request(
           'Runtime.evaluate',
           {
-            expression: `document.querySelector('main')?.innerText.includes(${JSON.stringify(
+            expression: `document.querySelector(${JSON.stringify(versionSelector)})?.textContent.trim() === ${JSON.stringify(
               `v${extensionVersion}`,
-            )}) && [...document.querySelectorAll('[role="status"]')].some((node) => node.textContent.trim() === 'Connected')`,
+            )} && [...document.querySelectorAll('[role="status"]')].some((node) => node.textContent.trim() === 'Connected')`,
             returnByValue: true,
           },
           sessionId,
@@ -450,17 +463,17 @@ try {
     await cp(dirname(cli), isolated, { recursive: true });
     cli = join(isolated, 'cli.cjs');
     for (const [file, defaultPort] of [
-      [cli, 'DEFAULT_SERVER_PORT = 12307;'],
-      [join(isolated, 'host.cjs'), 'DEFAULT_SERVER_PORT = 12307;'],
-      [join(isolated, 'extension', 'background.js'), 'DEFAULT_PORT: 12307'],
+      [cli, /\bDEFAULT_SERVER_PORT\s*=\s*12307\b/],
+      [join(isolated, 'host.cjs'), /\bDEFAULT_SERVER_PORT\s*=\s*12307\b/],
+      [join(isolated, 'extension', 'background.js'), /\bDEFAULT_PORT\s*:\s*12307\b/],
     ]) {
       const source = await readFile(file, 'utf8');
-      assert.ok(source.includes(defaultPort), 'Missing default port in test bundle.');
+      assert.match(source, defaultPort, `Missing default port in test bundle: ${file}`);
       await writeFile(
         file,
         source
           .replaceAll(productionHost, testHost)
-          .replace(defaultPort, defaultPort.replace('12307', String(testPort))),
+          .replace(defaultPort, (assignment) => assignment.replace('12307', String(testPort))),
       );
     }
     const isolatedExtension = join(isolated, 'extension');
@@ -528,6 +541,7 @@ try {
     join(root, 'profile', 'Default', 'Preferences'),
     JSON.stringify({
       download: { default_directory: join(root, 'downloads'), prompt_for_download: false },
+      intl: { accept_languages: 'en-US,en' },
     }),
   );
   browser = spawn(
@@ -535,6 +549,7 @@ try {
     [
       '--user-data-dir=' + join(root, 'profile'),
       '--remote-debugging-pipe',
+      '--lang=en-US',
       '--no-sandbox',
       '--enable-unsafe-extension-debugging',
       '--no-first-run',
@@ -556,7 +571,10 @@ try {
   assert.equal(status.pid, firstHost.pid);
   assert.equal(status.extension.buildId, build.buildId);
   const strictStatus = await run('status-build-verified', [
-    'status', '--extension-dir', setup.extension, '--strict-build',
+    'status',
+    '--extension-dir',
+    setup.extension,
+    '--strict-build',
   ]);
   assert.equal(strictStatus.buildComparison, 'match');
   report.buildId = status.extension.buildId;
@@ -571,6 +589,334 @@ try {
 }
 
 async function runAcceptance({ url, loaded, setup, build, firstHost }) {
+  const settingsUrl = `chrome-extension://${setup.extensionId}/options.html#agent-control-settings`;
+  const { targetId: settingsTarget } = await loaded.request('Target.createTarget', {
+    url: settingsUrl,
+  });
+  try {
+    const { sessionId } = await loaded.request('Target.attachToTarget', {
+      targetId: settingsTarget,
+      flatten: true,
+    });
+    await loaded.request('Runtime.enable', {}, sessionId);
+    const settings = async (expression) => {
+      const response = await loaded.request(
+        'Runtime.evaluate',
+        {
+          expression,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      assert.ok(!response.exceptionDetails, response.exceptionDetails?.exception?.description);
+      return response.result.value;
+    };
+    const deadline = Date.now() + 8000;
+    let ready = false;
+    while (Date.now() < deadline && !ready) {
+      try {
+        ready = await settings(
+          `location.href === ${JSON.stringify(settingsUrl)} && document.readyState === 'complete'`,
+        );
+      } catch (error) {
+        if (!/execution context/i.test(error.message)) throw error;
+      }
+      if (!ready) await delay(100);
+    }
+    assert.ok(ready, 'The Options page did not load.');
+    const management = await settings(`(async () => {
+      const request = (action) => chrome.runtime.sendMessage({
+        type: 'management_operation',
+        payload: { action },
+      });
+      const [insights, marketplace] = await Promise.all([
+        request('get_insights'),
+        request('marketplace_list'),
+      ]);
+      return {
+        insights: insights?.ok && typeof insights.data?.totalCommands === 'number',
+        marketplace: marketplace?.ok && marketplace.data?.plugins?.some(
+          (plugin) => plugin.id === 'hackernews-top-stories',
+        ),
+      };
+    })()`);
+    assert.equal(management.insights, true, 'Options did not receive Native Host insights.');
+    assert.equal(management.marketplace, true, 'Options did not receive the marketplace catalog.');
+    report.checks.push('options-native-management');
+
+    const captureUi = async (file, full = false) => {
+      if (process.env.BROWSERPAW_TEST_UI_SCREENSHOTS !== '1') return;
+      const { data } = await loaded.request(
+        'Page.captureScreenshot',
+        { format: 'png', captureBeyondViewport: full },
+        sessionId,
+      );
+      await writeFile(join(output, file), Buffer.from(data, 'base64'));
+    };
+    if (process.env.BROWSERPAW_TEST_UI_SCREENSHOTS === '1') {
+      await settings("document.querySelector('.sidebar-nav button').click()");
+      await delay(490);
+      await captureUi('overview.png', true);
+      await settings("document.querySelectorAll('.sidebar-nav button')[2].click()");
+      await delay(520);
+      await captureUi('marketplace.png');
+      await settings("document.querySelectorAll('.sidebar-nav button')[3].click()");
+      await delay(490);
+      await captureUi('backup.png');
+      await settings("document.querySelectorAll('.sidebar-nav button')[4].click()");
+      await delay(520);
+      await captureUi('diagnostics.png');
+      await settings("(async () => { await chrome.storage.local.set({ themePreference: 'dark' }); document.querySelectorAll('.sidebar-nav button')[0].click(); })()");
+      await delay(520);
+      await captureUi('overview-dark.png', true);
+      await settings("(async () => { await chrome.storage.local.set({ themePreference: 'auto' }); document.querySelectorAll('.sidebar-nav button')[1].click(); })()");
+      await delay(490);
+    }
+    await loaded.request('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+    }, sessionId);
+    await settings("document.querySelector('.header-actions button').click()");
+    await delay(550);
+    assert.equal(
+      await settings("document.querySelector('.welcome-field').getContext('2d') !== null"),
+      true,
+      'First-run guide must render its dot field.',
+    );
+    await captureUi('welcome.png');
+    if (process.env.BROWSERPAW_TEST_UI_SCREENSHOTS === '1') {
+      await settings("document.querySelector('.welcome-next').click()");
+      await delay(420);
+      await settings("document.querySelector('.welcome-next').click()");
+      await delay(460);
+      await captureUi('welcome-step3.png');
+      await settings("document.querySelector('.welcome-quiet').click()");
+      await delay(420);
+      await settings("document.querySelector('.welcome-quiet').click()");
+      await delay(420);
+    }
+    const dotField = await settings(`(async () => {
+      const canvas = document.querySelector('.welcome-field');
+      const pause = document.querySelector('.welcome-motion-toggle');
+      const initial = canvas.toDataURL();
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      const moved = initial !== canvas.toDataURL();
+      pause.click();
+      await new Promise(requestAnimationFrame);
+      const paused = canvas.toDataURL();
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      const stopped = paused === canvas.toDataURL();
+      pause.click();
+      return { moved, stopped };
+    })()`);
+    assert.deepEqual(dotField, { moved: true, stopped: true });
+    const guide = await settings(`(async () => {
+      const heading = () => document.querySelector('.welcome-scene:not(.wizard-leave-active) h2');
+      const first = heading().textContent;
+      document.querySelector('.welcome-next').click();
+      await new Promise(requestAnimationFrame);
+      const forward = document.querySelector('.welcome-scenes').dataset.direction;
+      const second = heading().textContent;
+      document.querySelector('.welcome-quiet').click();
+      await new Promise(requestAnimationFrame);
+      return {
+        first, second, forward,
+        backward: document.querySelector('.welcome-scenes').dataset.direction,
+        returned: heading().textContent === first,
+      };
+    })()`);
+    assert.equal(guide.forward, 'forward');
+    assert.notEqual(guide.first, guide.second);
+    assert.equal(guide.backward, 'backward');
+    assert.equal(guide.returned, true);
+    await loaded.request('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    }, sessionId);
+    const reducedMotion = await settings(`(async () => {
+      await new Promise(requestAnimationFrame);
+      const canvas = document.querySelector('.welcome-field');
+      const signature = canvas.toDataURL();
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      return {
+        still: signature === canvas.toDataURL(),
+        enabled: !document.querySelector('.welcome-motion-toggle'),
+        duration: getComputedStyle(document.documentElement).getPropertyValue('--motion-panel').trim(),
+      };
+    })()`);
+    assert.deepEqual(reducedMotion, { still: true, enabled: true, duration: '1ms' });
+    await loaded.request('Emulation.setEmulatedMedia', { features: [] }, sessionId);
+    await settings("document.querySelector('.welcome-close').click()");
+    report.checks.push('options-setup-bidirectional-and-reduced-motion');
+
+    const readPause =
+      "(await chrome.storage.local.get('agentPausePersistent')).agentPausePersistent";
+    await settings(`(async () => {
+      for (let attempt = 0; attempt < 70; attempt++) {
+        const button = document.querySelector('#persistent-pause-toggle');
+        if (button && !button.matches(':disabled')) { button.click(); break; }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const button = document.querySelector('#persistent-pause-toggle');
+        if (${readPause} === true && button && !button.matches(':disabled')) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('Persistent pause was not saved');
+    })()`);
+    const paused = await run('persistent-pause-blocks-tools', ['tabs'], 1);
+    assert.match(paused.error.message, /paused/i);
+    await settings(`(async () => {
+      const button = document.querySelector('#persistent-pause-toggle');
+      if (!button || button.matches(':disabled')) throw new Error('Persistent pause button unavailable');
+      button.click();
+      for (let attempt = 0; attempt < 25; attempt++) {
+        if (${readPause} === false && !button.matches(':disabled')) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('Persistent pause was not cleared');
+    })()`);
+    const popupUrl = `chrome-extension://${setup.extensionId}/popup.html`;
+    const { targetId: popupTarget } = await loaded.request('Target.createTarget', {
+      url: popupUrl,
+    });
+    try {
+      const { sessionId: popupSession } = await loaded.request('Target.attachToTarget', {
+        targetId: popupTarget,
+        flatten: true,
+      });
+      await loaded.request('Runtime.enable', {}, popupSession);
+      const popupEval = async (expression) => {
+        const response = await loaded.request(
+          'Runtime.evaluate',
+          { expression, awaitPromise: true, returnByValue: true },
+          popupSession,
+        );
+        assert.ok(!response.exceptionDetails, response.exceptionDetails?.exception?.description);
+        return response.result.value;
+      };
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const readyPopup = await popupEval(
+          "Boolean(document.querySelector('.controls .switch') && !document.querySelector('.controls').disabled)",
+        );
+        if (readyPopup) break;
+        await delay(50);
+      }
+      await popupEval(`(async () => {
+        document.querySelectorAll('[aria-labelledby="cursor-mode"] button')[1].click();
+        await new Promise((r) => setTimeout(r, 40));
+        document.querySelectorAll('[aria-labelledby="window-mode"] button')[1].click();
+        await new Promise((r) => setTimeout(r, 40));
+        document.querySelector('.controls .switch').click();
+      })()`);
+      const syncedToOptions = await settings(`(async () => {
+        for (let attempt = 0; attempt < 30; attempt++) {
+          const cursor = document.querySelector('#agent-control-settings .segmented:not(.two) .segment-label')?.dataset.position;
+          const win = document.querySelector('#agent-control-settings .segmented.two .segment-label')?.dataset.position;
+          const control = document.querySelector('#agent-control-toggle')?.getAttribute('aria-checked');
+          if (cursor === 'auto' && win === 'window' && control === 'false') {
+            return { cursor, win, control };
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        return {
+          cursor: document.querySelector('#agent-control-settings .segmented:not(.two) .segment-label')?.dataset.position,
+          win: document.querySelector('#agent-control-settings .segmented.two .segment-label')?.dataset.position,
+          control: document.querySelector('#agent-control-toggle')?.getAttribute('aria-checked'),
+        };
+      })()`);
+      assert.deepEqual(syncedToOptions, { cursor: 'auto', win: 'window', control: 'false' });
+      await settings(`(async () => {
+        document.querySelectorAll('#agent-control-settings .segmented:not(.two) button')[2].click();
+        document.querySelectorAll('#agent-control-settings .segmented.two button')[0].click();
+        document.querySelector('#agent-control-toggle').click();
+      })()`);
+      const syncedToPopup = await popupEval(`(async () => {
+        for (let attempt = 0; attempt < 30; attempt++) {
+          const cursor = document.querySelector('[aria-labelledby="cursor-mode"] .indicator')?.classList.contains('always');
+          const win = document.querySelector('[aria-labelledby="window-mode"] .indicator')?.classList.contains('tab');
+          const control = document.querySelector('.controls .switch')?.getAttribute('aria-checked');
+          if (cursor && win && control === 'true') return { cursor, win, control };
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        return {
+          cursor: document.querySelector('[aria-labelledby="cursor-mode"] .indicator')?.classList.contains('always'),
+          win: document.querySelector('[aria-labelledby="window-mode"] .indicator')?.classList.contains('tab'),
+          control: document.querySelector('.controls .switch')?.getAttribute('aria-checked'),
+        };
+      })()`);
+      assert.deepEqual(syncedToPopup, { cursor: true, win: true, control: 'true' });
+      report.checks.push('options-popup-live-sync');
+    } finally {
+      await loaded.request('Target.closeTarget', { targetId: popupTarget }).catch(() => {});
+    }
+    const menus = await settings(`(async () => {
+      const mode = document.querySelector('#site-policy-mode');
+      const list = document.getElementById(mode.getAttribute('aria-controls'));
+      mode.focus();
+      const key = (key) => mode.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      key('ArrowDown');
+      await new Promise(requestAnimationFrame);
+      const opened = mode.getAttribute('aria-expanded') === 'true' && !list.inert;
+      const openCurve = getComputedStyle(list).transitionTimingFunction;
+      key('Escape');
+      await new Promise(requestAnimationFrame);
+      const escaped = list.inert && document.activeElement === mode;
+      const closeCurve = getComputedStyle(list).transitionTimingFunction;
+      key('End');
+      await new Promise(requestAnimationFrame);
+      const secondOptionFocused = mode.getAttribute('aria-activedescendant') === list.lastElementChild.id;
+      key('Enter');
+      await new Promise(requestAnimationFrame);
+      return { opened, escaped, openCurve, closeCurve, secondOptionFocused,
+        selected: list.lastElementChild.getAttribute('aria-selected') === 'true' };
+    })()`);
+    assert.ok(menus.opened && menus.escaped && menus.secondOptionFocused && menus.selected);
+    assert.match(menus.openCurve, /linear\(/);
+    assert.match(menus.closeCurve, /linear\(/);
+    assert.notEqual(menus.openCurve, menus.closeCurve);
+    await settings("document.querySelector('#site-policy-mode').click()");
+    await delay(490);
+    await captureUi('settings.png');
+    await settings(`(async () => {
+      const mode = document.querySelector('#site-policy-mode');
+      mode.click();
+      const hosts = document.querySelector('#site-policy-hosts');
+      hosts.value = '127.0.0.1';
+      hosts.dispatchEvent(new Event('input', { bubbles: true }));
+      const submit = document.querySelector('#site-policy button[type=submit]');
+      submit.click();
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const { agentSitePolicy } = await chrome.storage.local.get('agentSitePolicy');
+        if (agentSitePolicy?.mode === 'allowlist' && !submit.matches(':disabled')) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('Site policy was not saved');
+    })()`);
+    report.checks.push('options-select-keyboard-and-curves');
+    const denied = await run('extension-site-policy-blocks-open', ['open', 'http://localhost/'], 1);
+    assert.equal(denied.error.code, 'site_policy_blocked');
+    assert.equal(denied.data.requestDispatched, false);
+    await settings(`(async () => {
+      const button = document.querySelector('#site-policy-clear');
+      if (!button || button.matches(':disabled')) throw new Error('Site policy clear button unavailable');
+      button.click();
+      for (let attempt = 0; attempt < 25; attempt++) {
+        if (!(await chrome.storage.local.get('agentSitePolicy')).agentSitePolicy) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('Site policy was not cleared');
+    })()`);
+  } finally {
+    await loaded.request('Target.closeTarget', { targetId: settingsTarget }).catch(() => {});
+  }
+  const { targetInfos } = await loaded.request('Target.getTargets');
+  const welcomeUrl = `chrome-extension://${setup.extensionId}/options.html?welcome=1`;
+  for (const info of targetInfos || []) {
+    if (info.type === 'page' && info.url === welcomeUrl) {
+      report.checks.push('welcome-auto-opened');
+      await loaded.request('Target.closeTarget', { targetId: info.targetId }).catch(() => {});
+    }
+  }
   const windowModeBefore = await run('doctor-before-window-mode', ['doctor']);
   const windowModeWasEnabled = windowModeBefore.host.extension.checks.some(
     (check) => check.name === 'Window Isolation Mode' && /Mode: window/.test(check.detail),
@@ -700,7 +1046,10 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   assert.equal(firstAssets.assets[0].srcKind, 'data-uri');
   assert.doesNotMatch(JSON.stringify(firstAssets.assets), /hidden-payload/);
   const nextAssets = await run('observe-next-asset-page', [
-    ...assetScope, '--cursor', String(firstAssets.nextCursor), ...domainContext,
+    ...assetScope,
+    '--cursor',
+    String(firstAssets.nextCursor),
+    ...domainContext,
   ]);
   assert.match(nextAssets.treeString, /Asset two/);
   assert.equal(nextAssets.hasMore, false);
@@ -709,14 +1058,18 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
     ['eval', 'location.assign("/eval-pending"); "scheduled"', ...domainContext],
     [0, 4],
   );
-  const pendingEval = await run('eval-blocked-on-pending-document', [
-    'eval',
-    'location.pathname',
-    ...domainContext,
-  ], 1);
+  const pendingEval = await run(
+    'eval-blocked-on-pending-document',
+    ['eval', 'location.pathname', ...domainContext],
+    1,
+  );
   assert.match(pendingEval.error.message, /resume.*--adopt/);
   const adoptedEval = await run('eval-adopt-and-observe', [
-    'task', 'resume', '--adopt', '--observe', ...domainContext,
+    'task',
+    'resume',
+    '--adopt',
+    '--observe',
+    ...domainContext,
   ]);
   assert.equal(adoptedEval.observation?.status, 'observed');
   assert.equal(adoptedEval.observation.data?.tabUrl, url + '/eval-pending');
@@ -1064,6 +1417,7 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   assert.match(JSON.stringify(uploaded), /upload.txt/);
   await task('network-start', ['network', 'start', '--bodies']);
   await task('fetch', ['fetch', url + '/debug-json']);
+  await task('fetch-diagnostic-secret', ['fetch', url + '/debug-json?token=fixture-query-value']);
   await delay(250);
   await task('network-stop', ['network', 'stop']);
   const retainedNetwork = await task('network-list-after-stop', [
@@ -1076,6 +1430,8 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
     (request) => request.url === url + '/debug-json',
   );
   assert.ok(retainedRequest, 'network stop must retain captured requests for network list.');
+  assert.ok(retainedNetwork.requests.some(({ url }) => /token=.*redacted/.test(url)));
+  assert.doesNotMatch(JSON.stringify(retainedNetwork), /fixture-query-value/);
   const retainedBody = await task('network-show-after-stop', [
     'network',
     'show',
@@ -1345,7 +1701,11 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   await run('recipe-record-open', ['open', url + '/recipe-target', ...recordingScope]);
   await run('recipe-record-text', ['text', ...recordingScope]);
   const recorded = await run('recipe-record-candidate', [
-    'recipe', 'record', ...recordingScope, '--id', 'recorded-fixture',
+    'recipe',
+    'record',
+    ...recordingScope,
+    '--id',
+    'recorded-fixture',
   ]);
   assert.equal(recorded.status, 'candidate');
   assert.equal(recorded.recordedSteps, 2);
@@ -1353,11 +1713,95 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
   const linted = await run('recipe-record-lint', ['recipe', 'lint', 'recorded-fixture']);
   assert.equal(linted.valid, true);
   const input = `url_1=${url}/recipe-target`;
-  await run('recipe-record-dry-run', ['recipe', 'validate', 'recorded-fixture', '--dry-run', input]);
+  await run('recipe-record-dry-run', [
+    'recipe',
+    'validate',
+    'recorded-fixture',
+    '--dry-run',
+    input,
+  ]);
   await run('recipe-record-validate', ['recipe', 'validate', 'recorded-fixture', input]);
   const replayed = await run('recipe-record-replay', ['recipe', 'run', 'recorded-fixture', input]);
   assert.match(JSON.stringify(replayed), /Recipe Target Heading/);
   await run('recipe-record-remove', ['recipe', 'rm', 'recorded-fixture']);
+  const interactive = await run('recipe-interactive-task', ['task', 'start', 'Interactive recipe']);
+  const interactiveScope = ['--task', interactive.task.id];
+  await run('recipe-interactive-start', ['recipe', 'record', 'start', ...interactiveScope]);
+  await run('recipe-interactive-open', ['open', url + '/recipe-interactive', ...interactiveScope]);
+  const interactiveObservation = await run('recipe-interactive-observe', [
+    'observe',
+    ...interactiveScope,
+  ]);
+  const recipeRef = (label) => {
+    const row = interactiveObservation.treeString.split('\n').find((line) => line.includes(label));
+    const match = /^\s*\[(\d+)\]/.exec(row ?? '');
+    assert.ok(match, `Missing an observed ref for ${label}.`);
+    return match[1];
+  };
+  const recordedFill = await run('recipe-interactive-fill', [
+    'fill',
+    recipeRef('Recipe name'),
+    'recording-only-value',
+    ...interactiveScope,
+  ]);
+  assert.ok(recordedFill.recordedLocator);
+  const recordedSelect = await run('recipe-interactive-select', [
+    'select',
+    recipeRef('Recipe flavor'),
+    'Mint',
+    ...interactiveScope,
+  ]);
+  assert.ok(recordedSelect.recordedLocator);
+  const recordedClick = await run('recipe-interactive-click', [
+    'click',
+    recipeRef('Apply recipe'),
+    ...interactiveScope,
+  ]);
+  assert.ok(recordedClick.recordedLocator);
+  await run('recipe-interactive-read', ['text', ...interactiveScope]);
+  const interactiveCandidate = await run('recipe-interactive-save', [
+    'recipe',
+    'record',
+    '--id',
+    'interactive-fixture',
+    ...interactiveScope,
+  ]);
+  assert.equal(interactiveCandidate.recordedSteps, 6);
+  await run('recipe-interactive-finish', ['task', 'finish', ...interactiveScope]);
+  const interactiveDefinition = await run('recipe-interactive-definition', [
+    'recipe',
+    'show',
+    'interactive-fixture',
+    '--definition',
+  ]);
+  assert.doesNotMatch(JSON.stringify(interactiveDefinition), /recording-only-value/);
+  const interactiveInputs = [
+    `url_1=${url}/recipe-interactive`,
+    'input_3=replayed-value',
+    'input_4=Mint',
+  ];
+  await run('recipe-interactive-lint', ['recipe', 'lint', 'interactive-fixture']);
+  await run('recipe-interactive-dry-run', [
+    'recipe',
+    'validate',
+    'interactive-fixture',
+    '--dry-run',
+    ...interactiveInputs,
+  ]);
+  const manualValidation = await run(
+    'recipe-interactive-manual-only',
+    ['recipe', 'validate', 'interactive-fixture', ...interactiveInputs],
+    1,
+  );
+  assert.equal(manualValidation.error.code, 'manual_validation_required');
+  const interactiveReplay = await run('recipe-interactive-replay', [
+    'recipe',
+    'run',
+    'interactive-fixture',
+    ...interactiveInputs,
+  ]);
+  assert.match(JSON.stringify(interactiveReplay), /replayed-value \/ Mint/);
+  await run('recipe-interactive-remove', ['recipe', 'rm', 'interactive-fixture']);
   await run('nav-after-recipe-tab', ['nav', url, ...tab]);
   await run('dialog-trigger', ['click', 'css:#dialog', ...tab], [0, 1, 4]);
   await run('dialog-accept', ['dialog', 'accept', ...tab]);

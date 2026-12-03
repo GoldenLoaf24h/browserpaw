@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { access, readFile, copyFile, lstat } from 'node:fs/promises';
+import { access, readFile, copyFile, lstat, open } from 'node:fs/promises';
 import { constants, lstatSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -25,12 +25,14 @@ import { readBridgeToken } from './server/token';
 import { pruneOutput } from './output-retention';
 import { isOfflineRecipeCommand } from './command-utils';
 import { isDiagnosticCommand, protectDiagnosticResult } from './diagnostic-redaction';
+import { appendEventLog } from './event-log';
 import type { CallToolResult } from 'chrome-mcp-shared';
 
 type Fields = Record<string, unknown>;
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
 type BackendResult = { content?: Block[]; structuredContent?: Fields; isError?: boolean };
 type BuildDirectorySource = 'explicit' | 'environment' | 'workspace' | 'managed';
+const MAX_COMMAND_INPUT_BYTES = 8 * 1024 * 1024;
 const disconnectedCodes = new Set([
   'extension_disconnected',
   'extension_not_connected',
@@ -49,11 +51,7 @@ function buildId(value: unknown): string | undefined {
 }
 
 async function readBuildMetadata(path: string): Promise<Fields | undefined> {
-  if (
-    process.platform === 'win32' &&
-    path.startsWith('\\\\') &&
-    !/^\\\\\?\\[a-z]:\\/i.test(path)
-  )
+  if (process.platform === 'win32' && path.startsWith('\\\\') && !/^\\\\\?\\[a-z]:\\/i.test(path))
     throw new Error('Build metadata must be stored on a local drive.');
   const { assertNoLinks } = require('./cli-files.cjs');
   assertNoLinks(path);
@@ -87,7 +85,11 @@ async function resolveBuildDirectory(explicit?: string): Promise<{
       try {
         const config = await readBuildMetadata(join(current, 'browserpaw.local.json'));
         const syncDirectory = config?.extensionSyncDir;
-        if (typeof syncDirectory === 'string' && syncDirectory.trim() && syncDirectory.length <= 4096)
+        if (
+          typeof syncDirectory === 'string' &&
+          syncDirectory.trim() &&
+          syncDirectory.length <= 4096
+        )
           return { comparedDir: resolve(current, syncDirectory.trim()), dirSource: 'workspace' };
         if (config) throw new Error('Missing extensionSyncDir.');
       } catch {
@@ -143,7 +145,9 @@ async function compareExtensionBuild(explicit: string | undefined, extension?: F
       workspaceWarning,
       buildMismatch &&
         'In chrome://extensions, confirm the loaded directory matches comparedDir before reloading. Otherwise pass --extension-dir DIR for the loaded extension.',
-    ].filter(Boolean).join(' ');
+    ]
+      .filter(Boolean)
+      .join(' ');
     return {
       ...diagnostics,
       expectedBuildId,
@@ -210,6 +214,30 @@ function writeReceipt(result: Fields, json: boolean) {
   console.log(JSON.stringify(json ? result : result.data, null, json ? undefined : 2));
 }
 
+function extractGlobalFlags(argv: string[]) {
+  let quiet = false;
+  let progress = false;
+  let terminated = false;
+  const remaining: string[] = [];
+  for (const token of argv) {
+    if (!terminated && token === '--') {
+      terminated = true;
+      remaining.push(token);
+      continue;
+    }
+    if (!terminated && token === '--quiet') {
+      quiet = true;
+      continue;
+    }
+    if (!terminated && token === '--progress') {
+      progress = true;
+      continue;
+    }
+    remaining.push(token);
+  }
+  return { argv: remaining, quiet, progress };
+}
+
 function writeRecipeList(command: string, data: Fields, json: boolean, requestId: string) {
   if (json) {
     writeReceipt({ ok: true, command, requestId, outcome: 'done', data }, true);
@@ -220,10 +248,19 @@ function writeRecipeList(command: string, data: Fields, json: boolean, requestId
     console.log('No matching BrowserPaw workflows.');
     return;
   }
-  console.log([
-    'ID\tSTATUS\tINPUTS\tCOMMAND',
-    ...entries.map((entry) => [entry.id, entry.status, Object.keys((entry.inputs as Fields) ?? {}).join(', ') || '-', entry.command].join('\t')),
-  ].join('\n'));
+  console.log(
+    [
+      'ID\tSTATUS\tINPUTS\tCOMMAND',
+      ...entries.map((entry) =>
+        [
+          entry.id,
+          entry.status,
+          Object.keys((entry.inputs as Fields) ?? {}).join(', ') || '-',
+          entry.command,
+        ].join('\t'),
+      ),
+    ].join('\n'),
+  );
 }
 
 function writeTabsTable(data: Fields) {
@@ -246,7 +283,9 @@ function writeTabsTable(data: Fields) {
   }
   const cell = (value: unknown) =>
     typeof value === 'string' || typeof value === 'number'
-      ? String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim() || '-'
+      ? String(value)
+          .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ')
+          .trim() || '-'
       : '-';
   console.log(
     [
@@ -258,7 +297,9 @@ function writeTabsTable(data: Fields) {
           typeof tab.active === 'boolean' ? (tab.active ? 'yes' : 'no') : '-',
           tab.title,
           tab.url,
-        ].map(cell).join('\t'),
+        ]
+          .map(cell)
+          .join('\t'),
       ),
       ...(data.truncated && typeof data.totalMatches === 'number'
         ? [`Showing ${tabs.length} of ${data.totalMatches} matching tabs.`]
@@ -279,9 +320,18 @@ function receiptDirectory(command: ParsedCommand, requestId: string) {
 
 async function saveOutput(result: BackendResult, command: ParsedCommand, requestId: string) {
   const revealed =
-    command.options.reveal === true && isDiagnosticCommand(command) ? resultData(result) : undefined;
+    command.options.reveal === true && isDiagnosticCommand(command)
+      ? resultData(result)
+      : undefined;
   if (isDiagnosticCommand(command))
     result = protectDiagnosticResult(command, result as CallToolResult, true) as BackendResult;
+  const data = resultData(result);
+  const failedReceipt =
+    result.isError === true ||
+    data?.ok === false ||
+    data?.success === false ||
+    ['failed', 'blocked', 'unknown', 'cancelled', 'error'].includes(String(data?.status ?? '')) ||
+    ['failed', 'blocked', 'unknown', 'cancelled'].includes(String(data?.outcome ?? ''));
   const directory = receiptDirectory(command, requestId);
   const { ensureDirectory, atomicWrite, assertNoLinks } = require('./cli-files.cjs');
   const rawPath = join(directory, 'result.json');
@@ -292,7 +342,11 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     return rawPath;
   };
   let resultPath =
-    Buffer.byteLength(raw, 'utf8') > 8000 || command.name === 'screenshot' ? saveRaw() : undefined;
+    (command.name !== 'task list' && Buffer.byteLength(raw, 'utf8') > 8000) ||
+    command.name === 'screenshot' ||
+    failedReceipt
+      ? saveRaw()
+      : undefined;
   let artifactNumber = 0;
   const references = new Map<string, Fields>();
   function save(block: Block, bytes: Buffer, stamp: string, extension: string) {
@@ -382,7 +436,6 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     }
     return value;
   }
-  const data = resultData(result);
   const content = result.content?.filter((block, index) => {
     if (!data || index !== 0 || block.type !== 'text') return true;
     try {
@@ -485,6 +538,16 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     }
   }
   if (resultPath) view.resultPath = resultPath;
+  appendEventLog({
+    type: 'command_completed',
+    requestId,
+    command: command.name,
+    ok: !failedReceipt,
+    ...(typeof data?.status === 'string' ? { status: data.status } : {}),
+    ...(typeof data?.code === 'string' ? { code: data.code } : {}),
+    ...(resultPath ? { resultPath } : {}),
+    ...(view.truncated === true ? { truncated: true } : {}),
+  });
   if (!revealed) return view;
   const { redacted: _redacted, ...receipt } = view;
   return { ...receipt, ...revealed, ...(view.outputPath ? { outputPath: view.outputPath } : {}) };
@@ -500,7 +563,7 @@ async function inputFor(command: ParsedCommand) {
           ? command.options.file
           : undefined;
   if (typeof file !== 'string') return undefined;
-  const data = file === '-' ? await readStdin() : await readFile(file, 'utf8');
+  const data = file === '-' ? await readCommandInput(process.stdin) : await readCommandFile(file);
   if (command.name === 'eval' || command.name === 'fill') return data;
   try {
     return JSON.parse(data) as unknown;
@@ -509,14 +572,28 @@ async function inputFor(command: ParsedCommand) {
   }
 }
 
-async function readStdin() {
-  let text = '';
-  process.stdin.setEncoding('utf8');
-  for await (const chunk of process.stdin) {
-    text += chunk;
-    if (text.length > 8 * 1024 * 1024) throw new Error('Input is too large.');
+async function readCommandFile(path: string) {
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    const file = await handle.stat();
+    if (!file.isFile()) throw new Error('Expected a regular input file.');
+    if (file.size > MAX_COMMAND_INPUT_BYTES) throw new Error('Input is too large (maximum 8 MiB).');
+    return await readCommandInput(handle.createReadStream({ end: MAX_COMMAND_INPUT_BYTES }));
+  } finally {
+    await handle.close();
   }
-  return text;
+}
+
+async function readCommandInput(source: AsyncIterable<Buffer | string>) {
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of source) {
+    const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    size += bytes.length;
+    if (size > MAX_COMMAND_INPUT_BYTES) throw new Error('Input is too large (maximum 8 MiB).');
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks, size).toString('utf8');
 }
 
 async function fileFingerprint(path: string): Promise<string | undefined> {
@@ -540,40 +617,35 @@ async function ensureHostMatchesCliVersion(): Promise<void> {
   const installation = await readFile(join(root, 'installation.json'), 'utf8')
     .then((value) => JSON.parse(value) as Fields)
     .catch(() => undefined);
-  const skillStale = installation?.skillStale === true;
-  if (!olderHost && !rebuiltHost && !skillStale) {
-    return;
-  }
-  if (skillStale) {
-    try {
-      const { syncInstalledHostFromDist } = await import('./cli-setup.js');
-      syncInstalledHostFromDist(root, __dirname, CURRENT_VERSION);
-    } catch {
-      return;
-    }
-    if (!olderHost && !rebuiltHost) return;
-  }
+  const hostDirectory = join(root, 'host');
+  const syncPending = () =>
+    lstat(join(hostDirectory, 'host-sync-pending')).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => error.code !== 'ENOENT',
+    );
+  const needsRepair = installation?.skillStale === true || (await syncPending());
+  const needsRestart = olderHost || rebuiltHost;
+  if (!needsRestart && !needsRepair) return;
   const stagedMatches = async (): Promise<boolean> => {
     const [version, fingerprint] = await Promise.all([
-      readFile(join(root, 'host', 'host-version.txt'), 'utf8').catch(() => ''),
-      readFile(join(root, 'host', 'host-fingerprint.txt'), 'utf8').catch(() => ''),
+      readFile(join(hostDirectory, 'host-version.txt'), 'utf8').catch(() => ''),
+      readFile(join(hostDirectory, 'host-fingerprint.txt'), 'utf8').catch(() => ''),
     ]);
     return (
       version.trim() === CURRENT_VERSION &&
-      (expectedFingerprint === undefined || fingerprint.trim() === expectedFingerprint)
+      (expectedFingerprint === undefined || fingerprint.trim() === expectedFingerprint) &&
+      !(await syncPending())
     );
   };
-  let readyToRestart = await stagedMatches();
-  if (!readyToRestart) {
+  if (needsRepair || !(await stagedMatches())) {
     try {
       const { syncInstalledHostFromDist } = await import('./cli-setup.js');
       syncInstalledHostFromDist(root, __dirname, CURRENT_VERSION);
     } catch {
       return;
     }
-    readyToRestart = await stagedMatches();
   }
-  if (!readyToRestart) return;
+  if (!needsRestart || !(await stagedMatches())) return;
   const restarted = await requestHost('restart', {}, 1500)
     .then((res) => res.status === 202)
     .catch(() => false);
@@ -599,7 +671,8 @@ async function ensureHostMatchesCliVersion(): Promise<void> {
 export async function runCommands(inputArgs: string[]): Promise<number> {
   const delegatedCode = await maybeDelegateToManagedCli(inputArgs);
   if (delegatedCode !== undefined) return delegatedCode;
-  const argv = inputArgs.slice();
+  const global = extractGlobalFlags(inputArgs.slice());
+  const argv = global.argv;
   if (argv[0] === '--json') {
     argv.shift();
     const end = argv.indexOf('--');
@@ -614,6 +687,54 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
   let update: ReturnType<typeof checkForCliUpdate> | undefined;
   const controller = new AbortController();
   const requestId = randomUUID();
+  let progressStopped = false;
+  let progressInFlight = false;
+  let progressTimer: NodeJS.Timeout | undefined;
+  let progressInterval: NodeJS.Timeout | undefined;
+  const stopProgress = () => {
+    progressStopped = true;
+    if (progressTimer) clearTimeout(progressTimer);
+    if (progressInterval) clearInterval(progressInterval);
+    progressTimer = undefined;
+    progressInterval = undefined;
+  };
+  const startProgress = () => {
+    if (global.quiet) return;
+    const sendHeartbeat = async () => {
+      if (progressStopped || progressInFlight) return;
+      progressInFlight = true;
+      try {
+        const response = await requestHost(`requests/${requestId}`, undefined, 1000);
+        if (!response.ok) {
+          await response.body?.cancel();
+          return;
+        }
+        const state = (await response.json()) as Fields;
+        if (progressStopped) return;
+        const elapsedMs =
+          typeof state.elapsedMs === 'number' && Number.isFinite(state.elapsedMs)
+            ? Math.max(0, state.elapsedMs)
+            : 0;
+        const stage = typeof state.stage === 'string' ? state.stage : 'running';
+        console.error(
+          `BrowserPaw ${command?.name ?? argv[0] ?? 'command'} is still running (${(elapsedMs / 1000).toFixed(1)}s, ${stage}).`,
+        );
+      } catch {
+        // Progress is best-effort and must not affect command execution.
+      } finally {
+        progressInFlight = false;
+      }
+    };
+    progressTimer = setTimeout(
+      () => {
+        void sendHeartbeat();
+        progressInterval = setInterval(() => void sendHeartbeat(), 5000);
+        progressInterval.unref?.();
+      },
+      global.progress ? 1000 : 5000,
+    );
+    progressTimer.unref?.();
+  };
   const interrupt = () => {
     if (!accepted) return;
     void requestHost('cancel', { requestId }, 1500)
@@ -771,7 +892,10 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     if (offlineRecipe) {
       const { runOfflineRecipeCommand } = await import('./recipe-offline.js');
       try {
-        const stdin = command.name === 'recipe lint' && command.operands[0] === '-' ? await readStdin() : undefined;
+        const stdin =
+          command.name === 'recipe lint' && command.operands[0] === '-'
+            ? await readCommandInput(process.stdin)
+            : undefined;
         const data = runOfflineRecipeCommand(command, stdin);
         writeReceipt({ ok: true, command: command.name, requestId, outcome: 'done', data }, json);
         return 0;
@@ -797,9 +921,9 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         writeRecipeList(
           command.name,
           listLearnedWorkflows(homeDir, {
-              includeCandidates: Boolean(command.options.all),
-              url,
-              query,
+            includeCandidates: Boolean(command.options.all),
+            url,
+            query,
           }),
           json,
           requestId,
@@ -812,9 +936,9 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         writeRecipeList(
           command.name,
           findLearnedWorkflows(homeDir, {
-              includeCandidates: Boolean(command.options.all),
-              url,
-              query,
+            includeCandidates: Boolean(command.options.all),
+            url,
+            query,
           }),
           json,
           requestId,
@@ -864,12 +988,21 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     }
     if (command.name === 'status') {
       if (command.operands.length)
-        return failure(2, 'invalid_arguments', 'Usage: browserpaw status [--extension-dir DIR] [--strict-build].');
+        return failure(
+          2,
+          'invalid_arguments',
+          'Usage: browserpaw status [--extension-dir DIR] [--strict-build].',
+        );
       const extensionDirectory = command.options['extension-dir'];
       if (typeof extensionDirectory === 'string' && !extensionDirectory.trim())
         return failure(2, 'invalid_arguments', '--extension-dir requires a non-empty directory.');
       await ensureHostMatchesCliVersion();
-      const response = await requestHost('status', undefined, 4000);
+      const fresh = command.options['strict-build'] === true;
+      let response = await requestHost(fresh ? 'status?fresh=1' : 'status', undefined, 4000);
+      if (fresh && (response.status === 404 || response.status === 405)) {
+        await response.body?.cancel();
+        response = await requestHost('status', undefined, 4000);
+      }
       if (!response.ok) return failure(3, 'host_unavailable', 'Cannot read the local host status.');
       const data = (await response.json()) as Fields;
       if (!data.connected)
@@ -942,12 +1075,14 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     }
     process.once('SIGINT', interrupt);
     accepted = true;
+    startProgress();
     const response = await requestHost(
       'run',
       { requestId, argv, input },
       360000,
       controller.signal,
     );
+    stopProgress();
     const body = (await response.json()) as {
       result?: BackendResult;
       code?: string;
@@ -962,12 +1097,15 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     if (!body.result || !Array.isArray(body.result.content))
       throw new Error('Invalid local host receipt.');
     const result = (knownResult = body.result);
-    const data = resultData(result);
+    const displayResult = isDiagnosticCommand(command)
+      ? (protectDiagnosticResult(command, result as CallToolResult) as BackendResult)
+      : result;
+    const data = resultData(displayResult);
     const errorText =
       typeof data?.error === 'string'
         ? data.error
         : String(
-            result.content?.find((block) => block.type === 'text')?.text ??
+            displayResult.content?.find((block) => block.type === 'text')?.text ??
               'Browser operation failed.',
           );
     let view: Fields;
@@ -1034,6 +1172,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       return failure(3, 'host_unavailable', message);
     return failure(4, 'outcome_unknown', message);
   } finally {
+    stopProgress();
     process.removeListener('SIGINT', interrupt);
     if (knownResult && command) {
       const directory = receiptDirectory(command, requestId);

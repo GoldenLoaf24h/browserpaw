@@ -6,6 +6,8 @@ import type {
   BrowserTaskSummary,
   TaskLedger,
   TaskPage,
+  TaskActionEvent,
+  TaskTelemetrySummary,
 } from './browser-task-types';
 
 export type PageLeaseConflictKind = 'other_task' | 'same_task_duplicate' | 'same_task_existing';
@@ -37,6 +39,8 @@ export function pageInventory(page: TaskPage): BrowserTaskPageInventory {
 }
 
 export function taskInventory(task: BrowserTask): BrowserTaskInventory {
+  const timeline = task.timeline || [];
+  const status = taskStaleness(task);
   return {
     id: task.id,
     name: task.name,
@@ -54,10 +58,41 @@ export function taskInventory(task: BrowserTask): BrowserTaskInventory {
     pages: task.pages.map(pageInventory),
     pendingCreations: task.pendingCreations,
     downloads: task.downloads || [],
+    timeline,
+    telemetrySummary: summarizeTaskTimeline(timeline),
+    ageMs: status.ageMs,
+    ...(status.stale ? { stale: true, staleReason: status.reason } : {}),
+  };
+}
+
+export function summarizeTaskTimeline(events: TaskActionEvent[]): TaskTelemetrySummary {
+  let failedCount = 0;
+  let unknownCount = 0;
+  let totalActionMs = 0;
+  let slowest: TaskTelemetrySummary['slowestAction'];
+  for (const event of events) {
+    totalActionMs += Math.max(0, event.durationMs || 0);
+    if (event.outcome === 'failed' || event.outcome === 'blocked') failedCount += 1;
+    else if (event.outcome === 'unknown') unknownCount += 1;
+    if (!slowest || event.durationMs > slowest.durationMs) {
+      slowest = {
+        requestId: event.requestId,
+        action: event.action,
+        durationMs: event.durationMs,
+      };
+    }
+  }
+  return {
+    actionCount: events.length,
+    failedCount,
+    unknownCount,
+    totalActionMs,
+    ...(slowest ? { slowestAction: slowest } : {}),
   };
 }
 
 export function taskSummary(task: BrowserTask): BrowserTaskSummary {
+  const status = taskStaleness(task);
   return {
     id: task.id,
     name: task.name,
@@ -73,7 +108,34 @@ export function taskSummary(task: BrowserTask): BrowserTaskSummary {
     ...(task.pendingCreations.length > 0
       ? { pendingCreationCount: task.pendingCreations.length }
       : {}),
+    ageMs: status.ageMs,
+    ...(status.stale ? { stale: true, staleReason: status.reason } : {}),
   };
+}
+
+export function taskStaleness(
+  task: BrowserTask,
+  now = Date.now(),
+): { ageMs: number; stale: boolean; reason?: string } {
+  const anchor =
+    task.status === 'finished'
+      ? (task.finishedAt ?? task.updatedAt ?? task.createdAt)
+      : task.status === 'cancelled'
+        ? (task.cancelledAt ?? task.updatedAt ?? task.createdAt)
+        : (task.updatedAt ?? task.createdAt);
+  const ageMs = Math.max(0, now - anchor);
+  if (task.status === 'active') {
+    return ageMs > 24 * 60 * 60 * 1000
+      ? { ageMs, stale: true, reason: 'active_without_recent_activity' }
+      : { ageMs, stale: false };
+  }
+  if (ageMs > 7 * 24 * 60 * 60 * 1000) {
+    return { ageMs, stale: true, reason: 'terminal_older_than_7d' };
+  }
+  if (!task.browserInstanceId && ageMs > 24 * 60 * 60 * 1000) {
+    return { ageMs, stale: true, reason: 'missing_browser_instance' };
+  }
+  return { ageMs, stale: false };
 }
 
 export function activeOwnedPages(task: BrowserTask): TaskPage[] {

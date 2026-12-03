@@ -66,6 +66,52 @@ describe('CLI host transport', () => {
     expect((await post(['chrome_navigate'])).status).toBe(400);
   });
 
+  it('shares extension status probes and invalidates cached builds after refresh or disconnect', async () => {
+    const status = (query = '') =>
+      fetch(`http://127.0.0.1:${server.port}/v1/status${query}`, {
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      }).then((response) => response.json());
+    const payload = (buildId: string) => ({ manifestVersion: '5.1.0', buildId });
+    let buildId = 'paw-first';
+    extensionCall.mockImplementation(async () => extensionPayload(payload(buildId)));
+    try {
+      const initial = await Promise.all([status(), status()]);
+      expect(initial).toEqual(
+        Array.from({ length: 2 }, () =>
+          expect.objectContaining({
+            connected: true,
+            extension: payload('paw-first'),
+          }),
+        ),
+      );
+      expect(extensionCall).toHaveBeenCalledTimes(1);
+
+      buildId = 'paw-reloaded';
+      expect(await status()).toMatchObject({ extension: { buildId: 'paw-first' } });
+      expect(await status('?fresh=1')).toMatchObject({ extension: { buildId: 'paw-reloaded' } });
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3000);
+      try {
+        buildId = 'paw-expired';
+        expect(await status()).toMatchObject({ extension: { buildId: 'paw-expired' } });
+      } finally {
+        clock.mockRestore();
+      }
+
+      host.isConnected = false;
+      const disconnected = await status();
+      expect(disconnected).toMatchObject({ connected: false });
+      expect(disconnected).not.toHaveProperty('extension');
+      host.isConnected = true;
+      buildId = 'paw-reconnected';
+      expect(await status()).toMatchObject({ extension: { buildId: 'paw-reconnected' } });
+      expect(extensionCall).toHaveBeenCalledTimes(4);
+    } finally {
+      host.isConnected = true;
+      server.setNativeHost({ isConnected: false } as NativeMessagingHost);
+      server.setNativeHost(host);
+    }
+  });
+
   it('preserves uncertain outcomes and rejects a concurrent command on the same page', async () => {
     let release!: () => void;
     let entered!: () => void;
@@ -456,6 +502,104 @@ describe('CLI host transport', () => {
       await holder.stop();
     }
   });
+
+  it('reports in-flight request stages and removes completed request state', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    dispatch.mockClear();
+    dispatch.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [], structuredContent: { ok: true } };
+    });
+    const requestId = randomUUID();
+    const request = post(['wait', '--text', 'fixture', '--tab', '9'], requestId);
+    try {
+      await started;
+      const statusResponse = await fetch(
+        `http://127.0.0.1:${server.port}/v1/requests/${requestId}`,
+        { headers: { 'x-browserpaw-token': getBridgeToken() } },
+      );
+      expect(statusResponse.status).toBe(200);
+      expect(await statusResponse.json()).toMatchObject({
+        requestId,
+        command: 'wait',
+        stage: 'dispatching',
+        elapsedMs: expect.any(Number),
+        stages: [{ stage: 'dispatching', at: expect.any(Number) }],
+      });
+      const missing = await fetch(`http://127.0.0.1:${server.port}/v1/requests/${randomUUID()}`, {
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      });
+      expect(missing.status).toBe(404);
+    } finally {
+      release();
+    }
+    expect((await request).status).toBe(200);
+    const completed = await fetch(`http://127.0.0.1:${server.port}/v1/requests/${requestId}`, {
+      headers: { 'x-browserpaw-token': getBridgeToken() },
+    });
+    expect(completed.status).toBe(404);
+  });
+
+  it('prints a stage heartbeat for explicit progress and suppresses it with --quiet', async () => {
+    const previousHome = process.env.BROWSERPAW_HOME;
+    const previousPort = process.env.BROWSERPAW_PORT;
+    const previousNoUpdate = process.env.BROWSERPAW_NO_UPDATE_CHECK;
+    const previousNoAutoUpdate = process.env.BROWSERPAW_NO_AUTO_UPDATE;
+    process.env.BROWSERPAW_HOME = join(directory, '.browserpaw');
+    process.env.BROWSERPAW_PORT = String(server.port);
+    process.env.BROWSERPAW_NO_UPDATE_CHECK = '1';
+    process.env.BROWSERPAW_NO_AUTO_UPDATE = '1';
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const stderr: string[] = [];
+    const stderrSpy = jest.spyOn(console, 'error').mockImplementation((...args) => {
+      stderr.push(args.map(String).join(' '));
+    });
+    const slowDispatch = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return { content: [], structuredContent: { ok: true } };
+    };
+    dispatch.mockClear();
+    dispatch.mockImplementation(slowDispatch);
+    try {
+      expect(
+        await runCommands(['wait', '--text', 'fixture', '--tab', '9', '--progress', '--json']),
+      ).toBe(0);
+      expect(stderr.join('\n')).toMatch(/still running \(\d+\.\ds, dispatching\)/);
+      stderr.length = 0;
+      expect(
+        await runCommands([
+          'wait',
+          '--text',
+          'fixture',
+          '--tab',
+          '9',
+          '--progress',
+          '--quiet',
+          '--json',
+        ]),
+      ).toBe(0);
+      expect(stderr).toEqual([]);
+    } finally {
+      stdout.mockRestore();
+      stderrSpy.mockRestore();
+      if (previousHome === undefined) delete process.env.BROWSERPAW_HOME;
+      else process.env.BROWSERPAW_HOME = previousHome;
+      if (previousPort === undefined) delete process.env.BROWSERPAW_PORT;
+      else process.env.BROWSERPAW_PORT = previousPort;
+      if (previousNoUpdate === undefined) delete process.env.BROWSERPAW_NO_UPDATE_CHECK;
+      else process.env.BROWSERPAW_NO_UPDATE_CHECK = previousNoUpdate;
+      if (previousNoAutoUpdate === undefined) delete process.env.BROWSERPAW_NO_AUTO_UPDATE;
+      else process.env.BROWSERPAW_NO_AUTO_UPDATE = previousNoAutoUpdate;
+    }
+  }, 10000);
 
   it('keeps CLI task list compact inline without leaking page or download URLs', async () => {
     const storageDir = mkdtempSync(join(tmpdir(), 'browserpaw-cli-task-list-'));

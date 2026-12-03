@@ -224,6 +224,7 @@ describe('BrowserPaw setup transaction', () => {
     mockRequestHost.mockImplementation(async () =>
       Response.json({ connected: true, extension: { manifestVersion: '4.0.0' } }),
     );
+    mockRequestHost.mockResolvedValueOnce(new Response(null, { status: 404 }));
     await expect(manageInstallation(parseCommand(['doctor']), requestHost)).resolves.toMatchObject({
       registrationScope: 'system',
       nodeAvailable: false,
@@ -232,12 +233,17 @@ describe('BrowserPaw setup transaction', () => {
         { browser: 'chromium', registered: false, errors: ['manifest_type', 'allowed_origins'] },
       ],
     });
+    expect(mockRequestHost.mock.calls.slice(-2)).toEqual([
+      ['status?fresh=1', undefined, 4000],
+      ['status', undefined, 4000],
+    ]);
     await expect(
       manageInstallation(parseCommand(['doctor', '--fix']), requestHost),
     ).resolves.toMatchObject({
       nodeAvailable: true,
       registeredBrowsers: [{ browser: 'chromium', registered: true, errors: [] }],
     });
+    expect(mockRequestHost).toHaveBeenLastCalledWith('status?fresh=1', undefined, 4000);
     fs.writeFileSync(path.join(homeDir, 'tasks.json'), '{}\n');
     await expect(
       manageInstallation(parseCommand(['uninstall']), requestHost),
@@ -293,6 +299,7 @@ describe('BrowserPaw setup transaction', () => {
     expect(fs.existsSync(path.join(homeDir, 'installation.json'))).toBe(false);
     expect(fs.existsSync(path.join(homeDir, 'host', 'host-version.txt'))).toBe(false);
     expect(fs.existsSync(path.join(homeDir, 'host', 'host-fingerprint.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(homeDir, 'host', 'host-sync-pending'))).toBe(true);
 
     recipesFail = false;
     await manageInstallation(parseCommand(['setup', '--no-skill']), requestHost);
@@ -303,6 +310,7 @@ describe('BrowserPaw setup transaction', () => {
       fs.readFileSync(path.join(homeDir, 'host', 'host-fingerprint.txt'), 'utf8').trim(),
     ).toMatch(/^[0-9a-f]{16}$/);
     expect(fs.existsSync(path.join(homeDir, 'host', 'recipes', 'example.json'))).toBe(true);
+    expect(fs.existsSync(path.join(homeDir, 'host', 'host-sync-pending'))).toBe(false);
   });
 
   it('keeps the recorded version and marks the skill stale when an installed skill upgrade fails', async () => {
@@ -346,6 +354,13 @@ describe('BrowserPaw setup transaction', () => {
     expect(updated.version).toBe('5.0.0');
     expect(updated.skillStale).toBe(true);
     expect(updated.skillSyncError).toContain('simulated stale skill upgrade failure');
+    expect(fs.existsSync(path.join(homeDir, 'host', 'host-sync-pending'))).toBe(true);
+
+    mockedUpgradeInstalledSkill.mockReset();
+    await expect(manageInstallation(parseCommand(['setup']), requestHost)).resolves.toMatchObject({
+      installed: true,
+    });
+    expect(fs.existsSync(path.join(homeDir, 'host', 'host-sync-pending'))).toBe(false);
   });
 
   it('preserves the recorded skill scope on repeat setup', async () => {

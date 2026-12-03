@@ -52,6 +52,81 @@ describe('BrowserPaw CLI dispatch regressions', () => {
     rmSync(homeDir, { recursive: true, force: true });
   });
 
+  it('passes an explicit task page budget and rejects values outside its integer range', async () => {
+    const dispatch = (...args: string[]) =>
+      dispatchCommand(
+        parseCommand(['task', 'start', 'Scoped research', ...args]),
+        AbortSignal.timeout(1000),
+      );
+    mockedBrowserCall.mockResolvedValueOnce(result({ ok: true }));
+    await dispatch('--max-pages', '32', '--allow-domain', 'example.test');
+    expect(mockedBrowserCall).toHaveBeenCalledWith(
+      'chrome_task',
+      { action: 'start', name: 'Scoped research', maxPages: 32, allowDomains: ['example.test'] },
+      'browserpaw-cli:',
+      expect.any(AbortSignal),
+    );
+    for (const invalid of ['0', '33', '-1', '2.5', 'many']) {
+      await expect(dispatch('--max-pages', invalid)).rejects.toThrow(/Page budget.*1 to 32/);
+    }
+    expect(mockedBrowserCall).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, { allowDomains: ['example.test'], denyDomains: ['private.example.test'] }])(
+    'reports the effective task policy and page budget in structured status (%j)',
+    async (policy) => {
+      const id = '01234567-89ab-4cde-8f01-23456789abcd';
+      mockedBrowserCall.mockResolvedValueOnce(
+        result({ ok: true, task: { id, maxPages: 5, policy } }),
+      );
+      const status = await dispatchCommand(
+        parseCommand(['task', 'status', id]),
+        AbortSignal.timeout(1000),
+      );
+      expect(status.structuredContent).toMatchObject({
+        ok: true,
+        task: { id, maxPages: 5, domainPolicy: policy ?? { allowDomains: [], denyDomains: [] } },
+      });
+      if (policy) expect(status.structuredContent?.task).toMatchObject({ policy });
+    },
+  );
+
+  it.each([
+    {
+      argv: ['fill', 'text:Account', 'replacement'],
+      action: { targetText: 'Account', value: 'replacement', clear: true },
+    },
+    {
+      argv: ['fill', 'role:textbox:Account', ''],
+      action: { targetText: 'Account', role: 'textbox', value: '', clear: true },
+    },
+    {
+      argv: ['select', 'role:combobox:Color', 'green'],
+      action: { targetText: 'Color', role: 'combobox', value: 'green', selectValues: ['green'] },
+    },
+    {
+      argv: ['select', 'role:listbox:Colors', 'green', 'blue'],
+      action: {
+        targetText: 'Colors',
+        role: 'listbox',
+        value: 'green',
+        selectValues: ['green', 'blue'],
+      },
+    },
+  ])('keeps target text separate from the replayed value for $argv', async ({ argv, action }) => {
+    mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
+    await dispatchCommand(
+      parseCommand([...argv, '--tab', '12', '--frame', '0']),
+      AbortSignal.timeout(1000),
+    );
+    expect(mockedBrowserCall).toHaveBeenCalledWith(
+      'chrome_batch_actions',
+      { tabId: 12, actions: [{ type: 'fill', exact: true, frameId: 0, ...action }] },
+      'cli-tab:12',
+      expect.any(AbortSignal),
+    );
+  });
+
   it('requires task context and rejects a narrower tab or frame for task resume', async () => {
     const id = '01234567-89ab-4cde-8f01-23456789abcd';
     const resume = (...args: string[]) =>
@@ -133,7 +208,16 @@ describe('BrowserPaw CLI dispatch regressions', () => {
     mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
     const dispatch = (...args: string[]) =>
       dispatchCommand(parseCommand(args), new AbortController().signal);
-    await dispatch('eval', '42', '--task', id, '--max-bytes', '1000', '--observe', '--allow-navigation');
+    await dispatch(
+      'eval',
+      '42',
+      '--task',
+      id,
+      '--max-bytes',
+      '1000',
+      '--observe',
+      '--allow-navigation',
+    );
     expect(mockedBrowserCall).toHaveBeenCalledWith(
       'chrome_javascript',
       expect.objectContaining({

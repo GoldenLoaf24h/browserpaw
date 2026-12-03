@@ -1,4 +1,4 @@
-import { describe, expect, test, jest } from '@jest/globals';
+import { afterEach, describe, expect, test, jest } from '@jest/globals';
 import os from 'os';
 import path from 'path';
 if (!process.env.BROWSERPAW_HOME) {
@@ -6,6 +6,11 @@ if (!process.env.BROWSERPAW_HOME) {
 }
 import { NativeMessagingHost } from './native-messaging-host';
 import { stdout } from 'process';
+
+afterEach(() => {
+  jest.useRealTimers();
+  jest.restoreAllMocks();
+});
 
 describe('Native Messaging Chunking Tests (Task B8)', () => {
   test('reassembles incoming chunks split into multiple messages', async () => {
@@ -107,6 +112,23 @@ describe('Native Messaging Chunking Tests (Task B8)', () => {
     }
   });
 
+  test('waits for drain and writes multipart and queued messages in order', () => {
+    const host = new NativeMessagingHost();
+    const write = jest.spyOn(stdout, 'write').mockReturnValueOnce(false).mockReturnValue(true);
+    host.sendMessage({ type: 'large', payload: 'x'.repeat(1024 * 1000) });
+    host.sendMessage({ type: 'ping' });
+    expect(write).toHaveBeenCalledTimes(1);
+    stdout.emit('drain');
+    const frames = write.mock.calls.map(([frame]) =>
+      JSON.parse((frame as Buffer).subarray(4).toString()),
+    );
+    expect(frames).toEqual([
+      expect.objectContaining({ index: 0, total: 2 }),
+      expect.objectContaining({ index: 1, total: 2 }),
+      { type: 'ping' },
+    ]);
+  });
+
   test('ARCH-04: envelopes for 400,000 Chinese characters must strictly never exceed 1MB UTF-8 ceiling', () => {
     const host = new NativeMessagingHost();
     const stdoutSpy = jest.spyOn(stdout, 'write').mockImplementation((() => true) as any);
@@ -189,8 +211,8 @@ describe('Native Messaging Chunking Tests (Task B8)', () => {
     const host = new NativeMessagingHost();
     const handleMessageSpy = jest.spyOn(host as any, 'handleMessage');
 
-    const msgA = { type: 'stream_A', payload: 'AAA'.repeat(1000) };
-    const msgB = { type: 'stream_B', payload: 'BBB'.repeat(1000) };
+    const msgA = { type: 'stream_A', responseToRequestId: 'reply-A', payload: 'AAA'.repeat(1000) };
+    const msgB = { type: 'stream_B', responseToRequestId: 'reply-B', payload: 'BBB'.repeat(1000) };
     const strA = JSON.stringify(msgA);
     const strB = JSON.stringify(msgB);
 
@@ -237,62 +259,61 @@ describe('Native Messaging Chunking Tests (Task B8)', () => {
     expect(reassembledB![0]).toEqual(msgB);
   });
 
-  test('ARCH-04: handles duplicate chunks idempotently and cleans up on chunk timeout', async () => {
+  test.each([
+    [{ index: 0 }, 'Duplicate or inconsistent Native Messaging chunk'],
+    [{ index: 2 }, 'Invalid Native Messaging chunk envelope'],
+    [{ index: 1.5 }, 'Invalid Native Messaging chunk envelope'],
+    [{ index: 1, total: 3 }, 'Duplicate or inconsistent Native Messaging chunk'],
+  ])(
+    'rejects malformed chunk sequences without processing later fragments (%j)',
+    async (invalid, reason) => {
+      const host = new NativeMessagingHost();
+      const handle = jest.spyOn(host as any, 'handleMessage');
+      const sendError = jest.spyOn(host as any, 'sendError').mockImplementation(() => undefined);
+      const first = {
+        __chunked__: true,
+        chunkId: 'invalid-chunks',
+        index: 0,
+        total: 2,
+        chunk: '{"type":',
+      };
+      const last = { ...first, index: 1, chunk: '"ping"}' };
+      await (host as any).handleMessage(first);
+      await (host as any).handleMessage({ ...last, ...invalid });
+      await (host as any).handleMessage(last);
+      expect(handle).toHaveBeenCalledTimes(3);
+      expect(sendError).toHaveBeenCalledTimes(1);
+      expect(sendError).toHaveBeenCalledWith(reason);
+      expect((host as any).incomingChunks.size).toBe(0);
+    },
+  );
+
+  test('rejects a pending action with an incomplete chunked response on expiry', async () => {
     jest.useFakeTimers();
     const host = new NativeMessagingHost();
-    const handleMessageSpy = jest.spyOn(host as any, 'handleMessage');
-
-    const fullPayload = { type: 'dup_test', data: 'content' };
-    const serialized = JSON.stringify(fullPayload);
-    const chunkId = 'test-dup-uuid';
-
-    // Send chunk 0 twice (duplicate)
-    await (host as any).handleMessage({
-      __chunked__: true,
-      chunkId,
-      index: 0,
-      total: 2,
-      chunk: serialized.slice(0, 10),
+    host.isConnected = true;
+    const write = jest.spyOn(stdout, 'write').mockReturnValue(true);
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const result = host.sendRequestToExtensionAndWait({}, 'call_tool', 120000);
+    const rejected = expect(result).rejects.toMatchObject({
+      code: 'native_chunk_invalid',
+      requestDispatched: true,
+      message: 'Incomplete Native Messaging message expired',
     });
-    await (host as any).handleMessage({
-      __chunked__: true,
-      chunkId,
-      index: 0,
-      total: 2,
-      chunk: serialized.slice(0, 10),
-    });
-
-    // Should not resolve early
-    expect(handleMessageSpy).toHaveBeenCalledTimes(2);
-
-    // Now send chunk 1 to complete
-    await (host as any).handleMessage({
-      __chunked__: true,
-      chunkId,
-      index: 1,
-      total: 2,
-      chunk: serialized.slice(10),
-    });
-
-    // Must resolve correctly with original payload despite duplicate chunk 0
-    const calls = handleMessageSpy.mock.calls;
-    const resolvedCall = calls.find((c: any) => c[0]?.type === 'dup_test');
-    expect(resolvedCall).toBeDefined();
-    expect(resolvedCall![0]).toEqual(fullPayload);
-
-    // Test timeout cleanup of incomplete chunks
+    const { requestId } = JSON.parse((write.mock.calls[0][0] as Buffer).subarray(4).toString());
     await (host as any).handleMessage({
       __chunked__: true,
       chunkId: 'timeout-uuid',
       index: 0,
       total: 2,
       chunk: 'partial',
+      responseToRequestId: requestId,
     });
     expect((host as any).incomingChunks.has('timeout-uuid')).toBe(true);
-
-    // Advance timers by 35 seconds
-    jest.advanceTimersByTime(35000);
+    jest.advanceTimersByTime(30000);
+    await rejected;
     expect((host as any).incomingChunks.has('timeout-uuid')).toBe(false);
-    jest.useRealTimers();
+    expect((host as any).pendingRequests.size).toBe(0);
+    expect(write).toHaveBeenCalledTimes(1);
   });
 });

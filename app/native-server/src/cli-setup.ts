@@ -7,6 +7,7 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -40,6 +41,7 @@ import {
 } from './cli-extension-install';
 import { installSkill, upgradeInstalledSkill, type InstalledSkillScope } from './skill-install';
 import { loadLearnedWorkflows, syncLearnedRouting } from './learned-recipes';
+import { ensureInitialPreferences } from './preferences';
 import type { requestHost as hostRequest } from './command-client';
 
 const installationRoot = () =>
@@ -69,10 +71,114 @@ interface Installation {
   systemRegistration?: boolean;
 }
 
+interface PluginCacheDrift {
+  ecosystem: 'codex' | 'claude' | 'dsh' | 'hermes';
+  name: string;
+  version: string;
+  path: string;
+}
+
+const PLUGIN_PACKAGE_NAMES = new Set([
+  'browserpaw',
+  'browserpaw-claude',
+  'dsh-browserpaw',
+  'browserpaw-hermes',
+]);
+
+function scanPluginCaches(): { scanned: number; drift: PluginCacheDrift[] } {
+  const home = homedir();
+  const roots: Array<{ ecosystem: PluginCacheDrift['ecosystem']; path: string; depth: number }> = [
+    {
+      ecosystem: 'codex',
+      path: join(home, '.codex', 'plugins', 'cache', 'browserpaw', 'browserpaw'),
+      depth: 1,
+    },
+    { ecosystem: 'claude', path: join(home, '.claude', 'plugins'), depth: 3 },
+    { ecosystem: 'dsh', path: join(home, '.ds-bot', 'profiles'), depth: 5 },
+    { ecosystem: 'dsh', path: join(home, '.dsh', 'profiles'), depth: 5 },
+    { ecosystem: 'hermes', path: join(home, '.hermes'), depth: 4 },
+  ];
+  const drift: PluginCacheDrift[] = [];
+  let scanned = 0;
+  let visited = 0;
+  const seenRoots = new Set<string>();
+
+  const walk = (
+    ecosystem: PluginCacheDrift['ecosystem'],
+    directory: string,
+    depth: number,
+    maxDepth: number,
+  ) => {
+    if (visited++ > 4000 || depth > maxDepth) return;
+    let entries: Array<{
+      name: string;
+      isFile(): boolean;
+      isDirectory(): boolean;
+      isSymbolicLink(): boolean;
+    }>;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const packageFile = entries.find((entry) => entry.isFile() && entry.name === 'package.json');
+    if (packageFile) {
+      try {
+        const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'));
+        if (
+          typeof manifest?.name === 'string' &&
+          typeof manifest?.version === 'string' &&
+          PLUGIN_PACKAGE_NAMES.has(manifest.name)
+        ) {
+          scanned += 1;
+          if (manifest.version !== CURRENT_VERSION) {
+            drift.push({
+              ecosystem,
+              name: manifest.name,
+              version: manifest.version,
+              path: directory,
+            });
+          }
+          return;
+        }
+      } catch {}
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (entry.name === '.git' || entry.name === '.cache') continue;
+      walk(ecosystem, join(directory, entry.name), depth + 1, maxDepth);
+    }
+  };
+
+  for (const root of roots) {
+    let resolved: string;
+    try {
+      resolved = realpathSync(root.path);
+    } catch {
+      continue;
+    }
+    if (seenRoots.has(resolved)) continue;
+    seenRoots.add(resolved);
+    walk(root.ecosystem, resolved, 0, root.depth);
+  }
+  return { scanned, drift };
+}
+
 function readJson(path: string) {
   assertNoLinks(path);
   if (!existsSync(path)) return undefined;
   return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+function hasLearnedData(root: string): boolean {
+  for (const directory of ['skills', 'recipes']) {
+    try {
+      if (readdirSync(join(root, directory)).some((name) => name.endsWith('.json'))) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
 }
 
 function writeJson(path: string, value: unknown) {
@@ -204,6 +310,7 @@ function installHost(
     .update(readFileSync(join(sourceDir, 'host.cjs')))
     .digest('hex')
     .slice(0, 16);
+  replaceHostFile(destination, 'host-sync-pending', Buffer.from('pending\n'), 0o600);
   for (const file of files) {
     const source = join(sourceDir, file);
     replaceHostFile(destination, file, readFileSync(source), statSync(source).mode & 0o777);
@@ -222,15 +329,12 @@ function installHost(
   return { version, fingerprint };
 }
 
-function writeHostIdentity(
-  root: string,
-  host: ReturnType<typeof installHost>,
-  skillStale: boolean,
-) {
+function finishHostSync(root: string, host: ReturnType<typeof installHost>, skillStale: boolean) {
   if (skillStale) return;
   const destination = join(root, 'host');
   replaceHostFile(destination, 'host-fingerprint.txt', Buffer.from(host.fingerprint + '\n'), 0o600);
   replaceHostFile(destination, 'host-version.txt', Buffer.from(host.version + '\n'), 0o600);
+  rmSync(join(destination, 'host-sync-pending'), { force: true });
 }
 
 function checkSystemRuntime(root: string) {
@@ -274,23 +378,30 @@ export function syncInstalledHostFromDist(
     ]);
     let skillVersion = current.skillVersion;
     const skillErrors: string[] = [];
-    if (current.skillMode === 'managed' && existsSync(join(skillSourceDir, 'SKILL.md'))) {
-      for (const candidate of skillPaths) {
-        try {
-          const upgraded = upgradeInstalledSkill(candidate, { sourceDir: skillSourceDir, version });
-          if (upgraded) skillVersion = upgraded.version;
-        } catch (error) {
-          skillErrors.push(`${candidate}: ${error instanceof Error ? error.message : error}`);
+    if (current.skillMode === 'managed' && skillPaths.size > 0) {
+      if (!existsSync(join(skillSourceDir, 'SKILL.md'))) {
+        skillErrors.push('The packaged BrowserPaw Skill is missing.');
+      } else {
+        for (const candidate of skillPaths) {
+          try {
+            const upgraded = upgradeInstalledSkill(candidate, {
+              sourceDir: skillSourceDir,
+              version,
+            });
+            if (upgraded) skillVersion = upgraded.version;
+          } catch (error) {
+            skillErrors.push(`${candidate}: ${error instanceof Error ? error.message : error}`);
+          }
         }
       }
     }
+    ensureInitialPreferences(root, true);
     try {
       syncLearnedRouting(root, [...skillPaths]);
     } catch (error) {
       skillErrors.push(`routing: ${error instanceof Error ? error.message : error}`);
     }
     const skillStale = skillErrors.length > 0;
-    writeHostIdentity(root, host, skillStale);
     writeJson(recordPath, {
       ...current,
       version: skillStale ? current.version : version,
@@ -302,6 +413,7 @@ export function syncInstalledHostFromDist(
       extensionDigest: extension?.digest ?? current.extensionDigest,
       extensionUnmanaged: extension?.digest ? undefined : current.extensionUnmanaged,
     });
+    finishHostSync(root, host, skillStale);
     return true;
   } finally {
     unlock();
@@ -396,7 +508,12 @@ export async function manageInstallation(
     }
     const installedHost = existsSync(join(root, 'host', 'host.cjs'));
     const extension = join(root, 'extension');
-    const host = await requestHost('status', undefined, 4000)
+    const host = await requestHost('status?fresh=1', undefined, 4000)
+      .then(async (response) => {
+        if (response.status !== 404 && response.status !== 405) return response;
+        await response.body?.cancel();
+        return requestHost('status', undefined, 4000);
+      })
       .then(async (response) => (response.ok ? await response.json() : undefined))
       .catch(() => undefined);
     const learnedCount = loadLearnedWorkflows(root, { includeCandidates: false }).length;
@@ -497,6 +614,17 @@ export async function manageInstallation(
         'registration_invalid',
         'Run browserpaw doctor --fix to repair Native Messaging registration.',
       );
+    const pluginCaches = scanPluginCaches();
+    if (pluginCaches.drift.length > 0) {
+      const summary = pluginCaches.drift
+        .slice(0, 4)
+        .map((entry) => `${entry.name}@${entry.version} (${entry.ecosystem})`)
+        .join(', ');
+      addIssue(
+        'plugin_cache_version_mismatch',
+        `Plugin caches are not on ${CURRENT_VERSION}: ${summary}. Reinstall the current plugin build or run setup.`,
+      );
+    }
     return {
       installed: previous?.version,
       ...(previous?.hostVersion ? { hostVersion: previous.hostVersion } : {}),
@@ -524,6 +652,8 @@ export async function manageInstallation(
       learnedCount,
       host,
       registeredBrowsers,
+      pluginCachesScanned: pluginCaches.scanned,
+      pluginCacheDrift: pluginCaches.drift,
       issues,
       next: issues[0]?.message ?? 'Run browserpaw status.',
     };
@@ -666,6 +796,7 @@ export async function manageInstallation(
       )
         unregister(root, browser, previous!.extensionId, previous!.systemRegistration);
     }
+    ensureInitialPreferences(root, Boolean(previous) || hasLearnedData(root));
     let learnedCount = 0;
     try {
       learnedCount = syncLearnedRouting(root, [...skillPaths]).workflowCount;
@@ -673,7 +804,6 @@ export async function manageInstallation(
       skillErrors.push(`routing: ${error instanceof Error ? error.message : error}`);
     }
     const skillStale = skillErrors.length > 0;
-    writeHostIdentity(root, host, skillStale);
     writeJson(recordPath, {
       version: skillStale ? (previous?.version ?? CURRENT_VERSION) : CURRENT_VERSION,
       hostVersion: host.version,
@@ -693,6 +823,7 @@ export async function manageInstallation(
         : (previous?.extensionUnmanaged ?? !previous),
       systemRegistration,
     });
+    finishHostSync(root, host, skillStale);
     const releaseAsset = extensionReleaseAssetUrl(LATEST_EXTENSION_VERSION);
     return {
       installed: true,

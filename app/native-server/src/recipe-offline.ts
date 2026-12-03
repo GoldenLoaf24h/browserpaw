@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { lstatSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ParsedCommand } from 'chrome-mcp-shared';
 import { argumentCount, CommandError } from './command-utils';
@@ -87,10 +87,18 @@ export function runOfflineRecipeCommand(command: ParsedCommand, stdin?: string) 
     if (name === 'recipe export') {
       if (typeof options.out !== 'string') throw new CommandError('Select a file with --out FILE.');
       const path = resolve(options.out);
-      const { assertNoLinks } = require('./cli-files.cjs');
+      const { assertNoLinks, atomicWrite } = require('./cli-files.cjs');
       assertNotSensitivePath(path);
       assertNoLinks(path);
-      writeFileSync(path, serializeSavedRecipe(recipe), { flag: 'wx', mode: 0o600 });
+      const serialized = serializeSavedRecipe(recipe);
+      if (options.force === true) {
+        const existing = lstatSync(path, { throwIfNoEntry: false });
+        if (existing && !existing.isFile())
+          throw new CommandError('Expected a regular output file.');
+        atomicWrite(path, serialized);
+      } else {
+        writeFileSync(path, serialized, { flag: 'wx', mode: 0o600 });
+      }
       return { id: recipe.id, kind: 'recipe', path };
     }
     const inputs = savedRecipeInputs(recipe);

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
-import { NativeMessageType, commandLockKey, parseCommand } from 'chrome-mcp-shared';
+import { NativeMessageType, commandLockKeys, parseCommand } from 'chrome-mcp-shared';
+import { stdout } from 'node:process';
 import { callToolInternal } from './browser-dispatch';
 import nativeHost, { NativeMessagingHost } from './native-messaging-host';
 
@@ -13,7 +14,8 @@ describe('native messaging cancellation', () => {
     jest.useFakeTimers();
     const host = new NativeMessagingHost();
     host.isConnected = true;
-    const send = jest.spyOn(host, 'sendMessage').mockImplementation(() => undefined);
+    jest.spyOn(stdout, 'write').mockReturnValue(true);
+    const send = jest.spyOn(host, 'sendMessage');
     const rejected = host
       .sendRequestToExtensionAndWait({}, NativeMessageType.CALL_TOOL, 1000)
       .catch((error: unknown) => error);
@@ -36,7 +38,8 @@ describe('native messaging cancellation', () => {
     const host = new NativeMessagingHost();
     host.isConnected = true;
     const controller = new AbortController();
-    const send = jest.spyOn(host, 'sendMessage').mockImplementation(() => undefined);
+    jest.spyOn(stdout, 'write').mockReturnValue(true);
+    const send = jest.spyOn(host, 'sendMessage');
     const rejected = host
       .sendRequestToExtensionAndWait({}, NativeMessageType.CALL_TOOL, 120000, controller.signal)
       .catch((error: unknown) => error);
@@ -64,7 +67,8 @@ describe('native messaging cancellation', () => {
     const host = new NativeMessagingHost();
     host.isConnected = true;
     const controller = new AbortController();
-    const send = jest.spyOn(host, 'sendMessage').mockImplementation(() => undefined);
+    jest.spyOn(stdout, 'write').mockReturnValue(true);
+    const send = jest.spyOn(host, 'sendMessage');
     const response = host.sendRequestToExtensionAndWait(
       {},
       NativeMessageType.CALL_TOOL,
@@ -108,8 +112,8 @@ describe('browser transport timeout stretching', () => {
 });
 
 it('normalizes numeric tab lock keys', () => {
-  expect(commandLockKey(parseCommand(['click', '4', '--tab', '01']).options)).toBe('tab:1');
-  expect(commandLockKey(parseCommand(['click', '4', '--tab', '1']).options)).toBe('tab:1');
+  expect(commandLockKeys(parseCommand(['click', '4', '--tab', '01']).options)).toEqual(['tab:1']);
+  expect(commandLockKeys(parseCommand(['click', '4', '--tab', '1']).options)).toEqual(['tab:1']);
 });
 
 it('parses inline option values without consuming option-like values as flags', () => {

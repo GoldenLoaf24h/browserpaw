@@ -10,10 +10,14 @@ import {
   type BrowserCall,
 } from './browser-tasks';
 import { BrowserSkillStore, type SkillDefinition } from './browser-skills';
+import { readNativePreferences } from './preferences';
 
 function resolveBundledRecipesDir(): string {
+  const besideHost = path.join(__dirname, 'recipes');
+  if (fs.lstatSync(path.join(__dirname, 'host-sync-pending'), { throwIfNoEntry: false }))
+    return besideHost;
   const candidates = [
-    path.join(__dirname, 'recipes'),
+    besideHost,
     path.resolve(__dirname, '..', '..', '..', 'skills', 'browserpaw', 'assets', 'recipes'),
     path.join(__dirname, '..', 'dist', 'v5', 'recipes'),
     path.join(__dirname, '..', 'dist', 'recipes'),
@@ -23,16 +27,28 @@ function resolveBundledRecipesDir(): string {
   return directory;
 }
 
-function bundledRecipesVersionMatchesHost(directory: string): boolean {
-  const versionFile = path.join(path.dirname(directory), 'host-version.txt');
-  if (!fs.existsSync(versionFile)) return true;
+type BundledSkillWarning = { code: string; message: string };
+
+function bundledRecipesWarning(directory: string): BundledSkillWarning | undefined {
+  const hostDirectory = path.dirname(directory);
+  const versionFile = path.join(hostDirectory, 'host-version.txt');
   try {
-    const stat = fs.lstatSync(versionFile);
-    if (stat.isSymbolicLink() || !stat.isFile()) return false;
-    return fs.readFileSync(versionFile, 'utf8').trim() === CURRENT_VERSION;
-  } catch {
-    return false;
-  }
+    if (fs.lstatSync(path.join(hostDirectory, 'host-sync-pending'), { throwIfNoEntry: false })) {
+      return {
+        code: 'bundled_skills_sync_pending',
+        message:
+          'Bundled skills are unavailable until setup completes. Run browserpaw setup again if synchronization has stopped.',
+      };
+    }
+    const stat = fs.lstatSync(versionFile, { throwIfNoEntry: false });
+    if (!stat || (stat.isFile() && fs.readFileSync(versionFile, 'utf8').trim() === CURRENT_VERSION))
+      return undefined;
+  } catch {}
+  return {
+    code: 'bundled_skills_version_mismatch',
+    message:
+      'Bundled skill files do not match this host. Run browserpaw setup and reconnect the extension.',
+  };
 }
 
 function bundledRecipesSignature(directory: string): string {
@@ -92,8 +108,49 @@ export function createBrowserServices(
       },
     },
   });
-  let ready: Promise<void> | undefined;
+  let bundleQueue: Promise<unknown> = Promise.resolve();
   let readySignature: string | undefined;
+
+  function prepareBundledSkills(id: string, needsFullIndex: boolean, action?: string) {
+    const prepared = bundleQueue.then(async () => {
+      const directory = bundledRecipesDir ?? resolveBundledRecipesDir();
+      const invalidateIfUnavailable = () => {
+        const warning = bundledRecipesWarning(directory);
+        if (warning) {
+          readySignature = undefined;
+          skills.invalidateBundledSkills();
+        }
+        return warning;
+      };
+      const warning = invalidateIfUnavailable();
+      if (warning) return warning;
+      // Pure Core keeps ~/.browserpaw/skills clean until the user explicitly
+      // installs or activates a plugin, so bulk materialization is skipped.
+      const pureCore = readNativePreferences(storageDir).pureCore;
+      const blockedByPureCore =
+        pureCore &&
+        (needsFullIndex || (action !== undefined && !['run', 'get', 'validate'].includes(action)));
+      if (blockedByPureCore) return invalidateIfUnavailable();
+      try {
+        if (needsFullIndex) {
+          const signature = `${directory}|${bundledRecipesSignature(directory)}`;
+          if (readySignature !== signature) {
+            await skills.loadBundledSkills(directory);
+            readySignature = signature;
+          }
+        } else {
+          await skills.loadBundledSkill(directory, id);
+        }
+      } catch (error) {
+        const unavailable = invalidateIfUnavailable();
+        if (unavailable) return unavailable;
+        throw error;
+      }
+      return invalidateIfUnavailable();
+    });
+    bundleQueue = prepared.catch(() => undefined);
+    return prepared;
+  }
 
   async function execute(
     name: string,
@@ -139,27 +196,9 @@ export function createBrowserServices(
       });
     }
     const needsFullIndex = action === 'find' || action === 'list' || !id;
-    if (needsFullIndex) {
-      const bundledDir = bundledRecipesDir ?? resolveBundledRecipesDir();
-      const signature = `${bundledDir}|${bundledRecipesSignature(bundledDir)}`;
-      const versionMatches = bundledRecipesVersionMatchesHost(bundledDir);
-      if (!ready || (versionMatches && readySignature !== signature)) {
-        if (versionMatches) {
-          readySignature = signature;
-          ready = skills.loadBundledSkills(bundledDir).catch((error) => {
-            ready = undefined;
-            readySignature = undefined;
-            throw error;
-          });
-        }
-      }
-      if (ready) await ready;
-    } else if (action !== 'propose') {
-      const bundledDir = bundledRecipesDir ?? resolveBundledRecipesDir();
-      if (bundledRecipesVersionMatchesHost(bundledDir)) {
-        await skills.loadBundledSkill(bundledDir, id);
-      }
-    }
+    const warning =
+      action === 'propose' ? undefined : await prepareBundledSkills(id, needsFullIndex, action);
+    const diagnostics = warning ? { warnings: [warning] } : undefined;
     const version = typeof args.version === 'number' ? args.version : undefined;
     try {
       switch (args.action) {
@@ -227,7 +266,20 @@ export function createBrowserServices(
         error: typeof original.error === 'string' ? original.error : detail.message,
         ...('output' in detail ? { output: detail.output } : {}),
         ...('cleanupError' in detail ? { cleanupFailed: true } : {}),
+        ...diagnostics,
       });
+    }
+    if (diagnostics) {
+      const structuredContent = Array.isArray(value)
+        ? { skills: value, ...diagnostics }
+        : { ...(value as Record<string, unknown>), ...diagnostics };
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify(Array.isArray(value) ? value : structuredContent) },
+        ],
+        structuredContent,
+        isError: false,
+      };
     }
     return { content: [{ type: 'text', text: JSON.stringify(value) }], isError: false };
   }

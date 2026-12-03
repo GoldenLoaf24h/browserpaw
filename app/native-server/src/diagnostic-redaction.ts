@@ -1,6 +1,12 @@
 import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
 
-const diagnosticCommands = new Set(['network show', 'network stop', 'cookies list', 'storage get']);
+const diagnosticCommands = new Set([
+  'network show',
+  'network stop',
+  'network list',
+  'cookies list',
+  'storage get',
+]);
 const hidden = '<redacted>';
 const sensitiveKey =
   /authorization|cookie|token|password|passphrase|secret|credential|apikey|session(id|key|value)|jwt|csrf|xsrf/i;
@@ -13,18 +19,20 @@ function isSensitive(key: string) {
   );
 }
 
-function redactText(text: string) {
+function redactText(text: string, redactAllQueryValues = false) {
   return text
     .replace(/\b(?:Bearer|Basic)\s+[A-Za-z\d._~+/=-]+/gi, hidden)
     .replace(/\beyJ[A-Za-z\d_-]+\.[A-Za-z\d_-]+\.[A-Za-z\d_-]+\b/g, hidden)
     .replace(/([?&])([^#=&\s]+)=([^#&\s]*)/g, (whole, prefix, key) => {
       try {
-        return isSensitive(decodeURIComponent(key)) ? prefix + key + '=' + hidden : whole;
+        return redactAllQueryValues || isSensitive(decodeURIComponent(key))
+          ? prefix + key + '=' + hidden
+          : whole;
       } catch {
         return prefix + key + '=' + hidden;
       }
     })
-    .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1' + hidden + '@')
+    .replace(/(https?:\/\/)[^/?#\s]+@/gi, '$1' + hidden + '@')
     .replace(
       /^(\s*(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*).+$/gim,
       '$1' + hidden,
@@ -45,6 +53,8 @@ function redactValue(value: unknown, command: string): unknown {
           typeof label === 'string' &&
           (command === 'cookies list' || isSensitive(label)));
       if (fieldIsSensitive && item != null) return [key, hidden];
+      if (command === 'network list' && key === 'url' && typeof item === 'string')
+        return [key, redactText(item, true)];
       if (
         (/^(?:request|response)Body$/i.test(key) ||
           (command === 'storage get' && key === 'value')) &&
@@ -80,6 +90,10 @@ function redactObject(data: Record<string, unknown>, command: string, bytes?: nu
 
 export function isDiagnosticCommand(command: ParsedCommand) {
   return diagnosticCommands.has(command.name);
+}
+
+export function redactDiagnosticText(text: string) {
+  return redactText(text);
 }
 
 export function protectDiagnosticResult(

@@ -163,7 +163,7 @@ export function dispatchDebug(
         status: options.status,
         resourceType: options.type,
         limit: optionalInteger(options.limit, 'Network limit', 1, 100),
-      });
+      }).then((result) => protectDiagnosticResult(command, result));
     case 'network show':
       argumentCount(command, 1);
       return run('chrome_network_capture', {

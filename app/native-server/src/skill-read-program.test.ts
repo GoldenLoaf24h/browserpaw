@@ -18,12 +18,15 @@ type JsonObject = Record<string, any>;
 
 const recipeRoot = path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes');
 const publishedIds = [
+  'arxiv-paper-search',
   'bilibili-popular-videos',
   'bilibili-video-detail',
+  'douban-subject-search',
   'github-issue-thread',
   'github-releases',
   'github-repo-readme',
   'github-repo-search',
+  'hackernews-top-stories',
   'mdn-search',
   'npm-compare',
   'reddit-post-read',
@@ -35,6 +38,7 @@ const publishedIds = [
   'x-visible-thread',
   'youtube-search-videos',
   'youtube-video-read',
+  'zhihu-public-search',
 ];
 
 const toolResult = (value: unknown) => ({
@@ -389,7 +393,7 @@ describe('reviewed read-only programs', () => {
     expect(browser.call).not.toHaveBeenCalled();
   });
 
-  it('loads all five reviewed programs from their actual bundle contents', async () => {
+  it('loads all reviewed programs from their actual bundle contents', async () => {
     const bundle = path.join(root, 'bundle');
     fs.mkdirSync(bundle);
     for (const id of publishedIds) {

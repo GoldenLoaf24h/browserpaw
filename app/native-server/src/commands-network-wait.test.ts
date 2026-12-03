@@ -30,7 +30,7 @@ describe('CLI network action options', () => {
     {
       words: ['fill', 'css:input', 'text'],
       backend: 'chrome_batch_actions',
-      args: { actions: [{ type: 'fill', selector: 'input', text: 'text', clear: true }] },
+      args: { actions: [{ type: 'fill', selector: 'input', value: 'text', clear: true }] },
     },
   ])('passes metadata-only options to $backend', async ({ words, backend, args }) => {
     const context = makeContext();

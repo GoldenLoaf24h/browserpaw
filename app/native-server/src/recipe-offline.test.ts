@@ -82,6 +82,29 @@ describe('offline recipe lifecycle', () => {
     expect(JSON.parse(fs.readFileSync(savedRecipeFilePath(id, home), 'utf8')).steps).toEqual([
       ['observe'],
     ]);
+    runOfflineRecipeCommand(parseCommand(['recipe', 'export', id, '--out', target, '--force']));
+    expect(JSON.parse(fs.readFileSync(target, 'utf8')).steps).toEqual([['observe']]);
+    expect(fs.readdirSync(home).some((entry) => entry.endsWith('.tmp'))).toBe(false);
+  });
+
+  it('does not follow output junctions or replace directories with forced exports', () => {
+    const definition = { id: 'offline-fixture', steps: [['observe']] };
+    const file = path.join(home, 'import.json');
+    fs.writeFileSync(file, JSON.stringify(definition));
+    runOfflineRecipeCommand(parseCommand(['recipe', 'install', file]));
+    expect(activateRecipeCandidate(validateSavedRecipe(definition), home)).toBe(true);
+    const realDir = fs.mkdtempSync(path.join(home, 'export-'));
+    const alias = path.join(home, 'alias');
+    fs.symlinkSync(realDir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const exportTo = (output: string) =>
+      runOfflineRecipeCommand(
+        parseCommand(['recipe', 'export', definition.id, '--out', output, '--force']),
+      );
+    const protectedFile = path.join(realDir, 'existing.json');
+    fs.writeFileSync(protectedFile, 'keep');
+    expect(() => exportTo(path.join(alias, 'existing.json'))).toThrow(/Symlink or junction/);
+    expect(fs.readFileSync(protectedFile, 'utf8')).toBe('keep');
+    expect(() => exportTo(realDir)).toThrow(/regular output file/);
   });
 
   it('records only after opt-in and persists command shapes instead of arguments', async () => {
@@ -96,7 +119,7 @@ describe('offline recipe lifecycle', () => {
     await browser.updateRecipeRecording(taskId, owner + taskId, 'start');
     const secret = 'https://example.test/?token=private';
     const step = recordableRecipeStep(parseCommand(['open', secret, '--task', taskId]));
-    expect(step).toBe('open');
+    expect(step).toEqual({ argv: ['open', '--', '{{url}}'], inputs: [{ name: 'url' }] });
     await browser.updateRecipeRecording(taskId, owner + taskId, step!);
     expect(recordableRecipeStep(parseCommand(['text', '42', '--task', taskId]))).toBeUndefined();
     expect(
@@ -106,12 +129,23 @@ describe('offline recipe lifecycle', () => {
     expect(fs.readFileSync(taskLedgerFile(home), 'utf8')).not.toContain(secret);
     await browser.updateRecipeRecording(taskId, owner + taskId, 'clear');
     await browser.updateRecipeRecording(taskId, owner + taskId, 'screenshot');
-    expect(trace).toEqual({ steps: ['open'] });
+    expect(trace).toEqual({ steps: [step] });
     expect(recordedRecipe('captured', trace!.steps)).toEqual({
       id: 'captured',
       steps: [['open', '--', '{{url_1}}']],
       inputs: { url_1: { type: 'string', required: true } },
     });
     expect(await browser.updateRecipeRecording(taskId, owner + taskId, 'read')).toBeUndefined();
+  });
+
+  it('still finalizes ledger steps written before interactive recording support', () => {
+    expect(recordedRecipe('legacy', ['open', 'observe', 'find', 'text'])).toEqual({
+      id: 'legacy',
+      steps: [['open', '--', '{{url_1}}'], ['observe'], ['find', '--', '{{pattern_3}}'], ['text']],
+      inputs: {
+        url_1: { type: 'string', required: true },
+        pattern_3: { type: 'string', required: true },
+      },
+    });
   });
 });

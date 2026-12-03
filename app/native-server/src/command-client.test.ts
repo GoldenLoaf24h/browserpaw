@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import {
   CURRENT_VERSION,
@@ -46,6 +47,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
     jest.dontMock('chrome-mcp-shared');
+    jest.dontMock('./cli-setup');
     jest.resetModules();
     jest.restoreAllMocks();
     rmSync(homeDir, { recursive: true, force: true });
@@ -62,6 +64,43 @@ describe('Extension version compatibility and CLI status reporting', () => {
     expect(isCompatibleExtensionVersion(undefined, '5.0.0')).toBe(false);
     expect(isCompatibleExtensionVersion('invalid', '5.0.0')).toBe(false);
   });
+
+  it.each(['5.0.1', CURRENT_VERSION])(
+    'retries pending sync and keeps host %s running while staging is incomplete',
+    async (version) => {
+      const hostDirectory = join(homeDir, 'host');
+      mkdirSync(hostDirectory);
+      writeFileSync(join(hostDirectory, 'host-version.txt'), CURRENT_VERSION);
+      writeFileSync(join(hostDirectory, 'host-sync-pending'), 'pending\n');
+      writeFileSync(join(homeDir, 'token'), 'f'.repeat(64), { mode: 0o600 });
+      const routes: Array<string | undefined> = [];
+      const fakeHost = await startHttpServer((request, response) => {
+        routes.push(request.url);
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            version,
+            connected: true,
+            extension: { manifestVersion: CURRENT_VERSION },
+          }),
+        );
+      });
+      servers.push(fakeHost.server);
+      writeFileSync(
+        join(homeDir, 'host.json'),
+        JSON.stringify({ port: fakeHost.port, pid: process.pid, version }),
+      );
+      const retrySync = jest.fn().mockReturnValue(true);
+      jest.doMock('./cli-setup', () => ({ syncInstalledHostFromDist: retrySync }));
+      jest.spyOn(console, 'log').mockImplementation(() => {});
+      const runCommands = await loadRunCommands();
+
+      expect(await runCommands(['status', '--json'])).toBe(version === CURRENT_VERSION ? 0 : 3);
+      expect(retrySync).toHaveBeenCalledWith(homeDir, expect.any(String), CURRENT_VERSION);
+      expect(retrySync).toHaveBeenCalledTimes(1);
+      expect(routes).toEqual(['/v1/status']);
+    },
+  );
 
   it('succeeds in status with a compatible older extension (5.0.0 vs 5.0.1 CLI) and reports extensionUpdateAvailable', async () => {
     const token = 'b'.repeat(64);
@@ -236,9 +275,16 @@ describe('Extension version compatibility and CLI status reporting', () => {
     writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
     let runningBuild: string | undefined = 'paw-loaded';
     let connected = true;
+    let freshSupported = true;
+    const statusUrls: Array<string | undefined> = [];
     const fakeHost = await startHttpServer((req, res) => {
       if (req.headers['x-browserpaw-token'] !== token) {
         res.writeHead(401).end();
+        return;
+      }
+      statusUrls.push(req.url);
+      if (!freshSupported && req.url === '/v1/status?fresh=1') {
+        res.writeHead(405).end();
         return;
       }
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -271,6 +317,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
     writeBuild(explicitBuild, 'paw-explicit');
     const subdir = join(workspace, 'source');
     mkdirSync(subdir, { recursive: true });
+    mkdirSync(join(workspace, '.git'));
     const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
     const runCommands = await loadRunCommands();
     jest.spyOn(process, 'cwd').mockReturnValue(subdir);
@@ -286,8 +333,15 @@ describe('Extension version compatibility and CLI status reporting', () => {
       exit: 0,
       receipt: { ok: true, data: { dirSource: 'managed', buildComparison: 'match' } },
     });
+    expect(statusUrls).toContain('/v1/status?fresh=1');
+    freshSupported = false;
+    expect(await status('--strict-build')).toMatchObject({
+      exit: 0,
+      receipt: { ok: true, data: { buildComparison: 'match' } },
+    });
+    expect(statusUrls.slice(-2)).toEqual(['/v1/status?fresh=1', '/v1/status']);
+    freshSupported = true;
 
-    mkdirSync(join(workspace, '.git'));
     writeFileSync(
       join(workspace, 'browserpaw.local.json'),
       JSON.stringify({ extensionSyncDir: 'staged extension' }),
@@ -357,7 +411,9 @@ describe('Extension version compatibility and CLI status reporting', () => {
       title: 'Activity\tA\nFake row\u001b[31m',
       url: 'https://example.test/activity',
     };
-    let data: Record<string, unknown> = { windows: [{ windowId: 4, tabs: [{ ...tab, active: true }] }] };
+    let data: Record<string, unknown> = {
+      windows: [{ windowId: 4, tabs: [{ ...tab, active: true }] }],
+    };
     const fakeHost = await startHttpServer((req, res) => {
       if (req.headers['x-browserpaw-token'] !== token) {
         res.writeHead(401).end();
@@ -513,6 +569,147 @@ describe('Extension version compatibility and CLI status reporting', () => {
     },
   );
 
+  it('redacts network list by default and keeps explicitly revealed URLs out of saved receipts', async () => {
+    const requestUrl = 'https://user:fixture-password@example.test/?api_key=fixture-key&view=1';
+    const result = {
+      content: [
+        {
+          type: 'text' as const,
+          text: JSON.stringify({
+            requests: [{ url: requestUrl }],
+            padding: 'x'.repeat(4200),
+          }),
+        },
+      ],
+      structuredContent: { requests: [{ url: requestUrl }], padding: 'x'.repeat(4200) },
+    };
+    const argv = ['network', 'list', '--tab', '12', '--json'];
+    const ordinary = await dispatchDebug(parseCommand(argv), async () => result);
+    const revealed = await dispatchDebug(parseCommand([...argv, '--reveal']), async () => result);
+    expect(JSON.stringify(ordinary)).not.toContain('fixture-');
+    expect(JSON.stringify(ordinary)).not.toContain('view=1');
+    expect(revealed).toBe(result);
+
+    writeFileSync(join(homeDir, 'token'), 'f'.repeat(64), { mode: 0o600 });
+    const fakeHost = await startHttpServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ result: revealed }));
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands([...argv, '--reveal'])).toBe(0);
+    const receipt = JSON.parse(String(stdout.mock.calls[0]?.[0]));
+    expect(receipt.data.requests).toEqual([{ url: requestUrl }]);
+    const saved = readFileSync(receipt.data.resultPath, 'utf8');
+    expect(saved).not.toContain('fixture-');
+    expect(JSON.parse(saved).structuredContent).toMatchObject({
+      requests: [{ url: 'https://<redacted>@example.test/?api_key=<redacted>&view=<redacted>' }],
+      redacted: true,
+    });
+  });
+
+  it('always persists failed command receipts and returns their resultPath', async () => {
+    writeFileSync(join(homeDir, 'token'), 'a'.repeat(64), { mode: 0o600 });
+    const failed = {
+      content: [{ type: 'text' as const, text: 'Target not found.' }],
+      structuredContent: { ok: false, status: 'failed', code: 'target_not_found' },
+      isError: true,
+    };
+    const fakeHost = await startHttpServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ result: failed }));
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => {
+      stdout.push(args.map(String).join(' '));
+    });
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['click', '4', '--tab', '12', '--json'])).toBe(1);
+    const receipt = JSON.parse(stdout[0]!) as {
+      error: { code: string };
+      data: { resultPath?: string; code?: string };
+    };
+    expect(receipt.error.code).toBe('target_not_found');
+    expect(receipt.data).toMatchObject({
+      code: 'target_not_found',
+      resultPath: expect.any(String),
+    });
+    const saved = JSON.parse(readFileSync(receipt.data.resultPath!, 'utf8'));
+    expect(saved).toMatchObject({
+      isError: true,
+      structuredContent: { ok: false, status: 'failed', code: 'target_not_found' },
+    });
+  });
+
+  it('rejects an input file above 8 MiB before dispatch', async () => {
+    const file = join(homeDir, 'oversize.js');
+    writeFileSync(file, '');
+    truncateSync(file, 8 * 1024 * 1024 + 1);
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['eval', '--file', file, '--json'])).toBe(1);
+    expect(JSON.parse(String(stdout.mock.calls[0]?.[0]))).toMatchObject({
+      requestDispatched: false,
+      error: { message: 'Input is too large (maximum 8 MiB).' },
+    });
+  });
+
+  it('sends regular UTF-8 file content as command input', async () => {
+    const file = join(homeDir, 'input.js');
+    const input = 'return "测试";';
+    writeFileSync(file, input);
+    writeFileSync(join(homeDir, 'token'), 'f'.repeat(64), { mode: 0o600 });
+    let received: unknown;
+    const fakeHost = await startHttpServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      received = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({ result: { content: [], structuredContent: { success: true } } }),
+      );
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['eval', '--file', file, '--json'])).toBe(0);
+    expect(received).toMatchObject({ input });
+  });
+
+  it('counts stdin bytes rather than code units before dispatch', async () => {
+    jest
+      .spyOn(process, 'stdin', 'get')
+      .mockReturnValue(
+        Readable.from([Buffer.from('界'.repeat(3 * 1024 * 1024))]) as typeof process.stdin,
+      );
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['fill', 'css:#field', '--input', '-', '--json'])).toBe(1);
+    expect(JSON.parse(String(stdout.mock.calls[0]?.[0]))).toMatchObject({
+      requestDispatched: false,
+      error: { message: 'Input is too large (maximum 8 MiB).' },
+    });
+  });
+
   it('keeps receipt control fields when large UTF-8 payloads move to resultPath', async () => {
     const token = 'e'.repeat(64);
     writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
@@ -542,7 +739,12 @@ describe('Extension version compatibility and CLI status reporting', () => {
                   urlChanged: true,
                   resultMeta: { valueType: 'array', structuralTruncated: false },
                   navigationAdoption: { status: 'adopted', documentId: 'doc-12' },
-                  observation: { status: 'observed', tabId: 12, documentId: 'doc-12', data: { detail: true } },
+                  observation: {
+                    status: 'observed',
+                    tabId: 12,
+                    documentId: 'doc-12',
+                    data: { detail: true },
+                  },
                   hasMore: true,
                   nextCursor: 250,
                   totalElements: 400,

@@ -93,10 +93,51 @@ export interface BrowserTask {
   pages: TaskPage[];
   pendingCreations: BrowserTaskPendingCreation[];
   downloads?: Array<DownloadObservation & { browserInstanceId: string }>;
-  recipeRecording?: { steps: RecipeRecordingStep[] };
+  recipeRecording?: { steps: RecipeRecordingStep[]; warnings?: RecipeRecordingWarning[] };
+  timeline?: TaskActionEvent[];
 }
 
-export type RecipeRecordingStep = 'open' | 'nav' | 'observe' | 'text' | 'find' | 'screenshot';
+export type TaskActionOutcome = 'ok' | 'failed' | 'blocked' | 'unknown' | 'cancelled';
+
+export interface TaskActionEvent {
+  requestId: string;
+  action: string;
+  tool?: string;
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  tabId?: number;
+  frameId?: number;
+  outcome: TaskActionOutcome;
+  code?: string;
+  targetSummary?: string;
+  stages?: Array<{ stage: string; ms?: number }>;
+  error?: string;
+  resultPath?: string;
+}
+
+export interface TaskTelemetrySummary {
+  actionCount: number;
+  failedCount: number;
+  unknownCount: number;
+  totalActionMs: number;
+  slowestAction?: { requestId: string; action: string; durationMs: number };
+}
+
+export const MAX_TASK_TIMELINE_EVENTS = 100;
+
+type LegacyRecipeRecordingStep = 'open' | 'nav' | 'observe' | 'text' | 'find' | 'screenshot';
+
+export const MAX_RECORDED_RECIPE_STEPS = 100;
+
+export type RecipeRecordingStep =
+  | LegacyRecipeRecordingStep
+  | { argv: string[]; inputs: Array<{ name: string; allowEmpty?: boolean }> };
+
+export interface RecipeRecordingWarning {
+  command: string;
+  code: 'unstable_locator' | 'unsupported_step' | 'recording_limit' | 'recording_write_failed';
+}
 
 export interface TaskLedger {
   version: 1;
@@ -164,6 +205,11 @@ export interface BrowserTaskInventory {
   pages: BrowserTaskPageInventory[];
   pendingCreations: BrowserTaskPendingCreation[];
   downloads: Array<DownloadObservation & { browserInstanceId: string }>;
+  timeline: TaskActionEvent[];
+  telemetrySummary: TaskTelemetrySummary;
+  ageMs: number;
+  stale?: boolean;
+  staleReason?: string;
 }
 
 export interface BrowserTaskSummary {
@@ -179,6 +225,33 @@ export interface BrowserTaskSummary {
   pageCount: number;
   downloadCount: number;
   pendingCreationCount?: number;
+  ageMs: number;
+  stale?: boolean;
+  staleReason?: string;
+}
+
+export interface TaskPruneResult {
+  dryRun: boolean;
+  olderThanHours: number;
+  onlineBrowserInstanceId?: string;
+  removedTasks: Array<{
+    id: string;
+    name: string;
+    status: TaskStatus;
+    ageMs: number;
+    reason: string;
+  }>;
+  cancelledTasks: Array<{
+    id: string;
+    name: string;
+    ageMs: number;
+    reason: string;
+  }>;
+  removedPendingCreations: Array<{
+    taskId: string;
+    count: number;
+    oldestAgeMs: number;
+  }>;
 }
 
 export interface BrowserTaskResult {
@@ -211,6 +284,7 @@ export interface BrowserTaskResult {
   observation?:
     | { status: 'observed'; tabId: number; documentId: string; data: Record<string, unknown> }
     | { status: 'unavailable'; tabId?: number; error: string };
+  prune?: TaskPruneResult;
 }
 
 export interface BrowserTaskBudgetDiagnostic {

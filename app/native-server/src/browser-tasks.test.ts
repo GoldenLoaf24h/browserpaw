@@ -29,7 +29,9 @@ function live(
 ) {
   return result({
     browserInstanceId,
-    ...(exactTaskNavigation ? { capabilities: { exactTaskNavigation: true, taskDomainPolicy: true } } : {}),
+    ...(exactTaskNavigation
+      ? { capabilities: { exactTaskNavigation: true, taskDomainPolicy: true } }
+      : {}),
     windowCount: 1,
     tabCount: 1 + extraTabs.length,
     windows: [
@@ -135,6 +137,39 @@ function delay(ms: number): Promise<void> {
 }
 
 describe('BrowserTaskManager', () => {
+  it('requests a locator only for opted-in guarded main-frame actions on a recording task', async () => {
+    const call = jest.fn<BrowserCall>(async (name) => {
+      if (name === 'get_windows_and_tabs') return live();
+      return result({ success: true });
+    });
+    const manager = new BrowserTaskManager({ call, storageDir: testDir('recipe-locator') });
+    const { task } = await manager.execute({ action: 'start', name: 'Recording task' });
+    const taskId = task!.id;
+    await manager.execute({ action: 'borrow', taskId, tabId: USER_TAB.tabId });
+    const click = (args: Record<string, unknown>, optIn?: boolean) =>
+      manager.callTool(
+        taskId,
+        'chrome_interact_index',
+        { action: 'click', index: 2, ...args },
+        undefined,
+        undefined,
+        optIn,
+      );
+    await click({ _recordLocator: true }, true);
+    await manager.updateRecipeRecording(taskId, '', 'start');
+    await click({ _recordLocator: true });
+    await click({ frameId: 8 }, true);
+    await click({ frameId: 0 }, true);
+    const clicks = call.mock.calls.filter(([name]) => name === 'chrome_interact_index');
+    expect(clicks.map((entry) => entry[1]._recordLocator)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      true,
+    ]);
+    expect(clicks.at(-1)?.[4]).toMatchObject({ tabId: USER_TAB.tabId, documentId: 'doc-10' });
+  });
+
   it('persists normalized domain rules and blocks unverified destinations before dispatch', async () => {
     const storageDir = testDir('domain-policy');
     const call = jest.fn<BrowserCall>();
@@ -153,13 +188,16 @@ describe('BrowserTaskManager', () => {
     const restarted = new BrowserTaskManager({ call, storageDir });
     for (const url of ['https://private.example.com/', 'https://notexample.com/', 'file:///tmp/']) {
       await expect(restarted.execute({ action: 'open', taskId, url })).resolves.toMatchObject({
-        ok: false, code: 'domain_policy_blocked', dispatched: false,
+        ok: false,
+        code: 'domain_policy_blocked',
+        dispatched: false,
       });
     }
     expect(call).not.toHaveBeenCalled();
     call.mockResolvedValue(live([], 'browser-1', false));
-    await expect(restarted.execute({ action: 'open', taskId, url: 'https://www.example.com/' }))
-      .resolves.toMatchObject({ code: 'domain_policy_blocked', dispatched: false });
+    await expect(
+      restarted.execute({ action: 'open', taskId, url: 'https://www.example.com/' }),
+    ).resolves.toMatchObject({ code: 'domain_policy_blocked', dispatched: false });
     expect(call.mock.calls.every(([name]) => name === 'get_windows_and_tabs')).toBe(true);
   });
 
@@ -171,19 +209,31 @@ describe('BrowserTaskManager', () => {
       return result({ success: true });
     });
     const manager = new BrowserTaskManager({ call, storageDir: testDir('domain-pending') });
-    const started = await manager.execute({ action: 'start', name: 'Scoped', allowDomains: ['example.com'] });
+    const started = await manager.execute({
+      action: 'start',
+      name: 'Scoped',
+      allowDomains: ['example.com'],
+    });
     const taskId = started.task!.id;
-    await expect(manager.execute({ action: 'borrow', taskId, tabId: 11 })).resolves.toMatchObject({ ok: true });
-    await expect(manager.callTool(taskId, 'chrome_navigate', { url: 'back' })).resolves.toMatchObject({
+    await expect(manager.execute({ action: 'borrow', taskId, tabId: 11 })).resolves.toMatchObject({
+      ok: true,
+    });
+    await expect(
+      manager.callTool(taskId, 'chrome_navigate', { url: 'back' }),
+    ).resolves.toMatchObject({
       structuredContent: { code: 'domain_policy_blocked', dispatched: false },
     });
     snapshot = live([{ ...scoped, pendingUrl: 'https://elsewhere.test/' }]);
     await expect(manager.callTool(taskId, 'chrome_read_dom')).resolves.toMatchObject({
       structuredContent: { code: 'domain_policy_blocked', dispatched: false },
     });
-    await expect(manager.execute({ action: 'resume', taskId, adopt: true })).resolves.toMatchObject({
-      ok: false, code: 'domain_policy_blocked', dispatched: false,
-    });
+    await expect(manager.execute({ action: 'resume', taskId, adopt: true })).resolves.toMatchObject(
+      {
+        ok: false,
+        code: 'domain_policy_blocked',
+        dispatched: false,
+      },
+    );
     expect(call.mock.calls.every(([name]) => name === 'get_windows_and_tabs')).toBe(true);
   });
 
@@ -265,6 +315,43 @@ describe('BrowserTaskManager', () => {
     expect(openedResult.error).toContain('native creation proof');
     const status = await manager.execute({ action: 'status', taskId: started.task!.id });
     expect(status.task?.pages).toEqual([]);
+  });
+
+  it('enforces the persisted custom page budget on task open', async () => {
+    const storageDir = testDir('custom-budget');
+    const url = 'https://owned.example/';
+    let created: Array<Record<string, unknown>> = [];
+    const call = jest.fn<BrowserCall>(async (name) => {
+      if (name === 'chrome_navigate') {
+        created = [tab(31, url)];
+        return opened(31, url);
+      }
+      if (name === 'get_windows_and_tabs') return live(created);
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    for (const invalid of [0, 33, 1.5, '2', null]) {
+      await expect(
+        manager.execute({ action: 'start', name: 'Invalid budget', maxPages: invalid }),
+      ).resolves.toMatchObject({ ok: false, error: expect.stringContaining('maxPages') });
+    }
+    const started = await manager.execute({ action: 'start', name: 'One page', maxPages: 1 });
+    expect(started.task?.maxPages).toBe(1);
+    const restarted = new BrowserTaskManager({ call, storageDir });
+    const taskId = started.task!.id;
+    await expect(restarted.execute({ action: 'status', taskId })).resolves.toMatchObject({
+      ok: true,
+      task: { maxPages: 1 },
+    });
+    await expect(restarted.execute({ action: 'open', taskId, url })).resolves.toMatchObject({
+      ok: true,
+    });
+    await expect(restarted.execute({ action: 'open', taskId, url })).resolves.toMatchObject({
+      ok: false,
+      status: 'blocked',
+      dispatched: false,
+    });
+    expect(call.mock.calls.filter(([name]) => name === 'chrome_navigate')).toHaveLength(1);
   });
 
   it('rejects the ninth owned page without invoking navigation and preserves user pages', async () => {
@@ -1186,72 +1273,120 @@ describe('BrowserTaskManager', () => {
 
   it.each([
     { scenario: 'verified same origin', url: 'https://stable.example/next', mode: 'adopted' },
-    { scenario: 'opt-in omitted', url: 'https://stable.example/next', mode: 'pending', optOut: true },
+    {
+      scenario: 'opt-in omitted',
+      url: 'https://stable.example/next',
+      mode: 'pending',
+      optOut: true,
+    },
     { scenario: 'different origin', url: 'https://other.example/', mode: 'pending' },
-    { scenario: 'script outcome unknown', url: 'https://stable.example/next', mode: 'pending', failed: true },
-    { scenario: 'mismatched commit', url: 'https://stable.example/next', mode: 'blocked', receiptDocument: 'superseded' },
-    { scenario: 'untrusted nested metadata', url: 'https://stable.example/next', mode: 'blocked', nested: true },
-    { scenario: 'denied destination', url: 'https://other.example/', mode: 'blocked', denied: true },
-  ])('revalidates eval navigation evidence: $scenario', async ({ url, mode, optOut, failed, receiptDocument, nested, denied }) => {
-    const storageDir = testDir('eval-document-adoption');
-    const before = { ...tab(311, 'https://stable.example/', false, 'doc-before'), pendingUrl: null };
-    const after = { ...tab(311, url, false, 'doc-after'), pendingUrl: null };
-    let current = before;
-    const call = jest.fn<BrowserCall>(async (name) => {
-      if (name === 'get_windows_and_tabs') return live([current]);
-      if (name === 'chrome_javascript') {
-        current = after;
-        const navigation = { status: 'committed', documentId: receiptDocument ?? 'doc-after', url };
-        return result({
-          success: !failed,
-          tabId: 311,
-          ...(nested ? { resultValue: { navigation } } : { navigation }),
-        }, failed);
-      }
-      if (name === 'chrome_read_dom') return result({ success: true, marker: 'fresh' });
-      throw new Error(`unexpected ${name}`);
-    });
-    const manager = new BrowserTaskManager({ call, storageDir });
-    const { task } = await manager.execute({
-      action: 'start', name: 'Eval document adoption',
-      ...(denied ? { denyDomains: ['other.example'] } : {}),
-    });
-    await manager.execute({ action: 'borrow', taskId: task!.id, tabId: 311 });
-
-    const evaluated = await manager.callTool(task!.id, 'chrome_javascript', {
-      code: 'navigate()', ...(optOut ? {} : { allowNavigation: true }),
-    });
-    const status = await manager.execute({ action: 'status', taskId: task!.id });
-    const page = status.task?.pages[0];
-    if (mode === 'adopted') {
-      const audit = {
-        tabId: 311, previousDocumentId: 'doc-before', documentId: 'doc-after',
-        origin: 'https://stable.example', adoptedAt: expect.any(Number),
+    {
+      scenario: 'script outcome unknown',
+      url: 'https://stable.example/next',
+      mode: 'pending',
+      failed: true,
+    },
+    {
+      scenario: 'mismatched commit',
+      url: 'https://stable.example/next',
+      mode: 'blocked',
+      receiptDocument: 'superseded',
+    },
+    {
+      scenario: 'untrusted nested metadata',
+      url: 'https://stable.example/next',
+      mode: 'blocked',
+      nested: true,
+    },
+    {
+      scenario: 'denied destination',
+      url: 'https://other.example/',
+      mode: 'blocked',
+      denied: true,
+    },
+  ])(
+    'revalidates eval navigation evidence: $scenario',
+    async ({ url, mode, optOut, failed, receiptDocument, nested, denied }) => {
+      const storageDir = testDir('eval-document-adoption');
+      const before = {
+        ...tab(311, 'https://stable.example/', false, 'doc-before'),
+        pendingUrl: null,
       };
-      expect(evaluated.isError).toBe(false);
-      expect(evaluated.structuredContent?.navigationAdoption).toEqual(audit);
-      expect(page).toMatchObject({ documentId: 'doc-after', lastEvalNavigationAdoption: audit });
-      expect(page?.pendingDocumentId).toBeUndefined();
-      const reopened = new BrowserTaskManager({ call, storageDir });
-      expect((await reopened.execute({ action: 'status', taskId: task!.id })).task?.pages[0])
-        .toMatchObject({ documentId: 'doc-after', lastEvalNavigationAdoption: audit });
-    } else {
-      expect(page?.documentId).toBe('doc-before');
-      expect(page?.pendingDocumentId).toBe(mode === 'pending' ? 'doc-after' : undefined);
-      expect(page?.lastEvalNavigationAdoption).toBeUndefined();
-      if (mode === 'blocked') expect(evaluated.isError).toBe(true);
-    }
-    expect(call.mock.calls.filter(([name]) => name === 'chrome_javascript')).toHaveLength(1);
-  });
+      const after = { ...tab(311, url, false, 'doc-after'), pendingUrl: null };
+      let current = before;
+      const call = jest.fn<BrowserCall>(async (name) => {
+        if (name === 'get_windows_and_tabs') return live([current]);
+        if (name === 'chrome_javascript') {
+          current = after;
+          const navigation = {
+            status: 'committed',
+            documentId: receiptDocument ?? 'doc-after',
+            url,
+          };
+          return result(
+            {
+              success: !failed,
+              tabId: 311,
+              ...(nested ? { resultValue: { navigation } } : { navigation }),
+            },
+            failed,
+          );
+        }
+        if (name === 'chrome_read_dom') return result({ success: true, marker: 'fresh' });
+        throw new Error(`unexpected ${name}`);
+      });
+      const manager = new BrowserTaskManager({ call, storageDir });
+      const { task } = await manager.execute({
+        action: 'start',
+        name: 'Eval document adoption',
+        ...(denied ? { denyDomains: ['other.example'] } : {}),
+      });
+      await manager.execute({ action: 'borrow', taskId: task!.id, tabId: 311 });
+
+      const evaluated = await manager.callTool(task!.id, 'chrome_javascript', {
+        code: 'navigate()',
+        ...(optOut ? {} : { allowNavigation: true }),
+      });
+      const status = await manager.execute({ action: 'status', taskId: task!.id });
+      const page = status.task?.pages[0];
+      if (mode === 'adopted') {
+        const audit = {
+          tabId: 311,
+          previousDocumentId: 'doc-before',
+          documentId: 'doc-after',
+          origin: 'https://stable.example',
+          adoptedAt: expect.any(Number),
+        };
+        expect(evaluated.isError).toBe(false);
+        expect(evaluated.structuredContent?.navigationAdoption).toEqual(audit);
+        expect(page).toMatchObject({ documentId: 'doc-after', lastEvalNavigationAdoption: audit });
+        expect(page?.pendingDocumentId).toBeUndefined();
+        const reopened = new BrowserTaskManager({ call, storageDir });
+        expect(
+          (await reopened.execute({ action: 'status', taskId: task!.id })).task?.pages[0],
+        ).toMatchObject({ documentId: 'doc-after', lastEvalNavigationAdoption: audit });
+      } else {
+        expect(page?.documentId).toBe('doc-before');
+        expect(page?.pendingDocumentId).toBe(mode === 'pending' ? 'doc-after' : undefined);
+        expect(page?.lastEvalNavigationAdoption).toBeUndefined();
+        if (mode === 'blocked') expect(evaluated.isError).toBe(true);
+      }
+      expect(call.mock.calls.filter(([name]) => name === 'chrome_javascript')).toHaveLength(1);
+    },
+  );
 
   it('records a correlated late commit and observes the adopted document without replaying eval', async () => {
     const url = 'https://stable.example/next';
-    const before = { ...tab(312, 'https://stable.example/', false, 'doc-before'), pendingUrl: null };
+    const before = {
+      ...tab(312, 'https://stable.example/', false, 'doc-before'),
+      pendingUrl: null,
+    };
     const after = { ...tab(312, url, false, 'doc-after'), pendingUrl: null };
     let readsAfterDispatch: number | undefined;
     const call = jest.fn<BrowserCall>(async (name) => {
       if (name === 'get_windows_and_tabs') {
-        const observed = readsAfterDispatch !== undefined && readsAfterDispatch++ > 0 ? after : before;
+        const observed =
+          readsAfterDispatch !== undefined && readsAfterDispatch++ > 0 ? after : before;
         return live([observed]);
       }
       if (name === 'chrome_javascript') {
@@ -1265,17 +1400,35 @@ describe('BrowserTaskManager', () => {
     const { task } = await manager.execute({ action: 'start', name: 'Late eval navigation' });
     await manager.execute({ action: 'borrow', taskId: task!.id, tabId: 312 });
 
-    await expect(manager.callTool(task!.id, 'chrome_javascript', { code: 'navigate()', allowNavigation: true }))
-      .resolves.toMatchObject({ isError: false });
+    await expect(
+      manager.callTool(task!.id, 'chrome_javascript', {
+        code: 'navigate()',
+        allowNavigation: true,
+      }),
+    ).resolves.toMatchObject({ isError: false });
     const state = await manager.execute({ action: 'status', taskId: task!.id });
-    expect(state.task?.pages[0]).toMatchObject({ documentId: 'doc-before', pendingDocumentId: 'doc-after' });
-    await expect(manager.execute({ action: 'resume', taskId: task!.id, adopt: true, observe: true }))
-      .resolves.toMatchObject({ ok: true, observation: {
-        status: 'observed', tabId: 312, documentId: 'doc-after', data: { marker: 'fresh' },
-      } });
+    expect(state.task?.pages[0]).toMatchObject({
+      documentId: 'doc-before',
+      pendingDocumentId: 'doc-after',
+    });
+    await expect(
+      manager.execute({ action: 'resume', taskId: task!.id, adopt: true, observe: true }),
+    ).resolves.toMatchObject({
+      ok: true,
+      observation: {
+        status: 'observed',
+        tabId: 312,
+        documentId: 'doc-after',
+        data: { marker: 'fresh' },
+      },
+    });
     expect(call).toHaveBeenCalledWith(
-      'chrome_read_dom', { tabId: 312 }, undefined, undefined,
-      { tabId: 312, documentId: 'doc-after', browserInstanceId: 'browser-1' }, false,
+      'chrome_read_dom',
+      { tabId: 312 },
+      undefined,
+      undefined,
+      { tabId: 312, documentId: 'doc-after', browserInstanceId: 'browser-1' },
+      false,
     );
     expect(call.mock.calls.filter(([name]) => name === 'chrome_javascript')).toHaveLength(1);
   });
@@ -5192,6 +5345,9 @@ describe('BrowserTaskManager', () => {
         pageCount: 1,
         downloadCount: 1,
         pendingCreationCount: 1,
+        ageMs: expect.any(Number),
+        stale: true,
+        staleReason: 'active_without_recent_activity',
       },
     ]);
     const serialized = JSON.stringify(listed);
@@ -5438,5 +5594,103 @@ describe('BrowserTaskManager', () => {
       documentId: 'doc-10',
       pendingDocumentId: 'doc-next',
     });
+  });
+
+  it('records bounded action timelines and exposes telemetry in task status', async () => {
+    const call = jest.fn<BrowserCall>(async (name) => {
+      if (name === 'get_windows_and_tabs') return live();
+      if (name === 'chrome_interact_index')
+        return result({
+          ok: true,
+          requestId: 'action-request-1',
+          stages: [{ stage: 'resolve', ms: 3 }],
+        });
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({
+      call,
+      storageDir: testDir('task-timeline'),
+    });
+    const { task } = await manager.execute({ action: 'start', name: 'Timeline task' });
+    await manager.execute({ action: 'borrow', taskId: task!.id, tabId: USER_TAB.tabId });
+    await manager.callTool(task!.id, 'chrome_interact_index', {
+      action: 'click',
+      index: 4,
+    });
+
+    const status = await manager.execute({ action: 'status', taskId: task!.id });
+    expect(status.task?.timeline).toEqual([
+      expect.objectContaining({
+        requestId: 'action-request-1',
+        action: 'chrome_interact_index',
+        outcome: 'ok',
+        targetSummary: 'ref:4',
+        stages: [{ stage: 'resolve', ms: 3 }],
+      }),
+    ]);
+    expect(status.task?.telemetrySummary).toMatchObject({
+      actionCount: 1,
+      failedCount: 0,
+      unknownCount: 0,
+      slowestAction: {
+        requestId: 'action-request-1',
+        action: 'chrome_interact_index',
+        durationMs: expect.any(Number),
+      },
+    });
+  });
+
+  it('prunes stale terminal tasks and only cancels stale active tasks on request', async () => {
+    const storageDir = testDir('task-prune-action');
+    const now = Date.now();
+    const stale = now - 2 * 60 * 60 * 1000;
+    const tasks = {
+      'finished-old': {
+        id: 'finished-old',
+        name: 'Finished stale task',
+        status: 'finished',
+        maxPages: 8,
+        browserInstanceId: 'browser-old',
+        createdAt: stale,
+        updatedAt: stale,
+        finishedAt: stale,
+        pages: [],
+        pendingCreations: [],
+      },
+      'active-old': {
+        id: 'active-old',
+        name: 'Active stale task',
+        status: 'active',
+        maxPages: 8,
+        browserInstanceId: 'browser-old',
+        createdAt: stale,
+        updatedAt: stale,
+        pages: [],
+        pendingCreations: [],
+      },
+    };
+    fs.writeFileSync(
+      path.join(storageDir, 'tasks.json'),
+      JSON.stringify({ version: 1, tasks }, null, 2),
+    );
+    const call = jest.fn<BrowserCall>(async (name) => {
+      if (name === 'get_windows_and_tabs') return live([], 'browser-1');
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+
+    const pruned = await manager.execute({ action: 'prune', olderThanHours: 1 });
+    expect(pruned.prune?.removedTasks.map(({ id }) => id)).toEqual(['finished-old']);
+    expect(pruned.prune?.cancelledTasks).toEqual([]);
+
+    const cancelled = await manager.execute({
+      action: 'prune',
+      olderThanHours: 1,
+      includeStaleActive: true,
+    });
+    expect(cancelled.prune?.cancelledTasks.map(({ id }) => id)).toEqual(['active-old']);
+    const persisted = JSON.parse(fs.readFileSync(path.join(storageDir, 'tasks.json'), 'utf8'));
+    expect(persisted.tasks['finished-old']).toBeUndefined();
+    expect(persisted.tasks['active-old'].status).toBe('cancelled');
   });
 });

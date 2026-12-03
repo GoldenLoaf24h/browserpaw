@@ -8,6 +8,7 @@ import {
   NativeMessageType,
   parseCommand,
   CURRENT_VERSION,
+  TOOL_NAMES,
   type ParsedCommand,
 } from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
@@ -29,6 +30,25 @@ class CommandLockError extends Error {
     this.name = 'CommandLockError';
   }
 }
+
+const EXTENSION_STATUS_TTL_MS = 2000;
+
+type RequestStage = 'dispatching' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
+
+interface RequestState {
+  controller: AbortController;
+  command: string;
+  startedAt: number;
+  stage: RequestStage;
+  stageStartedAt: number;
+  stages: Array<{ stage: RequestStage; at: number }>;
+}
+
+type ExtensionStatusProbe = {
+  promise: Promise<Record<string, unknown> | undefined>;
+  controller: AbortController;
+  expiresAt?: number;
+};
 
 function send(reply: ServerResponse, code: number, payload: unknown) {
   if (reply.destroyed || reply.writableEnded) return;
@@ -61,7 +81,8 @@ export class Server {
   private host: NativeMessagingHost | null = null;
   private starting?: Promise<void>;
   private buildFingerprint?: string;
-  private readonly requests = new Map<string, AbortController>();
+  private extensionStatus?: ExtensionStatusProbe;
+  private readonly requests = new Map<string, RequestState>();
   private readonly context = new Set<string>();
   private readonly discoveryPath = join(TOKEN_DIR, 'host.json');
   private readonly server = createServer((request, reply) => {
@@ -84,13 +105,14 @@ export class Server {
   }
 
   setNativeHost(host: NativeMessagingHost) {
+    if (this.host !== host) this.invalidateExtensionStatus();
     this.host = host;
   }
 
   async start(port: number, host: NativeMessagingHost): Promise<void> {
     if (this.isRunning) return;
     if (this.starting) return this.starting;
-    this.host = host;
+    this.setNativeHost(host);
     this.starting = (async () => {
       await initializeBridgeToken();
       const maxAttempts = port > 0 ? 15 : 1;
@@ -144,12 +166,61 @@ export class Server {
   }
 
   async stop(): Promise<void> {
-    for (const request of this.requests.values()) request.abort();
+    this.invalidateExtensionStatus();
+    for (const request of this.requests.values()) request.controller.abort();
     if (!this.server.listening) return;
     await new Promise<void>((resolve, reject) => {
       this.server.close((error) => (error ? reject(error) : resolve()));
       this.server.closeAllConnections();
     });
+  }
+
+  private invalidateExtensionStatus() {
+    const probe = this.extensionStatus;
+    this.extensionStatus = undefined;
+    probe?.controller.abort();
+  }
+
+  private getExtensionStatus(fresh: boolean) {
+    const host = this.host;
+    if (!host?.isConnected) {
+      this.invalidateExtensionStatus();
+      return undefined;
+    }
+    const cached = this.extensionStatus;
+    if (cached && (cached.expiresAt === undefined || (!fresh && cached.expiresAt > Date.now())))
+      return cached.promise;
+
+    const controller = new AbortController();
+    const probe: ExtensionStatusProbe = {
+      controller,
+      promise: Promise.resolve()
+        .then(() =>
+          host.sendRequestToExtensionAndWait(
+            { name: TOOL_NAMES.BROWSER.DOCTOR, args: { verbose: true } },
+            NativeMessageType.CALL_TOOL,
+            2500,
+            controller.signal,
+          ),
+        )
+        .then((response) =>
+          response?.status === 'success' && response.data && !response.data.isError
+            ? (tryParseCallResult(response.data) ?? undefined)
+            : undefined,
+        )
+        .catch(() => undefined)
+        .then((extension) => {
+          if (this.extensionStatus !== probe) return undefined;
+          if (!host.isConnected || typeof extension?.manifestVersion !== 'string') {
+            this.extensionStatus = undefined;
+            return undefined;
+          }
+          probe.expiresAt = Date.now() + EXTENSION_STATUS_TTL_MS;
+          return extension;
+        }),
+    };
+    this.extensionStatus = probe;
+    return probe.promise;
   }
 
   private async computeBuildFingerprint(): Promise<string | undefined> {
@@ -191,16 +262,13 @@ export class Server {
         message: 'Local BrowserPaw credentials are invalid.',
       });
 
-    if (request.method === 'GET' && request.url === '/v1/status') {
+    if (
+      request.method === 'GET' &&
+      (request.url === '/v1/status' || request.url === '/v1/status?fresh=1')
+    ) {
+      const statusHost = this.host;
+      const extension = await this.getExtensionStatus(request.url === '/v1/status?fresh=1');
       const connected = this.host?.isConnected === true;
-      const extension = connected
-        ? tryParseCallResult(
-            await dispatchCommand(
-              { name: 'doctor', operands: [], options: {} },
-              AbortSignal.timeout(2500),
-            ),
-          )
-        : undefined;
       return send(reply, 200, {
         protocol: 1,
         version: CURRENT_VERSION,
@@ -210,7 +278,25 @@ export class Server {
         connected,
         pid: process.pid,
         port: this.port,
-        extension,
+        extension: connected && this.host === statusHost ? extension : undefined,
+      });
+    }
+    const requestMatch =
+      request.method === 'GET'
+        ? /^\/v1\/requests\/([a-f0-9-]{36})$/i.exec(request.url ?? '')
+        : null;
+    if (requestMatch) {
+      const state = this.requests.get(requestMatch[1]);
+      if (!state) return send(reply, 404, { code: 'request_not_found' });
+      const now = Date.now();
+      return send(reply, 200, {
+        requestId: requestMatch[1],
+        command: state.command,
+        stage: state.stage,
+        startedAt: state.startedAt,
+        stageStartedAt: state.stageStartedAt,
+        elapsedMs: Math.max(0, now - state.startedAt),
+        stages: state.stages,
       });
     }
     if (request.method !== 'POST') return send(reply, 404, { code: 'not_found' });
@@ -238,9 +324,14 @@ export class Server {
     if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId))
       throw new CommandError('Expected a valid request ID.');
     if (request.url === '/v1/cancel') {
-      const controller = this.requests.get(requestId);
-      controller?.abort();
-      return send(reply, 200, { cancelled: Boolean(controller) });
+      const state = this.requests.get(requestId);
+      if (state && state.stage === 'dispatching') {
+        state.stage = 'cancelling';
+        state.stageStartedAt = Date.now();
+        state.stages.push({ stage: 'cancelling', at: state.stageStartedAt });
+      }
+      state?.controller.abort();
+      return send(reply, 200, { cancelled: Boolean(state) });
     }
     if (!Array.isArray(argv) || !argv.length || argv.some((part) => typeof part !== 'string'))
       throw new CommandError('Expected a CLI argument array.');
@@ -258,7 +349,22 @@ export class Server {
         message: 'A command is already running for this page, task, or profile command group.',
       });
     const controller = new AbortController();
-    const abort = () => controller.abort();
+    const requestState: RequestState = {
+      controller,
+      command: command.name,
+      startedAt: Date.now(),
+      stage: 'dispatching',
+      stageStartedAt: Date.now(),
+      stages: [{ stage: 'dispatching', at: Date.now() }],
+    };
+    const abort = () => {
+      if (requestState.stage === 'dispatching') {
+        requestState.stage = 'cancelled';
+        requestState.stageStartedAt = Date.now();
+        requestState.stages.push({ stage: 'cancelled', at: requestState.stageStartedAt });
+      }
+      controller.abort();
+    };
     let active = true;
     const reserveTab = (tabId: number) => {
       if (!active) return false;
@@ -269,14 +375,22 @@ export class Server {
       keys.add(key);
       return true;
     };
-    this.requests.set(requestId, controller);
+    this.requests.set(requestId, requestState);
     for (const key of keys) this.context.add(key);
     reply.once('close', abort);
     try {
       const result = await commandTabReservation.run(reserveTab, () =>
         dispatchCommand(command, controller.signal, input, batch),
       );
+      requestState.stage = 'completed';
+      requestState.stageStartedAt = Date.now();
+      requestState.stages.push({ stage: 'completed', at: requestState.stageStartedAt });
       send(reply, 200, { result });
+    } catch (error) {
+      requestState.stage = controller.signal.aborted ? 'cancelled' : 'failed';
+      requestState.stageStartedAt = Date.now();
+      requestState.stages.push({ stage: requestState.stage, at: requestState.stageStartedAt });
+      throw error;
     } finally {
       active = false;
       reply.removeListener('close', abort);

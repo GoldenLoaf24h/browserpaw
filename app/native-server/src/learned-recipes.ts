@@ -10,6 +10,7 @@ import {
   programHash,
 } from './skill-read-program';
 import { syncInstalledSkillRouting } from './skill-install';
+import { readNativePreferences } from './preferences';
 
 export type RecipeInputType = 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -802,8 +803,11 @@ export function loadLearnedWorkflows(
         typeof rec.id !== 'string' ||
         !RECIPE_ID_PATTERN.test(rec.id) ||
         !Array.isArray(rec.steps) ||
-        !rec.steps.every((step) => Array.isArray(step) && step.every((part) => typeof part === 'string'))
-      ) continue;
+        !rec.steps.every(
+          (step) => Array.isArray(step) && step.every((part) => typeof part === 'string'),
+        )
+      )
+        continue;
       const candidateFile = file.endsWith('.candidate.json');
       const status = candidateFile || rec.status === 'candidate' ? 'candidate' : 'active';
       if (status === 'candidate' && !options.includeCandidates) continue;
@@ -881,9 +885,7 @@ export function loadLearnedWorkflows(
       if (hasUserOwnedVersion || isDisabledByUser) {
         suppressedBundledIds.add(record.id);
       }
-      const latestCandidate = [...versions]
-        .reverse()
-        .find((item) => item.status === 'candidate');
+      const latestCandidate = [...versions].reverse().find((item) => item.status === 'candidate');
       const autoDiscoverableBundled =
         !active &&
         includeBundled &&
@@ -1295,7 +1297,8 @@ export function inspectLearnedWorkflow(
     };
     const versions = record.versions.filter((item) => item && typeof item === 'object');
     const selected =
-      versions.find((item) => item.version === record.activeVersion) ?? versions[versions.length - 1];
+      versions.find((item) => item.version === record.activeVersion) ??
+      versions[versions.length - 1];
     return { summary, definition: selected?.definition ?? raw };
   }
   return { summary, definition: raw };
@@ -1357,7 +1360,11 @@ export function syncLearnedRouting(
   extraSkillPaths: readonly string[] = [],
 ): RoutingSyncResult {
   const { ensureDirectory, atomicWrite, readJson } = require('./cli-files.cjs');
-  const activeWorkflows = loadLearnedWorkflows(homeDir, { includeCandidates: false });
+  const pureCore = readNativePreferences(homeDir).pureCore;
+  const activeWorkflows = loadLearnedWorkflows(homeDir, {
+    includeCandidates: false,
+    includeBundled: !pureCore,
+  });
   const indexPath = path.join(homeDir, 'learned-index.json');
   ensureDirectory(homeDir);
   atomicWrite(

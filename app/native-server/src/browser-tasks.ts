@@ -1,5 +1,6 @@
 import {
   assertTaskDomainUrl,
+  MAX_TASK_PAGES,
   normalizeTaskDomains,
   TaskDomainPolicyError,
   type CallToolResult,
@@ -61,6 +62,7 @@ import {
   unknownActionResult,
   withStructuredPayload,
 } from './browser-task-results';
+import { MAX_RECORDED_RECIPE_STEPS, MAX_TASK_TIMELINE_EVENTS } from './browser-task-types';
 import type {
   BrowserCall,
   BrowserInventory,
@@ -73,8 +75,12 @@ import type {
   BrowserTaskViewport,
   EvalNavigationAdoption,
   RecipeRecordingStep,
+  RecipeRecordingWarning,
+  TaskActionEvent,
+  TaskActionOutcome,
   TaskPage,
 } from './browser-task-types';
+import { appendEventLog } from './event-log';
 
 export { assertSourceDownloadRequest, verifySourceDownloadResult } from './browser-task-downloads';
 export { tryParseCallResult, withStructuredPayload } from './browser-task-results';
@@ -128,7 +134,9 @@ class TaskPageLeaseConflictError extends Error {
 function assertTaskPageDomain(task: BrowserTask, inventory: BrowserInventory, tabId: number): void {
   if (task.policy === undefined) return;
   if (!inventory.taskDomainPolicy) {
-    throw new TaskDomainPolicyError('Update and reload the BrowserPaw extension to use task domain policy.');
+    throw new TaskDomainPolicyError(
+      'Update and reload the BrowserPaw extension to use task domain policy.',
+    );
   }
   const page = inventory.tabs.find((tab) => tab.tabId === tabId);
   assertTaskDomainUrl(task.policy, page?.url);
@@ -230,6 +238,8 @@ export class BrowserTaskManager {
           return await this.finish(args, sessionId, signal);
         case 'cancel':
           return await this.cancel(args, sessionId);
+        case 'prune':
+          return await this.prune(args, sessionId, signal);
         default:
           return { ok: false, action, error: `Unknown action: ${action || '(missing)'}` };
       }
@@ -265,36 +275,45 @@ export class BrowserTaskManager {
   async updateRecipeRecording(
     taskId: string,
     sessionId: string,
-    action: 'start' | 'read' | 'clear' | RecipeRecordingStep,
-  ): Promise<BrowserTask['recipeRecording']> {
-    return this.withTaskLock(taskId, () => this.ledgerStore.withLock(async () => {
-      await this.ledgerStore.ensureLoaded();
-      const task = this.requireTask(taskId);
-      this.assertTaskAccess(task, sessionId);
-      const previous = task.recipeRecording;
-      if (action === 'read') return previous;
-      if (action === 'start') {
-        this.requireActiveTask(task);
-        if (previous) throw new Error('Finalize the existing recording before starting another one.');
-        task.recipeRecording = { steps: [] };
-      } else if (action === 'clear') {
-        if (!previous) return undefined;
-        delete task.recipeRecording;
-      } else {
-        if (task.status !== 'active' || !previous || previous.steps.length >= 100) {
-          return previous;
+    action: 'start' | 'read' | 'clear' | RecipeRecordingStep | RecipeRecordingWarning,
+  ): Promise<(NonNullable<BrowserTask['recipeRecording']> & { limitExceeded?: true }) | undefined> {
+    return this.withTaskLock(taskId, () =>
+      this.ledgerStore.withLock(async () => {
+        await this.ledgerStore.ensureLoaded();
+        const task = this.requireTask(taskId);
+        this.assertTaskAccess(task, sessionId);
+        const previous = task.recipeRecording;
+        if (action === 'read') return previous;
+        if (action === 'start') {
+          this.requireActiveTask(task);
+          if (previous)
+            throw new Error('Finalize the existing recording before starting another one.');
+          task.recipeRecording = { steps: [] };
+        } else if (action === 'clear') {
+          if (!previous) return undefined;
+          delete task.recipeRecording;
+        } else {
+          if (task.status !== 'active' || !previous) return undefined;
+          if (previous.steps.length >= MAX_RECORDED_RECIPE_STEPS)
+            return { ...previous, limitExceeded: true };
+          if (typeof action === 'object' && 'code' in action) {
+            const warnings = previous.warnings ?? [];
+            if (warnings.length >= MAX_RECORDED_RECIPE_STEPS) return previous;
+            task.recipeRecording = { ...previous, warnings: [...warnings, action] };
+          } else {
+            task.recipeRecording = { ...previous, steps: [...previous.steps, action] };
+          }
         }
-        task.recipeRecording = { ...previous, steps: [...previous.steps, action] };
-      }
-      try {
-        await this.ledgerStore.persist();
-      } catch (error) {
-        if (previous) task.recipeRecording = previous;
-        else delete task.recipeRecording;
-        throw error;
-      }
-      return action === 'clear' ? previous : task.recipeRecording;
-    }));
+        try {
+          await this.ledgerStore.persist();
+        } catch (error) {
+          if (previous) task.recipeRecording = previous;
+          else delete task.recipeRecording;
+          throw error;
+        }
+        return action === 'clear' ? previous : task.recipeRecording;
+      }),
+    );
   }
 
   async callTool(
@@ -303,10 +322,156 @@ export class BrowserTaskManager {
     args: Record<string, unknown> = {},
     sessionId?: string,
     signal?: AbortSignal,
+    recordLocator = false,
   ): Promise<CallToolResult> {
-    return withCommandTabReservation(() =>
-      this.callToolLocked(taskId, name, args, sessionId, signal),
-    );
+    const startedAt = Date.now();
+    let result: CallToolResult | undefined;
+    let thrown: unknown;
+    try {
+      result = await withCommandTabReservation(() =>
+        this.callToolLocked(taskId, name, args, sessionId, signal, recordLocator),
+      );
+      return result;
+    } catch (error) {
+      thrown = error;
+      throw error;
+    } finally {
+      try {
+        this.recordTaskAction(taskId, name, args, startedAt, result, thrown, signal);
+      } catch (error) {
+        console.warn('Task timeline recording failed:', errorMessage(error));
+      }
+    }
+  }
+
+  private recordTaskAction(
+    taskId: string,
+    name: string,
+    args: Record<string, unknown>,
+    startedAt: number,
+    result: CallToolResult | undefined,
+    thrown: unknown,
+    signal?: AbortSignal,
+  ): void {
+    const endedAt = Date.now();
+    const parsed = result ? tryParseCallResult(result) : undefined;
+    const status = typeof parsed?.status === 'string' ? parsed.status : undefined;
+    const code = typeof parsed?.code === 'string' ? parsed.code : undefined;
+    let outcome: TaskActionOutcome = 'ok';
+    if (thrown) {
+      outcome = signal?.aborted ? 'cancelled' : 'failed';
+    } else if (result?.isError) {
+      if (
+        status === 'blocked' ||
+        code === 'extension_disconnected' ||
+        code === 'domain_policy_blocked' ||
+        code === 'site_policy_blocked'
+      ) {
+        outcome = 'blocked';
+      } else if (status === 'unknown' || parsed?.outcome === 'unknown') {
+        outcome = 'unknown';
+      } else if (status === 'cancelled' || parsed?.cancelled === true) {
+        outcome = 'cancelled';
+      } else {
+        outcome = 'failed';
+      }
+    } else if (status === 'cancelled') {
+      outcome = 'cancelled';
+    } else if (status === 'unknown') {
+      outcome = 'unknown';
+    }
+
+    const truncate = (value: unknown, max = 200) =>
+      typeof value === 'string' && value ? value.slice(0, max) : undefined;
+    const targetParts: string[] = [];
+    if (typeof args.selector === 'string') targetParts.push(`css:${args.selector.slice(0, 120)}`);
+    if (typeof args.index === 'number') targetParts.push(`ref:${args.index}`);
+    if (typeof args.label === 'string') targetParts.push(`label:${args.label.slice(0, 80)}`);
+    if (typeof args.role === 'string') {
+      targetParts.push(
+        `role:${args.role}${typeof args.targetText === 'string' ? `:${args.targetText.slice(0, 80)}` : ''}`,
+      );
+    } else if (typeof args.targetText === 'string') {
+      targetParts.push(`text:${args.targetText.slice(0, 80)}`);
+    }
+    if (typeof args.url === 'string') {
+      targetParts.push(`url:${args.url.split('?')[0].slice(0, 180)}`);
+    }
+    const parsedTarget = isRecord(parsed?.target) ? parsed.target : undefined;
+    if (targetParts.length === 0 && parsedTarget) {
+      const targetText =
+        typeof parsedTarget.text === 'string' ? ` "${parsedTarget.text.slice(0, 60)}"` : '';
+      if (typeof parsedTarget.tagName === 'string') {
+        targetParts.push(`${parsedTarget.tagName}${targetText}`);
+      }
+    }
+    const stages = Array.isArray(parsed?.stages)
+      ? parsed.stages
+          .filter((stage: unknown) => isRecord(stage) && typeof stage.stage === 'string')
+          .slice(0, 20)
+          .map((stage: any) => ({
+            stage: String(stage.stage),
+            ...(typeof stage.ms === 'number' ? { ms: stage.ms } : {}),
+          }))
+      : undefined;
+    const event: TaskActionEvent = {
+      requestId:
+        typeof parsed?.requestId === 'string'
+          ? parsed.requestId
+          : `action-${startedAt.toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+      action: name,
+      tool: name,
+      startedAt,
+      endedAt,
+      durationMs: Math.max(0, endedAt - startedAt),
+      ...(typeof args.tabId === 'number' ? { tabId: args.tabId } : {}),
+      ...(typeof args.frameId === 'number' ? { frameId: args.frameId } : {}),
+      outcome,
+      ...(code ? { code } : {}),
+      ...(targetParts.length > 0 ? { targetSummary: targetParts.join(' ') } : {}),
+      ...(stages && stages.length > 0 ? { stages } : {}),
+      ...(thrown || parsed?.error
+        ? {
+            error: truncate(
+              thrown instanceof Error ? thrown.message : (thrown ?? parsed?.error),
+              500,
+            ),
+          }
+        : {}),
+      ...(typeof parsed?.resultPath === 'string' ? { resultPath: parsed.resultPath } : {}),
+    };
+
+    const apply = (task: BrowserTask) => {
+      const timeline = task.timeline || [];
+      if (
+        !timeline.some(
+          (item) => item.requestId === event.requestId && item.endedAt === event.endedAt,
+        )
+      ) {
+        task.timeline = [...timeline, event].slice(-MAX_TASK_TIMELINE_EVENTS);
+      }
+      task.updatedAt = event.endedAt;
+    };
+    const current = this.ledgerStore.current.tasks[taskId];
+    if (current) apply(current);
+    appendEventLog({ type: 'task_action', taskId, ...event });
+    void this.ledgerStore
+      .withLock(async () => {
+        await this.ledgerStore.ensureLoaded();
+        const task = this.ledgerStore.current.tasks[taskId];
+        if (!task) return;
+        apply(task);
+        try {
+          await this.ledgerStore.persist();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+            console.warn('Task timeline persistence failed:', errorMessage(error));
+        }
+      })
+      .catch((error) => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+          console.warn('Task timeline recording failed:', errorMessage(error));
+      });
   }
 
   private async callToolLocked(
@@ -315,6 +480,7 @@ export class BrowserTaskManager {
     args: Record<string, unknown> = {},
     sessionId?: string,
     signal?: AbortSignal,
+    recordLocator = false,
   ): Promise<CallToolResult> {
     if (OWN_TASK_TOOL_NAMES.has(name) || /^(?:chrome|browser|browserpaw)_task(?:_|$)/.test(name)) {
       throw new Error(`Recursive task tool call is forbidden: ${name}`);
@@ -350,6 +516,7 @@ export class BrowserTaskManager {
       }
       const callArgs = { ...args };
       delete callArgs.taskId;
+      delete callArgs._recordLocator;
       if (name === 'chrome_keyboard' || name === 'chrome_batch_actions') {
         callArgs._taskId = task.id;
       }
@@ -429,7 +596,9 @@ export class BrowserTaskManager {
         assertTaskPageDomain(task, before, target.tabId);
         if (task.policy !== undefined && taskNavigation && callArgs.refresh !== true) {
           if (callArgs.url === 'back' || callArgs.url === 'forward' || callArgs.action) {
-            throw new TaskDomainPolicyError('History navigation has no verifiable destination. Use an explicit URL.');
+            throw new TaskDomainPolicyError(
+              'History navigation has no verifiable destination. Use an explicit URL.',
+            );
           }
           assertTaskDomainUrl(task.policy, optionalString(callArgs.url));
         }
@@ -481,6 +650,20 @@ export class BrowserTaskManager {
               ...(task.policy !== undefined ? { domainPolicy: task.policy } : {}),
             }
           : undefined;
+        if (
+          recordLocator &&
+          executionGuard &&
+          task.recipeRecording &&
+          task.recipeRecording.steps.length < MAX_RECORDED_RECIPE_STEPS &&
+          (callArgs.frameId === undefined || callArgs.frameId === 0) &&
+          typeof callArgs.index === 'number' &&
+          ((name === 'chrome_interact_index' &&
+            callArgs.action === 'click' &&
+            callArgs.coordinate === undefined) ||
+            name === 'chrome_fill_index')
+        ) {
+          callArgs._recordLocator = true;
+        }
         result = await this.call(
           name,
           callArgs,
@@ -517,7 +700,8 @@ export class BrowserTaskManager {
             throw new Error(`Browser did not confirm navigation in the task tab ${target.tabId}`);
           }
         }
-        if (result.isError && tryParseCallResult(result)?.code === 'domain_policy_blocked') return result;
+        if (result.isError && tryParseCallResult(result)?.code === 'domain_policy_blocked')
+          return result;
         await this.refreshDownloads(taskId, before, result, target.tabId);
         let after = await this.readInventory(sessionId);
         if (name !== 'chrome_close_tabs') assertTaskPageDomain(task, after, target.tabId);
@@ -700,6 +884,9 @@ export class BrowserTaskManager {
     return this.ledgerStore.withLock(async () => {
       await this.ledgerStore.ensureLoaded();
       const name = requiredString(args.name, 'name');
+      const maxPages =
+        args.maxPages === undefined ? DEFAULT_MAX_PAGES : requiredNumber(args.maxPages, 'maxPages');
+      if (maxPages > MAX_TASK_PAGES) throw new Error(`maxPages must be at most ${MAX_TASK_PAGES}.`);
       const allowDomains = normalizeTaskDomains(args.allowDomains, '--allow-domain');
       const denyDomains = normalizeTaskDomains(args.denyDomains, '--deny-domain');
       const now = Date.now();
@@ -713,8 +900,10 @@ export class BrowserTaskManager {
         ...(optionalString(args.goal) ? { goal: optionalString(args.goal) } : {}),
         ...(optionalString(args.browser) ? { browser: optionalString(args.browser) } : {}),
         status: 'active',
-        maxPages: DEFAULT_MAX_PAGES,
-        ...(allowDomains.length || denyDomains.length ? { policy: { allowDomains, denyDomains } } : {}),
+        maxPages,
+        ...(allowDomains.length || denyDomains.length
+          ? { policy: { allowDomains, denyDomains } }
+          : {}),
         createdAt: now,
         updatedAt: now,
         pages: [],
@@ -747,6 +936,125 @@ export class BrowserTaskManager {
       const task = this.requireTask(args.taskId);
       this.assertTaskAccess(task, sessionId);
       return { ok: true, action: 'status', task: taskInventory(task) };
+    });
+  }
+
+  private async prune(
+    args: Record<string, unknown>,
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserTaskResult> {
+    const olderThanHours =
+      args.olderThanHours === undefined
+        ? 24
+        : requiredNumber(args.olderThanHours, 'olderThanHours');
+    if (!Number.isFinite(olderThanHours) || olderThanHours <= 0 || olderThanHours > 24 * 365) {
+      throw new Error('olderThanHours must be a positive number no greater than 8760.');
+    }
+    const includeStaleActive = args.includeStaleActive === true;
+    const dryRun = args.dryRun === true;
+    const olderThanMs = olderThanHours * 60 * 60 * 1000;
+    return this.ledgerStore.withLock(async () => {
+      await this.ledgerStore.ensureLoaded();
+      const inventory = signal?.aborted
+        ? undefined
+        : await this.readInventory(sessionId, signal).catch(() => undefined);
+      const onlineBrowserInstanceId = inventory?.browserInstanceId;
+      const now = Date.now();
+      const removedTasks: NonNullable<BrowserTaskResult['prune']>['removedTasks'] = [];
+      const cancelledTasks: NonNullable<BrowserTaskResult['prune']>['cancelledTasks'] = [];
+      const removedPendingCreations: NonNullable<
+        BrowserTaskResult['prune']
+      >['removedPendingCreations'] = [];
+      let changed = false;
+
+      for (const task of Object.values(this.ledgerStore.current.tasks)) {
+        if (task.ownerSessionId && sessionId && task.ownerSessionId !== sessionId) continue;
+        const anchor =
+          task.status === 'finished'
+            ? (task.finishedAt ?? task.updatedAt ?? task.createdAt)
+            : task.status === 'cancelled'
+              ? (task.cancelledAt ?? task.updatedAt ?? task.createdAt)
+              : (task.updatedAt ?? task.createdAt);
+        const ageMs = Math.max(0, now - anchor);
+        const instanceInvalid = task.browserInstanceId
+          ? onlineBrowserInstanceId !== undefined &&
+            task.browserInstanceId !== onlineBrowserInstanceId
+          : true;
+        const stale = ageMs >= olderThanMs && instanceInvalid;
+
+        const stalePending = task.pendingCreations.filter(
+          (pending) =>
+            now - pending.createdAt >= olderThanMs && (task.status !== 'active' || stale),
+        );
+        if (stalePending.length > 0) {
+          removedPendingCreations.push({
+            taskId: task.id,
+            count: stalePending.length,
+            oldestAgeMs: Math.max(...stalePending.map((pending) => now - pending.createdAt)),
+          });
+          if (!dryRun) {
+            task.pendingCreations = task.pendingCreations.filter(
+              (pending) => !stalePending.includes(pending),
+            );
+            changed = true;
+          }
+        }
+
+        if (task.status !== 'active') {
+          const canRemove =
+            stale &&
+            !task.pages.some((page) => page.ownership === 'owned' && page.state === 'active') &&
+            !task.pages.some((page) => page.ownership === 'owned' && Boolean(page.recovery)) &&
+            task.pendingCreations.length === 0;
+          if (canRemove) {
+            removedTasks.push({
+              id: task.id,
+              name: task.name,
+              status: task.status,
+              ageMs,
+              reason: task.browserInstanceId
+                ? 'terminal_on_inactive_browser_instance'
+                : 'terminal_without_browser_instance',
+            });
+            if (!dryRun) {
+              delete this.ledgerStore.current.tasks[task.id];
+              changed = true;
+            }
+          }
+        } else if (includeStaleActive && stale) {
+          cancelledTasks.push({
+            id: task.id,
+            name: task.name,
+            ageMs,
+            reason: 'active_on_inactive_browser_instance',
+          });
+          if (!dryRun) {
+            task.status = 'cancelled';
+            task.cancelledAt = now;
+            task.updatedAt = now;
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) await this.ledgerStore.persist();
+      const prune = {
+        dryRun,
+        olderThanHours,
+        ...(onlineBrowserInstanceId ? { onlineBrowserInstanceId } : {}),
+        removedTasks,
+        cancelledTasks,
+        removedPendingCreations,
+      };
+      return {
+        ok: true,
+        action: 'prune',
+        message: dryRun
+          ? `Prune dry run: would remove ${removedTasks.length} task(s), cancel ${cancelledTasks.length} task(s), and clear ${removedPendingCreations.length} pending-creation bucket(s).`
+          : `Pruned ${removedTasks.length} task(s), cancelled ${cancelledTasks.length} task(s), and cleared ${removedPendingCreations.length} pending-creation bucket(s).`,
+        prune,
+      };
     });
   }
 
@@ -798,7 +1106,8 @@ export class BrowserTaskManager {
         if (adopt) {
           for (const pending of task.pendingCreations) {
             const tabId = knownPendingTabId(pending);
-            if (tabId !== undefined && present.has(tabId)) assertTaskPageDomain(task, inventory, tabId);
+            if (tabId !== undefined && present.has(tabId))
+              assertTaskPageDomain(task, inventory, tabId);
           }
         }
       }
@@ -1167,7 +1476,9 @@ export class BrowserTaskManager {
       if (task.policy !== undefined) {
         assertTaskDomainUrl(task.policy, url);
         if (!(await this.readInventory(sessionId, signal)).taskDomainPolicy) {
-          throw new TaskDomainPolicyError('Update and reload the BrowserPaw extension to use task domain policy.');
+          throw new TaskDomainPolicyError(
+            'Update and reload the BrowserPaw extension to use task domain policy.',
+          );
         }
       }
 
@@ -1427,7 +1738,8 @@ export class BrowserTaskManager {
           if (committed.page.url !== 'about:blank' || !committed.page.navigationPending) {
             assertTaskDomainUrl(task.policy, committed.page.url);
           }
-          if (committed.page.pendingUrl) assertTaskDomainUrl(task.policy, committed.page.pendingUrl);
+          if (committed.page.pendingUrl)
+            assertTaskDomainUrl(task.policy, committed.page.pendingUrl);
         } catch (error) {
           if (!(error instanceof TaskDomainPolicyError)) throw error;
           return {
