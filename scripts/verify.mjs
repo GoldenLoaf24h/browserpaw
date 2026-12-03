@@ -656,14 +656,32 @@ export async function executeSteps(root = repoRoot) {
                 'pytest',
                 'pytest',
                 'plugins/browserpaw-hermes/tests',
+                '-o',
+                `cache_dir=${path.join(tempDir, 'pytest_cache')}`,
                 `--junitxml=${junitXmlPath}`,
               ],
-              { cwd: root, encoding: 'utf-8' },
+              {
+                cwd: root,
+                encoding: 'utf-8',
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+              },
             )
           : spawnSync(
               python,
-              ['-m', 'pytest', 'plugins/browserpaw-hermes/tests', `--junitxml=${junitXmlPath}`],
-              { cwd: root, encoding: 'utf-8' },
+              [
+                '-B',
+                '-m',
+                'pytest',
+                'plugins/browserpaw-hermes/tests',
+                '-o',
+                `cache_dir=${path.join(tempDir, 'pytest_cache')}`,
+                `--junitxml=${junitXmlPath}`,
+              ],
+              {
+                cwd: root,
+                encoding: 'utf-8',
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+              },
             );
         if (res.error) throw new Error(`Failed to spawn pytest: ${res.error.message}`);
         if (res.status !== 0) {
@@ -698,26 +716,30 @@ export async function executeSteps(root = repoRoot) {
       return JSON.parse(res.stdout);
     });
 
-    // Step 13: Validate docs
-    recordStep('validate-docs', 'node scripts/validate-docs.mjs', () => {
-      const scriptPath = path.resolve(root, 'scripts/validate-docs.mjs');
-      const res = spawnSync(process.execPath, [scriptPath], { cwd: root, encoding: 'utf-8' });
-      if (res.error) throw new Error(`Failed to spawn validate-docs: ${res.error.message}`);
-      if (res.status !== 0) {
-        throw new Error(
-          `validate-docs.mjs failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
-        );
-      }
-      for (const relative of ['scripts/gen-commands-doc.mjs', 'scripts/sync-skills.mjs']) {
-        const check = spawnSync(process.execPath, [path.resolve(root, relative), '--check'], {
-          cwd: root,
-          encoding: 'utf-8',
-        });
-        if (check.status !== 0)
-          throw new Error(check.error?.message ?? check.stdout + check.stderr);
-      }
-      return { status: 0 };
-    });
+    // Step 13: Validate docs and generated plugin contracts
+    const documentationChecks = {
+      'Documentation and version agreement': ['scripts/validate-docs.mjs'],
+      'AGENTS.md hierarchy': ['scripts/validate-agents-docs.mjs'],
+      'Generated command documentation': ['scripts/gen-commands-doc.mjs', '--check'],
+      'Skill and learned-index mirrors': ['scripts/sync-skills.mjs', '--check'],
+      'Generated Hermes policy': ['scripts/gen-hermes-policy.mjs', '--check'],
+    };
+    recordStep(
+      'validate-docs',
+      Object.values(documentationChecks)
+        .map((args) => ['node', ...args].join(' '))
+        .join(' && '),
+      () => {
+        for (const [name, args] of Object.entries(documentationChecks)) {
+          const check = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf-8' });
+          if (check.status !== 0)
+            throw new Error(
+              `${name} failed: ${check.error?.message ?? check.stdout + check.stderr}`,
+            );
+        }
+        return { status: 0, checks: Object.keys(documentationChecks) };
+      },
+    );
 
     // Step 14: Extension artifacts check
     recordStep(

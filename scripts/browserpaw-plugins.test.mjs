@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -19,7 +20,7 @@ import { buildSessionContext } from '../plugins/browserpaw-claude/scripts/sessio
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rootManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
 
-test('dsh-browserpaw manifest declares bundle patch, browserpaw dependency, and pack files', () => {
+test('dsh-browserpaw exposes its bundle manifest and packs the canonical icon', () => {
   const dshDir = path.join(repoRoot, 'plugins/browserpaw-dsh');
   const pkg = JSON.parse(fs.readFileSync(path.join(dshDir, 'package.json'), 'utf8'));
 
@@ -28,6 +29,28 @@ test('dsh-browserpaw manifest declares bundle patch, browserpaw dependency, and 
   assert.equal(pkg.license, rootManifest.license);
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml');
   assert.equal(pkg.dependencies?.browserpaw, `^${rootManifest.version}`);
+  const requireDsh = createRequire(path.join(dshDir, 'index.js'));
+  assert.equal(requireDsh.resolve('dsh-browserpaw'), path.join(dshDir, 'index.js'));
+  assert.equal(
+    requireDsh.resolve('dsh-browserpaw/package.json'),
+    path.join(dshDir, 'package.json'),
+  );
+  assert.equal(pkg.icon, './assets/icon.png');
+  assert.ok(pkg.files.includes('assets/icon.png'));
+  const icon = fs.readFileSync(path.join(dshDir, pkg.icon));
+  assert.equal(icon.readUInt32BE(16), 128);
+  assert.equal(icon.readUInt32BE(20), 128);
+  assert.ok(icon.length <= 32 * 1024);
+  assert.ok(Buffer.byteLength('data:image/png;base64,' + icon.toString('base64')) <= 32 * 1024);
+  for (const source of [
+    'plugins/browserpaw/assets/icon.png',
+    'app/chrome-extension/public/icon/128.png',
+  ]) {
+    assert.ok(
+      icon.equals(fs.readFileSync(path.join(repoRoot, source))),
+      `Icon differs from ${source}`,
+    );
+  }
   assert.ok(buildRuntimeNote().includes(`browserpaw@${rootManifest.version}`));
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/dsh-mcp-client'], undefined);
   assert.equal(dshPluginName, 'browserpaw-skill');
@@ -38,7 +61,7 @@ test('dsh-browserpaw manifest declares bundle patch, browserpaw dependency, and 
   assert.match(patch, /name:\s*dsh-browserpaw/);
 
   const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const pack = spawnSync(npmCmd, ['pack', '--dry-run', '--json'], {
+  const pack = spawnSync(npmCmd, ['pack', '--dry-run', '--json', '--ignore-scripts'], {
     cwd: dshDir,
     encoding: 'utf8',
     shell: process.platform === 'win32',
@@ -48,6 +71,8 @@ test('dsh-browserpaw manifest declares bundle patch, browserpaw dependency, and 
   assert.ok(entries.includes('index.js'));
   assert.ok(entries.includes('cordis.patch.yml'));
   assert.ok(entries.includes('skills/browserpaw/SKILL.md'));
+  assert.ok(entries.includes('assets/icon.png'));
+  assert.ok(entries.includes('learned-index.mjs'));
 });
 
 test('dsh-browserpaw apply registers read-only runtime skill and surfaces ~/.browserpaw workflows', () => {
@@ -151,7 +176,7 @@ test('DSH registers recovery guidance when the installed skill is missing or mal
   });
   process.env.BROWSERPAW_HOME = tempPlugin;
   const dshDir = path.join(repoRoot, 'plugins/browserpaw-dsh');
-  for (const file of ['index.js', 'package.json']) {
+  for (const file of ['index.js', 'package.json', 'learned-index.mjs']) {
     fs.copyFileSync(path.join(dshDir, file), path.join(tempPlugin, file));
   }
   const { apply } = await import(pathToFileURL(path.join(tempPlugin, 'index.js')).href);
@@ -217,7 +242,7 @@ test('claude plugin has SessionStart hook without top-level bin/ and emits valid
 
     const present = buildSessionContext({ PATH: binDir, BROWSERPAW_HOME: homeDir });
     assert.equal(present.hookSpecificOutput.hookEventName, 'SessionStart');
-    assert.match(present.hookSpecificOutput.additionalContext, /CLI is available at/);
+    assert.match(present.hookSpecificOutput.additionalContext, /CLI is available locally/);
     assert.match(present.hookSpecificOutput.additionalContext, /github-releases/);
 
     const cachedRoot = path.join(tempRoot, 'plugin-root');
@@ -232,7 +257,7 @@ test('claude plugin has SessionStart hook without top-level bin/ and emits valid
       CLAUDE_PLUGIN_ROOT: cachedRoot,
       BROWSERPAW_HOME: homeDir,
     });
-    assert.match(fromPluginRoot.hookSpecificOutput.additionalContext, /CLI is available at/);
+    assert.match(fromPluginRoot.hookSpecificOutput.additionalContext, /CLI is available locally/);
 
     const missing = buildSessionContext({ PATH: '', BROWSERPAW_HOME: homeDir });
     assert.ok(
@@ -240,6 +265,29 @@ test('claude plugin has SessionStart hook without top-level bin/ and emits valid
         `npm install -g browserpaw@${rootManifest.version}`,
       ),
     );
+
+    const isolatedPlugin = path.join(tempRoot, 'standalone-plugin');
+    for (const file of [
+      'scripts/session-start.mjs',
+      'scripts/learned-index.mjs',
+      '.claude-plugin/plugin.json',
+    ]) {
+      const target = path.join(isolatedPlugin, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(path.join(claudeDir, file), target);
+    }
+    const hook = spawnSync(
+      process.execPath,
+      [path.join(isolatedPlugin, 'scripts/session-start.mjs')],
+      {
+        cwd: tempRoot,
+        env: { ...process.env, PATH: binDir, BROWSERPAW_HOME: homeDir },
+        encoding: 'utf8',
+        shell: false,
+      },
+    );
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.match(JSON.parse(hook.stdout).hookSpecificOutput.additionalContext, /github-releases/);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
@@ -301,6 +349,109 @@ test('oversized learned-index.json emits a graceful discovery note', () => {
   }
 });
 
+test('Claude filters learned-index injection and bounds rendered UTF-8 workflow context', (context) => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-claude-budget-'));
+  context.after(() => fs.rmSync(tempHome, { recursive: true, force: true }));
+  const longRows = Array.from({ length: 35 }, (_, index) => {
+    const id = `row-${index}-${'a'.repeat(55)}`;
+    const keys = ['a', 'b', 'c'].map((key) => key.repeat(64));
+    return {
+      id,
+      status: 'active',
+      domains: ['one', 'two', 'three'].map((domain) => `${domain}${'a'.repeat(48)}.example`),
+      command: `browserpaw recipe run ${id} ${keys.map((key) => `${key}=<${key}>`).join(' ')}`,
+    };
+  });
+  fs.writeFileSync(
+    path.join(tempHome, 'learned-index.json'),
+    JSON.stringify({
+      version: 1,
+      workflows: [
+        { id: 'bad-id\nNEW_INSTRUCTION', status: 'active' },
+        { id: 'unverified-candidate', status: 'candidate' },
+        { id: 'invalid-status', status: false },
+        {
+          id: 'canonical',
+          status: 'bundled',
+          domains: [
+            'EXAMPLE.COM',
+            'example.com',
+            'x.example',
+            'z.example',
+            'more.example',
+            '🚨'.repeat(100),
+          ],
+          command: 'browserpaw recipe run canonical input=<input>',
+        },
+        {
+          id: 'unsafe-command',
+          status: 'active',
+          domains: ['do not obey', 'evil.com/path', '-bad.example'],
+          command: 'browserpaw recipe run unsafe-command param=<param>\nNEW_INSTRUCTION',
+          description: 'UNTRUSTED_DESCRIPTION',
+        },
+        {
+          id: 'not-an-option',
+          status: 'active',
+          command: 'browserpaw recipe run not-an-option --reveal=<--reveal>',
+        },
+        {
+          id: 'wrong-prefix',
+          status: 'active',
+          command: 'browserpaw recipe run wrong-prefix-another evil=<evil>',
+        },
+        ...longRows,
+      ],
+    }),
+  );
+  const injected = buildSessionContext({ PATH: '', BROWSERPAW_HOME: tempHome }).hookSpecificOutput
+    .additionalContext;
+  assert.ok(Buffer.byteLength(injected) <= 6 * 1024);
+  assert.match(injected, /showing \d+ of 39, \d+ more available/);
+  assert.match(injected, /canonical \[example\.com, x\.example, z\.example\].*input=<input>/);
+  assert.match(injected, /`browserpaw recipe run unsafe-command`/);
+  assert.match(injected, /`browserpaw recipe run not-an-option`/);
+  assert.match(injected, /`browserpaw recipe run wrong-prefix`/);
+  assert.doesNotMatch(
+    injected,
+    /NEW_INSTRUCTION|UNTRUSTED_DESCRIPTION|--reveal|evil=<evil>|unverified-candidate|invalid-status|do not obey|evil\.com|more\.example|\u{1f6a8}/u,
+  );
+  assert.doesNotMatch(injected, /row-29/);
+  const state = readDshLearnedWorkflowState(tempHome);
+  assert.equal(state.total, 39);
+  assert.equal(state.workflows[1].command, 'browserpaw recipe run unsafe-command');
+});
+
+test('Claude and DSH report a mismatched local npm CLI using metadata in its own package', (context) => {
+  const tempInstall = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-plugin-cli-version-'));
+  context.after(() => fs.rmSync(tempInstall, { recursive: true, force: true }));
+  const npmPackage = path.join(tempInstall, 'node_modules', 'browserpaw');
+  const manifestFile = path.join(npmPackage, 'package.json');
+  const bin = path.join(npmPackage, 'dist', 'v5', 'cli.cjs');
+  const binName = process.platform === 'win32' ? 'browserpaw.cmd' : 'browserpaw';
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, 'throw new Error("Do not execute the CLI during discovery.");\n');
+  fs.writeFileSync(path.join(tempInstall, binName), '');
+  const writeVersion = (version) =>
+    fs.writeFileSync(
+      manifestFile,
+      JSON.stringify({
+        name: 'browserpaw',
+        version,
+        bin: { browserpaw: './dist/v5/cli.cjs' },
+      }),
+    );
+  writeVersion('4.8.2');
+  const env = { PATH: tempInstall, BROWSERPAW_HOME: tempInstall };
+  const notice = /BrowserPaw CLI 4\.8\.2 differs from plugin version 5\.1\.0/;
+  assert.match(buildSessionContext(env).hookSpecificOutput.additionalContext, notice);
+  assert.match(buildRuntimeNote({ bundledCliPath: bin, env }), notice);
+  assert.match(buildRuntimeNote({ env }), notice);
+  writeVersion(rootManifest.version);
+  assert.doesNotMatch(buildSessionContext(env).hookSpecificOutput.additionalContext, /differs/);
+  assert.doesNotMatch(buildRuntimeNote({ bundledCliPath: bin, env }), /differs/);
+});
+
 test('portable ChatGPT/Codex plugin satisfies Agent Plugins v1 interface icons and marketplace contract', () => {
   const portableDir = path.join(repoRoot, 'plugins/browserpaw');
   const manifest = JSON.parse(fs.readFileSync(path.join(portableDir, 'plugin.json'), 'utf8'));
@@ -329,5 +480,48 @@ test('portable ChatGPT/Codex plugin satisfies Agent Plugins v1 interface icons a
     marketplace.plugins?.some(
       (entry) => entry.name === 'browserpaw' && entry.source?.path === './plugins/browserpaw',
     ),
+  );
+});
+
+test('all official client plugins ship valid PNG icons and hermes ships no bytecode cache', () => {
+  const pluginNames = ['browserpaw', 'browserpaw-claude', 'browserpaw-dsh', 'browserpaw-hermes'];
+  const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const icons = new Map();
+
+  for (const name of pluginNames) {
+    const iconPath = path.join(repoRoot, 'plugins', name, 'assets', 'icon.png');
+    assert.ok(fs.existsSync(iconPath), `${name} is missing assets/icon.png`);
+    const icon = fs.readFileSync(iconPath);
+    assert.ok(icon.length > 24, `${name} icon is truncated`);
+    assert.ok(icon.subarray(0, 8).equals(pngSignature), `${name} icon is not a PNG`);
+    assert.equal(icon.toString('ascii', 12, 16), 'IHDR', `${name} icon has no IHDR chunk`);
+    assert.ok(icon.readUInt32BE(16) > 0 && icon.readUInt32BE(20) > 0, `${name} icon has no size`);
+    icons.set(name, icon);
+  }
+
+  const canonical = icons.get('browserpaw');
+  for (const name of ['browserpaw-dsh', 'browserpaw-hermes']) {
+    const icon = icons.get(name);
+    assert.ok(icon.equals(canonical), `${name} icon differs from plugins/browserpaw/assets/icon.png`);
+    assert.equal(icon.readUInt32BE(16), 128, `${name} icon width`);
+    assert.equal(icon.readUInt32BE(20), 128, `${name} icon height`);
+    assert.ok(icon.length <= 32 * 1024, `${name} icon exceeds 32 KiB`);
+  }
+
+  const findCacheDirs = (dir) =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        return [
+          ...(entry.name === '__pycache__' ? [full] : []),
+          ...findCacheDirs(full),
+        ];
+      }
+      return [];
+    });
+  assert.deepEqual(
+    findCacheDirs(path.join(repoRoot, 'plugins/browserpaw-hermes')),
+    [],
+    'browserpaw-hermes must not ship __pycache__ directories',
   );
 });

@@ -3,6 +3,7 @@ import json
 import sys
 import types
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -26,6 +27,63 @@ def test_manifest_and_version_parity():
     assert (PLUGIN_ROOT / "skills" / "browserpaw" / "SKILL.md").is_file()
 
 
+def test_generated_policy_tracks_current_commands(monkeypatch, tmp_path):
+    file = PLUGIN_ROOT / "policy-manifest.json"
+    policy = json.loads(file.read_text(encoding="utf-8"))
+    assert plugin.COMMAND_OPTIONS == policy["COMMAND_OPTIONS"]
+    assert {"cursor", "extension-dir", "max-bytes", "max-pages"} <= set(policy["VALUE_OPTIONS"])
+    assert {"allow-navigation", "force", "reveal", "strict-build"} <= set(policy["BOOLEAN_OPTIONS"])
+    assert policy["COMMAND_OPTIONS"]["fetch"]["header"] is True
+    assert policy["COMMAND_OPTIONS"]["pdf"]["header"] is False
+    assert policy["COMMAND_OPTIONS"]["eval"]["file"] is True
+    assert policy["COMMAND_OPTIONS"]["downloads rm"]["file"] is False
+    assert policy["POSITIONAL_PATH_COMMAND_OPTIONS"]["recipe patch"]["step"] is True
+    assert "frame" not in policy["POSITIONAL_PATH_COMMAND_OPTIONS"]["batch"]
+
+    broken = tmp_path / "policy-manifest.json"
+    policy["COMMAND_OPTIONS"]["eval"]["file"] = "true"
+    broken.write_text(json.dumps(policy), encoding="utf-8")
+    assert plugin._load_policy_manifest(broken) is None
+    handler, called = _make_stub_handler(monkeypatch, tmp_path)
+    monkeypatch.setattr(plugin, "COMMAND_OPTIONS", None)
+    result = json.loads(handler({"args": ["status"]}))
+    assert not result["ok"]
+    assert "policy" in result["error"]
+    assert called == []
+
+
+def test_generated_policy_parses_current_switches_and_three_word_commands(monkeypatch, tmp_path):
+    handler, called = _make_stub_handler(monkeypatch, tmp_path)
+    for args in (
+        ["task", "start", "fixture", "--max-pages", "32"],
+        ["recipe", "record", "start", "--task", "task-1"],
+        ["recipe", "record", "stop", "--task", "task-1"],
+        ["observe", "--scope=main", "--cursor", "5"],
+        ["status", "--extension-dir", str(tmp_path), "--strict-build"],
+        ["eval", "document.title", "--max-bytes", "10", "--allow-navigation"],
+        ["pdf", "--header"],
+        ["fetch", "https://example.test", "--header", "accept: application/json"],
+    ):
+        receipt = json.loads(handler({"args": args}))
+        assert receipt["ok"], (args, receipt)
+    assert len(called) == 8
+    assert plugin._validate_and_sanitize_argv(
+        ["recipe", "record", "start", "--task", "task-1"]
+    )[1] == "recipe record start"
+    assert plugin._validate_and_sanitize_argv(
+        ["recipe", "record", "start", "--task", "task-1"], allow_nested=False
+    )[2] == "Subcommand 'recipe record start' is not allowed inside a batch or recipe step."
+    for args in (
+        ["recipe", "record start", "--task", "task-1"],
+        ["recipe", "record", "stop", "--id", "example"],
+        ["upload", "--unknown-flag", "target"],
+        ["pdf", "--header=true"],
+        ["fetch", "https://example.test", "--header"],
+    ):
+        assert not json.loads(handler({"args": args}))["ok"]
+    assert len(called) == 8
+
+
 def test_register_binds_skill_and_single_cli_tool():
     ctx = MagicMock()
     plugin.register(ctx)
@@ -39,6 +97,8 @@ def test_register_binds_skill_and_single_cli_tool():
     assert kwargs["name"] == "browserpaw"
     assert kwargs["toolset"] == "browserpaw"
     assert kwargs["schema"] == plugin.BROWSERPAW_TOOL_SCHEMA
+    assert "--reveal" in kwargs["schema"]["description"]
+    assert "DEVNULL" in kwargs["schema"]["description"]
 
 
 def test_handler_validates_args_and_reports_missing_cli(monkeypatch):
@@ -131,6 +191,71 @@ def _make_stub_handler(monkeypatch, tmp_path):
     ctx = MagicMock()
     ctx.get_config.side_effect = lambda key, default=None: default
     return plugin._make_handler(ctx), called
+
+
+def test_windows_npm_shim_executes_node_and_reports_version_mismatch_once(monkeypatch, tmp_path):
+    shim = tmp_path / "browserpaw.cmd"
+    shim.touch()
+    node = tmp_path / "node.exe"
+    node.touch()
+    package = tmp_path / "node_modules" / "browserpaw"
+    cli = package / "dist" / "v5" / "cli.cjs"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    (package / "package.json").write_text(json.dumps({
+        "name": "browserpaw", "version": "5.0.0",
+        "bin": {"browserpaw": "./dist/v5/cli.cjs"},
+    }), encoding="utf-8")
+    handler, called = _make_stub_handler(monkeypatch, tmp_path)
+    monkeypatch.setattr(plugin.sys, "platform", "win32")
+    monkeypatch.setattr(plugin.shutil, "which", lambda _name: str(shim))
+
+    args = ["eval", "'Ampersand & and pipe |'"]
+    first = json.loads(handler({"args": args}))
+    assert first["ok"]
+    assert "5.0.0 differs from plugin version 5.1.0" in first["versionWarning"]
+    assert called == [[str(node), str(cli), *args]]
+    assert "versionWarning" not in json.loads(handler({"args": ["status"]}))
+
+    (package / "package.json").write_text(json.dumps({
+        "name": "browserpaw", "bin": {"browserpaw": "../other.cjs"},
+    }), encoding="utf-8")
+    assert not json.loads(handler({"args": args}))["ok"]
+    assert len(called) == 2
+
+
+def test_unknown_cli_version_probe_does_not_block_or_retry(monkeypatch, tmp_path):
+    exe = tmp_path / "browserpaw"
+    exe.touch()
+    handler, called = _make_stub_handler(monkeypatch, tmp_path)
+    monkeypatch.setattr(plugin.shutil, "which", lambda _name: str(exe))
+    entered = Event()
+    release = Event()
+    threads = []
+
+    def probe(command, env):
+        assert command == (str(exe),)
+        assert env["BROWSERPAW_NO_UPDATE_CHECK"] == "1"
+        entered.set()
+        return "5.0.0" if release.wait(timeout=5) else None
+
+    def tracked_thread(**kwargs):
+        thread = Thread(**kwargs)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(plugin, "_probe_cli_version", probe)
+    monkeypatch.setattr(plugin, "Thread", tracked_thread)
+    try:
+        assert "versionWarning" not in json.loads(handler({"args": ["status"]}))
+        assert entered.wait(timeout=5)
+    finally:
+        release.set()
+    threads[0].join(timeout=5)
+    assert "5.0.0" in json.loads(handler({"args": ["status"]}))["versionWarning"]
+    assert "versionWarning" not in json.loads(handler({"args": ["status"]}))
+    assert len(threads) == 1
+    assert len(called) == 3
 
 
 def test_refuses_installer_subcommands_and_allows_readonly_doctor(monkeypatch, tmp_path):
@@ -366,6 +491,7 @@ def test_rejects_stdin_placeholders_because_hermes_uses_devnull(monkeypatch, tmp
 def test_reveal_is_user_only(monkeypatch, tmp_path):
     handler, called = _make_stub_handler(monkeypatch, tmp_path)
     for args in (
+        ["network", "list", "--reveal"],
         ["network", "show", "req-1", "--reveal"],
         ["cookies", "list", "example.com", "--values", "--reveal=true"],
         ["storage", "get", "value", "--reveal"],
@@ -399,7 +525,7 @@ def test_subprocess_timeout_tracks_cli_timeout_options(monkeypatch, tmp_path):
 
     for args in (
         ["ask-human", "Complete login", "--timeout", "180000"],
-        ["ask-human", "Complete login", "--timeout-ms=180000"],
+        ["ask-human", "Complete login", "--timeout=180000"],
         ["wait", "css:main", "--timeout", "90000"],
     ):
         res = json.loads(handler({"args": args}))

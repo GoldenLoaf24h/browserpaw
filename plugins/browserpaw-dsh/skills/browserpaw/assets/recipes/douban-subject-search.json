@@ -1,0 +1,270 @@
+{
+  "id": "douban-subject-search",
+  "name": "Douban subject search",
+  "description": "Read visible public Douban subject search results for movies and books, including rating and cast metadata.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.douban.com/search?q=%E7%94%B5%E5%BD%B1",
+      "https://www.douban.com/search?q=%E4%B8%89%E4%BD%93"
+    ]
+  },
+  "domains": [
+    "douban.com",
+    "www.douban.com",
+    "search.douban.com",
+    "movie.douban.com",
+    "book.douban.com"
+  ],
+  "keywords": [
+    "douban",
+    "豆瓣",
+    "subject",
+    "movie",
+    "book",
+    "rating",
+    "豆瓣搜索",
+    "条目搜索",
+    "电影",
+    "图书"
+  ],
+  "startUrl": "https://www.douban.com/search?q={{query}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 8,
+        "description": "Maximum number of public subject results to return."
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "subjects": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "url": {
+                  "type": "string",
+                  "pattern": "^https://(?:[a-z0-9-]+\\.)?douban\\.com/"
+                },
+                "rating": {
+                  "type": "string"
+                },
+                "meta": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "title",
+                "url",
+                "rating",
+                "meta"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "sources": {
+            "type": "object",
+            "properties": {
+              "page": {
+                "type": "string",
+                "pattern": "^https://(?:[a-z0-9-]+\\.)?douban\\.com/"
+              }
+            },
+            "required": [
+              "page"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "subjects",
+          "sources"
+        ],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "empty"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "subjects": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "sources": {
+            "type": "object",
+            "properties": {
+              "page": {
+                "type": "string",
+                "pattern": "^https://(?:[a-z0-9-]+\\.)?douban\\.com/"
+              }
+            },
+            "required": [
+              "page"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "subjects",
+          "sources"
+        ],
+        "additionalProperties": false
+      }
+    ]
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst fallback = 'https://www.douban.com/search?q=' + encodeURIComponent(query);\nif (host !== 'douban.com' && !host.endsWith('.douban.com')) {\n  return { success: false, status: 'page_not_ready', query, limit, message: 'Douban page origin is not ready', source: fallback };\n}\nconst pageSource = typeof location.href === 'string' && /^https:\\/\\/(?:www|search)\\.douban\\.com\\/search/.test(location.href) ? location.href : fallback;\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nif (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst resolve = value => {\n  try {\n    let parsed = new URL(String(value || ''), pageSource);\n    if (parsed.hostname === 'www.douban.com' && parsed.pathname === '/link2/') {\n      const target = parsed.searchParams.get('url');\n      if (target) parsed = new URL(target, pageSource);\n    }\n    if (parsed.protocol === 'https:' && (parsed.hostname === 'douban.com' || parsed.hostname.endsWith('.douban.com'))) return parsed.href;\n  } catch {}\n  return '';\n};\nlet cards = [];\ntry {\n  cards = Array.from(document.querySelectorAll('.result-list .result'));\n} catch {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst seen = new Set();\nconst subjects = [];\nfor (const card of cards) {\n  if (!card || typeof card.querySelector !== 'function') continue;\n  const link = card.querySelector('h3 a');\n  if (!link) continue;\n  const title = clean(link.innerText || link.textContent);\n  const href = typeof link.getAttribute === 'function' ? link.getAttribute('href') : '';\n  const url = resolve(href);\n  if (!title || !url || seen.has(url)) continue;\n  const ratingEl = card.querySelector('.rating_nums');\n  const metaEl = card.querySelector('.subject-cast');\n  seen.add(url);\n  subjects.push({\n    title,\n    url,\n    rating: clean(ratingEl && (ratingEl.innerText || ratingEl.textContent)).slice(0, 20),\n    meta: clean(metaEl && (metaEl.innerText || metaEl.textContent)).slice(0, 500)\n  });\n  if (subjects.length >= limit) break;\n}\nif (subjects.length) {\n  return { success: true, status: 'ok', query, subjects, sources: { page: pageSource } };\n}\nconst bodyText = clean(document.body && (document.body.innerText || document.body.textContent));\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst hasLoginForm = Boolean(\n  document.querySelector('form[action*=\"login\"]') ||\n  document.querySelector('#login-form') ||\n  document.querySelector('.login-form')\n);\nconst hasCaptcha = Boolean(\n  document.querySelector('.captcha') ||\n  document.querySelector('[class*=\"captcha\"]') ||\n  document.querySelector('[id*=\"captcha\"]') ||\n  document.querySelector('#captcha')\n);\nif (hasCaptcha || /访问豆瓣的方式有点问题|检测到有异常请求|请输入验证码|请求过于频繁|rate limit/i.test(bodyText)) {\n  return { success: false, status: 'rate_limited', query, limit, requiresLogin: false, message: 'Douban blocked the request with verification or rate limiting', source: pageSource };\n}\nif (/^\\/(?:accounts\\/)?(?:login|passport)(?:\\/|$)/i.test(pathname) || hasLoginForm || /登录豆瓣|请先登录|sign in/i.test(bodyText)) {\n  return { success: false, status: 'requires_auth', query, limit, requiresLogin: true, message: 'Douban search requires authentication', source: pageSource };\n}\nif (cards.length) {\n  return { success: false, status: 'unreadable', query, limit, message: 'Visible Douban search results did not expose readable titles and links', source: pageSource };\n}\nif (/没有找到|未找到|暂无|无相关|no results/i.test(bodyText)) {\n  return { success: true, status: 'empty', query, subjects: [], sources: { page: pageSource } };\n}\nreturn { success: false, status: 'loading_timeout', query, limit, message: 'Douban public search results did not become visible', source: pageSource };",
+        "timeoutMs": 25000
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "body",
+      "activeViewportOnly": false,
+      "limit": 100,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "query": "电影",
+        "limit": 3
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "const": "电影"
+          },
+          "subjects": {
+            "type": "array",
+            "minItems": 1
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "subjects",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "豆瓣|douban|电影"
+      }
+    },
+    {
+      "inputs": {
+        "query": "三体",
+        "limit": 2
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "const": "三体"
+          },
+          "subjects": {
+            "type": "array",
+            "minItems": 1
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "subjects",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "豆瓣|douban|三体"
+      }
+    }
+  ]
+}

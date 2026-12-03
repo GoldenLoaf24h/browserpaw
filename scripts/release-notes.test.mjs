@@ -61,8 +61,8 @@ Stable release assets with SHA-256 checksums:
 - **Full Changelog:** https://github.com/GoldenLoaf24h/browserpaw/compare/v4.1.2...v4.2.0
 `;
 
-function writeVersionManifests(root, version = '5.0.0', overrides = {}) {
-  const manifests = {
+function writeVersionSources(root, version = '5.0.0', overrides = {}) {
+  const sources = {
     'package.json': JSON.stringify({ version }),
     'app/native-server/package.json': JSON.stringify({ version }),
     'packages/shared/package.json': JSON.stringify({ version }),
@@ -71,8 +71,16 @@ function writeVersionManifests(root, version = '5.0.0', overrides = {}) {
     'plugins/browserpaw-claude/.claude-plugin/plugin.json': JSON.stringify({ version }),
     'plugins/browserpaw-dsh/package.json': JSON.stringify({ version }),
     'plugins/browserpaw-hermes/plugin.yaml': `version: '${version}'\n`,
+    'packages/shared/src/version.ts': [
+      `export const CURRENT_VERSION = '${version}';`,
+      `export const LATEST_EXTENSION_VERSION = '${version}';`,
+      "export const MIN_COMPATIBLE_EXTENSION_VERSION = '5.0.0';",
+    ].join('\n'),
+    'plugins/browserpaw-claude/README.md': `# Claude\n\nBrowserPaw v${version}.\n`,
+    'plugins/browserpaw-dsh/README.md': `# DeepSeek Harness\n\nBrowserPaw v${version}.\n`,
+    'plugins/browserpaw-hermes/README.md': `# Hermes\n\nBrowserPaw v${version}.\n`,
   };
-  for (const [relativePath, defaultContent] of Object.entries(manifests)) {
+  for (const [relativePath, defaultContent] of Object.entries(sources)) {
     const fullPath = path.join(root, relativePath);
     fs.mkdirSync(path.dirname(fullPath), { recursive: true });
     fs.writeFileSync(fullPath, overrides[relativePath] || defaultContent);
@@ -308,7 +316,7 @@ test('runCheck requires the root package version and its release ledger entry', 
   const releasesDir = path.join(tempDir, 'docs', 'releases');
   try {
     fs.mkdirSync(releasesDir, { recursive: true });
-    writeVersionManifests(tempDir);
+    writeVersionSources(tempDir);
     fs.writeFileSync(
       path.join(releasesDir, 'v5.0.0.md'),
       VALID_RELEASE_CONTENT.replaceAll('v4.2.0', 'v5.0.0').replace(
@@ -355,7 +363,7 @@ test('runCheck rejects mismatched plugin and workspace manifest versions', () =>
   const releasesDir = path.join(tempDir, 'docs', 'releases');
   try {
     fs.mkdirSync(releasesDir, { recursive: true });
-    writeVersionManifests(tempDir, '5.0.0', {
+    writeVersionSources(tempDir, '5.0.0', {
       'app/native-server/package.json': JSON.stringify({ version: '5.0.1' }),
       'plugins/browserpaw/plugin.json': JSON.stringify({ version: '5.0.1' }),
     });

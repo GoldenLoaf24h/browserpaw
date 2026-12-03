@@ -27,6 +27,7 @@ function fixture() {
   );
   write(path.join(root, 'plugins/browserpaw-dsh/package.json'), '{"version":"4.0.0"}\n');
   write(path.join(root, 'plugins/browserpaw-hermes/plugin.yaml'), "version: '4.0.0'\n");
+  write(path.join(root, 'scripts/templates/learned-index.mjs'), 'export const version = 1;\n');
   return root;
 }
 
@@ -46,6 +47,18 @@ try {
     assert.equal(fs.existsSync(path.join(root, target, 'assets/recipes/example.json')), true);
   }
   assert.deepEqual(syncSkills(root, { check: true }).problems, []);
+
+  const template = fs.readFileSync(path.join(root, 'scripts/templates/learned-index.mjs'));
+  const claudeIndex = path.join(root, 'plugins/browserpaw-claude/scripts/learned-index.mjs');
+  const dshIndex = path.join(root, 'plugins/browserpaw-dsh/learned-index.mjs');
+  assert.deepEqual(fs.readFileSync(claudeIndex), template);
+  assert.deepEqual(fs.readFileSync(dshIndex), template);
+  fs.appendFileSync(claudeIndex, '// drift\n');
+  assert.deepEqual(syncSkills(root, { check: true }).problems, [
+    'learned-index: Content drift: plugins/browserpaw-claude/scripts/learned-index.mjs',
+  ]);
+  assert.deepEqual(syncSkills(root).problems, []);
+  assert.deepEqual(fs.readFileSync(claudeIndex), template);
 
   const nativeSkill = path.join(root, 'app/native-server/dist/v5/skill/browserpaw');
   fs.mkdirSync(path.dirname(path.dirname(nativeSkill)), { recursive: true });

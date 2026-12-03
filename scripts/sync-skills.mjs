@@ -10,6 +10,11 @@ const targets = {
   dsh: 'plugins/browserpaw-dsh/skills/browserpaw',
   hermes: 'plugins/browserpaw-hermes/skills/browserpaw',
 };
+const learnedIndexTemplate = 'scripts/templates/learned-index.mjs';
+const learnedIndexTargets = [
+  'plugins/browserpaw-claude/scripts/learned-index.mjs',
+  'plugins/browserpaw-dsh/learned-index.mjs',
+];
 
 const clientLeak = /\b(?:Hermes|Claude|Codex|ChatGPT|DSH)\b|mcp__|\.codex-plugin|mcp-skills/;
 const aliasLeak = /\bbrowserpaw_[a-z]/;
@@ -206,6 +211,23 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
     activeTargets.native = nativeTarget;
   }
 
+  const templatePath = normalize(absoluteRoot, learnedIndexTemplate);
+  assertNoLinks(absoluteRoot, templatePath);
+  const template = fs.readFileSync(templatePath);
+  const mirrorProblems = () =>
+    learnedIndexTargets.flatMap((file) => {
+      const destination = normalize(absoluteRoot, file);
+      assertNoLinks(absoluteRoot, destination);
+      const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
+      if (!stat) return [{ file, reason: 'Missing' }];
+      if (!stat.isFile()) throw new Error(`Expected a learned-index module file: ${file}`);
+      return template.equals(fs.readFileSync(destination))
+        ? []
+        : [{ file, reason: 'Content drift' }];
+    });
+  const describeMirrorProblems = (problems) =>
+    problems.map(({ file, reason }) => `learned-index: ${reason}: ${file}`);
+
   const collectProblems = () =>
     Object.entries(activeTargets).flatMap(([name, target]) =>
       [
@@ -215,11 +237,16 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
     );
 
   const initialProblems = collectProblems();
-  if (check || initialProblems.length === 0) {
-    return { problems: initialProblems, identity };
+  const initialMirrorProblems = mirrorProblems();
+  if (check) {
+    return {
+      problems: [...initialProblems, ...describeMirrorProblems(initialMirrorProblems)],
+      identity,
+    };
   }
 
   for (const [name, target] of Object.entries(activeTargets)) {
+    if (!initialProblems.some((problem) => problem.startsWith(`${name}: `))) continue;
     const targetPath = normalize(absoluteRoot, target);
     assertNoLinks(absoluteRoot, targetPath);
     fs.rmSync(targetPath, { recursive: true, force: true });
@@ -234,7 +261,15 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
       }
     }
   }
-  return { problems: collectProblems(), identity };
+  for (const { file } of initialMirrorProblems) {
+    const destination = normalize(absoluteRoot, file);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, template);
+  }
+  return {
+    problems: [...collectProblems(), ...describeMirrorProblems(mirrorProblems())],
+    identity,
+  };
 }
 
 function main() {

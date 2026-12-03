@@ -1,0 +1,274 @@
+{
+  "id": "zhihu-public-search",
+  "name": "Zhihu public search",
+  "description": "Read visible public Zhihu content search cards with source links, snippets, and explicit login or captcha wall detection.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.zhihu.com/search?type=content&q=%E6%B5%8F%E8%A7%88%E5%99%A8%E8%87%AA%E5%8A%A8%E5%8C%96",
+      "https://www.zhihu.com/search?type=content&q=TypeScript"
+    ]
+  },
+  "domains": [
+    "zhihu.com",
+    "www.zhihu.com"
+  ],
+  "keywords": [
+    "zhihu",
+    "知乎",
+    "search",
+    "search results",
+    "questions",
+    "answers",
+    "知乎搜索",
+    "公开搜索",
+    "问答",
+    "内容搜索"
+  ],
+  "startUrl": "https://www.zhihu.com/search?type=content&q={{query}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 8,
+        "description": "Maximum number of public search results to return."
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "url": {
+                  "type": "string",
+                  "pattern": "^https://(?:[a-z0-9-]+\\.)?zhihu\\.com/"
+                },
+                "excerpt": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "answer",
+                    "article",
+                    "question",
+                    "video",
+                    "content"
+                  ]
+                }
+              },
+              "required": [
+                "title",
+                "url",
+                "excerpt",
+                "type"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "sources": {
+            "type": "object",
+            "properties": {
+              "page": {
+                "type": "string",
+                "pattern": "^https://(?:www\\.)?zhihu\\.com/"
+              }
+            },
+            "required": [
+              "page"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "items",
+          "sources"
+        ],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "empty"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "items": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "sources": {
+            "type": "object",
+            "properties": {
+              "page": {
+                "type": "string",
+                "pattern": "^https://(?:www\\.)?zhihu\\.com/"
+              }
+            },
+            "required": [
+              "page"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "items",
+          "sources"
+        ],
+        "additionalProperties": false
+      }
+    ]
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst fallback = 'https://www.zhihu.com/search?type=content&q=' + encodeURIComponent(query);\nif (host !== 'zhihu.com' && host !== 'www.zhihu.com') {\n  return { success: false, status: 'page_not_ready', query, limit, message: 'Zhihu page origin is not ready', source: fallback };\n}\nconst pageSource = typeof location.href === 'string' && /^https:\\/\\/(?:www\\.)?zhihu\\.com\\/search/.test(location.href) ? location.href : fallback;\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nif (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst resolve = value => {\n  try {\n    const parsed = new URL(String(value || ''), pageSource);\n    if (parsed.protocol === 'https:' && (parsed.hostname === 'zhihu.com' || parsed.hostname.endsWith('.zhihu.com'))) return parsed.href;\n  } catch {}\n  return '';\n};\nconst typeFor = (href, card) => {\n  let className = '';\n  try { className = String(card.className || ''); } catch {}\n  const hint = clean(className) + ' ' + clean(card.querySelector('.ContentItem-type, .SearchItem-type'));\n  if (/\\/answer\\//.test(href) || /回答/.test(hint)) return 'answer';\n  if (/zhuanlan|\\/p\\//.test(href) || /文章/.test(hint)) return 'article';\n  if (/\\/question\\//.test(href) || /问题/.test(hint)) return 'question';\n  if (/zvideo|\\/video\\//.test(href) || /视频/.test(hint)) return 'video';\n  return 'content';\n};\nlet cards = [];\ntry {\n  cards = Array.from(document.querySelectorAll('div.SearchResult-Card'));\n} catch {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst seen = new Set();\nconst items = [];\nfor (const card of cards) {\n  if (!card || typeof card.querySelector !== 'function') continue;\n  const link = card.querySelector('h2.ContentItem-title a') || card.querySelector('h2 a');\n  if (!link) continue;\n  const title = clean(link.innerText || link.textContent);\n  const href = typeof link.getAttribute === 'function' ? link.getAttribute('href') : '';\n  const url = resolve(href);\n  if (!title || !url || seen.has(url)) continue;\n  const excerptEl = card.querySelector('.RichText') || card.querySelector('.SearchItem-meta') || card.querySelector('.ContentItem-meta');\n  seen.add(url);\n  items.push({\n    title,\n    url,\n    excerpt: clean(excerptEl && (excerptEl.innerText || excerptEl.textContent)).slice(0, 500),\n    type: typeFor(url, card)\n  });\n  if (items.length >= limit) break;\n}\nif (items.length) {\n  return { success: true, status: 'ok', query, items, sources: { page: pageSource } };\n}\nconst bodyText = clean(document.body && (document.body.innerText || document.body.textContent));\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst hasLoginForm = Boolean(\n  document.querySelector('form[action*=\"signin\"]') ||\n  document.querySelector('form[action*=\"login\"]') ||\n  document.querySelector('.SignFlow') ||\n  document.querySelector('#login-form')\n);\nconst hasCaptcha = Boolean(\n  document.querySelector('.Captcha') ||\n  document.querySelector('[class*=\"Captcha\"]') ||\n  document.querySelector('[id*=\"captcha\"]') ||\n  document.querySelector('#captcha')\n);\nif (hasCaptcha || /安全验证|验证码|人机验证|异常请求|访问过于频繁|captcha/i.test(bodyText)) {\n  return { success: false, status: 'blocked', query, limit, requiresLogin: false, message: 'Zhihu requires human verification for this search', source: pageSource };\n}\nif (/^\\/(?:signin|login)(?:\\/|$)/i.test(pathname) || hasLoginForm || /登录知乎|立即登录|请先登录|sign in/i.test(bodyText)) {\n  return { success: false, status: 'requires_auth', query, limit, requiresLogin: true, message: 'Zhihu search requires authentication', source: pageSource };\n}\nif (cards.length) {\n  return { success: false, status: 'unreadable', query, limit, message: 'Visible Zhihu search cards did not expose readable titles and links', source: pageSource };\n}\nif (/没有找到|未找到|暂无|无相关|no results/i.test(bodyText)) {\n  return { success: true, status: 'empty', query, items: [], sources: { page: pageSource } };\n}\nreturn { success: false, status: 'loading_timeout', query, limit, message: 'Zhihu public search results did not become visible', source: pageSource };",
+        "timeoutMs": 25000
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "body",
+      "activeViewportOnly": false,
+      "limit": 100,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "query": "浏览器自动化",
+        "limit": 3
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "const": "浏览器自动化"
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "items",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "知乎|zhihu|浏览器"
+      }
+    },
+    {
+      "inputs": {
+        "query": "TypeScript",
+        "limit": 2
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "const": "TypeScript"
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "items",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "TypeScript|zhihu|知乎"
+      }
+    }
+  ]
+}

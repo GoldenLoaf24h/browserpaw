@@ -186,7 +186,7 @@ export function resolveLocalLink(sourceFilePath, linkPath, repoRoot) {
 }
 
 /**
- * Verifies version consistency across package manifests.
+ * Verifies manifest versions, runtime version constants, and documentation examples.
  */
 export function checkPackageVersions(repoRoot) {
   const results = { matched: true, versions: {}, errors: [] };
@@ -215,11 +215,11 @@ export function checkPackageVersions(repoRoot) {
         m.format === 'yaml'
           ? content.match(/^version:\s*['"]?([^'"\s]+)['"]?\s*$/m)?.[1]
           : JSON.parse(content).version;
-      if (!ver) throw new Error('missing version');
+      if (typeof ver !== 'string' || !ver) throw new Error('missing version');
       results.versions[m.name] = ver;
-      if (!canonicalVersion) {
+      if (m.name === 'root') {
         canonicalVersion = ver;
-      } else if (canonicalVersion !== ver) {
+      } else if (canonicalVersion && canonicalVersion !== ver) {
         results.matched = false;
         results.errors.push(
           `Version mismatch in ${m.file}: ${ver} != canonical ${canonicalVersion}`,
@@ -232,17 +232,64 @@ export function checkPackageVersions(repoRoot) {
   }
 
   if (canonicalVersion) {
-    for (const file of ['README.md', 'README.zh-CN.md', 'INSTALL.md']) {
-      const fullPath = path.join(repoRoot, file);
-      if (!fs.existsSync(fullPath)) continue;
-      const content = fs.readFileSync(fullPath, 'utf8');
-      for (const match of content.matchAll(
-        /\bbrowserpaw(?:@([0-9]+\.[0-9]+\.[0-9]+)|-([0-9]+\.[0-9]+\.[0-9]+)\.tgz)\b/g,
-      )) {
-        if ((match[1] ?? match[2]) !== canonicalVersion) {
+    const versionFile = 'packages/shared/src/version.ts';
+    try {
+      const source = fs.readFileSync(path.join(repoRoot, versionFile), 'utf8');
+      for (const [constant, expected] of Object.entries({
+        CURRENT_VERSION: canonicalVersion,
+        LATEST_EXTENSION_VERSION: canonicalVersion,
+        MIN_COMPATIBLE_EXTENSION_VERSION: '5.0.0',
+      })) {
+        const declaration = new RegExp(
+          String.raw`^export const ${constant}[ \t]*=[ \t]*(['"])([^'"\r\n]+)\1;?[ \t]*(?://.*)?$`,
+          'm',
+        );
+        const actual = source.match(declaration)?.[2];
+        if (actual !== expected) {
           results.matched = false;
           results.errors.push(
-            `Stale install example in ${file}: ${match[0]}; use browserpaw@latest or browserpaw-${canonicalVersion}.tgz`,
+            `Version mismatch in ${versionFile}: ${constant} is ${actual ?? 'missing a literal value'}, expected ${expected}`,
+          );
+        }
+      }
+    } catch (err) {
+      results.matched = false;
+      results.errors.push(`Failed to read ${versionFile}: ${err.message}`);
+    }
+
+    const pluginReadmes = [
+      'plugins/browserpaw-claude/README.md',
+      'plugins/browserpaw-dsh/README.md',
+      'plugins/browserpaw-hermes/README.md',
+    ];
+    for (const file of ['README.md', 'README.zh-CN.md', 'INSTALL.md', ...pluginReadmes]) {
+      const fullPath = path.join(repoRoot, file);
+      const isPluginReadme = pluginReadmes.includes(file);
+      if (!fs.existsSync(fullPath)) {
+        if (isPluginReadme) {
+          results.matched = false;
+          results.errors.push(`Plugin README missing: ${file}`);
+        }
+        continue;
+      }
+      const content = fs.readFileSync(fullPath, 'utf8');
+      if (isPluginReadme) {
+        const introduction = content.split(/\r?\n\r?\n/, 2)[1] ?? '';
+        const advertised = introduction.match(/\bv(\d+\.\d+\.\d+(?:-[\da-z.-]+)?)\b/i)?.[1];
+        if (advertised !== canonicalVersion) {
+          results.matched = false;
+          results.errors.push(
+            `Version mismatch in ${file}: advertised version ${advertised ?? 'missing'}, expected ${canonicalVersion}`,
+          );
+        }
+      }
+      for (const match of content.matchAll(
+        /\b(?:dsh-)?browserpaw(?:@(\d+\.\d+\.\d+(?:-[\da-z.-]+)?)|-(\d+\.\d+\.\d+(?:-[\da-z.-]+)?)\.tgz)\b|`dependencies\.browserpaw`[^\r\n]*?`\^([^`\s]+)`/gi,
+      )) {
+        if ((match[1] ?? match[2] ?? match[3]) !== canonicalVersion) {
+          results.matched = false;
+          results.errors.push(
+            `Stale install example in ${file}: ${match[0]}; expected version ${canonicalVersion}`,
           );
         }
       }

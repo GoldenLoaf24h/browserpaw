@@ -161,12 +161,62 @@ test('checkTextIntegrity rejects illegal control characters, literal newlines, a
 test('checkPackageVersions verifies consistency across monorepo packages', () => {
   const repoRoot = process.cwd();
   const res = checkPackageVersions(repoRoot);
-  assert.equal(res.matched, true);
+  assert.equal(res.matched, true, res.errors.join('\n'));
   const expected = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).version;
   assert.equal(res.canonicalVersion, expected);
+  assert.equal(Object.keys(res.versions).length, 8);
   for (const [name, version] of Object.entries(res.versions)) {
     assert.equal(version, expected, name);
   }
+});
+
+test('checkPackageVersions rejects runtime constant and plugin README drift', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-doc-versions-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const version = '5.1.0';
+  const stale = '4.9.0';
+  const files = {
+    'package.json': JSON.stringify({ version }),
+    'packages/shared/src/version.ts': [
+      `export const CURRENT_VERSION = '${stale}';`,
+      `export const LATEST_EXTENSION_VERSION = "${stale}";`,
+      `export const MIN_COMPATIBLE_EXTENSION_VERSION = '${version}';`,
+    ].join('\r\n'),
+    'plugins/browserpaw-claude/README.md': `# Claude\n\nBrowserPaw plugin **v${stale}**.`,
+    'plugins/browserpaw-dsh/README.md': [
+      '# DeepSeek Harness',
+      '',
+      `Bundle for **BrowserPaw v${version}**.`,
+      '',
+      `\`dependencies.browserpaw\` declares \`^${stale}\`.`,
+    ].join('\n'),
+    'plugins/browserpaw-hermes/README.md': [
+      '# Hermes',
+      '',
+      `Plugin for BrowserPaw v${version}.`,
+      '',
+      `Install \`browserpaw@${stale}\`.`,
+    ].join('\n'),
+  };
+  for (const [relative, content] of Object.entries(files)) {
+    const file = path.join(root, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, 'utf8');
+  }
+
+  const res = checkPackageVersions(root);
+  assert.equal(res.matched, false);
+  assert.deepEqual(
+    res.errors.filter((err) => !err.startsWith('Manifest missing: ')),
+    [
+      `Version mismatch in packages/shared/src/version.ts: CURRENT_VERSION is ${stale}, expected ${version}`,
+      `Version mismatch in packages/shared/src/version.ts: LATEST_EXTENSION_VERSION is ${stale}, expected ${version}`,
+      `Version mismatch in packages/shared/src/version.ts: MIN_COMPATIBLE_EXTENSION_VERSION is ${version}, expected 5.0.0`,
+      `Version mismatch in plugins/browserpaw-claude/README.md: advertised version ${stale}, expected ${version}`,
+      `Stale install example in plugins/browserpaw-dsh/README.md: \`dependencies.browserpaw\` declares \`^${stale}\`; expected version ${version}`,
+      `Stale install example in plugins/browserpaw-hermes/README.md: browserpaw@${stale}; expected version ${version}`,
+    ],
+  );
 });
 
 test('checkTagReleaseRecords asserts all local git tags have release notes', () => {

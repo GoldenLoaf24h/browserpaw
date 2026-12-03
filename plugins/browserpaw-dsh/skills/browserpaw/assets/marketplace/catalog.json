@@ -1,0 +1,352 @@
+{
+  "version": 1,
+  "appVersion": "5.1.0",
+  "plugins": [
+    {
+      "id": "x-search-thread",
+      "name": "X search results reader",
+      "nameZh": "X 帖子搜索",
+      "description": "Read visible X search results and return source-linked posts; this recipe does not read a full conversation thread. It waits briefly for the authenticated search timeline, returns an explicit empty result only for recognized no-results text, and reports loading_timeout instead of treating transient login text as authentication failure.",
+      "descriptionZh": "读取 X 搜索页可见帖子并返回来源链接，明确区分空结果与加载失败。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": [
+        "x.com",
+        "twitter.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "5f349d3c0d5e7a073d0b05ac65e3f8d82e8c620fc393a1bbe3746a653c0491ac",
+      "recipePath": "skills/browserpaw/assets/recipes/x-search-thread.json"
+    },
+    {
+      "id": "x-visible-thread",
+      "name": "X visible focal thread reader",
+      "nameZh": "X 可见主题串读取",
+      "description": "Read the exact focal X post and mounted same-author replies with a verified parent chain. Coverage is visible_only; ancestors, unrelated recommendations and unverified relationships are excluded. This is not a complete conversation export.",
+      "descriptionZh": "读取指定 X 帖子及已加载的同作者回复，覆盖范围仅限可见内容。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": [
+        "x.com",
+        "twitter.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "1dec71b99e675ad56543f8d304868c0047431ea54b58ef0ccb7503c48a9a1a1e",
+      "recipePath": "skills/browserpaw/assets/recipes/x-visible-thread.json"
+    },
+    {
+      "id": "x-profile-posts",
+      "name": "X profile and visible posts reader",
+      "nameZh": "X 用户帖子读取",
+      "description": "Read an X account's visible profile summary and bounded recent posts in Chrome; detects login walls and loading timeouts cleanly without fabricating posts.",
+      "descriptionZh": "读取 X 账户公开资料摘要与可见近期帖子，并识别登录墙。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": [
+        "x.com",
+        "twitter.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "a0385df13da567f2f0604f5579cd19ae01af6df81638e04c609053f743cce9ed",
+      "recipePath": "skills/browserpaw/assets/recipes/x-profile-posts.json"
+    },
+    {
+      "id": "zhihu-public-search",
+      "name": "Zhihu public search",
+      "nameZh": "知乎公开搜索",
+      "description": "Read visible public Zhihu content search cards with source links, snippets, and explicit login or captcha wall detection.",
+      "descriptionZh": "读取知乎公开内容搜索卡片、摘要与链接，明确识别登录或验证码墙。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": [
+        "zhihu.com",
+        "www.zhihu.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "99f79ebb3394c84087c19daaa0f27ce5b3eb4b2b3b907d5eaae10d8c529bcf8b",
+      "recipePath": "skills/browserpaw/assets/recipes/zhihu-public-search.json"
+    },
+    {
+      "id": "github-repo-search",
+      "name": "GitHub repository search",
+      "nameZh": "GitHub 仓库搜索",
+      "description": "Search public GitHub repositories via the official GitHub Search API and return source-linked repository metadata.",
+      "descriptionZh": "通过 GitHub Search API 搜索公开仓库并返回来源链接。",
+      "category": "code",
+      "iconKey": "cat-code",
+      "domains": [
+        "github.com",
+        "api.github.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "3889bcfed6ce2091eb05d2f01e210cdb4bed492267b01ca57ca0bc6db99d62da",
+      "recipePath": "skills/browserpaw/assets/recipes/github-repo-search.json"
+    },
+    {
+      "id": "github-repo-readme",
+      "name": "GitHub repository and README reader",
+      "nameZh": "GitHub 仓库与 README 读取",
+      "description": "Read a public GitHub repository's metadata and README markdown via the official GitHub REST API.",
+      "descriptionZh": "读取公开 GitHub 仓库元数据与 README Markdown。",
+      "category": "code",
+      "iconKey": "cat-code",
+      "domains": [
+        "github.com",
+        "api.github.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "a06fc1ed45fed965d8f426348855f654d04377b8fd6c2291de3b0e8ec1bfe1ba",
+      "recipePath": "skills/browserpaw/assets/recipes/github-repo-readme.json"
+    },
+    {
+      "id": "github-releases",
+      "name": "GitHub releases reader",
+      "nameZh": "GitHub Releases 读取",
+      "description": "Read a repository's public release Atom feed and return source-linked release entries.",
+      "descriptionZh": "读取仓库公开 Releases Atom 源并返回来源链接。",
+      "category": "code",
+      "iconKey": "cat-code",
+      "domains": [
+        "github.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "d487f175252a9932b74616268e9fb59abebbe5d9248442ae9d12c674d7c43acb",
+      "recipePath": "skills/browserpaw/assets/recipes/github-releases.json"
+    },
+    {
+      "id": "github-issue-thread",
+      "name": "GitHub issue or PR thread reader",
+      "nameZh": "GitHub Issue/PR 讨论读取",
+      "description": "Read a public GitHub issue or pull request discussion and its bounded comments via the official GitHub REST API.",
+      "descriptionZh": "读取公开 GitHub Issue 或 PR 讨论及有限数量的评论。",
+      "category": "code",
+      "iconKey": "cat-code",
+      "domains": [
+        "github.com",
+        "api.github.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "a8d3cc4a6a334c914cdf077e5774fc5f4bbcf7e6ddab51741192f5f5893a42b2",
+      "recipePath": "skills/browserpaw/assets/recipes/github-issue-thread.json"
+    },
+    {
+      "id": "npm-compare",
+      "name": "npm package comparison",
+      "nameZh": "npm 包对比",
+      "description": "Compare two npm packages using official registry metadata and last-week download metrics.",
+      "descriptionZh": "对比两个 npm 包的最新版本元数据与周下载量。",
+      "category": "code",
+      "iconKey": "cat-code",
+      "domains": [
+        "registry.npmjs.org",
+        "api.npmjs.org"
+      ],
+      "version": "5.1.0",
+      "sha256": "3f7728a910a4158b0a3d793f6563e921a19e6986cc8f4ecff6afa120e35e596c",
+      "recipePath": "skills/browserpaw/assets/recipes/npm-compare.json"
+    },
+    {
+      "id": "bilibili-popular-videos",
+      "name": "Bilibili popular videos reader",
+      "nameZh": "哔哩哔哩热门视频读取",
+      "description": "Read Bilibili's trending popular videos via Bilibili's web-interface API inside Chrome with browser cookies and Referer.",
+      "descriptionZh": "读取哔哩哔哩热门视频榜单、UP 主与播放数据。",
+      "category": "video",
+      "iconKey": "cat-video",
+      "domains": [
+        "www.bilibili.com",
+        "m.bilibili.com",
+        "bilibili.com",
+        "api.bilibili.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "2252fb5b088902ec30ad9ff7dad36cc7b116ca6e62d175f87bb914757a65d233",
+      "recipePath": "skills/browserpaw/assets/recipes/bilibili-popular-videos.json"
+    },
+    {
+      "id": "bilibili-video-detail",
+      "name": "Bilibili video detail reader",
+      "nameZh": "哔哩哔哩视频详情读取",
+      "description": "Read a Bilibili video's title, uploader, description, stats, part list, and subtitle metadata via Bilibili's web-interface API inside Chrome.",
+      "descriptionZh": "读取哔哩哔哩视频标题、UP 主、简介、统计、分 P 与字幕元数据。",
+      "category": "video",
+      "iconKey": "cat-video",
+      "domains": [
+        "www.bilibili.com",
+        "m.bilibili.com",
+        "bilibili.com",
+        "api.bilibili.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "829027dbaacc89c1d90d23d8b5d139baad36cd4cd88569245b41c913a558f2b4",
+      "recipePath": "skills/browserpaw/assets/recipes/bilibili-video-detail.json"
+    },
+    {
+      "id": "youtube-search-videos",
+      "name": "YouTube video search",
+      "nameZh": "YouTube 视频搜索",
+      "description": "Search YouTube videos on youtube.com/results using ytInitialData with visible video card DOM fallback.",
+      "descriptionZh": "通过 ytInitialData 与可见视频卡搜索 YouTube 视频。",
+      "category": "video",
+      "iconKey": "cat-video",
+      "domains": [
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtube.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "221bf4343cac245905a8373a460bce40c4031e14a702b512dfc022882d6f65f8",
+      "recipePath": "skills/browserpaw/assets/recipes/youtube-search-videos.json"
+    },
+    {
+      "id": "youtube-video-read",
+      "name": "YouTube video metadata and subtitles reader",
+      "nameZh": "YouTube 视频元数据与字幕读取",
+      "description": "Read a YouTube video's metadata and optional caption transcript directly from the watch page's player data and same-origin timedtext endpoint.",
+      "descriptionZh": "读取 YouTube 视频元数据与可选字幕文本。",
+      "category": "video",
+      "iconKey": "cat-video",
+      "domains": [
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtube.com",
+        "youtu.be"
+      ],
+      "version": "5.1.0",
+      "sha256": "951da16013615b027686b8f2b93bc5e2f9e6bb347d92b1b4647700fb0e4a0ce1",
+      "recipePath": "skills/browserpaw/assets/recipes/youtube-video-read.json"
+    },
+    {
+      "id": "douban-subject-search",
+      "name": "Douban subject search",
+      "nameZh": "豆瓣条目搜索",
+      "description": "Read visible public Douban subject search results for movies and books, including rating and cast metadata.",
+      "descriptionZh": "读取豆瓣公开条目搜索结果，包含评分与主演/作者等元信息。",
+      "category": "video",
+      "iconKey": "cat-video",
+      "domains": [
+        "douban.com",
+        "www.douban.com",
+        "search.douban.com",
+        "movie.douban.com",
+        "book.douban.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "d11666e68622fe4a574071e6cd8f554c901eb0ef506956f2faf00c9e146b6520",
+      "recipePath": "skills/browserpaw/assets/recipes/douban-subject-search.json"
+    },
+    {
+      "id": "reddit-subreddit-posts",
+      "name": "Reddit subreddit posts reader",
+      "nameZh": "Reddit 版块帖子读取",
+      "description": "Read posts in a Reddit subreddit using Chrome's session via same-origin JSON with visible shreddit-post DOM fallback.",
+      "descriptionZh": "读取 Reddit 版块帖子，并提供页面 DOM 兜底。",
+      "category": "community",
+      "iconKey": "cat-community",
+      "domains": [
+        "www.reddit.com",
+        "reddit.com",
+        "old.reddit.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "c19aa761f8d67a6ea20c69458db8857da0bdc4c399b1aa0f0d134a139c4464f5",
+      "recipePath": "skills/browserpaw/assets/recipes/reddit-subreddit-posts.json"
+    },
+    {
+      "id": "reddit-post-read",
+      "name": "Reddit post and comments reader",
+      "nameZh": "Reddit 帖子与评论读取",
+      "description": "Read a Reddit post and its top comments using Chrome's session via same-origin JSON with visible DOM fallback.",
+      "descriptionZh": "读取 Reddit 帖子及高赞评论，并提供页面 DOM 兜底。",
+      "category": "community",
+      "iconKey": "cat-community",
+      "domains": [
+        "www.reddit.com",
+        "reddit.com",
+        "old.reddit.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "5fc580e59a49b1e5e8b6b2a644df32730de62a1ddf9a4670ebe920ef01538b66",
+      "recipePath": "skills/browserpaw/assets/recipes/reddit-post-read.json"
+    },
+    {
+      "id": "v2ex-node-topics",
+      "name": "V2EX hot or node topics reader",
+      "nameZh": "V2EX 节点主题读取",
+      "description": "Read V2EX hot topics, latest topics, or topics in a specific node via V2EX's same-origin public JSON API.",
+      "descriptionZh": "读取 V2EX 热门、最新或指定节点主题。",
+      "category": "community",
+      "iconKey": "cat-community",
+      "domains": [
+        "www.v2ex.com",
+        "v2ex.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "910081a2963f94401c3d5de153687ff0ca67c01c76c6543b41834e0a12ded5e7",
+      "recipePath": "skills/browserpaw/assets/recipes/v2ex-node-topics.json"
+    },
+    {
+      "id": "v2ex-topic-read",
+      "name": "V2EX topic and replies reader",
+      "nameZh": "V2EX 主题与回复读取",
+      "description": "Read a V2EX topic and its first-page replies (page=1 only; replies beyond page 1 are not paginated) via V2EX's same-origin public JSON API.",
+      "descriptionZh": "读取 V2EX 主题与第一页回复。",
+      "category": "community",
+      "iconKey": "cat-community",
+      "domains": [
+        "www.v2ex.com",
+        "v2ex.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "a760a2c86296087ecf0542a3cc06802b5082c9cb2e6545bff064787d225edbb8",
+      "recipePath": "skills/browserpaw/assets/recipes/v2ex-topic-read.json"
+    },
+    {
+      "id": "hackernews-top-stories",
+      "name": "Hacker News top stories",
+      "nameZh": "Hacker News 热门故事",
+      "description": "Read Hacker News top, new, or best stories from the public Firebase API with a visible .athing DOM fallback on news.ycombinator.com.",
+      "descriptionZh": "读取 Hacker News 热门、最新或最佳故事，API 失败时使用页面列表兜底。",
+      "category": "community",
+      "iconKey": "cat-community",
+      "domains": [
+        "news.ycombinator.com",
+        "hacker-news.firebaseio.com"
+      ],
+      "version": "5.1.0",
+      "sha256": "bd58bf6134609f9a2d1e6a7a4d503b8e0ce3ed89f0d03c6364a80ba291085741",
+      "recipePath": "skills/browserpaw/assets/recipes/hackernews-top-stories.json"
+    },
+    {
+      "id": "mdn-search",
+      "name": "MDN documentation search",
+      "nameZh": "MDN 文档搜索",
+      "description": "Search MDN's public documentation API and return source-linked documentation results.",
+      "descriptionZh": "搜索 MDN 公开文档 API 并返回来源链接。",
+      "category": "research",
+      "iconKey": "cat-research",
+      "domains": [
+        "developer.mozilla.org"
+      ],
+      "version": "5.1.0",
+      "sha256": "2731c64b48a9898762584d878804b3264fd7ad05c1192e744d68913ba38aa0c2",
+      "recipePath": "skills/browserpaw/assets/recipes/mdn-search.json"
+    },
+    {
+      "id": "arxiv-paper-search",
+      "name": "arXiv paper search",
+      "nameZh": "arXiv 论文搜索",
+      "description": "Search arXiv through its public Atom API and return source-linked paper metadata with an explicit empty-result state.",
+      "descriptionZh": "通过 arXiv 公开 Atom API 搜索论文并返回带来源链接的论文元数据，明确区分空结果。",
+      "category": "research",
+      "iconKey": "cat-research",
+      "domains": [
+        "arxiv.org",
+        "export.arxiv.org"
+      ],
+      "version": "5.1.0",
+      "sha256": "23ad4e6ed5b0a1449262a557816f98ad33449baa96cc9ee460c4e1fbcc1c57dc",
+      "recipePath": "skills/browserpaw/assets/recipes/arxiv-paper-search.json"
+    }
+  ]
+}

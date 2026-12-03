@@ -49,7 +49,26 @@ Save a reviewed JSON file with `browserpaw recipe save FILE` (or `-` via stdin).
 
 ## Record, Check, and Share
 
-- Start with `browserpaw recipe record start --task TASK_ID`. Successful plain `open`, `nav`, `find`, `observe`, `text`, and `screenshot` steps can contribute to a read-only recording. URLs and search terms become required input placeholders. The recorder stores step kinds, so supply the inputs again when validating or running the recipe.
-- Save the captured steps as a candidate with `browserpaw recipe record --task TASK_ID --id site-search`. Saving ends the recording. To discard the captured steps, run `browserpaw recipe record stop --task TASK_ID`.
-- Run `browserpaw recipe lint FILE` or `browserpaw recipe lint ID` to check a saved CLI recipe offline. Use `./NAME` if a filename also matches a recipe ID. Use `browserpaw recipe validate ID key=value --dry-run` to check typed inputs and expansion offline. Run validation again without `--dry-run` to verify the read-only candidate in Chrome before activation.
-- Export a saved CLI recipe with `browserpaw recipe export ID --out FILE`. Import a reviewed local file with `browserpaw recipe install FILE`, then validate the candidate before activation. Use `browserpaw recipe rollback ID` to restore the previous active CLI revision.
+- Start with `browserpaw recipe record start --task TASK_ID`. The recorder accepts eligible successful `open`, `nav`, `find`, `observe`, `text`, `screenshot`, `click`, `fill`, `select`, `press`, `wait`, and `scroll` commands in that task. It retains supported options such as `--scope`, `--wait-network`, `--response`, `--status`, and scroll direction. File paths, capture coordinates, explicit tab IDs, and transient observation cursors are ineligible.
+- For `click`, `fill`, and `select`, use a semantic target such as `role:button:Preview` or `label:Display name`. A numeric ref is recorded only when the extension verifies a stable locator on the main frame. Ineligible successful steps are reported in `recipeRecordingWarning` on the command receipt and `skippedSteps` on the recording receipt.
+- URLs, search terms, fill values, and selected values become typed string inputs keyed by the saved step number, such as `url_1`, `pattern_2`, and `input_3`. Use `recipe show ID --definition` to inspect the exact inputs before supplying values for a dry run or replay.
+- Save the steps with `browserpaw recipe record --task TASK_ID --id NAME`. Saving ends the recording. Run `browserpaw recipe record stop --task TASK_ID` to discard it.
+- Run `browserpaw recipe lint FILE` or `browserpaw recipe lint ID` to check a saved CLI recipe offline. Use `./NAME` if a filename also matches a recipe ID. Use `browserpaw recipe validate ID key=value --dry-run` to check typed inputs and command expansion offline. Run validation again without `--dry-run` for a read-only candidate. For candidates with interactive steps, review the actions and use `recipe run` explicitly. An interactive candidate stays outside automatic routing after a successful replay.
+- Export a saved CLI recipe with `browserpaw recipe export ID --out FILE`. Use `--force` to replace an existing file. Import a reviewed local file with `browserpaw recipe install FILE`, then validate a read-only candidate before activation. Use `browserpaw recipe rollback ID` to restore the previous active CLI revision.
+
+For a form with a field labeled `Display name` and a `Preview` button, record the form path and repeat it with a different value. Replace `TASK_ID` with the ID returned by `task start` and use the form's actual URL.
+
+```sh
+browserpaw task start "Preview form"
+browserpaw recipe record start --task TASK_ID
+browserpaw open https://example.com/form --task TASK_ID
+browserpaw observe --task TASK_ID
+browserpaw fill "label:Display name" "First draft" --task TASK_ID
+browserpaw click "role:button:Preview" --task TASK_ID
+browserpaw text --task TASK_ID
+browserpaw recipe record --task TASK_ID --id preview-form
+browserpaw task finish --task TASK_ID
+browserpaw recipe lint preview-form
+browserpaw recipe validate preview-form --dry-run url_1=https://example.com/form "input_3=Revised draft"
+browserpaw recipe run preview-form url_1=https://example.com/form "input_3=Revised draft"
+```

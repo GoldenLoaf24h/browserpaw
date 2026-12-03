@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+from threading import Lock, Thread
 from pathlib import Path
 from typing import Any
 
@@ -31,9 +32,10 @@ MAX_JSON_INPUT_BYTES = 8 * 1024 * 1024
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 RECIPE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 TEMPLATE_PLACEHOLDER_PATTERN = re.compile(r"\{\{([a-zA-Z0-9_-]{1,64})\}\}")
+CLI_VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-z.-]+)?", re.I)
 
 
-def _cli_package_spec() -> str:
+def _plugin_cli_version() -> str | None:
     try:
         manifest = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
         version = re.search(
@@ -42,10 +44,15 @@ def _cli_package_spec() -> str:
             re.M | re.I,
         )
         if version:
-            return f"browserpaw@{version.group(1)}"
+            return version.group(1)
     except (OSError, UnicodeError):
         pass
-    return "browserpaw"
+    return None
+
+
+def _cli_package_spec() -> str:
+    version = _plugin_cli_version()
+    return f"browserpaw@{version}" if version else "browserpaw"
 
 BROWSERPAW_TOOL_SCHEMA: dict[str, Any] = {
     "name": "browserpaw",
@@ -57,7 +64,9 @@ BROWSERPAW_TOOL_SCHEMA: dict[str, Any] = {
         "['screenshot', '--task', 'ID']. Output paths (--out) are confined to "
         "~/.browserpaw/out (omit --out for default managed output), local file reads "
         "are checked against Hermes file-safety rules, and installer commands "
-        "(setup, uninstall, doctor --fix) are user-only. Load skill_view('browserpaw:browserpaw') "
+        "(setup, uninstall, doctor --fix) and --reveal are user-only. "
+        "Hermes closes stdin (DEVNULL), so use a permitted file instead of '-' for piped input. "
+        "Load skill_view('browserpaw:browserpaw') "
         "first when you need the full workflow contract. When screenshot output includes "
         "MEDIA:<path> lines, preserve those MEDIA: lines verbatim in your final reply so "
         "Hermes gateways deliver the images."
@@ -82,213 +91,45 @@ BROWSERPAW_TOOL_SCHEMA: dict[str, Any] = {
     },
 }
 
-TWO_WORD_COMMANDS = frozenset(
-    {
-        "tab focus",
-        "tab close",
-        "tab move",
-        "task start",
-        "task list",
-        "task status",
-        "task resume",
-        "task finish",
-        "task cancel",
-        "task borrow",
-        "task release",
-        "recipe list",
-        "recipe find",
-        "recipe show",
-        "recipe run",
-        "recipe save",
-        "recipe install",
-        "recipe lint",
-        "recipe export",
-        "recipe record",
-        "recipe rollback",
-        "recipe patch",
-        "recipe validate",
-        "recipe rm",
-        "window list",
-        "window open",
-        "window focus",
-        "window close",
-        "group list",
-        "group create",
-        "group update",
-        "group ungroup",
-        "group close",
-        "history search",
-        "history visits",
-        "history top",
-        "history rm",
-        "bookmark tree",
-        "bookmark search",
-        "bookmark add",
-        "bookmark mkdir",
-        "bookmark mv",
-        "bookmark rename",
-        "bookmark rm",
-        "bookmark dedupe",
-        "bookmark export",
-        "downloads list",
-        "downloads reveal",
-        "downloads rm",
-        "storage get",
-        "storage set",
-        "storage rm",
-        "storage clear",
-        "cookies list",
-        "cookies set",
-        "cookies rm",
-        "network start",
-        "network stop",
-        "network show",
-        "network list",
-        "network clear",
-        "perf metrics",
-        "perf trace",
-        "emulate reset",
-    }
-)
-
 REFUSED_INSTALLER_COMMANDS = frozenset({"setup", "uninstall"})
+FILE_LOAD_COMMANDS = frozenset({"batch", "recipe save", "recipe install", "recipe lint"})
 
-POSITIONAL_PATH_COMMAND_OPTIONS: dict[str, dict[str, bool]] = {
-    "upload": {"task": True, "tab": True, "frame": True, "json": False, "help": False},
-    "batch": {"task": True, "tab": True, "frame": True, "json": False, "help": False},
-    "recipe save": {"task": True, "tab": True, "frame": True, "json": False, "help": False},
-    "recipe install": {"json": False, "help": False},
-    "recipe lint": {"json": False, "help": False},
-    "recipe patch": {"step": True, "task": True, "tab": True, "frame": True, "json": False, "help": False},
-}
 
-VALUE_OPTIONS = frozenset(
-    {
-        "allow-domain",
-        "body",
-        "browser",
-        "by",
-        "capture",
-        "color",
-        "color-scheme",
-        "cpu-rate",
-        "deny-domain",
-        "domain",
-        "download-kbps",
-        "dpr",
-        "duration",
-        "expires",
-        "file",
-        "filter",
-        "folder",
-        "format",
-        "frame",
-        "goal",
-        "grep",
-        "group",
-        "height",
-        "id",
-        "idle",
-        "index",
-        "input",
-        "keep",
-        "latency",
-        "level",
-        "limit",
-        "locale",
-        "margin",
-        "max",
-        "max-chars",
-        "max-time",
-        "method",
-        "network-timeout",
-        "out",
-        "paper",
-        "path",
-        "query",
-        "response",
-        "same-site",
-        "scale",
-        "scope",
-        "selector",
-        "since",
-        "skill-dir",
-        "skill-scope",
-        "state",
-        "status",
-        "step",
-        "tab",
-        "task",
-        "text",
-        "timeout",
-        "timezone",
-        "timeout-ms",
-        "title",
-        "type",
-        "until",
-        "upload-kbps",
-        "url",
-        "user-agent",
-        "viewport",
-        "width",
-        "window",
-    }
-)
+def _load_policy_manifest(file: Path) -> dict[str, dict[str, bool]] | None:
+    try:
+        policy = json.loads(file.read_text(encoding="utf-8"))
+        commands = policy["COMMAND_OPTIONS"]
+        if not isinstance(commands, dict) or not commands:
+            return None
+        value_options: set[str] = set()
+        boolean_options: set[str] = set()
+        for name, options in commands.items():
+            if (
+                not re.fullmatch(r"[a-z][a-z0-9-]*(?: [a-z][a-z0-9-]*){0,2}", name)
+                or not isinstance(options, dict)
+                or options.get("json") is not False
+                or options.get("help") is not False
+            ):
+                return None
+            for key, takes_value in options.items():
+                if not re.fullmatch(r"[a-z][a-z0-9-]*", key) or not isinstance(takes_value, bool):
+                    return None
+                (value_options if takes_value else boolean_options).add(key)
+        positional = FILE_LOAD_COMMANDS | {"upload", "recipe patch"}
+        if (
+            policy["TWO_WORD_COMMANDS"] != sorted(name for name in commands if name.count(" ") == 1)
+            or policy["THREE_WORD_COMMANDS"] != sorted(name for name in commands if name.count(" ") == 2)
+            or policy["VALUE_OPTIONS"] != sorted(value_options)
+            or policy["BOOLEAN_OPTIONS"] != sorted(boolean_options)
+            or policy["POSITIONAL_PATH_COMMAND_OPTIONS"] != {name: commands[name] for name in positional}
+        ):
+            return None
+        return commands
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
-BOOLEAN_OPTIONS = frozenset(
-    {
-        "adopt",
-        "all",
-        "append",
-        "apply",
-        "auto-stop",
-        "background",
-        "bodies",
-        "bottom",
-        "capture-network",
-        "clear",
-        "collapsed",
-        "content",
-        "delta",
-        "definition",
-        "double",
-        "down",
-        "dry-run",
-        "fix",
-        "footer",
-        "foreground",
-        "full",
-        "gone",
-        "help",
-        "http-only",
-        "json",
-        "keep-unknown",
-        "landscape",
-        "links",
-        "list",
-        "media",
-        "mobile",
-        "no-background",
-        "no-exceptions",
-        "no-skill",
-        "offline",
-        "purge",
-        "recursive",
-        "regex",
-        "reload",
-        "right",
-        "scroll",
-        "secure",
-        "session",
-        "static",
-        "top",
-        "up",
-        "values",
-        "wait-network",
-        "windows",
-        "yes",
-    }
-)
+
+COMMAND_OPTIONS = _load_policy_manifest(PLUGIN_ROOT / "policy-manifest.json")
 
 HOME_CREDENTIAL_FILES = (
     ".netrc",
@@ -403,7 +244,7 @@ def _clamp_timeout(value: Any, fallback: float = DEFAULT_TIMEOUT_SECONDS) -> flo
 
 
 def _cli_requested_timeout_seconds(argv: list[str]) -> float | None:
-    """Return the largest explicit CLI --timeout/--timeout-ms value in seconds.
+    """Return the largest explicit CLI --timeout value in seconds.
 
     BrowserPaw wait/download/eval/ask-human/scroll accept millisecond budgets. The
     plugin must not kill the child process before the CLI's own operation budget
@@ -415,11 +256,11 @@ def _cli_requested_timeout_seconds(argv: list[str]) -> float | None:
     while index < end:
         token = argv[index]
         raw_value: str | None = None
-        if token in ("--timeout", "--timeout-ms"):
+        if token == "--timeout":
             if index + 1 < end:
                 raw_value = argv[index + 1]
                 index += 1
-        elif token.startswith(("--timeout=", "--timeout-ms=")):
+        elif token.startswith("--timeout="):
             _, _, raw_value = token.partition("=")
         if raw_value is not None:
             try:
@@ -465,6 +306,94 @@ def _resolve_cli(configured_path: str = "") -> str | None:
             return str(candidate)
         return None
     return shutil.which("browserpaw")
+
+
+def _npm_cli(package_dir: Path) -> tuple[Path, str | None] | None:
+    try:
+        with (package_dir / "package.json").open(encoding="utf-8") as manifest:
+            data = json.loads(manifest.read(131073))
+        if not isinstance(data, dict) or data.get("name") != "browserpaw":
+            return None
+        bin_map = data.get("bin")
+        entry = bin_map.get("browserpaw") if isinstance(bin_map, dict) else bin_map
+        if not isinstance(entry, str) or Path(entry).is_absolute() or ".." in Path(entry).parts:
+            return None
+        target = (package_dir / entry).resolve()
+        target.relative_to(package_dir.resolve())
+        if target.suffix.lower() not in {".cjs", ".mjs", ".js"} or not target.is_file():
+            return None
+        version = data.get("version")
+        return target, version if isinstance(version, str) and CLI_VERSION_PATTERN.fullmatch(version) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _cli_command(exe: str) -> tuple[tuple[str, ...], str | None] | None:
+    selected = Path(exe)
+    suffix = selected.suffix.lower()
+    if suffix in {".cmd", ".bat", ".ps1"}:
+        if selected.stem.lower() != "browserpaw":
+            return None
+        # Windows may route batch shims through a shell even with shell=False.
+        for directory in (
+            selected.parent / "node_modules" / "browserpaw",
+            selected.parent.parent / "browserpaw",
+        ):
+            package = _npm_cli(directory)
+            if package is not None:
+                script, version = package
+                break
+        else:
+            return None
+    else:
+        try:
+            script = selected.resolve()
+        except (OSError, RuntimeError):
+            return None
+        version = None
+        for directory in script.parents[:3]:
+            package = _npm_cli(directory)
+            if package is not None and package[0] == script:
+                version = package[1]
+                break
+        if suffix not in {".cjs", ".mjs", ".js"}:
+            return (exe,), version
+
+    node_name = "node.exe" if sys.platform == "win32" else "node"
+    local_node = selected.parent / node_name
+    node = str(local_node) if local_node.is_file() else shutil.which(node_name)
+    if not node or (sys.platform == "win32" and Path(node).suffix.lower() != ".exe"):
+        return None
+    return (node, str(script)), version
+
+
+def _cli_version_warning(installed: str | None) -> str | None:
+    expected = _plugin_cli_version()
+    if installed and expected and installed != expected and CLI_VERSION_PATTERN.fullmatch(installed):
+        return (
+            f"Installed BrowserPaw CLI {installed} differs from plugin version {expected}. "
+            f"Use your usual install method to align the CLI with browserpaw@{expected}."
+        )
+    return None
+
+
+def _probe_cli_version(command: tuple[str, ...], env: dict[str, str]) -> str | None:
+    try:
+        completed = subprocess.run(
+            [*command, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=0.75,
+            shell=False,
+            check=False,
+            env=env,
+        )
+        return completed.stdout.strip() if completed.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
 
 
 def _browserpaw_home() -> Path:
@@ -766,8 +695,10 @@ def _validate_saved_recipe_steps(
 def _validate_and_sanitize_argv(
     argv: list[str], *, allow_nested: bool = True
 ) -> tuple[list[str] | None, str | None, str | None]:
+    if COMMAND_OPTIONS is None:
+        return None, None, "BrowserPaw Hermes policy is unavailable or invalid. Reinstall the plugin."
     sanitized = list(argv)
-    cmd_start = 1 if sanitized[0] == "--json" else 0
+    cmd_start = 1 if sanitized and sanitized[0] == "--json" else 0
     if cmd_start >= len(sanitized):
         return None, None, "Missing BrowserPaw subcommand."
 
@@ -780,14 +711,21 @@ def _validate_and_sanitize_argv(
         return None, None, f"Unknown command or misplaced flag '{first}'. Run browserpaw help."
     if not allow_nested and ("{{" in first or "}}" in first):
         return None, None, "Template placeholders are not allowed in subcommand names."
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", first):
+        return None, None, "Pass each subcommand word as a separate argument."
 
-    qualified = f"{first} {sanitized[cmd_start + 1]}" if cmd_start + 1 < len(sanitized) else ""
-    if qualified in TWO_WORD_COMMANDS:
-        cmd = qualified
-        rest_start = cmd_start + 2
-    else:
-        cmd = first
-        rest_start = cmd_start + 1
+    cmd = first
+    rest_start = cmd_start + 1
+    for width in (3, 2):
+        end = cmd_start + width
+        words = sanitized[cmd_start:end]
+        qualified = " ".join(words)
+        if len(words) == width and all(" " not in word for word in words) and qualified in COMMAND_OPTIONS:
+            cmd, rest_start = qualified, end
+            break
+    command_options = COMMAND_OPTIONS.get(cmd)
+    if command_options is None:
+        return None, None, f"Unknown subcommand '{cmd}'. Run browserpaw help."
 
     if cmd in REFUSED_INSTALLER_COMMANDS:
         return (
@@ -795,13 +733,14 @@ def _validate_and_sanitize_argv(
             None,
             f"Subcommand '{cmd}' is an installation command reserved for the user and cannot be called by the agent.",
         )
-    if not allow_nested and cmd in (
-        "batch", "recipe save", "recipe patch", "recipe run", "recipe validate",
-        "recipe install", "recipe lint", "recipe export", "recipe record", "recipe rollback",
+    if not allow_nested and (
+        cmd in (
+            "batch", "recipe save", "recipe patch", "recipe run", "recipe validate",
+            "recipe install", "recipe lint", "recipe export", "recipe record", "recipe rollback",
+        ) or cmd.startswith("recipe record ")
     ):
         return None, None, f"Subcommand '{cmd}' is not allowed inside a batch or recipe step."
 
-    strict_options = POSITIONAL_PATH_COMMAND_OPTIONS.get(cmd)
     operands: list[tuple[int, str]] = []
     index = rest_start
     while index < len(sanitized):
@@ -834,7 +773,13 @@ def _validate_and_sanitize_argv(
         if key == "reveal":
             return None, None, "Option '--reveal' is reserved for the user and cannot be called by the agent."
 
-        if key in ("out", "input") or (key == "file" and (cmd != "downloads rm" or has_inline)):
+        if key not in command_options:
+            return None, None, f"Unknown option '--{key}' for '{cmd}'."
+        takes_value = command_options[key]
+        if not takes_value and has_inline:
+            return None, None, f"Option '--{key}' does not take a value."
+
+        if key in ("out", "input") or (key == "file" and cmd != "downloads rm"):
             if has_inline:
                 raw_val = inline_val
                 val_index = index
@@ -862,21 +807,6 @@ def _validate_and_sanitize_argv(
             index += 1
             continue
 
-        if strict_options is not None:
-            if key not in strict_options:
-                return None, None, f"Unknown option '--{key}' for '{cmd}'."
-            takes_value = strict_options[key]
-        elif key == "file" and cmd == "downloads rm":
-            takes_value = False
-        elif key == "header":
-            takes_value = cmd != "pdf"
-        elif key in VALUE_OPTIONS:
-            takes_value = True
-        elif key in BOOLEAN_OPTIONS:
-            takes_value = False
-        else:
-            takes_value = False
-
         if takes_value and not has_inline:
             if index + 1 >= len(sanitized) or sanitized[index + 1].startswith("--"):
                 return None, None, f"Missing value for option '--{key}'."
@@ -889,7 +819,7 @@ def _validate_and_sanitize_argv(
             if err or checked is None:
                 return None, None, err
             sanitized[operand_idx] = checked
-    elif cmd in ("batch", "recipe save", "recipe install", "recipe lint"):
+    elif cmd in FILE_LOAD_COMMANDS:
         label = f"{cmd} file"
         for operand_idx, raw_file in operands:
             if cmd == "recipe lint" and RECIPE_ID_PATTERN.fullmatch(raw_file):
@@ -1000,6 +930,16 @@ def _validate_args(raw_args: Any) -> tuple[list[str] | None, str | None]:
 
 
 def _make_handler(ctx: Any):
+    checked: set[tuple[str, ...]] = set()
+    pending_warnings: dict[tuple[str, ...], str] = {}
+    version_lock = Lock()
+
+    def check_version(command: tuple[str, ...], installed: str | None, env: dict[str, str]) -> None:
+        warning = _cli_version_warning(installed or _probe_cli_version(command, env))
+        if warning:
+            with version_lock:
+                pending_warnings[command] = warning
+
     def _handle(args: dict[str, Any], **kwargs: Any) -> str:
         del kwargs
         argv, err = _validate_args((args or {}).get("args"))
@@ -1026,6 +966,14 @@ def _make_handler(ctx: Any):
                 )
             )
             return json.dumps({"ok": False, "error": detail}, ensure_ascii=False)
+        selected_cli = _cli_command(exe)
+        if selected_cli is None:
+            return json.dumps({
+                "ok": False,
+                "error": "Cannot run this BrowserPaw launcher directly. Configure cli_path to the "
+                         "BrowserPaw executable or its installed JavaScript entry point.",
+            }, ensure_ascii=False)
+        command, installed_version = selected_cli
 
         timeout = (
             _clamp_timeout(args.get("timeout"), default_timeout)
@@ -1037,9 +985,19 @@ def _make_handler(ctx: Any):
         env = dict(os.environ)
         env["BROWSERPAW_NO_AUTO_UPDATE"] = "1"
         env["BROWSERPAW_NO_UPDATE_CHECK"] = "1"
+        with version_lock:
+            first_use = command not in checked
+            checked.add(command)
+        if first_use and installed_version:
+            check_version(command, installed_version, env)
+        elif first_use and cmd not in ("--version", "-V") and Path(command[-1]).is_file():
+            try:
+                Thread(target=check_version, args=(command, None, env), daemon=True).start()
+            except RuntimeError:
+                pass
         try:
             completed = subprocess.run(
-                [exe, *argv],
+                [*command, *argv],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -1079,6 +1037,13 @@ def _make_handler(ctx: Any):
             "exitCode": completed.returncode,
             "stdout": completed.stdout.strip(),
         }
+        if first_use and not installed_version and cmd in ("--version", "-V") and completed.returncode == 0:
+            warning = _cli_version_warning(completed.stdout.strip())
+        else:
+            with version_lock:
+                warning = pending_warnings.pop(command, None)
+        if warning:
+            payload["versionWarning"] = warning
         if completed.stderr.strip():
             payload["stderr"] = completed.stderr.strip()
 

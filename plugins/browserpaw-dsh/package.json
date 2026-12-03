@@ -4,6 +4,11 @@
   "description": "DeepSeek Harness bundle for BrowserPaw: installs the browserpaw CLI and registers the canonical BrowserPaw Agent Skill.",
   "type": "module",
   "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "icon": "./assets/icon.png",
   "license": "AGPL-3.0-or-later",
   "author": "hangye",
   "repository": {
@@ -26,7 +31,9 @@
   ],
   "files": [
     "index.js",
+    "learned-index.mjs",
     "cordis.patch.yml",
+    "assets/icon.png",
     "skills",
     "README.md",
     "LICENSE",
