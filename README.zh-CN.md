@@ -8,24 +8,43 @@ Agent 阅读标准 Agent Skill 后即可通过认证的本地回环桥接（`com
 
 > **从 v4.x 升级？** BrowserPaw v5.0.0 已由 MCP 服务、REPL 与 Jev 切换为统一的 `browserpaw` CLI、标准 Agent Skill 与 v5 客户端插件。请阅读 [v5.0.0 迁移指南](docs/MIGRATION.zh-CN.md)（[English](docs/MIGRATION.md)）完成迁移，或直接让你的 Agent 阅读 `docs/MIGRATION.zh-CN.md` 代为执行迁移配置。
 
-## 快速开始（首推：全局 Skill + npm + Chrome 扩展）
+## 双轨安装（推荐：复制提示词给 AI Agent，或使用手动终端）
 
-需要 **Node.js 22.6+** 与 Windows、macOS 或 Linux 桌面版 Chrome 或 Chromium。先全局安装 CLI 并运行 `setup`（自动注册 Native Messaging 宿主并将基础技能全局安装到 `~/.agents/skills/browserpaw`，Windows 为 `%USERPROFILE%\.agents\skills\browserpaw`），再在 Chrome 或 Chromium 加载扩展：
+需要 **Node.js 22.6+** 与 Windows、macOS 或 Linux 桌面版 Chrome 或 Chromium。两条路径任选其一，最终都会得到相同的 `5.1.0` 扩展与 Native Messaging 宿主注册。
+
+### 方式 A：复制提示词给你的 AI Agent（推荐）
+
+把下面这段提示词复制给你的 AI Agent。它会按 [Agent 主导安装指南](skills/browserpaw/references/SETUP-GUIDE.md) 完成终端操作，只留给你一次浏览器点击。
+
+```text
+请在这台电脑上安装 BrowserPaw。按照 skills/browserpaw/references/SETUP-GUIDE.md 中的 Agent 主导安装指南完整执行：
+1. 确认 Node.js >= 22.6.0。
+2. 安装 browserpaw CLI，或使用我的宿主插件自带的 CLI。
+3. 运行 browserpaw setup，并把已暂存的扩展目录复制到我的剪贴板。
+4. 只给我一行提示：打开 chrome://extensions，开启开发者模式，点击“加载已解压的扩展程序”，然后粘贴已复制的路径。
+5. 轮询 browserpaw status --json，直到 data.connected 为 true 且 data.extension.buildId 与 browserpaw-build.json 一致。
+6. 帮我把 BrowserPaw 固定到 Chrome 工具栏，并完成“欢迎设置助手”。
+不要让我执行终端命令。
+```
+
+Agent 会完成 CLI 安装、`setup` 和剪贴板路径准备。你唯一的浏览器操作是在 `chrome://extensions` 点击**加载已解压的扩展程序**并粘贴路径。扩展加载后，请完成**欢迎设置助手**：它会自动检测是否已固定到工具栏，并提供可选的国内镜像插件市场。
+
+### 方式 B：手动终端
 
 ```sh
 npm install -g browserpaw@latest
 browserpaw setup
 ```
 
+随后在浏览器打开 `chrome://extensions`（Chromium 为 `chromium://extensions`），开启**开发者模式**，点击**加载已解压的扩展程序**，选择 `setup` 输出的扩展目录（默认 `~/.browserpaw/extension`，Windows 为 `%USERPROFILE%\.browserpaw\extension`）。运行 `browserpaw status --json` 验证连接，再固定 BrowserPaw 并完成**欢迎设置助手**。
+
 > 日常安装使用 npm 的 `latest` 版本。测试本地 5.1.0 候选包时，运行 `npx --yes --package /path/to/browserpaw-5.1.0.tgz browserpaw setup`。
 
-随后在浏览器打开 `chrome://extensions`（Chromium 为 `chromium://extensions`），开启**开发者模式**，点击**加载已解压的扩展程序**，选择 `setup` 输出的扩展目录（默认 `~/.browserpaw/extension`，Windows 为 `%USERPROFILE%\.browserpaw\extension`），完成后运行 `browserpaw status` 验证连接。
-
-| 安装方式                            | 适用场景                                                      | 命令                                                   |
-| :---------------------------------- | :------------------------------------------------------------ | :----------------------------------------------------- |
-| **全局 Skill + npm CLI** _（首推）_ | Codex、Claude Code、Cursor、Windsurf、DSH 等日常主力使用      | `npm install -g browserpaw@latest && browserpaw setup` |
-| **`npx` / 离线包 / 项目级 Skill**   | 不全局安装或按工作区安装技能（`./.agents/skills/browserpaw`） | `npx browserpaw@latest setup --skill-scope project`    |
-| **官方客户端插件**                  | 通过宿主内置插件市场安装（只读基础技能 + npm CLI）            | 见下方 [客户端插件](#客户端插件持续同步支持)           |
+| 安装方式                          | 适用场景                                                      | 命令                                                   |
+| :-------------------------------- | :------------------------------------------------------------ | :----------------------------------------------------- |
+| **全局 Skill + npm CLI**          | Codex、Claude Code、Cursor、Windsurf、DSH 等日常主力使用      | `npm install -g browserpaw@latest && browserpaw setup` |
+| **`npx` / 离线包 / 项目级 Skill** | 不全局安装或按工作区安装技能（`./.agents/skills/browserpaw`） | `npx browserpaw@latest setup --skill-scope project`    |
+| **官方客户端插件**                | 通过宿主内置插件市场安装（只读基础技能 + npm CLI）            | 见下方 [客户端插件](#客户端插件持续同步支持)           |
 
 - **常用安装参数：** `--skill-scope user`（默认）、`--skill-scope project`、`--skill-dir DIR`、`--no-skill` 以及 `--browser chromium`。
 - 完整多路径安装说明与 Agent 协助安装指引见 [安装指南（INSTALL.md）](INSTALL.md)。
@@ -62,7 +81,15 @@ browserpaw task finish --task TASK_ID
 
 先运行 `browserpaw status` 确认连接，随后运行 `browserpaw help` 查看命令。多步工作用 `task start` 获取任务 ID，并在后续命令传入 `--task ID`。在现有页面工作时可通过 `tabs` 取得标签页 ID，然后传入 `--tab ID`。脚本使用 `browserpaw tabs --json` 并读取 `data.windows`。观察页面后再用 ref 操作，核实业务结果后运行 `task finish`。
 
+用 `task start --max-pages N` 设置页数预算，取值为 1 到 32，默认 8 页。`task status` 显示页数预算及域名策略，对应 JSON 中的 `data.task.maxPages` 和 `data.task.domainPolicy`。扩展的**选项**页面可以跨浏览器重启暂停 Agent 控制，也可以配置站点允许列表或阻止列表。任务命令必须同时满足扩展和任务的域名规则，弹窗会显示当前设置。
+
+`network list` 默认遮蔽 URL 查询参数的值以及 URL 中的认证凭据。直接运行 CLI 时，可加 `--reveal` 在终端查看原值。落盘回执仍然脱敏。
+
+长时间命令会在 5 秒后向 `stderr` 输出当前请求阶段心跳。加 `--progress` 可从 1 秒开始输出，加 `--quiet` 可完全抑制心跳；使用 `--json` 时 `stdout` 仍保持有效 JSON。失败、阻断、结果未知或已取消的浏览器回执始终包含 `resultPath`，便于本地检查。
+
 自学习的站点技能与保存的 CLI 工作流统一保存在 `~/.browserpaw`（`skills/`、`recipes/` 与 `learned-index.json`）。受信任的内置只读配方默认可通过 `browserpaw recipe find <关键词>` 或 `browserpaw recipe list` 直接检索（状态为 `bundled`），并在首次执行 `browserpaw recipe run ID key=value...` 时自动完成校验与激活；自定义或修补后的候选工作流可通过 `browserpaw recipe list --all` 查看，使用 `browserpaw recipe save FILE` 创建候选、`browserpaw recipe patch ID --step INDEX -- ARGS...` 修补单个步骤，并用 `browserpaw recipe validate ID` 校验只读候选后激活。未校验的候选不会进入自动路由，只有成功激活后才会刷新已安装 `SKILL.md` 的路由表。
+
+在任务内用 `recipe record` 录制工作流，可记录填表、选择和点击等操作。保存后先审阅候选，并在重放时提供所需输入。交互式候选需显式运行，自动校验只会激活只读候选。详见 [录制与重放](skills/browserpaw/references/recipe-contract.md#record-check-and-share)。
 
 ## 故障排查与维护
 
