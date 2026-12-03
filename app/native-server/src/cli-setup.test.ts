@@ -213,6 +213,13 @@ describe('BrowserPaw setup transaction', () => {
     );
     const manifestPath = path.join(homeDir, 'system', 'chromium.json');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const installation = JSON.parse(
+      fs.readFileSync(path.join(homeDir, 'installation.json'), 'utf8'),
+    ) as { extensionId: string };
+    expect(manifest.allowed_origins).toEqual([
+      `chrome-extension://${installation.extensionId}/`,
+      'chrome-extension://kdghgnagnmhiajodpddfjelnfcdmdkac/',
+    ]);
     fs.writeFileSync(
       manifestPath,
       JSON.stringify({ ...manifest, type: 'invalid', allowed_origins: [] }),
@@ -243,6 +250,11 @@ describe('BrowserPaw setup transaction', () => {
       nodeAvailable: true,
       registeredBrowsers: [{ browser: 'chromium', registered: true, errors: [] }],
     });
+    const repairedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    expect(repairedManifest.allowed_origins).toEqual([
+      `chrome-extension://${installation.extensionId}/`,
+      'chrome-extension://kdghgnagnmhiajodpddfjelnfcdmdkac/',
+    ]);
     expect(mockRequestHost).toHaveBeenLastCalledWith('status?fresh=1', undefined, 4000);
     fs.writeFileSync(path.join(homeDir, 'tasks.json'), '{}\n');
     await expect(

@@ -64,7 +64,7 @@ describe('Extension popup v5.1 contract', () => {
     expect(cssSource).not.toMatch(/(?:html|body)\s*\{[^}]*\bheight:\s*\d+px/);
     expect(cssSource).toMatch(/\.footer\s*\{[^}]*grid-template-columns:\s*1fr auto 1fr/);
     expect(cssSource).toContain('var(--motion-settle)');
-    expect(motionSource).toContain('linear(0, .22 8%');
+    expect(motionSource).toMatch(/linear\(\s*0,\s*0?\.22\s+8%/);
     expect(cssSource).toContain('prefers-reduced-motion');
   });
 

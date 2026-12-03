@@ -46,6 +46,7 @@ import type { requestHost as hostRequest } from './command-client';
 
 const installationRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'));
+export const CHROME_WEB_STORE_EXTENSION_ID = 'kdghgnagnmhiajodpddfjelnfcdmdkac';
 const files = ['host.cjs', 'run_host.bat', 'run_host.sh'];
 const { acquireLock, assertNoLinks } = require('./cli-files.cjs') as {
   acquireLock(path: string): () => void;
@@ -192,13 +193,19 @@ function writeJson(path: string, value: unknown) {
   }
 }
 
+function allowedOriginsFor(extensionId: string): string[] {
+  return [...new Set([extensionId, CHROME_WEB_STORE_EXTENSION_ID])].map(
+    (id) => `chrome-extension://${id}/`,
+  );
+}
+
 function manifestFor(root: string, extensionId: string) {
   return {
     name: HOST_NAME,
     description: 'BrowserPaw Native Messaging host',
     path: join(root, 'host', process.platform === 'win32' ? 'run_host.bat' : 'run_host.sh'),
     type: 'stdio',
-    allowed_origins: [`chrome-extension://${extensionId}/`],
+    allowed_origins: allowedOriginsFor(extensionId),
   };
 }
 
@@ -598,8 +605,10 @@ export async function manageInstallation(
             if (manifest.type !== 'stdio') errors.push('manifest_type');
             if (
               !Array.isArray(manifest.allowed_origins) ||
-              manifest.allowed_origins.length !== 1 ||
-              manifest.allowed_origins[0] !== expected.allowed_origins[0]
+              manifest.allowed_origins.length !== expected.allowed_origins.length ||
+              manifest.allowed_origins.some(
+                (origin: unknown, index: number) => origin !== expected.allowed_origins[index],
+              )
             )
               errors.push('allowed_origins');
           }
