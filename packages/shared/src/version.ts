@@ -11,6 +11,7 @@ export const GITHUB_API_LATEST_RELEASE_URL = `https://api.github.com/repos/${GIT
 export const GITHUB_RELEASES_PER_PAGE = 30;
 export const GITHUB_API_RELEASES_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases?per_page=${GITHUB_RELEASES_PER_PAGE}`;
 export const EXTENSION_RELEASE_ASSET = 'browserpaw-extension.zip';
+export const CHROME_WEB_STORE_EXTENSION_ID = 'kdghgnagnmhiajodpddfjelnfcdmdkac';
 export const CURRENT_VERSION = '5.1.0';
 export const LATEST_EXTENSION_VERSION = '5.1.0';
 export const MIN_COMPATIBLE_EXTENSION_VERSION = '5.0.0';

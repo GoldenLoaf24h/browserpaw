@@ -20,6 +20,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   HOST_NAME,
+  CHROME_WEB_STORE_EXTENSION_ID,
   CURRENT_VERSION,
   LATEST_EXTENSION_VERSION,
   extensionReleaseAssetUrl,
@@ -46,7 +47,7 @@ import type { requestHost as hostRequest } from './command-client';
 
 const installationRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'));
-export const CHROME_WEB_STORE_EXTENSION_ID = 'kdghgnagnmhiajodpddfjelnfcdmdkac';
+export { CHROME_WEB_STORE_EXTENSION_ID };
 const files = ['host.cjs', 'run_host.bat', 'run_host.sh'];
 const { acquireLock, assertNoLinks } = require('./cli-files.cjs') as {
   acquireLock(path: string): () => void;
@@ -555,6 +556,9 @@ export async function manageInstallation(
       addIssue('extension_unavailable', 'Run browserpaw setup to stage the bundled extension.');
     }
     const onlineVersion = host?.extension?.manifestVersion;
+    const onlineExtensionId =
+      typeof host?.extension?.extensionId === 'string' ? host.extension.extensionId : undefined;
+    const isStoreExtension = onlineExtensionId === CHROME_WEB_STORE_EXTENSION_ID;
     const extensionCompatible = host?.connected
       ? isCompatibleExtensionVersion(onlineVersion, CURRENT_VERSION)
       : undefined;
@@ -573,9 +577,22 @@ export async function manageInstallation(
         'extension_incompatible',
         'Run browserpaw setup and reload the compatible extension in chrome://extensions.',
       );
-    else if (installedExtension && isNewerVersion(installedExtension.version, onlineVersion))
+    else if (
+      !isStoreExtension &&
+      installedExtension &&
+      isNewerVersion(installedExtension.version, onlineVersion)
+    )
       addIssue('extension_reload_required', 'Reload the staged extension in chrome://extensions.');
-    else if (installedExtension?.version === onlineVersion && onlineVersion) {
+    else if (
+      isStoreExtension &&
+      onlineVersion &&
+      isNewerVersion(LATEST_EXTENSION_VERSION, onlineVersion)
+    )
+      addIssue(
+        'extension_update_available',
+        'Update the BrowserPaw extension in chrome://extensions.',
+      );
+    else if (!isStoreExtension && installedExtension?.version === onlineVersion && onlineVersion) {
       try {
         const stagedBuildId = readJson(join(extension, 'browserpaw-build.json'))?.buildId;
         if (stagedBuildId && host.extension.buildId !== stagedBuildId)
@@ -858,8 +875,8 @@ export async function manageInstallation(
       next: extension.preserved
         ? 'The existing extension directory was preserved. Check its build with browserpaw doctor or install a verified release ZIP in Chrome.'
         : previous
-          ? 'Reload the BrowserPaw extension from this directory in chrome://extensions, then run browserpaw status.'
-          : 'Open chrome://extensions, enable Developer mode, then load the installed extension directory.',
+          ? 'Reload the BrowserPaw extension in chrome://extensions if needed, then run browserpaw status.'
+          : `Install BrowserPaw from the Chrome Web Store (https://chromewebstore.google.com/detail/browserpaw/${CHROME_WEB_STORE_EXTENSION_ID}), or load the staged directory in chrome://extensions, then run browserpaw status.`,
     };
   } finally {
     unlock();

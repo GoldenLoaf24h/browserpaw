@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { CURRENT_VERSION, parseCommand } from 'chrome-mcp-shared';
+import { CHROME_WEB_STORE_EXTENSION_ID, CURRENT_VERSION, parseCommand } from 'chrome-mcp-shared';
 import { BrowserType, detectInstalledBrowsers, getBrowserConfig } from './scripts/browser-config';
 import { installSkill, syncInstalledSkillRouting, upgradeInstalledSkill } from './skill-install';
 import { manageInstallation as runInstallation, syncInstalledHostFromDist } from './cli-setup';
@@ -394,5 +394,55 @@ describe('BrowserPaw setup transaction', () => {
       expect.objectContaining({ scopeHint: 'project' }),
     );
     expect(JSON.parse(fs.readFileSync(recordPath, 'utf8')).skillScope).toBe('project');
+  });
+
+  it('does not flag extension_build_mismatch when the connected extension is the Chrome Web Store build', async () => {
+    bundleExtension(CURRENT_VERSION, 'paw-staged');
+    await manageInstallation(
+      parseCommand(['setup', '--browser', 'chromium', '--no-skill']),
+      requestHost,
+    );
+    mockRequestHost.mockResolvedValue(
+      Response.json({
+        connected: true,
+        extension: {
+          extensionId: CHROME_WEB_STORE_EXTENSION_ID,
+          manifestVersion: CURRENT_VERSION,
+          buildId: 'paw-cws-store',
+        },
+      }),
+    );
+    const storeReport = await manageInstallation(parseCommand(['doctor']), requestHost);
+    expect(storeReport).toMatchObject({ issues: [] });
+
+    mockRequestHost.mockResolvedValue(
+      Response.json({
+        connected: true,
+        extension: {
+          extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          manifestVersion: CURRENT_VERSION,
+          buildId: 'paw-unpacked-other',
+        },
+      }),
+    );
+    const unpackedReport = await manageInstallation(parseCommand(['doctor']), requestHost);
+    expect(unpackedReport).toMatchObject({
+      issues: expect.arrayContaining([
+        expect.objectContaining({ code: 'extension_build_mismatch' }),
+      ]),
+    });
+  });
+
+  it('guides fresh setup users to the Chrome Web Store first while preserving unpacked fallback', async () => {
+    const first = await manageInstallation(
+      parseCommand(['setup', '--browser', 'chromium', '--no-skill']),
+      requestHost,
+    );
+    expect(first).toMatchObject({
+      installed: true,
+      next: expect.stringContaining(
+        `https://chromewebstore.google.com/detail/browserpaw/${CHROME_WEB_STORE_EXTENSION_ID}`,
+      ),
+    });
   });
 });

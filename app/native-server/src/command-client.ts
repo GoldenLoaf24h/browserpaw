@@ -9,6 +9,7 @@ import {
   searchCommands,
   isProfileCommand,
   parseCommand,
+  CHROME_WEB_STORE_EXTENSION_ID,
   CURRENT_VERSION,
   DEFAULT_SERVER_PORT,
   EXTENSION_RELEASE_ASSET,
@@ -31,7 +32,8 @@ import type { CallToolResult } from 'chrome-mcp-shared';
 type Fields = Record<string, unknown>;
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
 type BackendResult = { content?: Block[]; structuredContent?: Fields; isError?: boolean };
-type BuildDirectorySource = 'explicit' | 'environment' | 'workspace' | 'managed';
+type BuildDirectorySource =
+  'explicit' | 'environment' | 'workspace' | 'managed' | 'chrome-web-store';
 const MAX_COMMAND_INPUT_BYTES = 8 * 1024 * 1024;
 const disconnectedCodes = new Set([
   'extension_disconnected',
@@ -107,8 +109,17 @@ async function resolveBuildDirectory(explicit?: string): Promise<{
 }
 
 async function compareExtensionBuild(explicit: string | undefined, extension?: Fields) {
-  const { comparedDir, dirSource, workspaceWarning } = await resolveBuildDirectory(explicit);
   const actualBuildId = buildId(extension?.buildId);
+  const environment = process.env.BROWSERPAW_EXTENSION_SYNC_DIR?.trim();
+  if (!explicit && !environment && extension?.extensionId === CHROME_WEB_STORE_EXTENSION_ID) {
+    return {
+      dirSource: 'chrome-web-store' as const,
+      ...(actualBuildId ? { actualBuildId } : {}),
+      buildMismatch: false,
+      buildComparison: 'store' as const,
+    };
+  }
+  const { comparedDir, dirSource, workspaceWarning } = await resolveBuildDirectory(explicit);
   const diagnostics = { comparedDir, dirSource, ...(actualBuildId ? { actualBuildId } : {}) };
   const unavailable = (buildWarning: string, expectedBuildId?: string) => ({
     ...diagnostics,
@@ -1047,7 +1058,10 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         return failure(
           1,
           comparison.buildComparison === 'mismatch' ? 'build_mismatch' : 'build_unavailable',
-          comparison.buildWarning ?? 'Could not verify the loaded extension build.',
+          ('buildWarning' in comparison ? comparison.buildWarning : undefined) ??
+            (comparison.buildComparison === 'store'
+              ? 'The connected extension is the Chrome Web Store build. Pass --extension-dir DIR to compare against a local build.'
+              : 'Could not verify the loaded extension build.'),
           statusData,
         );
       writeReceipt(

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import {
+  CHROME_WEB_STORE_EXTENSION_ID,
   CURRENT_VERSION,
   GITHUB_REPO_URL,
   isCompatibleExtensionVersion,
@@ -276,6 +277,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
     let runningBuild: string | undefined = 'paw-loaded';
     let connected = true;
     let freshSupported = true;
+    let runningExtensionId: string | undefined;
     const statusUrls: Array<string | undefined> = [];
     const fakeHost = await startHttpServer((req, res) => {
       if (req.headers['x-browserpaw-token'] !== token) {
@@ -292,7 +294,12 @@ describe('Extension version compatibility and CLI status reporting', () => {
         JSON.stringify({
           version: CURRENT_VERSION,
           connected,
-          extension: { manifestVersion: CURRENT_VERSION, buildId: runningBuild, healthy: true },
+          extension: {
+            ...(runningExtensionId ? { extensionId: runningExtensionId } : {}),
+            manifestVersion: CURRENT_VERSION,
+            buildId: runningBuild,
+            healthy: true,
+          },
         }),
       );
     });
@@ -393,6 +400,48 @@ describe('Extension version compatibility and CLI status reporting', () => {
       exit: 0,
       receipt: { data: { buildComparison: 'unavailable', comparedDir: explicitBuild } },
     });
+
+    delete process.env.BROWSERPAW_EXTENSION_SYNC_DIR;
+    runningExtensionId = CHROME_WEB_STORE_EXTENSION_ID;
+    runningBuild = 'paw-cws-store';
+    const storeStatus = await status();
+    expect(storeStatus).toMatchObject({
+      exit: 0,
+      receipt: {
+        ok: true,
+        data: {
+          dirSource: 'chrome-web-store',
+          buildComparison: 'store',
+          buildMismatch: false,
+          actualBuildId: 'paw-cws-store',
+        },
+      },
+    });
+    expect(storeStatus.receipt.data.buildWarning).toBeUndefined();
+    expect(await status('--strict-build')).toMatchObject({
+      exit: 1,
+      receipt: {
+        ok: false,
+        error: {
+          code: 'build_unavailable',
+          message: expect.stringContaining('Chrome Web Store'),
+        },
+      },
+    });
+    writeBuild(explicitBuild, 'paw-explicit');
+    expect(await status('--extension-dir', explicitBuild)).toMatchObject({
+      exit: 0,
+      receipt: {
+        data: {
+          dirSource: 'explicit',
+          buildComparison: 'mismatch',
+          buildMismatch: true,
+          expectedBuildId: 'paw-explicit',
+          actualBuildId: 'paw-cws-store',
+        },
+      },
+    });
+    runningExtensionId = undefined;
 
     connected = false;
     const disconnected = await status();
