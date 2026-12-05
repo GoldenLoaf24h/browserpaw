@@ -1,5 +1,6 @@
+import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import manifest from '../.claude-plugin/plugin.json' with { type: 'json' };
 import {
   buildLearnedWorkflowHints,
@@ -54,7 +55,18 @@ export function buildSessionContext(env = process.env, platform = process.platfo
   };
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+function resolveRealPath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+if (
+  process.argv[1] &&
+  resolveRealPath(process.argv[1]) === resolveRealPath(fileURLToPath(import.meta.url))
+) {
   try {
     process.stdout.write(`${JSON.stringify(buildSessionContext())}\n`);
   } catch {

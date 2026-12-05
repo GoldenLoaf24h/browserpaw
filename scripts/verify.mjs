@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const repoRoot = path.resolve(__dirname, '..');
+const DEFAULT_MAX_BUFFER = 50 * 1024 * 1024;
 
 // Fixed complete required step names exported for artifacts agent evidence checking
 export const REQUIRED_STEP_NAMES = Object.freeze([
@@ -134,29 +135,27 @@ export function sourceFingerprint(root = repoRoot) {
 export function runPnpm(args, options = {}) {
   const isWin = process.platform === 'win32';
   const npmExecPath = process.env.npm_execpath;
+  const spawnOptions = {
+    maxBuffer: DEFAULT_MAX_BUFFER,
+    ...options,
+    encoding: 'utf-8',
+  };
   if (npmExecPath && fs.existsSync(npmExecPath)) {
     if (npmExecPath.endsWith('.exe')) {
-      return spawnSync(npmExecPath, args, {
-        ...options,
-        encoding: 'utf-8',
-      });
+      return spawnSync(npmExecPath, args, spawnOptions);
     }
     if (
       npmExecPath.endsWith('.js') ||
       npmExecPath.endsWith('.mjs') ||
       npmExecPath.endsWith('.cjs')
     ) {
-      return spawnSync(process.execPath, [npmExecPath, ...args], {
-        ...options,
-        encoding: 'utf-8',
-      });
+      return spawnSync(process.execPath, [npmExecPath, ...args], spawnOptions);
     }
   }
   const cmd = isWin ? 'pnpm.cmd' : 'pnpm';
   return spawnSync(cmd, args, {
-    ...options,
+    ...spawnOptions,
     shell: isWin,
-    encoding: 'utf-8',
   });
 }
 
@@ -541,6 +540,7 @@ export async function executeSteps(root = repoRoot) {
       const res = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...testFiles], {
         cwd: root,
         encoding: 'utf-8',
+        maxBuffer: DEFAULT_MAX_BUFFER,
       });
       if (res.status !== 0) {
         throw new Error(
@@ -663,6 +663,7 @@ export async function executeSteps(root = repoRoot) {
               {
                 cwd: root,
                 encoding: 'utf-8',
+                maxBuffer: DEFAULT_MAX_BUFFER,
                 env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
               },
             )
@@ -680,6 +681,7 @@ export async function executeSteps(root = repoRoot) {
               {
                 cwd: root,
                 encoding: 'utf-8',
+                maxBuffer: DEFAULT_MAX_BUFFER,
                 env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
               },
             );
@@ -710,6 +712,7 @@ export async function executeSteps(root = repoRoot) {
       const res = spawnSync(process.execPath, ['test/package-smoke.mjs'], {
         cwd: root,
         encoding: 'utf-8',
+        maxBuffer: DEFAULT_MAX_BUFFER,
       });
       if (res.status !== 0)
         throw new Error(`Package smoke failed: ${res.error?.message ?? res.stdout + res.stderr}`);
