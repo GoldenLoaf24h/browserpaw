@@ -9,16 +9,16 @@ Portable Agent Plugins v1.0.0 package for **ChatGPT**, **Codex**, and Agent Plug
 
 ## Installation
 
-> **Quick Start alternative:** The root [README](../../README.md) explains how to install the global CLI and Skill (`npm install -g browserpaw@latest && browserpaw setup`) and load the Chrome extension.
+> **Quick Start alternative:** The root [README](../../README.md) explains how to install the Chrome Web Store extension plus the global CLI and Skill (`npm install -g browserpaw@latest && browserpaw setup`).
 
-1. Install the BrowserPaw CLI, register the Native Messaging host, and load the Chrome extension:
+1. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)**, then install the CLI and register the Native Messaging host:
 
    ```sh
    npm install -g browserpaw@latest
    browserpaw setup --no-skill
    ```
 
-   Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extension directory printed by `setup` (default `~/.browserpaw/extension`).
+   For Chromium or offline setups without Chrome Web Store access, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`.
 
 2. Add this repository as a Codex plugin marketplace and install the plugin (or pass a local checkout path via `.agents/plugins/marketplace.json` for local development):
 
@@ -31,6 +31,6 @@ Portable Agent Plugins v1.0.0 package for **ChatGPT**, **Codex**, and Agent Plug
 
 ## Upgrading from v4
 
-Remove any legacy `[mcp_servers.browserpaw]` or `[mcp_servers.chrome-mcp]` blocks from `~/.codex/config.toml`, install `browserpaw@latest`, run `browserpaw setup --no-skill`, and load the v5 Chrome extension. See [docs/MIGRATION.md](../../docs/MIGRATION.md).
+Remove any legacy `[mcp_servers.browserpaw]` or `[mcp_servers.chrome-mcp]` blocks from `~/.codex/config.toml`, install `browserpaw@latest`, run `browserpaw setup --no-skill`, and switch to the v5 Chrome Web Store extension (removing any older unpacked v4 entry). See [docs/MIGRATION.md](../../docs/MIGRATION.md).
 
 Open [the bundled skill](skills/browserpaw/SKILL.md) for the complete Agent workflow.

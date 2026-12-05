@@ -1,46 +1,49 @@
 # BrowserPaw Installation Guide
 
-A practical setup guide for the published npm release and the local BrowserPaw v5.1.0 candidate.
+A complete setup guide for installing BrowserPaw `5.1.0` from the **Chrome Web Store** and **npm**, plus client plugins, upgrades, and unpacked/source workflows.
 
 > **Upgrading from v4.x?** Read [docs/MIGRATION.md](docs/MIGRATION.md) ([Simplified Chinese](docs/MIGRATION.zh-CN.md)) first to remove retired MCP and REPL configurations before installing v5.
 
-## Dual-Track Setup (Recommended: Copy the Prompt to Your AI Agent vs Manual Terminal)
+## Dual-Track Quick Start (Chrome Web Store + Local Bridge)
 
-Pick one track. Both finish with the same extension, the same Native Host registration, and the same `5.1.0` build verification.
+Every standard desktop Chrome installation starts with **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** (Extension ID `kdghgnagnmhiajodpddfjelnfcdmdkac`), then connects the local CLI and Native Messaging host (`browserpaw@5.1.0+` registers the Chrome Web Store ID automatically — no Developer mode or manual manifest editing needed).
 
-| Track                                                   | Who runs the terminal                                                                                                                              | Human effort                                                          |
-| :------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------- |
-| **A. Copy the prompt to your AI Agent** _(Recommended)_ | The Agent checks Node.js, installs the CLI or host plugin, runs `browserpaw setup`, copies the staged extension path, and verifies the connection. | One click in `chrome://extensions`, then the Welcome Setup Assistant. |
-| **B. Manual terminal**                                  | You run the commands yourself, then load the staged directory.                                                                                     | The commands below plus the same single browser step.                 |
+| Track                                                   | Who runs the terminal                                                                                                                     | Human effort                                                             |
+| :------------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------- |
+| **A. Copy the prompt to your AI Agent** _(Recommended)_ | The Agent checks Node.js, installs `browserpaw@latest` (or the host plugin), runs `browserpaw setup`, and verifies `status` and `doctor`. | Click **Add to Chrome**, pin the icon, and finish the Welcome Assistant. |
+| **B. Manual terminal**                                  | You run three terminal commands (`npm install`, `setup`, `status`).                                                                       | Same Chrome Web Store install plus the commands below.                   |
 
 ### Track A: Copy the Prompt to Your AI Agent (Recommended)
 
-Copy this prompt into your AI Agent. The Agent follows the [Agent-led setup guide](skills/browserpaw/references/SETUP-GUIDE.md), so you do not need to run commands or type a path.
+Copy this prompt into your AI Agent. The Agent follows the [Agent-led setup guide](skills/browserpaw/references/SETUP-GUIDE.md) end to end without asking you to run shell commands or enable Developer mode.
 
 ```text
 Install BrowserPaw on this computer. Follow the Agent-led setup guide at skills/browserpaw/references/SETUP-GUIDE.md end to end:
 1. Confirm Node.js is >= 22.6.0.
-2. Install the browserpaw CLI, or use the CLI bundled with my host plugin.
-3. Run browserpaw setup and copy the staged extension directory to my clipboard.
-4. Give me one short line: open chrome://extensions, enable Developer mode, click "Load unpacked", then paste the copied path.
-5. Poll browserpaw status --json until data.connected is true and data.extension.buildId matches browserpaw-build.json.
-6. Help me pin BrowserPaw in the Chrome toolbar and complete the Welcome Setup Assistant.
+2. Install browserpaw@latest globally, or use the CLI bundled with my host plugin.
+3. Run browserpaw setup so com.browserpaw.nativehost is registered for the Chrome Web Store extension ID.
+4. Give me the Chrome Web Store install link if I have not added BrowserPaw yet, and wait for me to confirm.
+5. Poll browserpaw status --json until data.connected is true and run browserpaw doctor to confirm zero issues.
+6. Remind me to pin BrowserPaw in the Chrome toolbar and complete the Welcome Setup Assistant.
 Do not ask me to run terminal commands.
 ```
 
-The Agent installs everything and prepares the clipboard path. Your only browser action is **Load unpacked** in `chrome://extensions`. After the extension loads, finish the **Welcome Setup Assistant**; it detects whether BrowserPaw is pinned to the toolbar and offers the optional mainland-China mirror plugin marketplace.
-
 ### Track B: Manual Terminal
 
-Requires **Node.js 22.6.0+** and desktop Chrome or Chromium.
+Requires **Node.js 22.6.0+** and desktop Google Chrome (for Chromium or offline builds, see [Advanced: Unpacked, Chromium, Offline & Source Builds](#advanced-unpacked-chromium-offline--source-builds)).
+
+1. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your toolbar.
+2. Install the CLI and register the local Native Messaging host:
 
 ```sh
 node -v   # must be 22.6.0 or newer
 npm install -g browserpaw@latest
 browserpaw setup
+browserpaw status
+browserpaw doctor
 ```
 
-Open `chrome://extensions` (or `chromium://extensions`), enable **Developer mode**, click **Load unpacked**, and select the directory printed by `setup` (default `~/.browserpaw/extension`, Windows `%USERPROFILE%\.browserpaw\extension`). Then run `browserpaw status --json` and confirm `data.connected` is `true` and `data.extension.buildId` matches `browserpaw-build.json` in that directory. Finally, pin BrowserPaw in the toolbar and complete the **Welcome Setup Assistant**, including its optional mainland-China mirror marketplace.
+3. Complete the **Welcome Setup Assistant** inside the extension to confirm live connectivity, toolbar pinning, and starter marketplace preferences.
 
 ## Architecture Overview
 
@@ -50,10 +53,10 @@ BrowserPaw connects any shell-capable AI Agent to your existing Chrome or Chromi
 [AI Agent + Base Skill] ──► [browserpaw CLI] ──► [Native Host: com.browserpaw.nativehost (127.0.0.1:12307)]
                                                         │  Chrome Native Messaging
                                                         ▼
-                                      [Chrome MV3 Extension (~/.browserpaw/extension)]
+                              [Chrome MV3 Extension (Chrome Web Store / unpacked fallback)]
 ```
 
-- **Base Skill**: Instructs the Agent on CLI syntax, task lifecycle, and verification. Lives globally in `~/.agents/skills/browserpaw` (recommended Quick Start), in a project at `./.agents/skills/browserpaw`, or read-only inside an optional client plugin directory.
+- **Base Skill**: Instructs the Agent on CLI syntax, task lifecycle, and verification. Lives globally in `~/.agents/skills/browserpaw` (recommended default), in a project at `./.agents/skills/browserpaw`, or read-only inside an optional client plugin directory.
 - **Self-Learned Workflows (`~/.browserpaw`)**: Saved recipes (`recipes/`), verified site skills (`skills/`), and the routing index (`learned-index.json`) always stay in `~/.browserpaw` and never conflict with read-only base skills bundled by client plugins.
 - **Windows path equivalents**: Replace `~/.browserpaw` with `%USERPROFILE%\.browserpaw` and `~/.agents/skills/browserpaw` with `%USERPROFILE%\.agents\skills\browserpaw`.
 
@@ -65,17 +68,17 @@ Every setup is different. Pick the path in each row that fits your environment:
 | :---------------------- | :------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------- |
 | **1. CLI & Host**       | `npm install -g browserpaw@latest` + `browserpaw setup`                                                        | `npx browserpaw@latest setup` (or `--package ./browserpaw-5.1.0.tgz`)                             | Same npm CLI (bundled automatically by `dsh-browserpaw` in DeepSeek Harness)            |
 | **2. Base Skill**       | Global Agent Skill at `~/.agents/skills/browserpaw` (`--skill-scope user`, auto-synced with learned workflows) | Project-local `./.agents/skills/browserpaw` (`--skill-scope project`) or custom `--skill-dir DIR` | Read-only base skill inside the host's plugin directory (`browserpaw setup --no-skill`) |
-| **3. Chrome Extension** | Load unpacked from `~/.browserpaw/extension` (printed by `setup`)                                              | Load unpacked from `~/.browserpaw/extension` or `browserpaw-extension.zip`                        | Same unpacked extension from `~/.browserpaw/extension`                                  |
-| **4. Browser Target**   | Google Chrome (default)                                                                                        | Chromium (`--browser chromium`)                                                                   | Chrome or Chromium (`--browser chromium`)                                               |
+| **3. Chrome Extension** | Install from Chrome Web Store (auto-updated; no Developer mode)                                                | Chrome Web Store, or unpacked fallback (`~/.browserpaw/extension`)                                | Chrome Web Store (recommended) or unpacked fallback                                     |
+| **4. Browser Target**   | Google Chrome (default)                                                                                        | Chrome or Chromium (`--browser chromium`)                                                         | Chrome or Chromium (`--browser chromium`)                                               |
 
 ### Protocol for AI Agents Assisting a User
 
 When an AI Agent executes this guide for a user:
 
 1. **Default to Track A**: Follow the [Agent-led setup guide](skills/browserpaw/references/SETUP-GUIDE.md) unless the user explicitly wants a project-scoped Skill or a specific client plugin.
-2. **Reserve browser UI steps for the human**: CLI scripts cannot click **Load unpacked** inside `chrome://extensions`. Complete file installation and Native Host registration first, copy the staged extension path to the clipboard, send one short instruction, and wait for confirmation.
-3. **Verify the live connection and build**: Poll `browserpaw status --json` until `data.connected` is `true` and `data.extension.buildId` matches `browserpaw-build.json`; run `browserpaw doctor` if it does not connect.
-4. **Finish onboarding**: Guide the user to pin BrowserPaw in the toolbar and complete the Welcome Setup Assistant, including its optional mainland-China mirror marketplace.
+2. **Reserve browser UI steps for the human**: Complete CLI installation and `browserpaw setup` first, then give the human the Chrome Web Store install link (`https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac`) and wait for confirmation. Use unpacked folder loading only for Chromium, offline, or local source builds.
+3. **Verify live connectivity**: Poll `browserpaw status --json` until `data.connected` is `true`, then run `browserpaw doctor` and confirm `issues` is empty. (For unpacked fallback builds, also compare `data.extension.buildId` against `browserpaw-build.json`.)
+4. **Finish onboarding**: Remind the user to pin BrowserPaw in the toolbar and complete the Welcome Setup Assistant, including its optional mirror marketplace choice.
 
 ## Prerequisites
 
@@ -83,28 +86,30 @@ When an AI Agent executes this guide for a user:
 - **Google Chrome** or **Chromium** on desktop
 - Optional: `pnpm` (`12.6.0`) if building from source (note: CLI installation via `dsh plugin --profile ...` requires `pnpm` on `PATH`; DeepSeek Harness Desktop's built-in plugin manager manages installs separately)
 
-## Path 1: Quick Start — Global Skill + npm + Chrome Extension (Recommended)
+## Path 1: Quick Start — Chrome Web Store + Global Skill + npm CLI (Recommended)
 
 This single setup works out of the box across Codex, Claude Code, Cursor, Windsurf, DeepSeek Harness, and any Agent that reads standard `~/.agents/skills/`. For **Hermes Agent**, either add `~/.agents/skills` under `skills.external_dirs` in `~/.hermes/config.yaml` or install the native Hermes plugin below (`browserpaw:browserpaw`).
 
-### 1. Install the CLI and run setup
+### 1. Install the Chrome extension
+
+1. Open **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and click **Add to Chrome**.
+2. Pin BrowserPaw to the Chrome toolbar so you can monitor status and pause Agent Control anytime.
+
+### 2. Install the CLI and register the Native Host
 
 ```sh
 npm install -g browserpaw@latest
 browserpaw setup
 ```
 
-> npm commands using `@latest` install the published stable release. To test the local candidate, pack it from source and pass the resulting tarball to `npx --package`.
-
-Alternative without global install (after npm publication) or from a local release tarball:
+Alternative without global install:
 
 ```sh
 # npx without global install (prefix later commands with `npx --yes browserpaw@latest`)
 npx browserpaw@latest setup
-
-# Local candidate tarball
-npx --yes --package /path/to/browserpaw-5.1.0.tgz browserpaw setup
 ```
+
+`browserpaw setup` installs the Native Host outside npm's cache, registers `com.browserpaw.nativehost` for both the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) and the staged unpacked fallback (`~/.browserpaw/extension`), and installs the base Agent Skill.
 
 Useful `setup` flags:
 
@@ -118,17 +123,6 @@ Useful `setup` flags:
 
 Managed base Skill copies are refreshed automatically. Use `--replace-skill` to back up and replace an unmanaged Skill, or use `--no-skill` to keep it in place.
 
-### 2. Load the unpacked Chrome extension
-
-On first setup, `browserpaw setup` installs the host outside npm's cache, registers `com.browserpaw.nativehost`, and prepares the bundled MV3 extension at `~/.browserpaw/extension` (printed in setup output on Windows, macOS, and Linux).
-
-1. Open `chrome://extensions` in Google Chrome (or `chromium://extensions` in Chromium).
-2. Enable **Developer mode** in the top-right corner.
-3. Click **Load unpacked** and select the `~/.browserpaw/extension` directory printed by `setup`.
-4. Click the BrowserPaw toolbar icon to confirm the popup shows **Connected** and **Agent Control** enabled.
-
-Review the required history, bookmarks, and cookies permissions when loading the unpacked extension.
-
 ### 3. Verify the live bridge
 
 ```sh
@@ -136,7 +130,7 @@ browserpaw status
 browserpaw doctor
 ```
 
-`browserpaw status` should report `"connected": true` with a compatible v5 extension. If the host registration needs repair, run `browserpaw doctor --fix`.
+`browserpaw status` should report `"connected": true` (and `buildComparison: "store"` for Chrome Web Store installs). Click the BrowserPaw toolbar icon to confirm **Connected** and complete the **Welcome Setup Assistant**. If Chrome reports that the Native Host is blocked or missing, run `browserpaw doctor --fix` and reload BrowserPaw once in `chrome://extensions`.
 
 ### Upgrade an existing v5 installation
 
@@ -144,12 +138,15 @@ When invoked on demand (with no background daemon), the CLI checks npm's stable 
 
 1. **Automatic or manual CLI upgrade**: With default settings, on-demand CLI auto-update stages newer stable CLI versions under `~/.browserpaw/cli-versions/` automatically. To upgrade the base global or `npx` installation manually (or when `BROWSERPAW_NO_AUTO_UPDATE=1` is set), finish any active browser work and run `npm install -g browserpaw@latest` followed by `browserpaw setup` (or `npx browserpaw@latest setup`).
 2. **Skill and host refresh**: Auto-update and `browserpaw setup` both refresh the Native Host, bundled read-only recipes, and any managed base Skills in their existing locations, then regenerate learned routing from `~/.browserpaw`. For a Skill shipped inside a client plugin, run `browserpaw setup --no-skill` and update the client plugin through its manager.
-3. **Extension update and reload**: BrowserPaw v5.1 stages an included, verified extension update into the managed unpacked directory. Finish active browser work and click **Reload** on the extension card. For a separately managed unpacked directory, use `browserpaw-extension.zip` from the matching [GitHub release](https://github.com/GoldenLoaf24h/browserpaw/releases) and reload that directory. Releases without an extension archive do not trigger the popup badge.
-4. Run `browserpaw status --json`. For build verification, compare `data.extension.buildId` with `browserpaw-build.json` in the folder loaded by Chrome.
+3. **Migrating from an older unpacked v5 build to the Chrome Web Store**:
+   - Upgrade to `browserpaw@5.1.0` (or newer) and run `browserpaw setup` so the Chrome Web Store ID is added to `allowed_origins`.
+   - Open `chrome://extensions` and **remove or disable** the older unpacked BrowserPaw entry so two copies do not compete for the Native Host.
+   - Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** — future extension updates arrive automatically via Chrome.
+4. **Staying on an unpacked build**: Finish active browser work and click **Reload** on the unpacked extension card in `chrome://extensions`. For a separately managed directory, extract `browserpaw-extension.zip` from the matching [GitHub release](https://github.com/GoldenLoaf24h/browserpaw/releases) and verify with `browserpaw status --extension-dir DIR --strict-build`.
 
 ## Path 2: Official Client Plugins (Unified v5 Integration)
 
-If you prefer native plugin-manager installation inside a specific Agent host, all four plugins ship the exact same canonical `skills/browserpaw/` base skill while leaving `~/.browserpaw` free for self-learned workflows.
+If you prefer native plugin-manager installation inside a specific Agent host, install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** once, then follow your client section below. All four plugins ship the exact same canonical `skills/browserpaw/` base skill while leaving `~/.browserpaw` free for self-learned workflows.
 
 | Client Host                  | Plugin Directory                                                 | What the Plugin Delivers                                                                                           | npm CLI Handling                                                                                                  |
 | :--------------------------- | :--------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
@@ -161,14 +158,14 @@ If you prefer native plugin-manager installation inside a specific Agent host, a
 ### DeepSeek Harness
 
 ```sh
-# From npm (after publication) or a local checkout path (requires pnpm on PATH)
+# From npm or a local checkout path (requires pnpm on PATH)
 dsh plugin --profile web add dsh-browserpaw
 
-# Register host and unpack extension using the profile's bundled CLI
+# Register the Native Host using the profile's bundled CLI
 dsh plugin --profile web exec browserpaw setup --no-skill
 ```
 
-Load the printed `~/.browserpaw/extension` folder in `chrome://extensions`, restart the DSH profile, and run `dsh plugin --profile web exec browserpaw status`.
+Ensure BrowserPaw is installed from the Chrome Web Store (or load `~/.browserpaw/extension` for Chromium/unpacked setups), restart the DSH profile, and run `dsh plugin --profile web exec browserpaw status`.
 
 ### Hermes Agent
 
@@ -179,7 +176,7 @@ hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes
 hermes plugins enable browserpaw
 ```
 
-If upgrading over an existing `browserpaw` v4 plugin install, pass `--force --no-enable` before enabling (`hermes plugins install --force --no-enable GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes && hermes plugins enable browserpaw`). Load `~/.browserpaw/extension` in `chrome://extensions` and verify with `browserpaw status`. No `mcp_servers` or `mcp_allowlist` configuration is required in v5.
+If upgrading over an existing `browserpaw` v4 plugin install, pass `--force --no-enable` before enabling (`hermes plugins install --force --no-enable GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes && hermes plugins enable browserpaw`). Install BrowserPaw from the Chrome Web Store (or load `~/.browserpaw/extension` for unpacked setups) and verify with `browserpaw status`. No `mcp_servers` or `mcp_allowlist` configuration is required in v5.
 
 ### Claude Code
 
@@ -190,7 +187,7 @@ claude plugin marketplace add GoldenLoaf24h/browserpaw
 claude plugin install browserpaw@browserpaw
 ```
 
-Load `~/.browserpaw/extension` in `chrome://extensions`, start a new Claude Code session (or run `/reload-plugins`), and verify with `browserpaw status`.
+Install BrowserPaw from the Chrome Web Store (or load `~/.browserpaw/extension` for unpacked setups), start a new Claude Code session (or run `/reload-plugins`), and verify with `browserpaw status`.
 
 ### ChatGPT / Codex (Portable Agent Plugins v1)
 
@@ -201,9 +198,31 @@ codex plugin marketplace add GoldenLoaf24h/browserpaw
 codex plugin add browserpaw@browserpaw
 ```
 
-Load `~/.browserpaw/extension` in `chrome://extensions`, and verify with `browserpaw status` (to refresh an existing marketplace checkout later, run `codex plugin marketplace upgrade browserpaw`).
+Install BrowserPaw from the Chrome Web Store (or load `~/.browserpaw/extension` for unpacked setups), and verify with `browserpaw status` (to refresh an existing marketplace checkout later, run `codex plugin marketplace upgrade browserpaw`).
 
-## Path 3: Build from Source (Contributors)
+## Advanced: Unpacked, Chromium, Offline & Source Builds
+
+Use this section when running **Chromium** without Chrome Web Store access, testing an offline tarball, or building from source as a contributor.
+
+### Unpacked Extension & Chromium
+
+`browserpaw setup` always stages the bundled unpacked MV3 extension at `~/.browserpaw/extension` (`%USERPROFILE%\.browserpaw\extension` on Windows) as a local fallback.
+
+1. Register Native Messaging for your target browser (`browserpaw setup --browser chromium` for Chromium, or `browserpaw setup --browser all` for both Chrome and Chromium).
+2. Open `chrome://extensions` (or `chromium://extensions`), enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`.
+3. Verify exact build identity against `browserpaw-build.json`:
+
+```sh
+browserpaw status --extension-dir ~/.browserpaw/extension --strict-build
+```
+
+### Offline Release Tarball
+
+```sh
+npx --yes --package /path/to/browserpaw-5.1.0.tgz browserpaw setup
+```
+
+### Build from Source (Contributors)
 
 From the repository root, run the verification gate and pack the verified build into a local directory.
 
@@ -224,11 +243,12 @@ See [docs/development/DEVELOPMENT.md](docs/development/DEVELOPMENT.md) and [docs
 browserpaw uninstall
 ```
 
-By default, `browserpaw uninstall` removes the managed host registration and unpacked extension while preserving learned workflows under `~/.browserpaw`. Pass `--purge` to delete BrowserPaw data inside `~/.browserpaw` as well.
+By default, `browserpaw uninstall` removes the managed Native Host registration, managed base Skill, and staged unpacked copy while preserving learned workflows under `~/.browserpaw`. Pass `--purge` to delete BrowserPaw data inside `~/.browserpaw` as well. If you installed the extension from the Chrome Web Store, remove it directly in `chrome://extensions`.
 
 ## Troubleshooting & Policies
 
-- **Check live bridge and build identity**: Run `browserpaw status --json` and `browserpaw doctor`. Verify `data.extension.buildId` matches `browserpaw-build.json` in the folder Chrome loaded (if not, reload or re-select the unpacked folder).
-- **Repair Native Messaging registration**: Run `browserpaw doctor --fix`. If migrating from v4, confirm Chrome is not running a stale v4 unpacked extension tied to `com.chromemcp.nativehost` (port `12306`) instead of v5 `com.browserpaw.nativehost` (port `12307`).
+- **Check live bridge and host status**: Run `browserpaw status --json` and `browserpaw doctor`. For Chrome Web Store installs, confirm `data.connected` is `true` and `data.buildComparison` is `"store"`. For unpacked fallback installs, compare `data.extension.buildId` with `browserpaw-build.json` in the loaded directory.
+- **Avoid duplicate extensions**: Keep only one BrowserPaw extension enabled per Chrome profile; disable or remove any older unpacked copy when switching to the Chrome Web Store version.
+- **Repair Native Messaging registration**: Run `browserpaw doctor --fix` (then reload BrowserPaw once in `chrome://extensions` if Chrome previously blocked access). If migrating from v4, confirm Chrome is not running a stale v4 extension tied to `com.chromemcp.nativehost` (port `12306`) instead of v5 `com.browserpaw.nativehost` (port `12307`).
 - **Check Agent Control**. Open BrowserPaw's extension Options to inspect persistent pause or edit its site rules. The popup shows the current pause mode and site policy summary. A BrowserPaw command must satisfy both the extension policy and any task domain rules.
 - **Further help & policies**: [Troubleshooting Guide](docs/TROUBLESHOOTING.md) · [Migration Guide](docs/MIGRATION.md) · [Security Policy](SECURITY.md) · [Privacy Policy](PRIVACY.md)

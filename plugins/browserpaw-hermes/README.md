@@ -12,14 +12,14 @@ Native Hermes Agent plugin for **BrowserPaw v5.1.0**. It bundles the read-only c
 
 > **Note on npm dependency:** This plugin declares no bundled Node dependencies; install the `browserpaw` npm CLI separately once, then install this Hermes plugin. (Alternatively, see the root [README](../../README.md) Quick Start for global skill + npm installation.)
 
-1. Install the BrowserPaw CLI, register the local Native Messaging host, and load the Chrome extension:
+1. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)**, then install the CLI and register the local Native Messaging host:
 
    ```sh
    npm install -g browserpaw@latest
    browserpaw setup --no-skill
    ```
 
-   Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extension directory printed by `setup` (default `~/.browserpaw/extension`).
+   For Chromium or offline setups without Chrome Web Store access, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`.
 
 2. Install and enable the Hermes plugin:
 
@@ -51,7 +51,7 @@ Native Hermes Agent plugin for **BrowserPaw v5.1.0**. It bundles the read-only c
 
 ## Upgrading from v4 (`browserpaw-hermes` 4.x)
 
-v4's 18 `browserpaw_*` MCP wrappers, `mcp_servers.browserpaw`, and `mcp_allowlist` entries are no longer used in v5.0.0. Remove the legacy `mcp_servers.browserpaw` block and `mcp_allowlist` from `~/.hermes/config.yaml`, install `browserpaw@latest` via npm, run `browserpaw setup --no-skill`, reload the v5 Chrome extension, and replace the installed Hermes plugin with:
+v4's 18 `browserpaw_*` MCP wrappers, `mcp_servers.browserpaw`, and `mcp_allowlist` entries are no longer used in v5.0.0. Remove the legacy `mcp_servers.browserpaw` block and `mcp_allowlist` from `~/.hermes/config.yaml`, install `browserpaw@latest` via npm, run `browserpaw setup --no-skill`, switch to the v5 Chrome Web Store extension (removing any older unpacked v4 entry), and replace the installed Hermes plugin with:
 
 ```sh
 hermes plugins install --force --no-enable GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes

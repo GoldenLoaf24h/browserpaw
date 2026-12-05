@@ -14,14 +14,14 @@ Official BrowserPaw plugin for **Claude Code** (**v5.1.0**). It bundles the read
 
 > **Quick Start alternative:** For cross-agent setups, see the root [README](../../README.md) for the global CLI and Skill.
 
-1. Install the BrowserPaw CLI, register the Native Messaging host, and load the Chrome extension:
+1. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)**, then install the CLI and register the Native Messaging host:
 
    ```sh
    npm install -g browserpaw@latest
    browserpaw setup --no-skill
    ```
 
-   Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extension directory printed by `setup` (default `~/.browserpaw/extension`).
+   For Chromium or offline setups without Chrome Web Store access, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`.
 
 2. Add the marketplace and install the plugin in Claude Code:
 
@@ -34,4 +34,4 @@ Official BrowserPaw plugin for **Claude Code** (**v5.1.0**). It bundles the read
 
 ## Upgrading from v4
 
-Remove any legacy v4 `browserpaw` / `chrome-mcp` entries under `mcpServers` in `~/.claude.json`, install `browserpaw@latest`, run `browserpaw setup --no-skill`, reload the v5 Chrome extension, and run `claude plugin update browserpaw@browserpaw`. See [docs/MIGRATION.md](../../docs/MIGRATION.md).
+Remove any legacy v4 `browserpaw` / `chrome-mcp` entries under `mcpServers` in `~/.claude.json`, install `browserpaw@latest`, run `browserpaw setup --no-skill`, switch to the v5 Chrome Web Store extension (removing any older unpacked v4 entry), and run `claude plugin update browserpaw@browserpaw`. See [docs/MIGRATION.md](../../docs/MIGRATION.md).

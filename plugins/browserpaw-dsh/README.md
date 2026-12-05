@@ -30,7 +30,7 @@ DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.0**. One install br
 
    Running through `dsh plugin --profile web exec` uses the v5 `browserpaw` binary installed inside the DSH profile instead of any stale global `PATH` binary. The registered skill also prints the exact bundled `node "<path>"` entry point.
 
-3. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extension directory printed by `setup` (default `~/.browserpaw/extension`).
+3. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your toolbar (for Chromium or offline setups, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`).
 
 4. Restart the DSH profile so the new bundle activates, then verify with `dsh plugin --profile web exec browserpaw status`.
 
@@ -42,4 +42,4 @@ DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.0**. One install br
 
 ## Upgrading from v4 (`dsh-browserpaw` 4.x)
 
-v4's `browserpaw_session` MCP bridge tool and `@deepseek-ai/dsh-mcp-client` integration are retired in v5.0.0. Install the current v5 `dsh-browserpaw` bundle, remove any legacy `127.0.0.1:12306` MCP settings, run `browserpaw setup --no-skill`, and load the v5 Chrome extension. See [docs/MIGRATION.md](../../docs/MIGRATION.md).
+v4's `browserpaw_session` MCP bridge tool and `@deepseek-ai/dsh-mcp-client` integration are retired in v5.0.0. Install the current v5 `dsh-browserpaw` bundle, remove any legacy `127.0.0.1:12306` MCP settings, run `browserpaw setup --no-skill`, and switch to the v5 Chrome Web Store extension (removing any older unpacked v4 entry). See [docs/MIGRATION.md](../../docs/MIGRATION.md).

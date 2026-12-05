@@ -79,7 +79,9 @@ app/chrome-extension/.output/chrome-mv3
 
 ### Loading in Chrome
 
-1. Register the v5 Native Messaging host first (`browserpaw setup`) or deploy via `pnpm build:deploy`.
+For everyday use, install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and run `browserpaw setup`. To load a local development or unpacked build:
+
+1. Register the v5 Native Messaging host (`browserpaw setup`) or deploy locally via `pnpm build:deploy`.
 2. Open Chrome and navigate to `chrome://extensions/` (or `chromium://extensions/`).
 3. Enable **Developer mode** in the top right corner.
 4. Click **Load unpacked** and select the unpacked extension directory (e.g. `~/.browserpaw/extension` or your configured local sync directory).

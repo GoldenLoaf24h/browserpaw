@@ -1,6 +1,6 @@
 # Setup Guide: Agent-Led Installation
 
-Use this guide for a first-time install where the AI Agent performs every terminal step and the human performs one browser step. The goal is a connected extension with a verified build, without asking the user to type paths or diagnose the CLI.
+Use this guide for a first-time install where the AI Agent performs every terminal step and the human installs BrowserPaw from the Chrome Web Store in one click. The goal is a live, verified bridge without asking the user to run terminal commands or enable Developer mode.
 
 ## Preconditions
 
@@ -35,88 +35,81 @@ browserpaw setup
 
 Add `--no-skill` when the host plugin already ships the base skill. Use `--browser chromium` for Chromium, or `--browser auto` to detect supported browsers. Wait for exit code 0 and keep the output.
 
-Setup registers `com.browserpaw.nativehost` and stages the unpacked MV3 extension in `~/.browserpaw/extension` (`%USERPROFILE%\.browserpaw\extension` on Windows). If setup preserves an existing directory instead of replacing it, use that reported path.
+Setup registers `com.browserpaw.nativehost` for both the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) and the staged local fallback in `~/.browserpaw/extension` (`%USERPROFILE%\.browserpaw\extension` on Windows). No manual Native Messaging manifest edits are needed.
 
-### 4. Put the staged extension path on the clipboard
-
-Resolve the real path first. The default is usually correct:
-
-```powershell
-# Windows PowerShell
-$extension = Join-Path $env:USERPROFILE '.browserpaw\extension'
-Set-Clipboard -Value $extension
-```
-
-```sh
-# macOS
-printf '%s' "$HOME/.browserpaw/extension" | pbcopy
-
-# Linux, X11
-printf '%s' "$HOME/.browserpaw/extension" | xclip -selection clipboard
-
-# Linux, Wayland
-printf '%s' "$HOME/.browserpaw/extension" | wl-copy
-```
-
-If the clipboard tool is missing, print the absolute path and ask the user to paste it into the folder picker.
-
-### 5. Give the human one line
+### 4. Give the human one line (Chrome Web Store)
 
 Send exactly one short instruction, then wait for confirmation:
 
-> Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, then paste the copied path and select it.
+> Open the [BrowserPaw Chrome Web Store page](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac), click **Add to Chrome**, and pin BrowserPaw to the toolbar.
 
-Do not make the user choose install paths or run terminal commands. Do not claim success until the bridge reports a connected extension.
+Do not ask Chrome users to enable Developer mode, copy folders, or run terminal commands. Do not claim success until the bridge reports a connected extension.
 
-### 6. Poll until connected and build-verified
+### 5. Poll until connected and verified
 
 ```sh
 browserpaw status --json
 ```
 
-The response is connected when `data.connected` is `true`. Confirm the loaded build by comparing `data.extension.buildId` with `buildId` in `~/.browserpaw/extension/browserpaw-build.json`:
+The response is healthy when `data.connected` is `true`. For Chrome Web Store installs, `data.extension.extensionId` equals `kdghgnagnmhiajodpddfjelnfcdmdkac` and `data.buildComparison` reports `"store"`.
 
 ```powershell
 # Windows: poll for up to three minutes
-$extension = Join-Path $env:USERPROFILE '.browserpaw\extension'
-$expected = (Get-Content -LiteralPath (Join-Path $extension 'browserpaw-build.json') -Raw | ConvertFrom-Json).buildId
 $deadline = (Get-Date).AddMinutes(3)
 do {
   $status = browserpaw status --json | ConvertFrom-Json
-  if ($status.data.connected -eq $true -and $status.data.extension.buildId -eq $expected) {
-    Write-Output "connected build=$expected"
+  if ($status.data.connected -eq $true) {
+    Write-Output "connected version=$($status.data.extension.manifestVersion) id=$($status.data.extension.extensionId)"
     break
   }
   Start-Sleep -Seconds 5
 } while ((Get-Date) -lt $deadline)
 ```
 
-On macOS or Linux, repeat the same check with `jq` or a short Node script. If the poll times out, run `browserpaw doctor`, then `browserpaw doctor --fix` if registration is missing. A connected extension with a different build ID usually means Chrome loaded another directory or needs **Reload** in `chrome://extensions`.
+On macOS or Linux, repeat the same check with `jq` or a short Node script. Run `browserpaw doctor` once connected and confirm `issues` is empty. If registration is missing or Chrome blocked access to the Native Host, run `browserpaw doctor --fix` and ask the user to reload the BrowserPaw extension in `chrome://extensions`.
 
-For a stricter check against a specific folder:
+### 6. Finish the first-run experience
+
+After installation, BrowserPaw opens the **Welcome Setup Assistant**, which checks the live bridge, verifies toolbar pinning, and lets the user choose starter workflow options (including the optional domestic mirror plugin marketplace). The assistant is the only place to opt into that mirror; the Agent should not pre-select it.
+
+## Unpacked / Chromium / Offline Fallback
+
+Use the staged local extension only when the user is on Chromium without Chrome Web Store access, is offline, or is testing a local source build:
+
+1. Put the staged extension path (`~/.browserpaw/extension`, or `%USERPROFILE%\.browserpaw\extension` on Windows) on the clipboard:
+
+   ```powershell
+   # Windows PowerShell
+   Set-Clipboard -Value (Join-Path $env:USERPROFILE '.browserpaw\extension')
+   ```
+
+   ```sh
+   # macOS / Linux
+   printf '%s' "$HOME/.browserpaw/extension" | pbcopy   # macOS
+   printf '%s' "$HOME/.browserpaw/extension" | xclip -selection clipboard  # Linux X11
+   ```
+
+2. Ask the user to open `chrome://extensions` (or `chromium://extensions`), enable **Developer mode**, click **Load unpacked**, and select the staged folder.
+3. Verify the exact loaded build against `browserpaw-build.json`:
 
 ```sh
 browserpaw status --extension-dir ~/.browserpaw/extension --strict-build
 ```
 
-### 7. Finish the first-run experience
-
-Ask the user to pin BrowserPaw in the Chrome toolbar. Then have them open the popup and complete the **Welcome Setup Assistant**, which detects whether pinning succeeded and offers the optional domestic mirror plugin marketplace. The assistant is the only place to opt into that mirror; the Agent should not pre-select it.
-
 ## Success Criteria
 
-- `browserpaw setup` exits 0 and reports the staged extension directory.
-- The extension card in `chrome://extensions` shows no load errors.
+- `browserpaw setup` exits 0 and registers `com.browserpaw.nativehost`.
 - `browserpaw status --json` reports `data.connected: true`.
-- `data.extension.buildId` equals the staged `browserpaw-build.json` build ID.
+- `browserpaw doctor` reports no blocking `issues`.
+- For unpacked fallback installs, `data.extension.buildId` equals the staged `browserpaw-build.json` build ID.
 - The user has pinned the extension and completed the Welcome Setup Assistant.
 
 ## Recovery
 
 - **Node too old:** ask the user to upgrade Node, then rerun the checklist.
-- **Host registration missing:** `browserpaw doctor --fix`.
-- **Extension not connected:** confirm the loaded directory, click **Reload** on the extension card, then poll again.
-- **Build mismatch:** confirm Chrome loaded `~/.browserpaw/extension`, or pass the actual loaded folder to `--extension-dir`.
-- **Clipboard unavailable:** print the absolute path and let the user paste it into the picker.
+- **Host registration missing or blocked:** run `browserpaw doctor --fix`, then ask the user to reload BrowserPaw in `chrome://extensions`.
+- **Duplicate unpacked + Store extension:** disable or remove any older unpacked BrowserPaw copy in `chrome://extensions` so only one copy runs in the profile.
+- **Build mismatch (unpacked only):** confirm Chrome loaded `~/.browserpaw/extension`, or pass the actual loaded folder to `--extension-dir`.
+- **Clipboard unavailable (unpacked only):** print the absolute path and let the user paste it into the folder picker.
 
 See [Troubleshooting](TROUBLESHOOTING.md) for upgrade, npx, and connection details.

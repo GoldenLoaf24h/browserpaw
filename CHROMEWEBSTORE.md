@@ -1,7 +1,9 @@
 # Chrome Web Store Listing — BrowserPaw
 
-> Last Updated: 2026-12-03  
-> Target Version: `5.1.0` (Manifest V3)
+> Last Updated: 2026-12-05  
+> Target Version: `5.1.0` (Manifest V3)  
+> Store Status: Published (`kdghgnagnmhiajodpddfjelnfcdmdkac`)  
+> Chrome Web Store URL: https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac
 
 ## Store Listing
 
@@ -35,7 +37,7 @@ KEY FEATURES
 HOW TO USE
 1. Install the BrowserPaw extension from the Chrome Web Store and pin it to your Chrome toolbar.
 2. Install the open-source local companion CLI on your computer (Node.js 22.6+):
-   npm install -g browserpaw
+   npm install -g browserpaw@latest
    browserpaw setup
 3. Open the BrowserPaw Welcome Setup Assistant to confirm the local bridge is connected and choose your starter workflow mode.
 4. Use the toolbar popup anytime to pause automation, switch Agent Cursor mode, or choose Tab vs. Window isolation.
@@ -150,7 +152,7 @@ Per Chrome Web Store's [User Data FAQ](https://developer.chrome.com/docs/webstor
 https://github.com/GoldenLoaf24h/browserpaw/blob/main/PRIVACY.md
 ```
 
-_(Push `PRIVACY.md` to the `main` branch of `GoldenLoaf24h/browserpaw` and verify it loads publicly in an incognito window before clicking Submit for review.)_
+_(Published on the `main` branch of `GoldenLoaf24h/browserpaw` and verified publicly over HTTP 200.)_
 
 ## Distribution
 
@@ -180,16 +182,16 @@ BrowserPaw is an open-source, local-first bridge connecting Chrome to a locally 
    - When the local companion CLI is not installed, the extension degrades gracefully and displays a clear Disconnected status with local setup instructions (`browserpaw setup`).
 
 2. Optional End-to-End Local Native Host Verification (Node.js 22.6+):
-   - Run: `npm install -g browserpaw && browserpaw setup`
-   - Note: For Chrome Web Store installs, register the store-assigned extension ID in the local Native Messaging manifest `allowed_origins`.
+   - Run: `npm install -g browserpaw@latest && browserpaw setup`
+   - Note: `browserpaw@5.1.0+` automatically registers the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) in the local Native Messaging manifest `allowed_origins` during `browserpaw setup`.
    - Run `browserpaw status --json` to verify local loopback connection, `browserpaw open https://example.com` and `browserpaw observe` to verify page inspection, and toggle Agent Control off in the popup to confirm automation is immediately blocked.
 ```
 
 ## Version History
 
-| Version | Date       | Changes                                                                                                                                                                                                                                                   | Status |
-| ------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
-| `5.1.0` | 2026-12-03 | Initial Chrome Web Store submission candidate (Apple-styled Settings Center, Overview Insights, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, Curated Read-Only Marketplace, Backup/Diagnostics, live Popup/Options sync). | Draft  |
+| Version | Date       | Changes                                                                                                                                                                                                                                      | Status    |
+| ------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `5.1.0` | 2026-12-03 | Initial Chrome Web Store release (Apple-styled Settings Center, Overview Insights, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, Curated Read-Only Marketplace, Backup/Diagnostics, live Popup/Options sync). | Published |
 
 ## Review Notes & Pre-Submission Audit
 
@@ -204,7 +206,7 @@ BrowserPaw is an open-source, local-first bridge connecting Chrome to a locally 
    - Built via `BROWSERPAW_CWS_BUILD=1` (`node scripts/pack-cws.mjs`): dead-code elimination removes `executeViaScripting` (`new Function` / `Function` = **0 hits**) and removes the popup's GitHub Releases update fetcher (**0 off-store update requests**, relying exclusively on Chrome Web Store automatic updates).
    - Verified by `.artifacts/chrome-web-store/CWS-AUDIT-REPORT.json`: `eval/new Function=0`, `document.write=0`, `importScripts=0`, `storage.sync=0`, `off-store updater=0`.
 3. **Public Privacy Policy URL:**
-   - `PRIVACY.md` exists in the repository root and must be pushed to `main` (returning HTTP 200 publicly) before submitting the item for review.
+   - `PRIVACY.md` is live on `main` and returns HTTP 200 publicly.
 4. **Account prerequisites:**
    - Confirm **Contact Email** is verified and **EU DSA Trader / Non-Trader** status is declared on the Developer Console **Account** tab (free open-source personal projects typically declare **Non-Trader**; verify based on your own legal status).
 5. **Expected review timeline:**
