@@ -19,3 +19,5 @@ overrides:
   vite@8: '>=8.2.4'
   ws@8: '>=8.23.0'
   zod@4: '>=4.6.6'
+patchedDependencies:
+  vitest@3.2.7: patches/vitest@3.2.7.patch

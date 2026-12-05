@@ -1,0 +1,14 @@
+diff --git a/dist/chunks/rpc.-pEldfrD.js b/dist/chunks/rpc.-pEldfrD.js
+index a48eb0174a4fbc508a36c46ff78b0f9bf7ba6295..f1a0983dde2c8badb3ca2633facf039e764398c4 100644
+--- a/dist/chunks/rpc.-pEldfrD.js
++++ b/dist/chunks/rpc.-pEldfrD.js
+@@ -43,7 +43,8 @@ function createRuntimeRpc(options) {
+ 		eventNames: [
+ 			"onUserConsoleLog",
+ 			"onCollected",
+-			"onCancel"
++			"onCancel",
++			"onTaskUpdate"
+ 		],
+ 		onTimeoutError(functionName, args) {
+ 			let message = `[vitest-worker]: Timeout calling "${functionName}"`;
