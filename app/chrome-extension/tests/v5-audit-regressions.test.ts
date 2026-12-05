@@ -362,7 +362,8 @@ describe('interaction outcome and contextmenu fallback', () => {
       includeDelta: false,
       skipLock: true,
     });
-    await vi.runAllTimersAsync();
+    // Bounded advancement avoids draining unrelated long-lived background timers.
+    await vi.advanceTimersByTimeAsync(2000);
     const result = await execution;
     const payload = JSON.parse(result.content[0].text as string);
 
@@ -404,7 +405,7 @@ describe('interaction outcome and contextmenu fallback', () => {
         { tabId, index: 1, includeDelta: false, skipLock: true },
         { recordLocator: requested },
       );
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(2000);
       const result = await action;
       expect(result.isError).toBe(false);
       expect(JSON.parse(result.content[0].text as string).recordedLocator).toEqual(
@@ -468,7 +469,7 @@ describe('interaction outcome and contextmenu fallback', () => {
         includeDelta: false,
         skipLock: true,
       });
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(2000);
       const result = await execution;
 
       expect(result.isError).toBe(false);
