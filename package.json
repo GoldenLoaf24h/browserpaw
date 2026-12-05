@@ -64,10 +64,10 @@
   "lint-staged": {
     "**/*.{js,jsx,ts,tsx,vue}": [
       "node node_modules/eslint/bin/eslint.js --fix",
-      "prettier --write"
+      "node node_modules/prettier/bin/prettier.cjs --write"
     ],
     "**/*.{json,md,yaml,html,css}": [
-      "prettier --write"
+      "node node_modules/prettier/bin/prettier.cjs --write"
     ]
   },
   "license": "AGPL-3.0-or-later"
