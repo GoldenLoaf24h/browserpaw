@@ -424,6 +424,19 @@ export function checkBuild(options = {}) {
       `Extension manifest version ${manifest.version} does not match package version ${packageVersion}`,
     );
   }
+  if (manifest.externally_connectable) {
+    throw new Error('manifest.json must not declare externally_connectable');
+  }
+  const extensionCsp = manifest.content_security_policy?.extension_pages;
+  if (
+    typeof extensionCsp !== 'string' ||
+    !/script-src\s+'self'/.test(extensionCsp) ||
+    /unsafe-inline|unsafe-eval|wasm-unsafe-eval/i.test(extensionCsp)
+  ) {
+    throw new Error(
+      `manifest.json extension_pages CSP must enforce script-src 'self' without unsafe-inline/unsafe-eval/wasm-unsafe-eval, got: ${extensionCsp ?? 'missing'}`,
+    );
+  }
 
   validateManifestReferences(outDir, manifest);
 

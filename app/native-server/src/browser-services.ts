@@ -2,7 +2,12 @@ import type { CallToolResult } from 'chrome-mcp-shared';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { validator } from './schema-validation';
-import { CURRENT_VERSION, TOOL_SCHEMAS } from 'chrome-mcp-shared';
+import {
+  CURRENT_VERSION,
+  NATIVE_TOOL_NAMES,
+  TOOL_SCHEMAS,
+  type NativeToolName,
+} from 'chrome-mcp-shared';
 import {
   BrowserTaskManager,
   tryParseCallResult,
@@ -152,32 +157,31 @@ export function createBrowserServices(
     return prepared;
   }
 
-  async function execute(
-    name: string,
+  const nativeToolSet = new Set<string>(NATIVE_TOOL_NAMES);
+  const isNativeToolName = (name: string): name is NativeToolName => nativeToolSet.has(name);
+
+  async function executeTask(
     args: Record<string, unknown>,
     sessionId?: string,
     signal?: AbortSignal,
   ): Promise<CallToolResult> {
-    const schema = TOOL_SCHEMAS.find((tool) => tool.name === name)?.inputSchema;
-    if (!schema) throw new Error(`Unknown Native browser service: ${name}`);
-    const publicArgs = { ...args };
-    for (const internal of ['sessionId', 'sessionContext', '_meta', 'definitionHash'])
-      delete publicArgs[internal];
-    const valid = validator.getValidator(schema)(publicArgs);
-    if (!valid.valid) throw new Error(`Invalid ${name} arguments: ${valid.errorMessage}`);
-    let value: unknown;
-    if (name === 'chrome_task') {
-      const taskResult = await tasks.execute(args, sessionId, signal);
-      if (!taskResult.ok) {
-        const { content, ...state } = taskResult;
-        return withStructuredPayload(content ? { content } : undefined, state);
-      }
-      value = taskResult;
-      return {
-        content: [{ type: 'text', text: JSON.stringify(value) }],
-        isError: !(value as { ok: boolean }).ok,
-      };
+    const taskResult = await tasks.execute(args, sessionId, signal);
+    if (!taskResult.ok) {
+      const { content, ...state } = taskResult;
+      return withStructuredPayload(content ? { content } : undefined, state);
     }
+    return {
+      content: [{ type: 'text', text: JSON.stringify(taskResult) }],
+      isError: !taskResult.ok,
+    };
+  }
+
+  async function executeSkill(
+    args: Record<string, unknown>,
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<CallToolResult> {
+    let value: unknown;
     const id = typeof args.id === 'string' ? args.id : '';
     const action = String(args.action ?? '');
     if (
@@ -283,5 +287,35 @@ export function createBrowserServices(
     }
     return { content: [{ type: 'text', text: JSON.stringify(value) }], isError: false };
   }
-  return { tasks, skills, execute };
+
+  const handlers: Record<
+    NativeToolName,
+    (
+      args: Record<string, unknown>,
+      sessionId?: string,
+      signal?: AbortSignal,
+    ) => Promise<CallToolResult>
+  > = {
+    chrome_task: executeTask,
+    chrome_skill: executeSkill,
+  };
+
+  async function execute(
+    name: string,
+    args: Record<string, unknown>,
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<CallToolResult> {
+    if (!isNativeToolName(name)) throw new Error(`Unknown Native browser service: ${name}`);
+    const schema = TOOL_SCHEMAS.find((tool) => tool.name === name)?.inputSchema;
+    if (!schema) throw new Error(`Unknown Native browser service: ${name}`);
+    const publicArgs = { ...args };
+    for (const internal of ['sessionId', 'sessionContext', '_meta', 'definitionHash'])
+      delete publicArgs[internal];
+    const valid = validator.getValidator(schema)(publicArgs);
+    if (!valid.valid) throw new Error(`Invalid ${name} arguments: ${valid.errorMessage}`);
+    return handlers[name](args, sessionId, signal);
+  }
+
+  return { tasks, skills, execute, supportedTools: Object.keys(handlers) as NativeToolName[] };
 }

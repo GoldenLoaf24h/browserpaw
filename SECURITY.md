@@ -8,7 +8,7 @@ Security fixes are maintained on the current v5 release line. Earlier MCP-based 
 
 | Version           | Status                                 |
 | :---------------- | :------------------------------------- |
-| `5.0.x`           | Supported                              |
+| `5.1.x`           | Supported                              |
 | `4.x` and earlier | Unsupported (retired MCP architecture) |
 
 ## Reporting a Vulnerability
@@ -43,7 +43,7 @@ Pull requests touching these surfaces must preserve the following invariants:
 
 - **Loopback-only binding**: [server/index.ts](app/native-server/src/server/index.ts) binds exclusively to `127.0.0.1` (never `0.0.0.0` or wildcard hosts).
 - **Anti-CSRF and DNS-rebinding rejection**: Every HTTP request must match `Host: 127.0.0.1:<port>` and must not include an `Origin` header (`403` otherwise).
-- **Constant-time token auth**: All routes except `GET /ping` require `x-browserpaw-token`, verified via `crypto.timingSafeEqual` in [server/token.ts](app/native-server/src/server/token.ts) against the 256-bit hex secret in `$BROWSERPAW_HOME/token`.
+- **Constant-time token auth**: All routes except `GET /ping` require `x-browserpaw-token`, verified via `crypto.timingSafeEqual` in [server/token.ts](app/native-server/src/server/token.ts) against the local hex secret in `$BROWSERPAW_HOME/token` (generated as 64 hex chars / 256-bit; legacy 48-hex / 192-bit tokens remain accepted).
 - **Request bounds and locking**: Request bodies are capped at 8 MiB; per-context concurrency locks reject overlapping commands on the same page, task, or profile command group.
 - **Restrictive permissions and symlink checks**: Token, discovery, lock, ledger, and state files are written atomically (`flag: 'wx'`, mode `0o600`) inside `0o700` directories. [cli-files.cjs](app/native-server/src/cli-files.cjs) enforces `assertNoLinks` to reject symlinks and Windows junctions.
 
@@ -51,15 +51,15 @@ Pull requests touching these surfaces must preserve the following invariants:
 
 - **Pinned extension origin**: [cli-setup.ts](app/native-server/src/cli-setup.ts) writes Native Messaging manifests with `allowed_origins` restricted to `chrome-extension://<extensionId>/`, derived from the extension's manifest public key.
 - **Framed Native stdout**: The Native Messaging host reserves `stdout` strictly for length-prefixed JSON protocol frames ([stdout-guard.ts](app/native-server/src/stdout-guard.ts)); diagnostics and CLI update notices belong on `stderr` or log files.
-- **Extension sender validation**: Background message listeners in [native-host.ts](app/chrome-extension/entrypoints/background/native-host.ts) require `_sender.id === chrome.runtime.id && !_sender.tab` so web pages and external extensions cannot call privileged background handlers.
-- **Strict extension CSP**: [wxt.config.ts](app/chrome-extension/wxt.config.ts) enforces `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; style-src 'self'; img-src 'self' data: blob:;` without `'unsafe-inline'`.
+- **Extension sender validation**: Background message listeners in [native-host.ts](app/chrome-extension/entrypoints/background/native-host.ts) verify `_sender.id === chrome.runtime.id` and reject tab senders outside explicit allowlisted bridges (`options.html` management operations restricted to `frameId === 0`, plus `agent-cursor` content-script listeners gated on `sender.id === chrome.runtime.id`), so web pages and external extensions cannot call privileged background handlers.
+- **Strict extension CSP**: [wxt.config.ts](app/chrome-extension/wxt.config.ts) enforces `script-src 'self'; object-src 'self'; style-src 'self'; img-src 'self' data: blob:;` without `'unsafe-inline'`, `'unsafe-eval'`, or `'wasm-unsafe-eval'`.
 
 ### 3. Restricted Pages, Origin Binding, and CDP Guardrails
 
 - **Restricted schemes and metadata blocking**: [restricted-url.ts](app/chrome-extension/utils/restricted-url.ts) blocks browser internal pages (`chrome://`, `edge://`, `devtools://`, `chrome-extension://`, `view-source:`), Chrome/Edge Web Store origins, Chromium error pages, and cloud instance metadata endpoints (`169.254.169.254`, `169.254.169.253`, `100.100.100.200`, `169.254.0.2`, `metadata.google.internal`, `metadata.internal`, `instance-data`, `fd00:ec2::254`). [network-request.ts](app/chrome-extension/entrypoints/background/tools/browser/network-request.ts) also blocks `file:` URLs.
 - **Screenshot origin and capture binding**: Coordinate actions derived from screenshots enforce `screenshotOriginViolation` ([screenshot-guard.ts](app/chrome-extension/utils/screenshot-guard.ts)) and explicit `captureId` checks ([screenshot-validity.ts](app/chrome-extension/utils/screenshot-validity.ts)) to fail closed if navigation or domain drift occurs after capture.
 - **Document-bound storage access**: `chrome_storage` in [browser-data.ts](app/chrome-extension/entrypoints/background/tools/browser/browser-data.ts) targets a verified `documentId` and re-checks `location.origin` inside the page before reading or modifying storage.
-- **Dangerous CDP method denylist**: [cdp-execute.ts](app/chrome-extension/entrypoints/background/tools/browser/cdp-execute.ts) blocks `Browser.close`, `Browser.crash`, and `Browser.crashGpuProcess` and auto-detaches the debugger on timeout.
+- **Dangerous CDP method denylist**: [cdp-execute.ts](app/chrome-extension/entrypoints/background/tools/browser/cdp-execute.ts) blocks `Browser.close`, `Browser.crash`, `Browser.crashGpuProcess`, `Browser.setDownloadBehavior`, `Page.setDownloadBehavior`, and `Target.disposeBrowserContext`, and auto-detaches the debugger on timeout.
 
 ### 4. File Transfers, SSRF Defense, and Safe Cleanup
 
@@ -88,6 +88,5 @@ The following behaviors are by design and are not security vulnerabilities on th
 ## Related Documents
 
 - [Privacy Policy](PRIVACY.md)
-- [Architecture](docs/ARCHITECTURE.md)
 - [Quality Gates](docs/QUALITY.md)
 - [Repository Agent & Review Guide](AGENTS.md)

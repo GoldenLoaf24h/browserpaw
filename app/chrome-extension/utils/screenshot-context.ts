@@ -11,6 +11,7 @@ export interface ScreenshotContext {
   cropHeight?: number;
   devicePixelRatio?: number;
   hostname?: string;
+  origin?: string;
   url?: string;
   documentId?: string;
   scrollX?: number;

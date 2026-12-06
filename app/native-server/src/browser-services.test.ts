@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { CURRENT_VERSION, type CallToolResult } from 'chrome-mcp-shared';
+import { CURRENT_VERSION, TOOL_NAMES, type CallToolResult } from 'chrome-mcp-shared';
 import { createBrowserServices } from './browser-services';
 import { BrowserSkillStore } from './browser-skills';
 import { createDomExtractionStep, DOM_EXTRACTION_OUTPUT_SCHEMA } from './skill-read-program';
@@ -533,5 +533,13 @@ describe('Native task and skill entry points', () => {
     } finally {
       readdir.mockRestore();
     }
+  });
+
+  it('enforces exact TOOL_NAMES.NATIVE handler closure and rejects browser tool names', async () => {
+    const service = createBrowserServices(jest.fn(), root);
+    expect(new Set(service.supportedTools)).toEqual(new Set(Object.values(TOOL_NAMES.NATIVE)));
+    await expect(
+      service.execute(TOOL_NAMES.BROWSER.NAVIGATE, { url: 'https://example.com' }),
+    ).rejects.toThrow(`Unknown Native browser service: ${TOOL_NAMES.BROWSER.NAVIGATE}`);
   });
 });

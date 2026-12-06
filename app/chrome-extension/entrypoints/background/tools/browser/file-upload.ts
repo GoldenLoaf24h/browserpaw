@@ -1394,7 +1394,7 @@ export class FileUploadTool extends BaseBrowserToolExecutor {
     },
   ): Promise<{ success: boolean; error?: string; fileCount?: number }> {
     try {
-      const results = await chrome.scripting.executeScript({
+      const results = await this.safeExecuteScript(tabId, {
         target:
           typeof options.frameId === 'number' ? { tabId, frameIds: [options.frameId] } : { tabId },
         func: (

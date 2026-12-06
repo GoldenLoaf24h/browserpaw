@@ -39,6 +39,18 @@ test('maps bookmarks, tab storage, and cookie metadata without values', () => {
     expect.objectContaining({ values: false }),
     false,
   );
+  dispatch('cookies', 'list', '--url', 'https://example.com/path', '--values');
+  expect(run).toHaveBeenLastCalledWith(
+    'chrome_cookies',
+    expect.objectContaining({ values: true }),
+    false,
+  );
+  dispatch('bookmark', 'rm', '12', '--recursive');
+  expect(run).toHaveBeenLastCalledWith(
+    'chrome_bookmarks',
+    expect.objectContaining({ action: 'rm', ids: ['12'], recursive: true }),
+    false,
+  );
 });
 
 test('relative history ranges use a common clock', () => {

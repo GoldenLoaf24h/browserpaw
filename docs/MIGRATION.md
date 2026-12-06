@@ -63,7 +63,7 @@ npx --yes --package /path/to/browserpaw-5.1.0.tgz browserpaw setup
 
 If you prefer a host-managed plugin (read-only base skill inside the host's plugin directory, while self-learned workflows remain in `~/.browserpaw`), run `browserpaw setup --no-skill` and install the v5 plugin for your client:
 
-- **DeepSeek Harness (bundles npm CLI + base Skill):** `dsh plugin --profile web add dsh-browserpaw` then `browserpaw setup --no-skill`
+- **DeepSeek Harness (bundles npm CLI + base Skill):** `dsh plugin --profile web add dsh-browserpaw` then `dsh plugin --profile web exec browserpaw setup --no-skill`
 - **Hermes Agent (base Skill + unified `browserpaw` CLI tool + `MEDIA:` screenshots):** `hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes && hermes plugins enable browserpaw`
 - **Claude Code (base Skill + `SessionStart` hook for CLI check & `~/.browserpaw` routing):** `claude plugin marketplace add GoldenLoaf24h/browserpaw && claude plugin install browserpaw@browserpaw`
 - **ChatGPT / Codex (Portable Agent Plugins v1 base Skill):** `codex plugin marketplace add GoldenLoaf24h/browserpaw && codex plugin add browserpaw@browserpaw`

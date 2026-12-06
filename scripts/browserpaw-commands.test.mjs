@@ -3,7 +3,13 @@ import { test } from 'node:test';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { parseCommand, commandHelp, searchCommands } = require('../packages/shared/dist/index.js');
+const {
+  COMMANDS,
+  COMMAND_TOPICS,
+  parseCommand,
+  commandHelp,
+  searchCommands,
+} = require('../packages/shared/dist/index.js');
 
 test('typed commands parse shell arguments and preserve literal text', () => {
   const command = parseCommand(['fill', '2', '--tab', '6', '--json', '--', '--json']);
@@ -137,4 +143,22 @@ test('command search ranks exact names and finds English and Chinese keywords an
   assert.match(commandHelp(), /browserpaw search KEYWORD/);
   assert.match(commandHelp('search'), /8 matches by default/);
   assert.doesNotMatch(commandHelp('search'), /--tab/);
+});
+
+test('every registered command is reachable in COMMAND_TOPICS help groups', () => {
+  const allCommands = Object.keys(COMMANDS);
+  const coveredEntries = new Set(Object.values(COMMAND_TOPICS).flat());
+  const missing = allCommands.filter(
+    (name) =>
+      name !== 'help' &&
+      name !== 'search' &&
+      !coveredEntries.has(name) &&
+      !coveredEntries.has(name.split(' ')[0]),
+  );
+  assert.deepEqual(missing, []);
+
+  const stale = [...coveredEntries].filter(
+    (entry) => !allCommands.some((name) => name === entry || name.split(' ')[0] === entry),
+  );
+  assert.deepEqual(stale, []);
 });

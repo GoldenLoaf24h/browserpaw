@@ -348,12 +348,13 @@ describe('Verification Runner Core Contract', () => {
       }
     });
 
-    it('includes the 14 release steps and packaged CLI smoke test', () => {
-      assert.strictEqual(REQUIRED_STEP_NAMES.length, 14);
+    it('includes the 15 release steps and packaged CLI smoke test', () => {
+      assert.strictEqual(REQUIRED_STEP_NAMES.length, 15);
       assert.ok(REQUIRED_STEP_NAMES.includes('hermes-pytest'));
       assert.ok(REQUIRED_STEP_NAMES.includes('package-smoke'));
       assert.ok(REQUIRED_STEP_NAMES.includes('node-version-check'));
       assert.ok(REQUIRED_STEP_NAMES.includes('prepare-shared-and-types'));
+      assert.ok(REQUIRED_STEP_NAMES.includes('invariants-check'));
       assert.ok(REQUIRED_STEP_NAMES.includes('extension-vitest'));
       assert.ok(REQUIRED_STEP_NAMES.includes('extension-artifacts-check'));
       assert.ok(findScriptTestFiles().some((file) => file.endsWith('version.test.mjs')));

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { EventEmitter } from 'node:events';
+import * as dns from 'dns';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'http';
 import { tmpdir } from 'node:os';
@@ -7,11 +8,22 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import nativeHost from './native-messaging-host';
 import { handleBrowserCall } from './browser-dispatch';
-import { FileHandler, assertNotSensitivePath, assertSafeUrl } from './file-handler';
+import {
+  FileHandler,
+  MAX_DOWNLOAD_SIZE,
+  assertNotSensitivePath,
+  assertSafeUrl,
+  safeLookup,
+} from './file-handler';
 
 jest.mock('http', () => {
   const actual = jest.requireActual<typeof import('http')>('http');
   return { ...actual, request: jest.fn() };
+});
+
+jest.mock('dns', () => {
+  const actual = jest.requireActual<typeof import('dns')>('dns');
+  return { ...actual, lookup: jest.fn(actual.lookup) };
 });
 
 const temporaryDirectories: string[] = [];
@@ -162,5 +174,102 @@ describe('bounded URL downloads', () => {
     ]) {
       expect(() => assertSafeUrl(url)).toThrow(/SSRF Protection/);
     }
+  });
+
+  it('blocks DNS rebinding to private/loopback/metadata IPs in safeLookup and allows public IPs', async () => {
+    const mockedLookup = jest.mocked(dns.lookup);
+    const resolveWith = (addresses: Array<{ address: string; family: number }>) =>
+      mockedLookup.mockImplementation(((_hostname: unknown, _opts: unknown, cb: any) => {
+        const callback = typeof _opts === 'function' ? _opts : cb;
+        callback(null, addresses);
+      }) as unknown as typeof dns.lookup);
+
+    const runLookup = (hostname: string) =>
+      new Promise<{ err: Error | null; address?: string }>((resolve) => {
+        safeLookup(hostname, {}, (err, address) => resolve({ err, address }));
+      });
+
+    for (const badIp of ['127.0.0.1', '10.0.0.5', '169.254.169.254', '::ffff:127.0.0.1']) {
+      resolveWith([{ address: badIp, family: badIp.includes(':') ? 6 : 4 }]);
+      const outcome = await runLookup('rebind.example.com');
+      expect(outcome.err?.message).toMatch(/SSRF Protection/);
+    }
+
+    resolveWith([{ address: '93.184.216.34', family: 4 }]);
+    const okOutcome = await runLookup('public.example.com');
+    expect(okOutcome.err).toBeNull();
+    expect(okOutcome.address).toBe('93.184.216.34');
+    mockedLookup.mockReset();
+  });
+
+  it('re-validates redirects per hop and caps redirect depth at 5', async () => {
+    const directory = temporaryDirectory('browserpaw-redirect-');
+    const handler = new FileHandler({ tempDir: directory, downloadTimeoutMs: 500 });
+    const mockRedirect = (location: string) =>
+      jest.mocked(http.request).mockImplementation(((_url: any, _opts: any, cb: any) => {
+        const req = new EventEmitter() as any;
+        req.destroy = jest.fn();
+        req.end = jest.fn(() => {
+          const res = new EventEmitter() as any;
+          res.statusCode = 302;
+          res.headers = { location };
+          res.resume = jest.fn();
+          cb(res);
+        });
+        return req;
+      }) as any);
+
+    mockRedirect('http://169.254.169.254/latest/meta-data');
+    const ssrfHop = await handler.handleFileRequest({
+      action: 'prepareFile',
+      fileUrl: 'http://93.184.216.34/start.bin',
+      fileName: 'start.bin',
+    });
+    expect(ssrfHop.success).toBe(false);
+    expect(ssrfHop.error).toMatch(/SSRF Protection/);
+
+    mockRedirect('http://93.184.216.34/loop.bin');
+    const tooMany = await handler.handleFileRequest({
+      action: 'prepareFile',
+      fileUrl: 'http://93.184.216.34/start.bin',
+      fileName: 'start.bin',
+    });
+    expect(tooMany.success).toBe(false);
+    expect(tooMany.error).toContain('Too many redirects');
+  });
+
+  it('enforces the 50 MiB download cap and 700 KiB Native Messaging base64 pipe cap', async () => {
+    const directory = temporaryDirectory('browserpaw-caps-');
+    const handler = new FileHandler({ tempDir: directory, downloadTimeoutMs: 500 });
+
+    jest.mocked(http.request).mockImplementation(((_url: any, _opts: any, cb: any) => {
+      const req = new EventEmitter() as any;
+      req.destroy = jest.fn();
+      req.end = jest.fn(() => {
+        const res = new EventEmitter() as any;
+        res.statusCode = 200;
+        res.headers = { 'content-length': String(MAX_DOWNLOAD_SIZE + 1) };
+        res.resume = jest.fn();
+        cb(res);
+      });
+      return req;
+    }) as any);
+
+    const huge = await handler.handleFileRequest({
+      action: 'prepareFile',
+      fileUrl: 'http://93.184.216.34/huge.bin',
+      fileName: 'huge.bin',
+    });
+    expect(huge.success).toBe(false);
+    expect(huge.error).toContain('50MB');
+
+    const largeTemp = join(directory, 'over-700kb.bin');
+    writeFileSync(largeTemp, Buffer.alloc(701 * 1024, 0x41));
+    const pipeCap = await handler.handleFileRequest({
+      action: 'readBase64File',
+      filePath: largeTemp,
+    });
+    expect(pipeCap.success).toBe(false);
+    expect(pipeCap.error).toContain('700KB');
   });
 });

@@ -21,6 +21,7 @@
     "verify": "node scripts/verify.mjs",
     "release:check": "node scripts/release-notes.mjs",
     "verify:docs": "node scripts/validate-docs.mjs",
+    "verify:invariants": "node scripts/check-invariants.mjs",
     "build:deploy": "node scripts/extension-artifacts.mjs --deploy",
     "verify:delivery": "node scripts/extension-artifacts.mjs --check-deployment",
     "build:shared": "pnpm --filter chrome-mcp-shared build",

@@ -50,7 +50,7 @@ async function isTargetManagedBySessionManager(targetId: string): Promise<boolea
   }
 }
 
-const BLOCKED_CDP_METHODS = new Set([
+export const BLOCKED_CDP_METHODS = new Set([
   'Browser.close',
   'Browser.crash',
   'Browser.crashGpuProcess',

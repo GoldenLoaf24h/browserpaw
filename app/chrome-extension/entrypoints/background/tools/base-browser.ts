@@ -3,6 +3,7 @@ import type { ToolResult } from '../../../common/tool-handler';
 import { TIMEOUTS, ERROR_MESSAGES } from '../../../common/constants';
 import { sessionTabAffinity } from '../../../utils/session-tab-affinity';
 import {
+  assertFrameInjectable,
   assertTabInjectable,
   errorPageInjectionErrorMessage,
   ExpectedPageRestrictionError,
@@ -75,6 +76,14 @@ export abstract class BaseBrowserToolExecutor implements ToolExecutor {
     injection: chrome.scripting.ScriptInjection<Args, Result>,
   ) {
     await assertTabInjectable(tabId);
+    const target = injection.target as { frameIds?: number[] } | undefined;
+    if (Array.isArray(target?.frameIds)) {
+      for (const frameId of target.frameIds) {
+        if (typeof frameId === 'number' && frameId > 0) {
+          await assertFrameInjectable(tabId, frameId);
+        }
+      }
+    }
     if ('args' in injection && Array.isArray((injection as any).args)) {
       (injection as any).args = (injection as any).args.map((a: any) =>
         a === undefined ? null : a,

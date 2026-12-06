@@ -96,6 +96,21 @@ def test_register_binds_skill_and_single_cli_tool():
     kwargs = ctx.register_tool.call_args.kwargs
     assert kwargs["name"] == "browserpaw"
     assert kwargs["toolset"] == "browserpaw"
+
+    manifest_lines = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8").splitlines()
+    provides_tools: list[str] = []
+    in_provides = False
+    for line in manifest_lines:
+        if line.startswith("provides_tools:"):
+            in_provides = True
+            continue
+        if in_provides:
+            if line.startswith("  - "):
+                provides_tools.append(line.split("  - ", 1)[1].strip().strip("'\""))
+            elif line and not line.startswith(" "):
+                break
+    registered_tools = {call.kwargs["name"] for call in ctx.register_tool.call_args_list}
+    assert set(provides_tools) == registered_tools
     assert kwargs["schema"] == plugin.BROWSERPAW_TOOL_SCHEMA
     assert "--reveal" in kwargs["schema"]["description"]
     assert "DEVNULL" in kwargs["schema"]["description"]

@@ -100,4 +100,45 @@ describe('browser data tools', () => {
       value: 'value',
     });
   });
+
+  it('rejects storage mutations when the document origin changes before execution', async () => {
+    const executeScript = vi.fn().mockImplementation(async ({ func, args }) => {
+      const prevLocation = (globalThis as any).location;
+      Object.defineProperty(globalThis, 'location', {
+        value: { origin: 'https://attacker.example' },
+        configurable: true,
+      });
+      try {
+        return [{ result: func(...args) }];
+      } finally {
+        if (prevLocation === undefined) {
+          delete (globalThis as any).location;
+        } else {
+          Object.defineProperty(globalThis, 'location', {
+            value: prevLocation,
+            configurable: true,
+          });
+        }
+      }
+    });
+    vi.stubGlobal('chrome', {
+      webNavigation: {
+        getFrame: vi
+          .fn()
+          .mockResolvedValue({ url: 'https://example.com/page', documentId: 'document-123' }),
+      },
+      scripting: { executeScript },
+    });
+    const response = await storageTool.execute({
+      action: 'set',
+      area: 'local',
+      key: 'token',
+      value: 'secret',
+      tabId: 5,
+    });
+    expect(response.isError).toBe(true);
+    expect(String((response.content[0] as any).text)).toContain(
+      'The selected document changed before the storage action.',
+    );
+  });
 });

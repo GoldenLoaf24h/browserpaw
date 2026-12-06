@@ -53,7 +53,7 @@ pnpm dev
 4. **Load the extension in Chrome**
    - Open `chrome://extensions/`
    - Enable "Developer mode"
-   - Click "Load unpacked" and select `app/chrome-extension/.output/chrome-mv3` (generated after running `pnpm build` or `pnpm --filter chrome-mcp-server dev`).
+   - Click "Load unpacked" and select `app/chrome-extension/.output/chrome-mv3` (from `pnpm build`) or `app/chrome-extension/.output/chrome-mv3-dev` (from `pnpm --filter chrome-mcp-server dev`).
 
 ## 🏗️ Project Structure
 
@@ -69,10 +69,9 @@ browserpaw/
 ├── test/                     # Cross-package integration suites, E2E runners, and mock servers (kept in-place)
 ├── scripts/                  # Repository lifecycle, verification, and code generation utilities
 ├── .artifacts/               # Ephemeral verification outputs, test dumps, delivery reports (excluded from docs)
-├── docs/                     # Documentation vault (README hub, QUALITY, DOCUMENTATION, MAP)
+├── docs/                     # Documentation vault (README hub, QUALITY, DOCUMENTATION)
 │   └── archive/              # Isolated historical records, handoffs, and frozen test notes
-├── research/                 # External investigations, spikes, and third-party references (isolated)
-└── releases/                 # Local distribution archives (stable zip artifacts: browserpaw-extension.zip)
+└── research/                 # External investigations, spikes, and third-party references (isolated)
 ```
 
 ## 🛠️ Development Workflow
@@ -80,7 +79,7 @@ browserpaw/
 ### Adding New CLI Commands and Browser Executors
 
 1. **Define the command spec in `packages/shared/src/commands.ts`**:
-   Register command names, options, arguments, examples, and search keywords in `COMMAND_SPECS`.
+   Register command names, options, arguments, examples, and search keywords in `COMMANDS` (and group them in `COMMAND_TOPICS`).
 
 2. **Route the command in `app/native-server/src/command-dispatch.ts`** (and `commands-page.ts` / `commands-debug.ts` when applicable):
    Map the parsed CLI command to a local handler or internal extension execution request, preserving task ownership and receipt contracts.
@@ -101,9 +100,9 @@ browserpaw/
 
 ### Core Architecture & Security Guidelines for Contributors
 
-- **Sender Authentication**: Any `chrome.runtime.onMessage` listener must strictly validate `_sender.id === chrome.runtime.id && !_sender.tab` to reject unauthorized messages from web page content scripts or external extensions.
+- **Sender Authentication**: Every `chrome.runtime.onMessage` listener must validate `_sender.id === chrome.runtime.id` and reject tab senders outside explicit allowlisted bridges (`options.html` management restricted to `frameId === 0`, and `agent-cursor`), enforced by `scripts/check-invariants.mjs`.
 - **DOM XSS Defense**: Never interpolate untrusted strings or user inputs into `innerHTML`. Construct elements using safe DOM APIs (`document.createElement`, `document.createTextNode`, or `textContent`).
-- **Cross-Frame Isolation**: Always scope inpage scripts to target frames (`frameIds: [targetFrameId]`) and reindex subframe element numbers to avoid polluting the main frame's WeakRef element map.
+- **Cross-Frame Isolation**: Scope in-page scripts to target frames (`frameIds: [targetFrameId]`), enforce `assertFrameInjectable` before subframe injection, and keep element refs isolated via persistent `documentId`-keyed namespaces.
 - **CDP Domain Lifecycle**: Use `CDPSessionManager.enableDomain` and `disableDomain` for reference-counted domain enablement. Never call raw CDP `*.disable` on core pinned domains (`Page`, `Network`).
 - **Debugger Anti-Hang**: Use `detach(tabId, 'timeout-guard')` or `detachDebugger(tabId)` to forcefully detach physical debuggers on unresponsive pages without refcount underflows.
 - **MV3 Storage Persistence**: Any background manager state (`affinityMap`, `managedGroups`, `favicons`) must synchronize with `chrome.storage.session` to survive 30-second MV3 service worker dormancy.

@@ -797,7 +797,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
   dismiss: ['dismiss --tab 12'],
 };
 
-const commandTopics: Record<string, string[]> = {
+export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
   install: ['setup', 'status', 'doctor', 'uninstall'],
   page: ['tabs', 'tab', 'window', 'group', 'open', 'nav'],
   read: ['observe', 'text', 'find', 'screenshot', 'wait'],
@@ -820,6 +820,7 @@ const commandTopics: Record<string, string[]> = {
   task: ['task'],
   recipe: ['recipe'],
 };
+const commandTopics = COMMAND_TOPICS;
 
 const exitHelp =
   'Exit codes: 0 success, 1 failure, 2 usage error, 3 disconnected, 4 outcome unknown. Observe before acting again after exit 4.';
@@ -923,8 +924,8 @@ export function searchCommands(query: string) {
   return (Object.keys(COMMANDS) as CommandName[])
     .flatMap((name) => {
       const spec = commandSpec(name);
-      const topic = Object.entries(commandTopics).find(([, members]) =>
-        members.includes(name.split(' ')[0]),
+      const topic = Object.entries(commandTopics).find(
+        ([, members]) => members.includes(name) || members.includes(name.split(' ')[0]),
       )?.[0];
       const fields = [
         { index: indexWords(name), weight: 10 },
@@ -1015,7 +1016,9 @@ export function commandHelp(topic?: string): string {
       ? commandTopics[topic]
       : undefined;
     const group = Object.entries(COMMANDS).filter(([name]) =>
-      members ? members.includes(name.split(' ')[0]) : name.startsWith(topic + ' '),
+      members
+        ? members.includes(name) || members.includes(name.split(' ')[0])
+        : name.startsWith(topic + ' '),
     );
     if (group.length)
       return group.map(([, spec]) => `browserpaw ${spec.usage}\n  ${spec.summary}`).join('\n');

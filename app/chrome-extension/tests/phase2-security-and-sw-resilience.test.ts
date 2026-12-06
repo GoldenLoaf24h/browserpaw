@@ -2,12 +2,18 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { isCloudMetadataUrl } from '../utils/restricted-url';
+import { assertTabInjectable, isCloudMetadataUrl } from '../utils/restricted-url';
+import { BaseBrowserToolExecutor } from '../entrypoints/background/tools/base-browser';
 import { navigateTool } from '../entrypoints/background/tools/browser/common';
 import { networkRequestTool } from '../entrypoints/background/tools/browser/network-request';
 import { batchActionsTool } from '../entrypoints/background/tools/browser/batch-actions';
-import { CdpExecuteTool } from '../entrypoints/background/tools/browser/cdp-execute';
+import {
+  BLOCKED_CDP_METHODS,
+  CdpExecuteTool,
+} from '../entrypoints/background/tools/browser/cdp-execute';
+import { fileUploadTool } from '../entrypoints/background/tools/browser/file-upload';
 import { screenshotContextManager } from '../utils/screenshot-context';
+import { screenshotOriginViolation } from '../utils/screenshot-guard';
 import {
   clearScreenshotValidity,
   createScreenshotCapture,
@@ -297,14 +303,70 @@ describe('Phase 2: Extension security hardening & MV3 SW resilience', () => {
       expect((scrollRes.content[0] as any).text).toContain('Domain changed since last screenshot');
       expect(cdpSpy).not.toHaveBeenCalled();
     });
+
+    it('blocks screenshot actions when scheme or port changes on the same hostname', () => {
+      screenshotContextManager.setContext(tabId, {
+        screenshotWidth: 1000,
+        screenshotHeight: 800,
+        viewportWidth: 1000,
+        viewportHeight: 800,
+        hostname: 'trusted.example.com',
+        origin: 'https://trusted.example.com',
+        url: 'https://trusted.example.com/dashboard',
+      });
+
+      expect(
+        screenshotOriginViolation(tabId, 'https://trusted.example.com/other', 'click'),
+      ).toBeNull();
+      expect(
+        screenshotOriginViolation(tabId, 'http://trusted.example.com/dashboard', 'click'),
+      ).toContain('Domain changed since last screenshot');
+      expect(
+        screenshotOriginViolation(tabId, 'https://trusted.example.com:8443/dashboard', 'click'),
+      ).toContain('Domain changed since last screenshot');
+    });
+
+    it('blocks uploadViaDataTransfer on restricted chrome and cloud-metadata tabs', async () => {
+      const executeScript = vi.fn();
+      (globalThis as any).chrome = {
+        tabs: {
+          get: vi.fn().mockResolvedValue({ id: tabId, url: 'chrome://settings' }),
+        },
+        scripting: { executeScript },
+      };
+      const restrictedRes = await fileUploadTool.uploadViaDataTransfer(tabId, {
+        files: [{ name: 'a.txt', content: 'hi' }],
+      });
+      expect(restrictedRes.success).toBe(false);
+      expect(restrictedRes.error).toContain('chrome://settings');
+      expect(executeScript).not.toHaveBeenCalled();
+
+      (globalThis as any).chrome.tabs.get = vi
+        .fn()
+        .mockResolvedValue({ id: tabId, url: 'http://169.254.169.254/latest/meta-data/' });
+      const metadataRes = await fileUploadTool.uploadViaDataTransfer(tabId, {
+        files: [{ name: 'a.txt', content: 'hi' }],
+      });
+      expect(metadataRes.success).toBe(false);
+      expect(executeScript).not.toHaveBeenCalled();
+    });
   });
 
   describe('CdpExecuteTool dangerous method blocklist & specificTargetId timeout lease', () => {
-    it.each([
+    const blockedList = [
+      'Browser.close',
+      'Browser.crash',
+      'Browser.crashGpuProcess',
       'Browser.setDownloadBehavior',
       'Page.setDownloadBehavior',
       'Target.disposeBrowserContext',
-    ])('blocks dangerous CDP method %s', async (method) => {
+    ];
+
+    it('tests every entry in BLOCKED_CDP_METHODS', () => {
+      expect(new Set(blockedList)).toEqual(BLOCKED_CDP_METHODS);
+    });
+
+    it.each(blockedList)('blocks dangerous CDP method %s', async (method) => {
       const tool = new CdpExecuteTool();
       const res = await tool.execute({ method, tabId: 1 });
       expect(res.isError).toBe(true);
@@ -503,6 +565,57 @@ describe('Phase 2: Extension security hardening & MV3 SW resilience', () => {
       await cdpSessionManager.handleIdleDetachAlarm(tabId);
       expect(detachMock).toHaveBeenCalledWith({ tabId });
       await vi.waitFor(() => expect(persisted()).toBeUndefined());
+    });
+  });
+
+  describe('pendingUrl and subframe injection guards', () => {
+    class ProbeTool extends BaseBrowserToolExecutor {
+      name = 'probe_tool';
+      async execute() {
+        return { content: [], isError: false };
+      }
+      runScript(tabId: number, frameIds?: number[]) {
+        return this.safeExecuteScript(tabId, {
+          target: frameIds ? { tabId, frameIds } : { tabId },
+          func: () => 'ok',
+        });
+      }
+    }
+
+    it('rejects tabs whose pendingUrl points to a restricted or metadata destination', async () => {
+      (globalThis as any).chrome = {
+        tabs: {
+          get: vi.fn().mockResolvedValue({
+            id: 21,
+            url: 'https://example.com/',
+            pendingUrl: 'http://169.254.169.254/latest/meta-data',
+          }),
+        },
+      };
+
+      await expect(assertTabInjectable(21)).rejects.toThrow(/cloud instance metadata/i);
+    });
+
+    it('blocks restricted subframe URLs in safeExecuteScript before scripting executes', async () => {
+      const executeScriptMock = vi.fn();
+      (globalThis as any).chrome = {
+        tabs: {
+          get: vi.fn().mockResolvedValue({ id: 22, url: 'https://example.com/' }),
+        },
+        webNavigation: {
+          getFrame: vi.fn().mockResolvedValue({
+            frameId: 5,
+            url: 'http://169.254.169.254/latest/meta-data/',
+          }),
+        },
+        scripting: {
+          executeScript: executeScriptMock,
+        },
+      };
+
+      const probe = new ProbeTool();
+      await expect(probe.runScript(22, [5])).rejects.toThrow(/cloud instance metadata/i);
+      expect(executeScriptMock).not.toHaveBeenCalled();
     });
   });
 });

@@ -18,6 +18,7 @@ export const REQUIRED_STEP_NAMES = Object.freeze([
   'typecheck-root',
   'typecheck-extension',
   'lint',
+  'invariants-check',
   'root-script-tests',
   'extension-vitest',
   'native-jest',
@@ -527,6 +528,22 @@ export async function executeSteps(root = repoRoot) {
       const res = runPnpm(['lint'], { cwd: root });
       if (res.status !== 0) {
         throw new Error(`Lint failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
+      }
+      return { status: 0 };
+    });
+
+    // Step 7: Static architectural and security invariants
+    recordStep('invariants-check', 'node scripts/check-invariants.mjs', () => {
+      const scriptPath = path.resolve(root, 'scripts/check-invariants.mjs');
+      const res = spawnSync(process.execPath, [scriptPath], {
+        cwd: root,
+        encoding: 'utf-8',
+      });
+      if (res.error) throw new Error(`Failed to spawn check-invariants.mjs: ${res.error.message}`);
+      if (res.status !== 0) {
+        throw new Error(
+          `invariants-check failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
+        );
       }
       return { status: 0 };
     });

@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import * as http from 'node:http';
+import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -683,5 +685,145 @@ describe('CLI host transport', () => {
       else process.env.BROWSERPAW_NO_UPDATE_CHECK = prevNoUpdate;
       rmSync(storageDir, { recursive: true, force: true });
     }
+  });
+
+  it('rejects non-loopback Host headers, any Origin header, and bodies over 8 MiB', async () => {
+    const rawRequest = (
+      path: string,
+      options: { method?: string; headers?: Record<string, string>; body?: Buffer | string } = {},
+    ) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: server.port,
+            path,
+            method: options.method ?? 'GET',
+            headers: options.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', reject);
+        if (options.body !== undefined) req.write(options.body);
+        req.end();
+      });
+
+    const badHost = await rawRequest('/ping', {
+      headers: { host: `evil.example:${server.port}` },
+    });
+    expect(badHost.status).toBe(403);
+
+    const withOrigin = await rawRequest('/ping', {
+      headers: {
+        host: `127.0.0.1:${server.port}`,
+        origin: 'https://evil.example',
+      },
+    });
+    expect(withOrigin.status).toBe(403);
+
+    const port = server.port!;
+    const oversizedHeader = await new Promise<{ status: number; body: string }>(
+      (resolve, reject) => {
+        const socket = net.connect({ host: '127.0.0.1', port }, () => {
+          socket.write(
+            [
+              'POST /v1/run HTTP/1.1',
+              `Host: 127.0.0.1:${server.port}`,
+              `X-BrowserPaw-Token: ${getBridgeToken()}`,
+              'Content-Type: application/json',
+              `Content-Length: ${8 * 1024 * 1024 + 1}`,
+              'Connection: close',
+              '',
+              '',
+            ].join('\r\n'),
+          );
+        });
+        const chunks: Buffer[] = [];
+        socket.on('data', (chunk) => {
+          chunks.push(Buffer.from(chunk));
+          const raw = Buffer.concat(chunks).toString('utf8');
+          if (raw.includes('too large')) {
+            socket.destroy();
+            const statusMatch = raw.match(/^HTTP\/1\.1 (\d+)/);
+            resolve({ status: Number(statusMatch?.[1] ?? 0), body: raw });
+          }
+        });
+        socket.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const statusMatch = raw.match(/^HTTP\/1\.1 (\d+)/);
+          resolve({ status: Number(statusMatch?.[1] ?? 0), body: raw });
+        });
+        socket.on('error', reject);
+      },
+    );
+    expect(oversizedHeader.status).toBe(400);
+    expect(oversizedHeader.body).toContain('too large');
+
+    const oversizedStream = await new Promise<{ status: number; body: string }>(
+      (resolve, reject) => {
+        let settled = false;
+        let gotResponse = false;
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: server.port,
+            path: '/v1/run',
+            method: 'POST',
+            headers: {
+              host: `127.0.0.1:${server.port}`,
+              'x-browserpaw-token': getBridgeToken(),
+              'content-type': 'application/json',
+              'transfer-encoding': 'chunked',
+              connection: 'close',
+            },
+          },
+          (res) => {
+            gotResponse = true;
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              req.destroy();
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              });
+            };
+            res.once('end', finish);
+            res.once('close', finish);
+          },
+        );
+        req.on('error', (err) => {
+          if (!settled && !gotResponse) reject(err);
+        });
+        const chunk = Buffer.alloc(256 * 1024, 'a');
+        let written = 0;
+        const pump = () => {
+          while (!settled && !gotResponse && !req.destroyed && written < 32) {
+            written += 1;
+            if (!req.write(chunk)) {
+              req.once('drain', pump);
+              return;
+            }
+          }
+          if (!settled && !gotResponse && !req.destroyed) {
+            req.end(Buffer.alloc(16, 'a'));
+          }
+        };
+        pump();
+      },
+    );
+    expect(oversizedStream.status).toBe(400);
+    expect(oversizedStream.body).toContain('too large');
   });
 });

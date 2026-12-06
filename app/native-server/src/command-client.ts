@@ -29,6 +29,18 @@ import { isDiagnosticCommand, protectDiagnosticResult } from './diagnostic-redac
 import { appendEventLog } from './event-log';
 import type { CallToolResult } from 'chrome-mcp-shared';
 
+export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
+  'help',
+  'search',
+  'setup',
+  'uninstall',
+  'doctor',
+  'status',
+  'recipe list',
+  'recipe find',
+  'recipe show',
+]);
+
 type Fields = Record<string, unknown>;
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
 type BackendResult = { content?: Block[]; structuredContent?: Fields; isError?: boolean };

@@ -63,7 +63,7 @@ npx --yes --package /path/to/browserpaw-5.1.0.tgz browserpaw setup
 
 如果你更希望使用各客户端原生插件管理器（只读基础技能放在插件目录，自学习工作流保留在 `~/.browserpaw`，互不冲突），运行 `browserpaw setup --no-skill` 后按客户端安装对应 v5 插件：
 
-- **DeepSeek Harness（一键捆绑 npm CLI + 基础技能）：** `dsh plugin --profile web add dsh-browserpaw`，随后执行 `browserpaw setup --no-skill`
+- **DeepSeek Harness（一键捆绑 npm CLI + 基础技能）：** `dsh plugin --profile web add dsh-browserpaw`，随后执行 `dsh plugin --profile web exec browserpaw setup --no-skill`
 - **Hermes Agent（基础技能 + 统一 `browserpaw` CLI 工具 + 网关 `MEDIA:` 截图回传）：** `hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes && hermes plugins enable browserpaw`
 - **Claude Code（基础技能 + `SessionStart` 钩子自动检测 CLI 并注入 `~/.browserpaw` 路由）：** `claude plugin marketplace add GoldenLoaf24h/browserpaw && claude plugin install browserpaw@browserpaw`
 - **ChatGPT / Codex（Portable Agent Plugins v1 基础技能包）：** `codex plugin marketplace add GoldenLoaf24h/browserpaw && codex plugin add browserpaw@browserpaw`

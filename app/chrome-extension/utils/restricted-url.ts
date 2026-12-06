@@ -233,6 +233,19 @@ export async function assertTabInjectable(tabId: number): Promise<void> {
   if (isRestrictedChromeUrl(tab?.url)) {
     throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(tab?.url));
   }
+  if (isRestrictedChromeUrl(tab?.pendingUrl)) {
+    throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(tab?.pendingUrl));
+  }
+}
+
+export async function assertFrameInjectable(tabId: number, frameId: number): Promise<void> {
+  if (!Number.isInteger(frameId) || frameId <= 0) return;
+  const getFrame = chrome?.webNavigation?.getFrame;
+  if (typeof getFrame !== 'function') return;
+  const frame = await getFrame({ tabId, frameId }).catch(() => null);
+  if (isRestrictedChromeUrl(frame?.url)) {
+    throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(frame?.url));
+  }
 }
 
 /**

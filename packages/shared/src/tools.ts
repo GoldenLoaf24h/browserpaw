@@ -116,7 +116,12 @@ export const TOOL_NAMES = {
     TASK: 'chrome_task',
     SKILL: 'chrome_skill',
   },
-};
+} as const;
+
+export type NativeToolName = (typeof TOOL_NAMES.NATIVE)[keyof typeof TOOL_NAMES.NATIVE];
+export const NATIVE_TOOL_NAMES: readonly NativeToolName[] = Object.freeze(
+  Object.values(TOOL_NAMES.NATIVE),
+);
 
 const schemas: Tool[] = [
   {

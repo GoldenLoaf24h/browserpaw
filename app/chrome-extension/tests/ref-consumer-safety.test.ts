@@ -10,6 +10,9 @@ describe('Ref Consumer Safety & Fail-Closed Guardrails', () => {
     document.body.innerHTML = '';
     (globalThis as any)[ISOLATED_MAP_KEY] = new Map<number, any>();
     (globalThis as any).chrome = {
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id, url: 'https://example.com' })),
+      },
       scripting: {
         executeScript: vi.fn(async ({ func, args }: any) => {
           const result = func(...args);

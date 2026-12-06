@@ -171,7 +171,7 @@ Use `browserpaw help data` for history, bookmarks, downloads, storage, and cooki
 
 - [Security Policy](SECURITY.md) — supported versions, loopback auth, SSRF/path guards, and vulnerability reporting
 - [Privacy Policy](PRIVACY.md) — local-first boundaries, update checks, and Chrome permissions
-- [Installation Guide](INSTALL.md) · [Migration Guide](docs/MIGRATION.md) · [Command Reference](docs/COMMANDS.md) · [Architecture](docs/ARCHITECTURE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Plugin Compatibility](docs/development/PLUGIN_COMPATIBILITY.md) · [Release History](docs/releases/README.md)
+- [Installation Guide](INSTALL.md) · [Migration Guide](docs/MIGRATION.md) · [Command Reference](docs/COMMANDS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Plugin Compatibility](docs/development/PLUGIN_COMPATIBILITY.md) · [Release History](docs/releases/README.md)
 
 ## License
 

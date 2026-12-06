@@ -1116,6 +1116,7 @@ function initAgentCursor() {
 
   // Message listener for Background commands
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (_sender.id && _sender.id !== chrome.runtime.id) return false;
     if (!message || typeof message !== 'object') return false;
 
     if (message.type === 'HUMAN_INTERVENTION_REQUEST') {

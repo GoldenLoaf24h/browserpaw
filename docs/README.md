@@ -10,8 +10,6 @@
 ## Reference & Operations
 
 - [Commands](COMMANDS.md)
-- [Architecture](ARCHITECTURE.md)
-- [Repository map](MAP.md)
 - [Plugin compatibility](development/PLUGIN_COMPATIBILITY.md)
 - [Chrome Web Store listing & review reference](../CHROMEWEBSTORE.md)
 - [Quality gates](QUALITY.md)

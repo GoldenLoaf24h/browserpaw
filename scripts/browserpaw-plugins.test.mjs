@@ -53,6 +53,14 @@ test('dsh-browserpaw exposes its bundle manifest and packs the canonical icon', 
   }
   assert.ok(buildRuntimeNote().includes(`browserpaw@${rootManifest.version}`));
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/dsh-mcp-client'], undefined);
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+    const deps = Object.keys(pkg[field] ?? {});
+    assert.deepEqual(
+      deps.filter((dep) => dep.startsWith('@deepseek-ai/')),
+      [],
+      `DSH plugin must not declare @deepseek-ai/* in ${field}`,
+    );
+  }
   assert.equal(dshPluginName, 'browserpaw-skill');
   assert.deepEqual(dshPluginInject, ['skills']);
 

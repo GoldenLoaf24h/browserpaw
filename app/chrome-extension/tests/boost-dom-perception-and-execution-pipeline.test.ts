@@ -554,6 +554,9 @@ describe('BrowserPaw High-Precision DOM Perception & Execution Pipeline (F1 - M3
       });
 
       const chromeMock = {
+        tabs: {
+          get: async (id: number) => ({ id, url: 'https://example.com' }),
+        },
         scripting: {
           executeScript: async (opts: any) => {
             const res = opts.func(opts.args[0], opts.args[1], opts.args[2]);
@@ -1020,6 +1023,9 @@ describe('BrowserPaw High-Precision DOM Perception & Execution Pipeline (F1 - M3
 
     it('uploadViaDataTransfer discovers input[type="file"] nested inside ShadowRoot', async () => {
       const fakeChrome = {
+        tabs: {
+          get: async (id: number) => ({ id, url: 'https://example.com' }),
+        },
         scripting: {
           executeScript: async ({ func, args }: any) => {
             const result = func(...args);

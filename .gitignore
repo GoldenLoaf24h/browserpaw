@@ -71,6 +71,5 @@ browserpaw.local.json
 
 # Future agent task run drafts, preserving requirement ledger and plugin definitions
 /.agents/*
-!/.agents/ORIGINAL_REQUEST.md
 !/.agents/plugins/
 !/.agents/plugins/**

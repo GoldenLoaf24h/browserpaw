@@ -961,8 +961,13 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         try {
           if (typeof finalImageWidthCss === 'number' && typeof finalImageHeightCss === 'number') {
             let hostname = '';
+            let origin = '';
             try {
-              hostname = tab.url ? new URL(tab.url).hostname : '';
+              if (tab.url) {
+                const parsed = new URL(tab.url);
+                hostname = parsed.hostname;
+                origin = parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
+              }
             } catch {
               // ignore
             }
@@ -1008,6 +1013,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
               originY: elementCropOrigin?.y,
               devicePixelRatio: captureState?.dpr,
               hostname,
+              origin: origin || undefined,
+              url: tab.url,
               documentId: captureState?.documentId,
               scrollX,
               scrollY,

@@ -1,101 +1,106 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 
-// research/ holds third-party checkouts and scratch notes; skill bundle mirrors are copies of
-// skills/browserpaw/ (see scripts/sync-skills.mjs) rather than part of the generated AGENTS tree, so their
-// relative Parent context cannot resolve.
-const SKIP_DIRS = [
+export const MAX_ROOT_AGENTS_BYTES = 2048;
+export const FORBIDDEN_BOILERPLATE_MARKERS = [
+  '**Generated:**',
+  '**Updated:**',
+  '**Parent context:**',
+  'Notes under this heading are written by humans',
+];
+
+const SKIP_DIRS = new Set([
   'node_modules',
   '.git',
   '.claude',
+  '.artifacts',
   'dist',
   '.output',
   '__pycache__',
   '.wxt',
   'research',
-];
-const SKILL_MIRROR_DIR = /^plugins[\\/][^\\/]+[\\/](?:skills|mcp-skills)[\\/]/;
-const PACKAGED_PLUGIN_DIR = /^plugins[\\/]browserpaw(?:-[^\\/]+)?(?:[\\/]|$)/;
+]);
+const EXCLUDED_REL_DIR = /^(?:releases|docs\/archive|skills\/browserpaw)(?:\/|$)/;
+const SKILL_MIRROR_DIR = /^plugins\/[^/]+\/(?:skills|mcp-skills)(?:\/|$)/;
+const PACKAGED_PLUGIN_DIR = /^plugins\/browserpaw(?:-[^/]+)?(?:\/|$)/;
 
-function findAgentsFiles(dir) {
+function findActiveAgentsFiles(rootDir, currentDir = rootDir) {
   const results = [];
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.name.startsWith('.') || SKIP_DIRS.includes(entry.name)) continue;
-    const fullPath = path.join(dir, entry.name);
+    if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+    const fullPath = path.join(currentDir, entry.name);
+    const relativePath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
     if (entry.isDirectory()) {
-      const relativePath = path.relative('.', fullPath).replace(/\\/g, '/');
-      if (/^(?:releases|docs\/archive|skills\/browserpaw)(?:\/|$)/.test(relativePath)) continue;
-      if (PACKAGED_PLUGIN_DIR.test(path.relative('.', fullPath))) continue;
-      if (SKILL_MIRROR_DIR.test(path.relative('.', fullPath) + path.sep)) continue;
-      results.push(...findAgentsFiles(fullPath));
+      if (EXCLUDED_REL_DIR.test(relativePath)) continue;
+      if (PACKAGED_PLUGIN_DIR.test(relativePath)) continue;
+      if (SKILL_MIRROR_DIR.test(relativePath)) continue;
+      results.push(...findActiveAgentsFiles(rootDir, fullPath));
     } else if (entry.name === 'AGENTS.md') {
-      results.push(fullPath);
+      results.push({ fullPath, relativePath });
     }
   }
   return results;
 }
 
-const agentsFiles = findAgentsFiles('.');
-console.log(`Found ${agentsFiles.length} AGENTS.md files to validate.`);
+export function validateAgentsDocs(rootDir = '.') {
+  const resolvedRoot = path.resolve(rootDir);
+  const errors = [];
+  const rootAgentsPath = path.join(resolvedRoot, 'AGENTS.md');
+  let rootBytes = 0;
 
-let errors = 0;
-
-for (const filePath of agentsFiles) {
-  const content = fs.readFileSync(filePath, 'utf-8');
-  const dir = path.dirname(filePath);
-  const isRoot = dir === '.';
-
-  // Check 1: Root should not have Parent context, all others MUST have Parent context
-  if (isRoot) {
-    if (content.includes('**Parent context:**')) {
-      console.error(`ERROR: Root AGENTS.md should not have Parent context`);
-      errors++;
-    }
+  if (!fs.existsSync(rootAgentsPath)) {
+    errors.push('Missing root AGENTS.md');
   } else {
-    const match = content.match(/\*\*Parent context:\*\*\s*`([^`]+)`/);
-    if (!match) {
-      console.error(`ERROR: Missing parent context in ${filePath}`);
-      errors++;
-    } else {
-      const parentRel = match[1];
-      const resolvedParent = path.resolve(dir, parentRel);
-      if (!fs.existsSync(resolvedParent)) {
-        console.error(
-          `ERROR: Broken parent reference in ${filePath} -> ${parentRel} (resolved to ${resolvedParent})`,
-        );
-        errors++;
+    const content = fs.readFileSync(rootAgentsPath, 'utf-8');
+    rootBytes = Buffer.byteLength(content, 'utf-8');
+    if (content.trim().length === 0) {
+      errors.push('Root AGENTS.md must not be empty');
+    }
+    if (rootBytes > MAX_ROOT_AGENTS_BYTES) {
+      errors.push(
+        `Root AGENTS.md exceeds byte budget (${rootBytes} > ${MAX_ROOT_AGENTS_BYTES} bytes); move enforceable rules to scripts/check-invariants.mjs or tests`,
+      );
+    }
+    for (const marker of FORBIDDEN_BOILERPLATE_MARKERS) {
+      if (content.includes(marker)) {
+        errors.push(`Root AGENTS.md contains forbidden boilerplate marker "${marker}"`);
       }
     }
   }
 
-  // Check 2: Timestamps
-  if (!content.includes('**Generated:**') || !content.includes('**Updated:**')) {
-    console.error(`ERROR: Missing timestamps in ${filePath}`);
-    errors++;
+  const activeFiles = findActiveAgentsFiles(resolvedRoot);
+  const nestedFiles = activeFiles.filter((file) => file.relativePath !== 'AGENTS.md');
+  for (const nested of nestedFiles) {
+    errors.push(
+      `Disallowed nested AGENTS.md found at ${nested.relativePath}; keep minimal judgment calls in root AGENTS.md and enforce code rules via lints/tests`,
+    );
   }
 
-  // Check 3: Required sections
-  const requiredSections = [
-    '## Purpose',
-    '## Key Files',
-    '## Subdirectories',
-    '## For AI Agents',
-    '## Dependencies',
-    '## Manual Notes',
-  ];
-
-  for (const sec of requiredSections) {
-    if (!content.includes(sec)) {
-      console.error(`ERROR: Missing section "${sec}" in ${filePath}`);
-      errors++;
-    }
-  }
+  return {
+    valid: errors.length === 0,
+    rootBytes,
+    nestedCount: nestedFiles.length,
+    errors,
+  };
 }
 
-if (errors === 0) {
-  console.log(`All ${agentsFiles.length} AGENTS.md files PASSED validation successfully!`);
-} else {
-  console.error(`Validation failed with ${errors} errors.`);
-  process.exit(1);
+const isEntrypoint =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntrypoint) {
+  const result = validateAgentsDocs('.');
+  if (result.valid) {
+    console.log(
+      `Root AGENTS.md PASSED validation (${result.rootBytes}/${MAX_ROOT_AGENTS_BYTES} bytes, 0 nested AGENTS.md).`,
+    );
+  } else {
+    for (const err of result.errors) {
+      console.error(`ERROR: ${err}`);
+    }
+    console.error(`Validation failed with ${result.errors.length} errors.`);
+    process.exit(1);
+  }
 }

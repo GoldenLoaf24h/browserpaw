@@ -77,6 +77,9 @@ function createFixtureSandbox() {
       manifest_version: 3,
       name: 'browserpaw',
       version: '1.0.0',
+      content_security_policy: {
+        extension_pages: "script-src 'self'; object-src 'self';",
+      },
       background: { service_worker: 'chunks/main.js' },
     }),
   );
@@ -729,6 +732,59 @@ function createNativeFixture(root) {
     encoding: 'utf-8',
   });
   assert.strictEqual(resUnknown.status, 1, 'CLI must reject unknown argument');
+}
+
+// 7. CSP, externally_connectable, and non-deploy sentinel checks
+{
+  const { root, outDir } = createFixtureSandbox();
+  try {
+    writeBuildProvenance(outDir, createBuildInfo({ repoRoot: root }));
+    const manifestPath = path.join(outDir, 'manifest.json');
+    const goodManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+    for (const badCsp of [
+      "script-src 'self' 'unsafe-inline'; object-src 'self';",
+      "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
+      undefined,
+    ]) {
+      const mutated = { ...goodManifest };
+      if (badCsp === undefined) delete mutated.content_security_policy;
+      else mutated.content_security_policy = { extension_pages: badCsp };
+      fs.writeFileSync(manifestPath, JSON.stringify(mutated));
+      assert.throws(() => checkBuild({ repoRoot: root, outDir }), /extension_pages CSP/);
+    }
+
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({ ...goodManifest, externally_connectable: { matches: ['https://*/*'] } }),
+    );
+    assert.throws(() => checkBuild({ repoRoot: root, outDir }), /externally_connectable/);
+
+    // Non-deploy sentinel: checkBuild and provenance generation never write to sync targets
+    fs.writeFileSync(manifestPath, JSON.stringify(goodManifest));
+    const syncTarget = path.join(root, 'sentinel-sync-dir');
+    fs.mkdirSync(syncTarget, { recursive: true });
+    const sentinelFile = path.join(syncTarget, 'sentinel.txt');
+    fs.writeFileSync(sentinelFile, 'untouched');
+    const sentinelHashBefore = sha256File(sentinelFile);
+    fs.writeFileSync(
+      path.join(root, 'browserpaw.local.json'),
+      JSON.stringify({ extensionSyncDir: syncTarget }),
+    );
+    const prevSyncEnv = process.env.BROWSERPAW_EXTENSION_SYNC_DIR;
+    process.env.BROWSERPAW_EXTENSION_SYNC_DIR = syncTarget;
+    try {
+      writeBuildProvenance(outDir, createBuildInfo({ repoRoot: root }));
+      checkBuild({ repoRoot: root, outDir });
+    } finally {
+      if (prevSyncEnv === undefined) delete process.env.BROWSERPAW_EXTENSION_SYNC_DIR;
+      else process.env.BROWSERPAW_EXTENSION_SYNC_DIR = prevSyncEnv;
+    }
+    assert.equal(sha256File(sentinelFile), sentinelHashBefore);
+    assert.deepEqual(fs.readdirSync(syncTarget), ['sentinel.txt']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }
 
 console.log('All enhanced extension-artifacts.test.mjs checks passed.');

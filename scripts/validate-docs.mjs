@@ -347,8 +347,6 @@ export function checkDocsIndexCoverage(repoRoot) {
   const requiredEntries = [
     'QUALITY.md',
     'DOCUMENTATION.md',
-    'ARCHITECTURE.md',
-    'MAP.md',
     'COMMANDS.md',
     'TROUBLESHOOTING.md',
     'CONTRIBUTING.md',
