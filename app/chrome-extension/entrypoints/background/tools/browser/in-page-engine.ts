@@ -24,6 +24,8 @@ import {
   isRestrictedChromeUrl,
   restrictedUrlErrorMessage,
 } from '../../../../utils/restricted-url';
+import { cdpSessionManager } from '../../../../utils/cdp-session-manager';
+import { DialogOpenedError } from '../../../../utils/race-cdp';
 import { reserveIndexNamespaces } from './index-namespace';
 
 const INPAGE_NAMESPACE = '__MCP_INPAGE__';
@@ -114,6 +116,10 @@ export async function executeInPage<R = any>(
   args: unknown[],
   timeoutMs = EXECUTE_TIMEOUT_MS,
 ): Promise<Array<chrome.scripting.InjectionResult<R> & { error?: string }>> {
+  const pendingDialog = cdpSessionManager.getPendingDialog(target.tabId);
+  if (pendingDialog) {
+    throw new DialogOpenedError(pendingDialog, 'before');
+  }
   const observing = ['inPageDOMPruner', 'inPageFastSnapshot'].includes(fnName);
   // Observe documents independently: one stalled child renderer must not discard readable frames.
   if (target.allFrames && observing) {

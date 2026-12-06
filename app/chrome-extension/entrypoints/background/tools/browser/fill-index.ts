@@ -4,6 +4,7 @@ import { startActionNetworkObservation } from '@/utils/passive-network-observati
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES, formatErrorForAgent, type CaptureNetworkOptions } from 'chrome-mcp-shared';
 import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
+import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import {
   DialogOpenedError,
   createDialogInterruptResponse,
@@ -110,6 +111,10 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
 
       return await runBrowserAction(targetTabId, async () => {
         throwIfAborted(context?.signal, 'before fill index');
+        const existingDialog = cdpSessionManager.getPendingDialog(targetTabId);
+        if (existingDialog) {
+          return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+        }
         const previousUrl = tab.url || '';
         tabFaviconManager.markTabActive(targetTabId);
 

@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { SessionTabAffinityManager } from '../utils/session-tab-affinity';
-import { tabGroupManager } from '../entrypoints/background/tools/browser/tab-group-manager';
+import {
+  TabGroupManager,
+  tabGroupManager,
+} from '../entrypoints/background/tools/browser/tab-group-manager';
+import { sessionTabAffinity } from '../utils/session-tab-affinity';
 import { cdpSessionManager } from '../utils/cdp-session-manager';
 import {
   CdpDispatchTimeoutError,
@@ -338,5 +342,276 @@ describe('Wave 6: dialog zero-block finalization in batchActionsTool and interac
     expect(calledEntrypoints.filter((name) => name === 'inPageLockScroll')).toHaveLength(1);
     expect(calledEntrypoints).not.toContain('inPageReadDeliveryProbe');
     expect(calledEntrypoints).not.toContain('inPageCheckCaptcha');
+  });
+});
+
+describe('Wave 7: popup ownership preservation, delayed handover, and instant dialog guard', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('TabGroupManager preserves blank popups opened by an agent parent inside an agent group while ejecting browser NTP', async () => {
+    let onCreated: ((tab: any) => Promise<void>) | null = null;
+    const mockGroups = new Map<number, any>();
+    const mockTabs: any[] = [{ id: 10, windowId: 1, groupId: -1 }];
+    (globalThis as any).chrome = {
+      storage: {
+        session: {
+          get: vi.fn().mockResolvedValue({}),
+          set: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+      tabs: {
+        get: vi.fn(async (id: number) => ({ ...mockTabs.find((t) => t.id === id) })),
+        group: vi.fn(async ({ tabIds }: { tabIds: number[] }) => {
+          mockGroups.set(200, { id: 200, windowId: 1, title: 'Agent', color: 'blue' });
+          for (const tid of tabIds) {
+            const found = mockTabs.find((t) => t.id === tid);
+            if (found) found.groupId = 200;
+          }
+          return 200;
+        }),
+        ungroup: vi.fn(async (id: number) => {
+          const found = mockTabs.find((t) => t.id === id);
+          if (found) found.groupId = -1;
+        }),
+        query: vi.fn(async () => [...mockTabs]),
+        onCreated: {
+          addListener: vi.fn((fn) => {
+            onCreated = fn;
+          }),
+        },
+        onUpdated: { addListener: vi.fn() },
+        onRemoved: { addListener: vi.fn() },
+      },
+      tabGroups: {
+        get: vi.fn(async (gid: number) => mockGroups.get(gid)),
+        query: vi.fn(async () => Array.from(mockGroups.values())),
+        update: vi.fn(async () => ({})),
+        onRemoved: { addListener: vi.fn() },
+      },
+    };
+
+    const manager = new TabGroupManager();
+    manager.registerAgentTab(10);
+    const gid = await manager.ensureAgentTabGroup(10);
+    expect(gid).toBe(200);
+    expect(manager.isAgentTab(10)).toBe(true);
+
+    // 1. Blank popup from agent parent in the same group must be preserved and owned
+    const popup = { id: 11, windowId: 1, groupId: 200, openerTabId: 10, url: 'about:blank' };
+    mockTabs.push(popup);
+    await onCreated!(popup);
+    expect(manager.isAgentTab(11)).toBe(true);
+    expect(chrome.tabs.ungroup).not.toHaveBeenCalledWith(11);
+
+    // 2. User browser NTP even with openerTabId=10 must NOT be owned and MUST be ejected
+    const ntp = {
+      id: 12,
+      windowId: 1,
+      groupId: 200,
+      openerTabId: 10,
+      url: 'chrome://newtab/',
+      title: 'New Tab',
+    };
+    mockTabs.push(ntp);
+    await onCreated!(ntp);
+    expect(manager.isAgentTab(12)).toBe(false);
+    expect(chrome.tabs.ungroup).toHaveBeenCalledWith(12);
+  });
+
+  it('tracks a popup initially created as about:blank when it later commits a real URL via onUpdated', async () => {
+    const createdListeners: Array<(tab: any) => void> = [];
+    const updatedListeners: Array<(tabId: number, info: any, tab: any) => void> = [];
+    let currentChild: any = { id: 702, openerTabId: 701, url: 'about:blank', active: false };
+    (globalThis as any).chrome = {
+      storage: {
+        session: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+      },
+      tabs: {
+        get: vi.fn(async (id: number) =>
+          id === 702 ? { ...currentChild } : { id, windowId: 1, groupId: -1 },
+        ),
+        query: vi.fn(async () => []),
+        group: vi.fn(async () => 1),
+        onCreated: {
+          addListener: vi.fn((fn) => createdListeners.push(fn)),
+          removeListener: vi.fn(),
+        },
+        onActivated: { addListener: vi.fn(), removeListener: vi.fn() },
+        onUpdated: {
+          addListener: vi.fn((fn) => updatedListeners.push(fn)),
+          removeListener: vi.fn(),
+        },
+        onRemoved: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+    };
+    vi.spyOn(tabGroupManager, 'isAgentTab').mockImplementation((id) => id === 701);
+    const registerSpy = vi.spyOn(tabGroupManager, 'registerAgentTab').mockImplementation(() => {});
+
+    const manager = new SessionTabAffinityManager();
+    manager.setAffinity('session-w7', 701);
+    const tracker = manager.startHandoverTracking(701, 'session-w7');
+
+    // Created initially as about:blank in background (active: false)
+    for (const fn of [...createdListeners]) fn(currentChild);
+    expect(registerSpy).toHaveBeenCalledWith(702);
+
+    // Navigates to destination URL via onUpdated shortly afterward
+    const pending = tracker.waitForHandover(300);
+    currentChild = {
+      id: 702,
+      openerTabId: 701,
+      url: 'http://127.0.0.1:31894/popup-dest',
+      title: 'Popup Destination',
+      active: false,
+    };
+    for (const fn of [...updatedListeners]) fn(702, { url: currentChild.url }, currentChild);
+
+    const handover = await pending;
+    expect(handover).toMatchObject({
+      handover: true,
+      previousTabId: 701,
+      newTabId: 702,
+      url: 'http://127.0.0.1:31894/popup-dest',
+    });
+    expect(manager.getAffinity('session-w7')).toBe(702);
+    tracker.cancel();
+  });
+
+  it('fails fast in executeInPage and batchActionsTool hover when a dialog is already open', async () => {
+    const dialog = {
+      dialogId: 'dialog-91-1',
+      type: 'prompt',
+      message: 'Enter secret:',
+      defaultPrompt: 'default-val',
+    };
+    const executeScriptSpy = vi.fn();
+    (globalThis as any).chrome = {
+      tabs: {
+        get: vi.fn(async () => ({
+          id: 91,
+          windowId: 1,
+          active: true,
+          url: 'http://127.0.0.1/interact?token=url-secret',
+        })),
+      },
+      scripting: { executeScript: executeScriptSpy },
+    };
+    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(dialog as any);
+    vi.spyOn(cdpSessionManager, 'getPendingDialogs').mockReturnValue([dialog as any]);
+
+    await expect(
+      engine.executeInPage({ tabId: 91 }, 'inPageLocateBySelector', ['#hover-btn']),
+    ).rejects.toThrow(DialogOpenedError);
+    expect(executeScriptSpy).not.toHaveBeenCalled();
+
+    vi.spyOn(batchActionsTool as any, 'resolveAffinityTab').mockResolvedValue({
+      id: 91,
+      windowId: 1,
+      url: 'http://127.0.0.1/interact?token=url-secret',
+    });
+    vi.spyOn(deltaHelper, 'ensureSnapshotBaseline').mockResolvedValue(undefined as any);
+
+    const started = performance.now();
+    const res = await batchActionsTool.execute({
+      tabId: 91,
+      actions: [{ type: 'hover', selector: '#hover-btn' }],
+    });
+    const elapsedMs = performance.now() - started;
+    const payload = JSON.parse((res.content[0] as any).text);
+
+    expect(elapsedMs).toBeLessThan(500);
+    expect(payload.requiresDialogAction).toBe(true);
+    expect(payload.status).toBe('blocked');
+    expect(payload.dialog).toMatchObject({ type: 'prompt', message: 'Enter secret:' });
+    expect(payload.error).toContain('Enter secret:');
+    expect(executeScriptSpy).not.toHaveBeenCalled();
+  });
+
+  it('surfaces tabHandover from batchActionsTool click when a child popup opens', async () => {
+    (globalThis as any).chrome = {
+      tabs: {
+        get: vi.fn(async () => ({
+          id: 92,
+          windowId: 1,
+          active: true,
+          url: 'http://127.0.0.1/interact',
+        })),
+        query: vi.fn(async () => [
+          { id: 92, windowId: 1, active: true, url: 'http://127.0.0.1/interact' },
+        ]),
+      },
+      webNavigation: {
+        getFrame: vi.fn(async () => ({ documentId: 'doc-92', url: 'http://127.0.0.1/interact' })),
+      },
+      scripting: {
+        executeScript: vi.fn(async () => []),
+      },
+    };
+    vi.spyOn(batchActionsTool as any, 'resolveAffinityTab').mockResolvedValue({
+      id: 92,
+      windowId: 1,
+      url: 'http://127.0.0.1/interact',
+    });
+    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(undefined);
+    vi.spyOn(cdpSessionManager, 'getPendingDialogs').mockReturnValue([]);
+    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_id, _owner, fn) =>
+      fn({} as any),
+    );
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({});
+    vi.spyOn(actionWatchdog, 'waitForPageSettle').mockResolvedValue({ settled: true } as any);
+    vi.spyOn(deltaHelper, 'ensureSnapshotBaseline').mockResolvedValue(undefined as any);
+    vi.spyOn(engine, 'executeInPage').mockImplementation(async (_target, fnName) => {
+      if (fnName === 'inPageWaitForActionable') {
+        return [
+          { frameId: 0, documentId: 'doc-92', result: { success: true, x: 80, y: 90 } },
+        ] as any;
+      }
+      if (fnName === 'inPageCheckOcclusion' || fnName === 'inPageCheckPointReachable') {
+        return [
+          {
+            frameId: 0,
+            documentId: 'doc-92',
+            result: { x: 80, y: 90, occluded: false, pointToken: 'tok-92' },
+          },
+        ] as any;
+      }
+      if (fnName === 'inPageVerifyPointToken') {
+        return [{ frameId: 0, documentId: 'doc-92', result: true }] as any;
+      }
+      return [{ frameId: 0, documentId: 'doc-92', result: null }] as any;
+    });
+    vi.spyOn(unifiedLocator, 'resolveTargetLocation').mockResolvedValue({
+      success: true,
+      index: 1,
+      x: 80,
+      y: 90,
+      frameId: 0,
+      resolutionPath: 'selector',
+      tagName: 'A',
+    } as any);
+    const handover = {
+      handover: true,
+      previousTabId: 92,
+      newTabId: 99,
+      url: 'http://127.0.0.1/popup-dest',
+      title: 'Popup Destination',
+    };
+    const cancelSpy = vi.fn();
+    vi.spyOn(sessionTabAffinity, 'startHandoverTracking').mockReturnValue({
+      waitForHandover: vi.fn(async () => handover),
+      cancel: cancelSpy,
+    });
+
+    const res = await batchActionsTool.execute({
+      tabId: 92,
+      actions: [{ type: 'click', selector: '#blank-link' }],
+    });
+    const payload = JSON.parse((res.content[0] as any).text);
+
+    expect(payload.success).toBe(true);
+    expect(payload.tabHandover).toEqual(handover);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
 });

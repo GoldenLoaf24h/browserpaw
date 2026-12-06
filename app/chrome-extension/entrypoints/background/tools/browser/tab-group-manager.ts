@@ -417,11 +417,26 @@ export class TabGroupManager {
 
         const createdTabId = tab.id;
         const tabUrl = tab.url || (tab as any).pendingUrl || '';
+        const isBrowserNewTabPage =
+          tab.title === 'New Tab' ||
+          tab.title === '新标签页' ||
+          /^(chrome|edge|chrome-search):\/\//i.test(tabUrl.trim());
         const isNewTab =
           isNewTabUrl(tabUrl) ||
           tab.title === 'New Tab' ||
           tab.title === '新标签页' ||
           (!tab.url && !(tab as any).pendingUrl);
+
+        // Inherit agent ownership synchronously when a confirmed agent tab opens a child
+        // popup (target="_blank" / window.open), even if its initial URL is empty or about:blank.
+        // Browser new-tab pages remain excluded so user Ctrl+T tabs are still ejected.
+        if (
+          typeof tab.openerTabId === 'number' &&
+          !isBrowserNewTabPage &&
+          this.agentTabIds.has(tab.openerTabId)
+        ) {
+          this.registerAgentTab(createdTabId);
+        }
 
         // When agent tab creation is in progress, skip immediate ungrouping to prevent premature ejection.
         // NEVER confer ownership here based on timing alone! Concurrent user tabs opened at this moment
@@ -436,7 +451,7 @@ export class TabGroupManager {
           const isAgentManaged = await this.isAgentGroup(rawGroupId);
           if (isAgentManaged) {
             const isAgent = this.agentTabIds.has(createdTabId);
-            if (!isAgent || isNewTab) {
+            if (!isAgent || isBrowserNewTabPage) {
               console.log(
                 `[TabGroupManager] User opened tab ${createdTabId} in window ${tab.windowId}. Ejecting from agent tab group ${rawGroupId}.`,
               );

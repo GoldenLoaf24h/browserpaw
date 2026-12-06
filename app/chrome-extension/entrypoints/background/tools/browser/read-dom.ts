@@ -2,6 +2,8 @@ import { tabFaviconManager } from './tab-favicon';
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
+import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { DialogOpenedError, createDialogInterruptResponse } from '@/utils/race-cdp';
 import { executeInPage } from './in-page-engine';
 import { waitForPageSettle } from '@/utils/action-watchdog';
 import { readFastDOM } from './read-dom-fast';
@@ -90,6 +92,10 @@ export class ReadDOMTool extends BaseBrowserToolExecutor {
         return createErrorResponse(`No active tab found for browserpaw observe`);
       }
       tabFaviconManager.markTabActive(tab.id);
+      const existingDialog = cdpSessionManager.getPendingDialog(tab.id);
+      if (existingDialog) {
+        return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+      }
 
       if (args.dismissOverlays) {
         try {
@@ -109,6 +115,9 @@ export class ReadDOMTool extends BaseBrowserToolExecutor {
 
       return await readStandardDOM({ ...tab, id: tab.id }, args);
     } catch (error) {
+      if (error instanceof DialogOpenedError) {
+        return createDialogInterruptResponse(error);
+      }
       return createErrorResponse(
         `Error executing browserpaw observe: ${error instanceof Error ? error.message : String(error)}`,
       );

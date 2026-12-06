@@ -219,6 +219,10 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
 
       const runAction = async (): Promise<ToolResult> => {
         throwIfAborted(signal, 'before interact_index action');
+        const existingDialog = cdpSessionManager.getPendingDialog(tabId);
+        if (existingDialog) {
+          return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+        }
         const previousUrl = tab.url || '';
         tabFaviconManager.markTabActive(tabId);
 

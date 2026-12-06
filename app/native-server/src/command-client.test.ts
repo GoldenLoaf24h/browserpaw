@@ -1070,4 +1070,48 @@ describe('Extension version compatibility and CLI status reporting', () => {
       ['download', '--url', 'https://example.test/file', '--out', resolve('relative-download.txt')],
     ]);
   });
+
+  it('prefers concise error text over raw JSON and redacts query secrets on unknown outcomes', async () => {
+    const token = 'f'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const fakeHost = await startHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: false,
+                  status: 'unknown',
+                  requiresDialogAction: true,
+                  previousUrl: 'http://127.0.0.1:31894/interact?token=url-secret',
+                  interruptedReason:
+                    'Dialog opened on http://127.0.0.1:31894/interact?token=url-secret',
+                }),
+              },
+            ],
+          },
+        }),
+      );
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const logs: string[] = [];
+    jest
+      .spyOn(console, 'log')
+      .mockImplementation((line?: unknown) => logs.push(String(line ?? '')));
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['click', 'css:#prompt-btn', '--json'])).toBe(4);
+    const receipt = JSON.parse(logs[logs.length - 1]);
+    expect(receipt.error.code).toBe('outcome_unknown');
+    expect(receipt.error.message).toContain('Dialog opened');
+    expect(receipt.error.message).not.toContain('url-secret');
+    expect(receipt.error.message).not.toContain('"previousUrl"');
+  });
 });

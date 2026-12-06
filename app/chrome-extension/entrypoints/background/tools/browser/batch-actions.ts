@@ -41,6 +41,7 @@ import {
 } from '@/utils/screenshot-validity';
 import { startActionNetworkCapture } from '@/utils/action-network-capture';
 import { startActionNetworkObservation } from '@/utils/passive-network-observation';
+import { sessionTabAffinity, type TabHandoverInfo } from '@/utils/session-tab-affinity';
 import { performPhysicalFill } from './fill-core';
 import {
   type NativeChoiceExpectation,
@@ -219,6 +220,11 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
     let completedSteps = 0;
     let stopDocumentWatch: (() => void) | undefined;
     let disposeBatchCapture: (() => void) | undefined;
+    let handoverTracker: ReturnType<typeof sessionTabAffinity.startHandoverTracking> | null = null;
+    const cancelHandoverTracker = () => {
+      handoverTracker?.cancel();
+      handoverTracker = null;
+    };
     try {
       const tab = await this.resolveAffinityTab({
         tabId: args.tabId,
@@ -312,6 +318,15 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
 
         const batchNetCapture = startActionNetworkObservation(tabId, args, signal);
         disposeBatchCapture = batchNetCapture.dispose;
+        const hasClickAction = actions.some(
+          (actionItem) =>
+            actionItem && (actionItem.type === 'click' || actionItem.type === 'double_click'),
+        );
+        handoverTracker = hasClickAction
+          ? sessionTabAffinity.startHandoverTracking(tabId, args.sessionId || args.sessionContext, {
+              windowId: args.windowId,
+            })
+          : null;
 
         actionsLoop: for (let i = 0; i < actions.length; i++) {
           if (signal?.aborted) {
@@ -1315,12 +1330,16 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           } catch (stepErr) {
             itemNetCapture.dispose();
             batchNetCapture.dispose();
-            const latePendingDialog =
-              !(stepErr instanceof DialogOpenedError) && isCdpOutcomeUncertainError(stepErr)
-                ? cdpSessionManager.getPendingDialog(tabId)
-                : undefined;
+            const latePendingDialog = !(stepErr instanceof DialogOpenedError)
+              ? cdpSessionManager.getPendingDialog(tabId)
+              : undefined;
             const effectiveStepErr = latePendingDialog
-              ? new DialogOpenedError(latePendingDialog, 'after')
+              ? new DialogOpenedError(
+                  latePendingDialog,
+                  stepDispatchedCount > 0 || isCdpOutcomeUncertainError(stepErr)
+                    ? 'after'
+                    : 'before',
+                )
               : stepErr;
             if (effectiveStepErr instanceof DialogOpenedError) {
               dialogInterrupt = effectiveStepErr;
@@ -1432,11 +1451,23 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
         if (interruptedReason) {
           batchNetCapture.dispose();
         }
-        const batchNetResult = await batchNetCapture.waitForResult();
+        const [batchNetResult, initialHandover] = await Promise.all([
+          batchNetCapture.waitForResult(),
+          handoverTracker && !interruptedReason && !dialogInterrupt
+            ? handoverTracker.waitForHandover(150)
+            : Promise.resolve(null),
+        ]);
 
         const postSignature =
-          interruptionCode || dialogInterrupt ? null : await sampleActionSignature(tabId);
+          interruptionCode || dialogInterrupt || cdpSessionManager.getPendingDialog(tabId)
+            ? null
+            : await sampleActionSignature(tabId);
         const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
+        const tabHandover: TabHandoverInfo | null =
+          initialHandover ??
+          (handoverTracker && !interruptedReason && !dialogInterrupt
+            ? await handoverTracker.waitForHandover(0)
+            : null);
 
         const totalCompleted = completedSteps;
         const executedActions = actionResults.length;
@@ -1453,6 +1484,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           executedActions?: number;
           occludedBy?: string;
           recordedLocator?: RecordedLocator;
+          tabHandover?: TabHandoverInfo;
         } = {
           success: !interruptionCode && totalCompleted === actions.length,
           status: unknownOutcome
@@ -1493,6 +1525,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           settle: batchSettle,
           spaDriftNotice,
           ...(batchNetResult ? { networkResult: batchNetResult } : {}),
+          ...(tabHandover ? { tabHandover } : {}),
           ...(typeof networkSettled === 'boolean' ? { networkSettled } : {}),
           ...(Object.keys(extractedData).length > 0 ? { extractedData } : {}),
           ...(assertions.length > 0 ? { assertions } : {}),
@@ -1531,7 +1564,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                 text: JSON.stringify({
                   ...batchResult,
                   ...dialogPayload,
-                  status: unknownOutcome ? 'unknown' : 'partial',
+                  status: unknownOutcome ? 'unknown' : completedSteps > 0 ? 'partial' : 'blocked',
+                  error: dialogPayload.error || interruptedReason,
                   retry: false,
                   requestDispatched:
                     dispatchedActions > 0 || dialogInterrupt.dispatchStage !== 'before',
@@ -1590,6 +1624,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
         },
       );
     } finally {
+      cancelHandoverTracker();
       stopDocumentWatch?.();
       disposeBatchCapture?.();
     }

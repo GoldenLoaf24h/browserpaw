@@ -20,6 +20,7 @@ export const AGENT_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width=
 export const AGENT_FAVICON_DATA_URL = 'data:image/svg+xml,' + encodeURIComponent(AGENT_FAVICON_SVG);
 
 import { isRestrictedChromeUrl } from '@/utils/restricted-url';
+import { cdpSessionManager } from '@/utils/cdp-session-manager';
 
 export class TabFaviconManager {
   private static instance: TabFaviconManager | null = null;
@@ -113,6 +114,9 @@ export class TabFaviconManager {
    */
   public async setAgentFavicon(tabId: number): Promise<boolean> {
     if (typeof chrome === 'undefined' || !chrome.scripting?.executeScript) {
+      return false;
+    }
+    if (cdpSessionManager.getPendingDialog(tabId)) {
       return false;
     }
 

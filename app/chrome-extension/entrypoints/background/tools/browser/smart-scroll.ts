@@ -94,6 +94,10 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
       }
 
       const tabId = tab.id;
+      const existingDialog = cdpSessionManager.getPendingDialog(tabId);
+      if (existingDialog) {
+        return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+      }
 
       return await sessionTabAffinity.runSerialized(tabId, async () => {
         const direction: SmartScrollDirection = args.direction || 'down';

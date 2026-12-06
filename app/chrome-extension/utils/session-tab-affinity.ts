@@ -11,6 +11,14 @@ import {
 const STORAGE_KEY = 'session_tab_affinity_map';
 const STORAGE_LINEAGE_KEY = 'session_tab_affinity_lineage';
 
+function isBrowserNewTabPage(url?: string, title?: string): boolean {
+  if (title === 'New Tab' || title === '新标签页') return true;
+  if (typeof url === 'string' && /^(chrome|edge|chrome-search):\/\//i.test(url.trim())) {
+    return true;
+  }
+  return false;
+}
+
 export interface TabHandoverInfo {
   handover: boolean;
   previousTabId: number;
@@ -366,6 +374,7 @@ export class SessionTabAffinityManager {
   ): TabHandoverTracker {
     const effectiveSessionId = sessionId;
     const navConfirmedChildTabIds = new Set<number>();
+    const confirmedChildTabs = new Map<number, chrome.tabs.Tab>();
     let detectedChildTab: chrome.tabs.Tab | null = null;
     let isCancelled = false;
     let handoverResolved = false;
@@ -387,36 +396,37 @@ export class SessionTabAffinityManager {
         tab.id === parentTabId
       )
         return;
-      if (
-        isNewTabUrl(tab.url || (tab as any).pendingUrl) ||
-        tab.title === 'New Tab' ||
-        tab.title === '新标签页'
-      )
-        return;
+      const tabUrl = tab.url || (tab as any).pendingUrl;
+      if (isBrowserNewTabPage(tabUrl, tab.title)) return;
 
       const isDirectOpener = tab.openerTabId === parentTabId;
       const isNavConfirmed = navConfirmedChildTabIds.has(tab.id);
+      const isTrackedChild = confirmedChildTabs.has(tab.id);
 
-      if (isDirectOpener || isNavConfirmed) {
+      if (isDirectOpener || isNavConfirmed || isTrackedChild) {
         // Strict ownership: only confirmed agent parents pass ownership to children
         if (tabGroupManager.isAgentTab(parentTabId)) {
           tabGroupManager.registerAgentTab(tab.id);
         }
 
-        // Record lineage (for session affinity routing, independent of ownership)
-        this.tabLineage.set(tab.id, {
-          parentTabId,
-          createdAt: Date.now(),
-          active: activated,
-          url: tab.url,
-          title: tab.title,
-          sessionId: effectiveSessionId,
-        });
-        this.persistState();
+        confirmedChildTabs.set(tab.id, { ...confirmedChildTabs.get(tab.id), ...tab });
 
-        if (activated) {
-          detectedChildTab = tab;
-          notifyWaiters();
+        if (!isNewTabUrl(tabUrl)) {
+          // Record lineage (for session affinity routing, independent of ownership)
+          this.tabLineage.set(tab.id, {
+            parentTabId,
+            createdAt: Date.now(),
+            active: activated,
+            url: tab.url,
+            title: tab.title,
+            sessionId: effectiveSessionId,
+          });
+          this.persistState();
+
+          if (activated || !isCreated) {
+            detectedChildTab = tab;
+            notifyWaiters();
+          }
         }
       }
     };
@@ -462,12 +472,27 @@ export class SessionTabAffinityManager {
           .catch(() => {});
       }
     };
+    const onUpdated = (
+      updatedTabId: number,
+      _changeInfo: chrome.tabs.TabChangeInfo,
+      tab: chrome.tabs.Tab,
+    ) => {
+      if (isCancelled || handoverResolved || !tab || typeof tab.id !== 'number') return;
+      if (
+        confirmedChildTabs.has(updatedTabId) ||
+        navConfirmedChildTabIds.has(updatedTabId) ||
+        tab.openerTabId === parentTabId
+      ) {
+        listener(tab, Boolean(tab.active), false);
+      }
+    };
 
     const onRemoved = (removedTabId: number) => {
       if (removedTabId === parentTabId) {
         cancel();
       } else {
         navConfirmedChildTabIds.delete(removedTabId);
+        confirmedChildTabs.delete(removedTabId);
         if (detectedChildTab && detectedChildTab.id === removedTabId) {
           detectedChildTab = null;
         }
@@ -482,6 +507,7 @@ export class SessionTabAffinityManager {
       if (chrome.tabs) {
         chrome.tabs.onCreated?.addListener?.(onCreated);
         chrome.tabs.onActivated?.addListener?.(onActivated);
+        chrome.tabs.onUpdated?.addListener?.(onUpdated);
         chrome.tabs.onRemoved?.addListener?.(onRemoved);
       }
     }
@@ -497,15 +523,17 @@ export class SessionTabAffinityManager {
         if (chrome.tabs) {
           chrome.tabs.onCreated?.removeListener?.(onCreated);
           chrome.tabs.onActivated?.removeListener?.(onActivated);
+          chrome.tabs.onUpdated?.removeListener?.(onUpdated);
           chrome.tabs.onRemoved?.removeListener?.(onRemoved);
         }
       }
     };
 
     const waitForHandover = async (timeoutMs = 1200): Promise<TabHandoverInfo | null> => {
+      if (isCancelled || handoverResolved) return null;
       const deadline = Date.now() + timeoutMs;
       while (true) {
-        if (isCancelled) return null;
+        if (isCancelled || handoverResolved) return null;
         if (detectedChildTab && typeof detectedChildTab.id === 'number') {
           break;
         }
@@ -518,14 +546,8 @@ export class SessionTabAffinityManager {
           for (const cid of [...navConfirmedChildTabIds]) {
             try {
               const cTab = await chrome.tabs.get(cid);
-              if (
-                cTab &&
-                cTab.active &&
-                !isNewTabUrl(cTab.url || (cTab as any).pendingUrl) &&
-                cTab.title !== 'New Tab' &&
-                cTab.title !== '新标签页'
-              ) {
-                listener(cTab, true, false);
+              if (cTab && !isBrowserNewTabPage(cTab.url || (cTab as any).pendingUrl, cTab.title)) {
+                listener(cTab, Boolean(cTab.active), false);
                 if (detectedChildTab) break;
               }
             } catch {}
@@ -550,6 +572,13 @@ export class SessionTabAffinityManager {
       }
 
       if (isCancelled) return null;
+      if (!detectedChildTab && confirmedChildTabs.size > 0) {
+        const candidates = [...confirmedChildTabs.values()];
+        detectedChildTab =
+          candidates.find((candidate) => candidate.active) ??
+          candidates[candidates.length - 1] ??
+          null;
+      }
       if (detectedChildTab && typeof detectedChildTab.id === 'number') {
         handoverResolved = true;
         const childId = detectedChildTab.id;
@@ -595,7 +624,13 @@ export class SessionTabAffinityManager {
           }
         }
 
-        if (isNewTabUrl(finalUrl) || finalTitle === 'New Tab' || finalTitle === '新标签页') {
+        if (isNewTabUrl(finalUrl) || isBrowserNewTabPage(finalUrl, finalTitle)) {
+          if (
+            !isBrowserNewTabPage(finalUrl, finalTitle) &&
+            tabGroupManager.isAgentTab(parentTabId)
+          ) {
+            tabGroupManager.registerAgentTab(childId);
+          }
           return null;
         }
         this.handleChildTabActivated(

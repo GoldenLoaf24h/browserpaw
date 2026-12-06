@@ -25,7 +25,11 @@ import { checkForCliUpdate, maybeDelegateToManagedCli } from './cli-update';
 import { readBridgeToken } from './server/token';
 import { pruneOutput } from './output-retention';
 import { isOfflineRecipeCommand } from './command-utils';
-import { isDiagnosticCommand, protectDiagnosticResult } from './diagnostic-redaction';
+import {
+  isDiagnosticCommand,
+  protectDiagnosticResult,
+  redactDiagnosticText,
+} from './diagnostic-redaction';
 import { appendEventLog } from './event-log';
 import type { CallToolResult } from 'chrome-mcp-shared';
 
@@ -1291,13 +1295,18 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       ? (protectDiagnosticResult(command, result as CallToolResult) as BackendResult)
       : result;
     const data = resultData(displayResult);
-    const errorText =
-      typeof data?.error === 'string'
+    const rawErrorText =
+      typeof data?.error === 'string' && data.error.trim()
         ? data.error
-        : String(
-            displayResult.content?.find((block) => block.type === 'text')?.text ??
-              'Browser operation failed.',
-          );
+        : typeof data?.interruptedReason === 'string' && data.interruptedReason.trim()
+          ? data.interruptedReason
+          : typeof data?.message === 'string' && data.message.trim()
+            ? data.message
+            : String(
+                displayResult.content?.find((block) => block.type === 'text')?.text ??
+                  'Browser operation failed.',
+              );
+    const errorText = redactDiagnosticText(rawErrorText);
     let view: Fields;
     try {
       view = await saveOutput(result, command, requestId);

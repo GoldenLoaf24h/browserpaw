@@ -632,7 +632,7 @@ export async function captureFullPageScreenshot(
   // width that is actually visible and report the shortfall as coverage.
   const stitchWidthPx = Math.max(1, Math.min(totalWidthPx, Math.round(viewportWidthCss * dpr)));
 
-  const capturedParts: { dataUrl: string; y: number }[] = [];
+  const capturedParts: { dataUrl: string; y: number; bitmap?: ImageBitmap }[] = [];
   let currentScrollYCss = 0;
   let capturedHeightPx = 0;
   let partIndex = 0;
@@ -646,6 +646,7 @@ export async function captureFullPageScreenshot(
       warmupResp?.canScroll !== false &&
       typeof transport.captureBeyondViewportPng === 'function'
     ) {
+      const fastParts: { dataUrl: string; y: number; bitmap?: ImageBitmap }[] = [];
       try {
         const targetTab = await resolveTargetTab(tabId);
         const clipWidthCss = Math.max(1, Math.min(totalWidthCss, viewportWidthCss));
@@ -653,7 +654,6 @@ export async function captureFullPageScreenshot(
           viewportHeightCss,
           Math.floor(MAX_CDP_CHUNK_PHYSICAL_PX / Math.max(1, dpr)),
         );
-        const fastParts: { dataUrl: string; y: number }[] = [];
         let yCss = 0;
         let fastCapturedHeightPx = 0;
         let fastPartIndex = 0;
@@ -675,10 +675,9 @@ export async function captureFullPageScreenshot(
             throw new Error('CDP beyond-viewport full-page chunk returned empty data');
           }
           const yOffsetPx = Math.round(yCss * dpr);
-          fastParts.push({ dataUrl, y: yOffsetPx });
           const imgForHeight = await createImageBitmapFromUrl(dataUrl);
           const effectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
-          imgForHeight.close?.();
+          fastParts.push({ dataUrl, y: yOffsetPx, bitmap: imgForHeight });
           fastCapturedHeightPx = yOffsetPx + effectiveHeightPx;
           yCss += chunkHeightCss;
           fastPartIndex++;
@@ -694,6 +693,10 @@ export async function captureFullPageScreenshot(
           );
         }
       } catch (cdpFastErr) {
+        for (const part of fastParts) {
+          part.bitmap?.close?.();
+          part.bitmap = undefined;
+        }
         transport.logInfo(
           `CDP captureBeyondViewport full-page fast path fell back to scroll-stitch: ${
             cdpFastErr instanceof Error ? cdpFastErr.message : String(cdpFastErr)
@@ -901,7 +904,10 @@ export async function captureFullPageScreenshot(
   }
 
   let outputCanvas: any;
-  if (typeof OffscreenCanvas !== 'undefined') {
+  if (
+    typeof OffscreenCanvas !== 'undefined' &&
+    (targetWidthCss !== finalCanvas.width || targetHeightCss !== finalCanvas.height)
+  ) {
     outputCanvas = new OffscreenCanvas(targetWidthCss, targetHeightCss);
     const ctx = outputCanvas.getContext('2d');
     if (ctx) {
@@ -918,7 +924,10 @@ export async function captureFullPageScreenshot(
   const finalDataUrl = await canvasToDataURL(outputCanvas, targetMime, qualityFraction);
   let fullResolutionDataUrl: string | undefined;
   if (options.savePng === true || options.saveToDisk === true) {
-    fullResolutionDataUrl = await canvasToDataURL(finalCanvas, 'image/png');
+    fullResolutionDataUrl =
+      format === 'png' && outputCanvas === finalCanvas
+        ? finalDataUrl
+        : await canvasToDataURL(finalCanvas, 'image/png');
   }
 
   return {

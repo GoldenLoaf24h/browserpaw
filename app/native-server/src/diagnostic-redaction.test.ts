@@ -120,6 +120,7 @@ describe('diagnostic result redaction', () => {
           ? diagnostic({ request })
           : diagnostic({
               tabUrl: 'https://example.test/?email=a%40b',
+              tabTitle: '127.0.0.1:31894/interact?search=private-query&token=opaque-fixture',
               commonRequestHeaders: {
                 Referer: 'https://example.test/inbox?search=private-query',
               },
@@ -134,6 +135,9 @@ describe('diagnostic result redaction', () => {
         'https://example.test/path?token=<redacted>&email=<redacted>&view=<redacted>',
       );
       expect(json).toContain('https://example.test/search?q=<redacted>&token=<redacted>');
+      if (action === 'stop') {
+        expect(json).toContain('127.0.0.1:31894/interact?search=<redacted>&token=<redacted>');
+      }
       expect(json).toContain('https://example.test');
     },
   );

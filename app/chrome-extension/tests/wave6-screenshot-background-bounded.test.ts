@@ -226,6 +226,9 @@ describe('Chunked CDP captureBeyondViewport fast path and single-session wake-up
       captureBeyondViewport: true,
       clip: { x: 0, y: 8000, width: 1200, height: 7000, scale: 1 },
     });
+    // Once screencast has woken the background compositor, each large beyond-viewport
+    // chunk uses a single bounded 8000ms call instead of firing a sacrificial 1500ms retry.
+    expect(shots.map((call) => call[3])).toEqual([8000, 8000]);
     expect(cdpSessionManager.withSession).toHaveBeenCalledTimes(1);
     expect(
       sendDebuggerCommand.mock.calls.filter((call) => call[1] === 'Page.startScreencast'),
@@ -307,6 +310,79 @@ describe('Chunked CDP captureBeyondViewport fast path and single-session wake-up
         (call) => (call[1] as any)?.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
       ),
     ).toHaveLength(2);
+  });
+
+  it('falls back to bounded warmup/retry for background beyond-viewport capture only when screencast wake-up fails', async () => {
+    (chrome.tabs as any).get = vi.fn().mockResolvedValue(backgroundTab());
+    let captureAttempt = 0;
+    const sendDebuggerCommand = vi
+      .spyOn(cdpSessionManager, 'sendDebuggerCommand')
+      .mockImplementation(async (_tabId: number, method: string) => {
+        if (method === 'Page.startScreencast') throw new Error('screencast unavailable');
+        if (method === 'Page.captureScreenshot') {
+          captureAttempt += 1;
+          if (captureAttempt === 1) throw timeoutError(WARMUP_MS);
+          return { data: PNG_BASE64, mimeType: 'image/png' } as any;
+        }
+        throw new Error(`Unexpected CDP call: ${method}`);
+      });
+
+    const result = await (screenshotTool as any).captureBeyondViewportPng(backgroundTab(), {
+      x: 0,
+      y: 0,
+      width: 1200,
+      height: 8000,
+      scale: 1,
+    });
+
+    expect(result).toBe(`data:image/png;base64,${PNG_BASE64}`);
+    expect(captureCalls(sendDebuggerCommand).map((call) => call[3])).toEqual([WARMUP_MS, RETRY_MS]);
+  });
+
+  it('reuses pre-decoded bitmaps in stitchImages without re-decoding tile data URLs', async () => {
+    vi.restoreAllMocks();
+    class LocalCanvas {
+      public drawCalls = 0;
+      constructor(
+        public width: number,
+        public height: number,
+      ) {}
+      getContext() {
+        return {
+          fillStyle: '',
+          fillRect: vi.fn(),
+          drawImage: () => {
+            this.drawCalls += 1;
+          },
+        };
+      }
+    }
+    vi.stubGlobal('OffscreenCanvas', LocalCanvas);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const close1 = vi.fn();
+    const close2 = vi.fn();
+
+    const canvas = (await imageUtils.stitchImages(
+      [
+        {
+          dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+          y: 0,
+          bitmap: { width: 1200, height: 8000, close: close1 } as any,
+        },
+        {
+          dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+          y: 8000,
+          bitmap: { width: 1200, height: 7000, close: close2 } as any,
+        },
+      ],
+      1200,
+      15000,
+    )) as unknown as LocalCanvas;
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(canvas.drawCalls).toBe(2);
+    expect(close1).toHaveBeenCalledTimes(1);
+    expect(close2).toHaveBeenCalledTimes(1);
   });
 
   it('forces helper re-injection when sendToHelperWithRetry receives an undefined main-frame response', async () => {

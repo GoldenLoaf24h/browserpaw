@@ -55,6 +55,7 @@ export {
 
 const BACKGROUND_CAPTURE_WARMUP_TIMEOUT_MS = 1500;
 const BACKGROUND_CAPTURE_RETRY_TIMEOUT_MS = 5000;
+const BACKGROUND_BEYOND_CAPTURE_TIMEOUT_MS = 8000;
 const ACTIVE_BEYOND_CAPTURE_TIMEOUT_MS = 10_000;
 const BACKGROUND_SCREENCAST_CONTROL_TIMEOUT_MS = 1000;
 const BACKGROUND_SCREENCAST_WAKEUP_PARAMS = {
@@ -1347,24 +1348,27 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     );
   }
 
-  private activeBackgroundCaptureCounts = new Map<number, number>();
+  private activeBackgroundCaptureCounts = new Map<
+    number,
+    { count: number; screencastStarted: boolean }
+  >();
 
   private async withBackgroundCompositorWakeup<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
-    const existingCount = this.activeBackgroundCaptureCounts.get(tabId) ?? 0;
-    if (existingCount > 0) {
-      this.activeBackgroundCaptureCounts.set(tabId, existingCount + 1);
+    const existing = this.activeBackgroundCaptureCounts.get(tabId);
+    if (existing && existing.count > 0) {
+      existing.count += 1;
       try {
         return await fn();
       } finally {
-        const remaining = (this.activeBackgroundCaptureCounts.get(tabId) ?? 1) - 1;
-        if (remaining <= 0) this.activeBackgroundCaptureCounts.delete(tabId);
-        else this.activeBackgroundCaptureCounts.set(tabId, remaining);
+        existing.count -= 1;
+        if (existing.count <= 0) this.activeBackgroundCaptureCounts.delete(tabId);
       }
     }
 
     const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
     let screencastStarted = false;
-    this.activeBackgroundCaptureCounts.set(tabId, 1);
+    const state = { count: 1, screencastStarted: false };
+    this.activeBackgroundCaptureCounts.set(tabId, state);
     try {
       try {
         await cdpSessionManager.sendDebuggerCommand(
@@ -1374,14 +1378,14 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           BACKGROUND_SCREENCAST_CONTROL_TIMEOUT_MS,
         );
         screencastStarted = true;
+        state.screencastStarted = true;
       } catch {
         // Best-effort compositor wake-up; continue with bounded capture if unavailable.
       }
       return await fn();
     } finally {
-      const remaining = (this.activeBackgroundCaptureCounts.get(tabId) ?? 1) - 1;
-      if (remaining <= 0) this.activeBackgroundCaptureCounts.delete(tabId);
-      else this.activeBackgroundCaptureCounts.set(tabId, remaining);
+      state.count -= 1;
+      if (state.count <= 0) this.activeBackgroundCaptureCounts.delete(tabId);
       if (screencastStarted) {
         await cdpSessionManager
           .sendDebuggerCommand(
@@ -1422,15 +1426,25 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       clip,
     };
     const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
-    const runCapture = async () =>
-      isBackground
-        ? this.sendBoundedCaptureScreenshot(tabId, params)
-        : cdpSessionManager.sendDebuggerCommand(
-            tabId,
-            'Page.captureScreenshot',
-            params,
-            ACTIVE_BEYOND_CAPTURE_TIMEOUT_MS,
-          );
+    const runCapture = async () => {
+      if (!isBackground) {
+        return cdpSessionManager.sendDebuggerCommand(
+          tabId,
+          'Page.captureScreenshot',
+          params,
+          ACTIVE_BEYOND_CAPTURE_TIMEOUT_MS,
+        );
+      }
+      if (this.activeBackgroundCaptureCounts.get(tabId)?.screencastStarted) {
+        return cdpSessionManager.sendDebuggerCommand(
+          tabId,
+          'Page.captureScreenshot',
+          params,
+          BACKGROUND_BEYOND_CAPTURE_TIMEOUT_MS,
+        );
+      }
+      return this.sendBoundedCaptureScreenshot(tabId, params);
+    };
 
     const shot: any = this.activeBackgroundCaptureCounts.has(tabId)
       ? await runCapture()

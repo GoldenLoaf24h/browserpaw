@@ -154,6 +154,9 @@ export async function dispatchMousePressRelease(
 export function createDialogInterruptResponse(err: DialogOpenedError | DialogInfo) {
   const dialog = err instanceof DialogOpenedError ? err.dialog : err;
   const dispatchUnknown = !(err instanceof DialogOpenedError) || err.dispatchStage !== 'before';
+  const errorMessage = dispatchUnknown
+    ? `Dialog opened (${dialog.type}): ${dialog.message}`
+    : `Blocked by open ${dialog.type} dialog: ${dialog.message}`;
   return {
     content: [
       {
@@ -161,6 +164,7 @@ export function createDialogInterruptResponse(err: DialogOpenedError | DialogInf
         text: JSON.stringify({
           success: false,
           status: dispatchUnknown ? 'unknown' : 'blocked',
+          error: errorMessage,
           retry: !dispatchUnknown,
           interaction: {
             execution: {

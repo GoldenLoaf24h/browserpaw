@@ -38,7 +38,7 @@ export const MAX_CANVAS_AREA = 268435456;
  * @returns Stitched canvas
  */
 export async function stitchImages(
-  parts: { dataUrl: string; y: number }[],
+  parts: { dataUrl: string; y: number; bitmap?: ImageBitmap }[],
   totalWidthPx: number,
   totalHeightPx: number,
 ): Promise<OffscreenCanvas> {
@@ -47,18 +47,17 @@ export async function stitchImages(
   // right. Probe the first slice and stitch at the width that was actually
   // captured; the caller reports the resulting coverage.
   let contentWidthPx = Math.max(1, Math.round(totalWidthPx));
+  let firstBitmap: ImageBitmap | null = null;
   if (parts.length > 0) {
-    let probe: ImageBitmap | null = null;
     try {
-      probe = await createImageBitmapFromUrl(parts[0].dataUrl);
+      const probe = parts[0].bitmap ?? (await createImageBitmapFromUrl(parts[0].dataUrl));
+      if (!parts[0].bitmap) firstBitmap = probe;
       const probeWidth = Number(probe.width);
       if (Number.isFinite(probeWidth) && probeWidth > 0) {
         contentWidthPx = Math.min(contentWidthPx, Math.round(probeWidth));
       }
     } catch {
       // Keep the requested width; individual parts are still clipped to it.
-    } finally {
-      if (probe && typeof probe.close === 'function') probe.close();
     }
   }
 
@@ -79,6 +78,13 @@ export async function stitchImages(
   }
 
   if (typeof OffscreenCanvas === 'undefined') {
+    if (firstBitmap && typeof firstBitmap.close === 'function') firstBitmap.close();
+    for (const part of parts) {
+      if (part.bitmap && typeof part.bitmap.close === 'function') {
+        part.bitmap.close();
+        part.bitmap = undefined;
+      }
+    }
     return {
       width: safeWidth,
       height: safeHeight,
@@ -86,52 +92,73 @@ export async function stitchImages(
     } as any;
   }
 
-  const canvas = new OffscreenCanvas(safeWidth, safeHeight);
-  const ctx = canvas.getContext('2d');
+  try {
+    const canvas = new OffscreenCanvas(safeWidth, safeHeight);
+    const ctx = canvas.getContext('2d');
 
-  if (!ctx) {
-    throw new Error('Unable to get canvas context');
-  }
+    if (!ctx) {
+      throw new Error('Unable to get canvas context');
+    }
 
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  for (const part of parts) {
-    let img: ImageBitmap | null = null;
-    try {
-      img = await createImageBitmapFromUrl(part.dataUrl);
-      const sx = 0;
-      const sy = 0;
-      const sWidth = img.width;
-      let sHeight = img.height;
-
-      if (scale === 1.0) {
-        const dy = Math.round(part.y);
-        if (dy + sHeight > safeHeight) {
-          sHeight = safeHeight - dy;
+    for (let index = 0; index < parts.length; index++) {
+      const part = parts[index];
+      let img: ImageBitmap | null = null;
+      try {
+        if (part.bitmap) {
+          img = part.bitmap;
+          part.bitmap = undefined;
+        } else if (index === 0 && firstBitmap) {
+          img = firstBitmap;
+          firstBitmap = null;
+        } else {
+          img = await createImageBitmapFromUrl(part.dataUrl);
         }
-        if (sHeight <= 0) continue;
-        const dw = Math.min(sWidth, safeWidth);
-        ctx.drawImage(img, sx, sy, dw, sHeight, 0, dy, dw, sHeight);
-      } else {
-        const dy = Math.round(part.y * scale);
-        const dw = Math.min(Math.round(sWidth * scale), safeWidth);
-        let dh = Math.round(sHeight * scale);
-        if (dy + dh > safeHeight) {
-          dh = safeHeight - dy;
+        const sx = 0;
+        const sy = 0;
+        const sWidth = img.width;
+        let sHeight = img.height;
+
+        if (scale === 1.0) {
+          const dy = Math.round(part.y);
+          if (dy + sHeight > safeHeight) {
+            sHeight = safeHeight - dy;
+          }
+          if (sHeight <= 0) continue;
+          const dw = Math.min(sWidth, safeWidth);
+          ctx.drawImage(img, sx, sy, dw, sHeight, 0, dy, dw, sHeight);
+        } else {
+          const dy = Math.round(part.y * scale);
+          const dw = Math.min(Math.round(sWidth * scale), safeWidth);
+          let dh = Math.round(sHeight * scale);
+          if (dy + dh > safeHeight) {
+            dh = safeHeight - dy;
+          }
+          if (dh <= 0) continue;
+          ctx.drawImage(img, sx, sy, sWidth, sHeight, 0, dy, dw, dh);
         }
-        if (dh <= 0) continue;
-        ctx.drawImage(img, sx, sy, sWidth, sHeight, 0, dy, dw, dh);
+      } catch (error) {
+        console.error('Error stitching image part:', error, part);
+      } finally {
+        if (img && typeof img.close === 'function') {
+          img.close();
+        }
       }
-    } catch (error) {
-      console.error('Error stitching image part:', error, part);
-    } finally {
-      if (img && typeof img.close === 'function') {
-        img.close();
+    }
+    return canvas;
+  } finally {
+    if (firstBitmap && typeof firstBitmap.close === 'function') {
+      firstBitmap.close();
+    }
+    for (const part of parts) {
+      if (part.bitmap && typeof part.bitmap.close === 'function') {
+        part.bitmap.close();
+        part.bitmap = undefined;
       }
     }
   }
-  return canvas;
 }
 
 /**

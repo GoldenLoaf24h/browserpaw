@@ -15,6 +15,11 @@ const networkUrlCommands = new Set(['network list', 'network stop', 'network sho
 const networkUrlFields = new Set([
   'url',
   'taburl',
+  'tabtitle',
+  'frameurl',
+  'documenturl',
+  'initiator',
+  'redirecturl',
   'referer',
   'referrer',
   'origin',
