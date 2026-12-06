@@ -545,9 +545,19 @@ describe('screenshot tab binding', () => {
     vi.spyOn(currentCdpSessionManager, 'withSession').mockImplementation(
       async (_tabId, _caller, fn) => fn({} as any),
     );
-    const sendCommand = vi
-      .spyOn(currentCdpSessionManager, 'sendCommand')
-      .mockResolvedValue({ data: 'target-bound' } as any);
+    const sendDebuggerCommand = vi
+      .spyOn(currentCdpSessionManager, 'sendDebuggerCommand')
+      .mockImplementation(async (_tabId, method) => {
+        if (method === 'Page.getLayoutMetrics') {
+          return {
+            cssVisualViewport: { clientWidth: 1200, clientHeight: 800, pageX: 0, pageY: 0 },
+          } as any;
+        }
+        if (method === 'Page.captureScreenshot') {
+          return { data: 'target-bound' } as any;
+        }
+        return {} as any;
+      });
 
     const dataUrl = await (screenshotTool as any).captureTabPng({
       id: 1,
@@ -557,10 +567,17 @@ describe('screenshot tab binding', () => {
 
     expect(dataUrl).toBe('data:image/png;base64,target-bound');
     expect(captureVisibleTab).not.toHaveBeenCalled();
-    expect(sendCommand).toHaveBeenCalledWith(1, 'Page.captureScreenshot', {
-      format: 'png',
-      fromSurface: true,
-    });
+    expect(sendDebuggerCommand).toHaveBeenCalledWith(
+      1,
+      'Page.captureScreenshot',
+      {
+        format: 'png',
+        captureBeyondViewport: false,
+        fromSurface: true,
+        clip: { x: 0, y: 0, width: 1200, height: 800, scale: 1 },
+      },
+      1500,
+    );
   });
 });
 

@@ -23,7 +23,9 @@ const injectedScriptsCache = new Map<number, Set<string>>();
 
 function isMissingContentScriptReceiver(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /Could not establish connection|Receiving end does not exist/i.test(message);
+  return /Could not establish connection|Receiving end does not exist|message port closed before a response was received/i.test(
+    message,
+  );
 }
 
 if (typeof chrome !== 'undefined' && chrome.tabs) {
@@ -127,54 +129,56 @@ export abstract class BaseBrowserToolExecutor implements ToolExecutor {
     }
 
     // check if script is already injected
-    try {
-      const pingAction = pingActionForFiles(files);
-      const pingFrameId = frameIds?.[0];
-      let pingTimeoutId: ReturnType<typeof setTimeout> | undefined;
-      let response: any;
+    if (!injectImmediately) {
       try {
-        const pingPromise =
-          typeof pingFrameId === 'number'
-            ? chrome.tabs.sendMessage(tabId, { action: pingAction }, { frameId: pingFrameId })
-            : chrome.tabs.sendMessage(tabId, { action: pingAction });
+        const pingAction = pingActionForFiles(files);
+        const pingFrameId = frameIds?.[0];
+        let pingTimeoutId: ReturnType<typeof setTimeout> | undefined;
+        let response: any;
+        try {
+          const pingPromise =
+            typeof pingFrameId === 'number'
+              ? chrome.tabs.sendMessage(tabId, { action: pingAction }, { frameId: pingFrameId })
+              : chrome.tabs.sendMessage(tabId, { action: pingAction });
 
-        const timeoutPromise = new Promise((_, reject) => {
-          pingTimeoutId = setTimeout(
-            () => reject(new Error(`${pingAction} Ping action to tab ${tabId} timed out`)),
-            PING_TIMEOUT_MS,
+          const timeoutPromise = new Promise((_, reject) => {
+            pingTimeoutId = setTimeout(
+              () => reject(new Error(`${pingAction} Ping action to tab ${tabId} timed out`)),
+              PING_TIMEOUT_MS,
+            );
+          });
+
+          response = await Promise.race([pingPromise, timeoutPromise]);
+        } finally {
+          if (pingTimeoutId !== undefined) {
+            clearTimeout(pingTimeoutId);
+          }
+        }
+
+        if (response && response.status === 'pong') {
+          console.log(
+            `pong received for action '${pingAction}' in tab ${tabId}. Assuming script is active.`,
           );
-        });
-
-        response = await Promise.race([pingPromise, timeoutPromise]);
-      } finally {
-        if (pingTimeoutId !== undefined) {
-          clearTimeout(pingTimeoutId);
+          let set = injectedScriptsCache.get(tabId);
+          if (!set) {
+            set = new Set();
+            injectedScriptsCache.set(tabId, set);
+          }
+          set.add(cacheKey);
+          return;
+        } else if (response !== undefined) {
+          console.warn(`Unexpected ping response in tab ${tabId}:`, response);
         }
-      }
-
-      if (response && response.status === 'pong') {
-        console.log(
-          `pong received for action '${pingAction}' in tab ${tabId}. Assuming script is active.`,
-        );
-        let set = injectedScriptsCache.get(tabId);
-        if (!set) {
-          set = new Set();
-          injectedScriptsCache.set(tabId, set);
+      } catch (error) {
+        // A missing receiver is the normal result before the first injection.
+        // Only surface genuinely unexpected transport failures in the error panel.
+        if (isErrorPageInjectionError(error)) {
+          throw new ExpectedPageRestrictionError(errorPageInjectionErrorMessage(tab?.url));
+        } else if (!isMissingContentScriptReceiver(error)) {
+          console.error(
+            `ping content script failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
         }
-        set.add(cacheKey);
-        return;
-      } else {
-        console.warn(`Unexpected ping response in tab ${tabId}:`, response);
-      }
-    } catch (error) {
-      // A missing receiver is the normal result before the first injection.
-      // Only surface genuinely unexpected transport failures in the error panel.
-      if (isErrorPageInjectionError(error)) {
-        throw new ExpectedPageRestrictionError(errorPageInjectionErrorMessage(tab?.url));
-      } else if (!isMissingContentScriptReceiver(error)) {
-        console.error(
-          `ping content script failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
       }
     }
 

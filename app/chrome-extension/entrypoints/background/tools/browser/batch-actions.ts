@@ -17,6 +17,7 @@ import { waitForPageSettle, waitForNetworkQuiescence } from '@/utils/action-watc
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
 import {
+  COMPENSATING_RELEASE_TIMEOUT_MS,
   raceCdp as raceCdpBatch,
   DialogOpenedError,
   createDialogInterruptResponse,
@@ -607,6 +608,14 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                   actionNote: batchActNote,
                 });
                 let usedNativeCDP = false;
+                let pointerRendererBlocked = false;
+                const compensateBatchPointer = (eventParams: Record<string, unknown>) =>
+                  raceCdpBatch(
+                    tabId,
+                    'Input.dispatchMouseEvent',
+                    eventParams,
+                    COMPENSATING_RELEASE_TIMEOUT_MS,
+                  );
                 await cdpSessionManager
                   .withSession(tabId, 'batch-actions-mouse', async () => {
                     await assertBatchDocument();
@@ -648,6 +657,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                           stepDispatchedCount++;
                           await new Promise((resolve) => setTimeout(resolve, 35));
                         },
+                        compensateBatchPointer,
                       );
                       usedNativeCDP = true;
                     } else if (item.type === 'double_click') {
@@ -668,6 +678,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                           stepDispatchedCount++;
                           await new Promise((resolve) => setTimeout(resolve, 35));
                         },
+                        compensateBatchPointer,
                       );
                       await new Promise((r) => setTimeout(r, 40));
                       await animateAgentCursorClick(tabId, targetX, targetY, batchActNote);
@@ -687,6 +698,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                           stepDispatchedCount++;
                           await new Promise((resolve) => setTimeout(resolve, 35));
                         },
+                        compensateBatchPointer,
                       );
                       usedNativeCDP = true;
                     } else if (item.type === 'hover') {
@@ -709,12 +721,26 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                       }
                     }
                   })
+                  .catch((err) => {
+                    if (err instanceof DialogOpenedError || isCdpOutcomeUncertainError(err)) {
+                      pointerRendererBlocked = true;
+                    }
+                    throw err;
+                  })
                   .finally(async () => {
-                    if (!recordingTarget) return;
+                    if (
+                      !recordingTarget ||
+                      pointerRendererBlocked ||
+                      cdpSessionManager.getPendingDialog(tabId)
+                    )
+                      return;
                     const [probe] =
-                      (await executeInPage(recordingTarget, 'inPageReadDeliveryProbe', [
-                        true,
-                      ]).catch(() => [])) ?? [];
+                      (await executeInPage(
+                        recordingTarget,
+                        'inPageReadDeliveryProbe',
+                        [true],
+                        500,
+                      ).catch(() => [])) ?? [];
                     recordedClickDelivered = hasTrustedActionClick(probe?.result?.hits);
                   });
 
@@ -1289,11 +1315,20 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           } catch (stepErr) {
             itemNetCapture.dispose();
             batchNetCapture.dispose();
-            if (stepErr instanceof DialogOpenedError) {
-              dialogInterrupt = stepErr;
-              const dialogDispatchUnknown = stepErr.dispatchStage !== 'before';
+            const latePendingDialog =
+              !(stepErr instanceof DialogOpenedError) && isCdpOutcomeUncertainError(stepErr)
+                ? cdpSessionManager.getPendingDialog(tabId)
+                : undefined;
+            const effectiveStepErr = latePendingDialog
+              ? new DialogOpenedError(latePendingDialog, 'after')
+              : stepErr;
+            if (effectiveStepErr instanceof DialogOpenedError) {
+              dialogInterrupt = effectiveStepErr;
+              const dialogDispatchUnknown = effectiveStepErr.dispatchStage !== 'before';
               stepDispatchedCount =
-                isMutatingBatchAction(item.type) && stepErr.dispatchStage !== 'before' ? 1 : 0;
+                isMutatingBatchAction(item.type) && effectiveStepErr.dispatchStage !== 'before'
+                  ? 1
+                  : 0;
               dispatchedActions += stepDispatchedCount;
               if (dialogDispatchUnknown) unknownOutcome = true;
               actionResults.push({
@@ -1302,8 +1337,10 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                 status: dialogDispatchUnknown ? 'unknown' : 'failed',
                 retry: dialogDispatchUnknown ? false : undefined,
                 requestDispatched: stepDispatchedCount > 0,
-                error: `Dialog opened: ${stepErr.dialog.message}`,
-                ...((stepErr as any)?.output ? { output: (stepErr as any).output } : {}),
+                error: `Dialog opened: ${effectiveStepErr.dialog.message}`,
+                ...((effectiveStepErr as any)?.output
+                  ? { output: (effectiveStepErr as any).output }
+                  : {}),
               });
               interruptedReason = `Dialog opened during action ${i} (${item.type}); batch stopped for handoff`;
               break;
@@ -1375,12 +1412,15 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
         const { networkSettled, settleResult: batchSettle } = await settleBrowserAction(
           tabId,
           interruptedReason ? { waitForQuiet: () => undefined } : batchNetCapture,
-          !interruptionCode && args.waitForSettle ? { timeoutMs: args.settleTimeoutMs } : undefined,
+          !interruptionCode && !dialogInterrupt && args.waitForSettle
+            ? { timeoutMs: args.settleTimeoutMs }
+            : undefined,
         );
 
-        const delta = interruptionCode
-          ? undefined
-          : await captureDeltaIfRequested(tabId, args.includeDelta);
+        const delta =
+          interruptionCode || dialogInterrupt
+            ? undefined
+            : await captureDeltaIfRequested(tabId, args.includeDelta);
 
         let currentUrl = initialUrl;
         try {
@@ -1394,7 +1434,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
         }
         const batchNetResult = await batchNetCapture.waitForResult();
 
-        const postSignature = interruptionCode ? null : await sampleActionSignature(tabId);
+        const postSignature =
+          interruptionCode || dialogInterrupt ? null : await sampleActionSignature(tabId);
         const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
 
         const totalCompleted = completedSteps;

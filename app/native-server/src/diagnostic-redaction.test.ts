@@ -105,6 +105,39 @@ describe('diagnostic result redaction', () => {
     });
   });
 
+  it.each(['stop', 'show'])(
+    'masks every query value and URL-bearing header in network %s output',
+    (action) => {
+      const request = {
+        url: 'https://example.test/path?token=opaque-fixture&email=a%40b&view=1',
+        specificRequestHeaders: {
+          Referer: 'https://example.test/search?q=private-query&token=opaque-fixture',
+          Origin: 'https://example.test',
+        },
+      };
+      const data =
+        action === 'show'
+          ? diagnostic({ request })
+          : diagnostic({
+              tabUrl: 'https://example.test/?email=a%40b',
+              commonRequestHeaders: {
+                Referer: 'https://example.test/inbox?search=private-query',
+              },
+              requests: [request],
+            });
+      const result = protectDiagnosticResult(parseCommand(['network', action]), data);
+      const json = JSON.stringify(result);
+      expect(json).not.toContain('opaque-fixture');
+      expect(json).not.toContain('a%40b');
+      expect(json).not.toContain('private-query');
+      expect(json).toContain(
+        'https://example.test/path?token=<redacted>&email=<redacted>&view=<redacted>',
+      );
+      expect(json).toContain('https://example.test/search?q=<redacted>&token=<redacted>');
+      expect(json).toContain('https://example.test');
+    },
+  );
+
   it('masks password inputs and autocomplete password fields even without sensitive names', () => {
     const data = diagnostic({
       typed: '<input type="password" value="opaque-fixture">',

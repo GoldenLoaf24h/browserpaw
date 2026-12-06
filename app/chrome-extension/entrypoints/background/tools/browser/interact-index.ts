@@ -9,6 +9,7 @@ import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES, type CaptureNetworkOptions, type RecordedLocator } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '../../../../utils/cdp-session-manager';
 import {
+  COMPENSATING_RELEASE_TIMEOUT_MS,
   raceCdp,
   DialogOpenedError,
   createDialogInterruptResponse,
@@ -430,6 +431,13 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   async () => {
                     dispatched++;
                   },
+                  (params) =>
+                    raceCdp(
+                      tabId,
+                      'Input.dispatchMouseEvent',
+                      params,
+                      COMPENSATING_RELEASE_TIMEOUT_MS,
+                    ),
                 );
                 if (dispatched < scaledPoints.length) {
                   await new Promise((r) => setTimeout(r, interval));
@@ -945,10 +953,11 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           // Primary path: Native CDP Mouse Event Dispatch (isTrusted=true)
           try {
             await armProbe(targetScope);
-            const shouldLockScroll = !args.captureId;
+            const shouldLockScroll = !args.captureId && action !== 'hover';
             if (shouldLockScroll) {
               await executeInPage({ tabId }, 'inPageLockScroll', [true]).catch(() => {});
             }
+            let rendererBlocked = false;
             try {
               await cdpSessionManager.withSession(tabId, 'interact-index', async () => {
                 await assertCaptureBinding();
@@ -991,6 +1000,13 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   if (params.type === 'mousePressed') actionDispatched = true;
                   return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
                 };
+                const compensatePointerEvent = (params: Record<string, unknown>) =>
+                  raceCdp(
+                    tabId,
+                    'Input.dispatchMouseEvent',
+                    params,
+                    COMPENSATING_RELEASE_TIMEOUT_MS,
+                  );
 
                 if (action === 'click') {
                   const clickPrePress = Math.max(
@@ -1021,6 +1037,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       const clickHoldMs = Math.max(35, Math.min(3000, args.holdMs ?? 45));
                       await waitWithAbort(clickHoldMs, signal, 'during click hold');
                     },
+                    compensatePointerEvent,
                   );
                 } else if (action === 'double_click') {
                   await animateAgentCursorClick(tabId, x, y, actNote);
@@ -1038,21 +1055,27 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       modifiers: modifierMask,
                     },
                     () => waitWithAbort(45, signal, 'during double_click first hold'),
+                    compensatePointerEvent,
                   );
                   // Inter-click pause for OS double-click recognition
                   await waitWithAbort(60, signal, 'between double_click presses');
                   // Second click with clickCount: 2
                   await animateAgentCursorClick(tabId, x, y, actNote);
                   await beforePress();
-                  await dispatchActionPress(dispatchPointerEvent, {
-                    type: 'mousePressed',
-                    x,
-                    y,
-                    button: clickButton,
-                    buttons: clickButtons,
-                    clickCount: 2,
-                    modifiers: modifierMask,
-                  });
+                  await dispatchActionPress(
+                    dispatchPointerEvent,
+                    {
+                      type: 'mousePressed',
+                      x,
+                      y,
+                      button: clickButton,
+                      buttons: clickButtons,
+                      clickCount: 2,
+                      modifiers: modifierMask,
+                    },
+                    undefined,
+                    compensatePointerEvent,
+                  );
                 } else if (action === 'right_click') {
                   await animateAgentCursorClick(tabId, x, y, actNote);
                   const rightPrePress = Math.max(
@@ -1075,15 +1098,20 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
 
                   await beforePress();
                   try {
-                    await dispatchActionPress(dispatchPointerEvent, {
-                      type: 'mousePressed',
-                      x,
-                      y,
-                      button: 'right',
-                      buttons: 2,
-                      clickCount: 1,
-                      modifiers: modifierMask,
-                    });
+                    await dispatchActionPress(
+                      dispatchPointerEvent,
+                      {
+                        type: 'mousePressed',
+                        x,
+                        y,
+                        button: 'right',
+                        buttons: 2,
+                        clickCount: 1,
+                        modifiers: modifierMask,
+                      },
+                      undefined,
+                      compensatePointerEvent,
+                    );
                   } finally {
                     if (contextMenuProbeArmed) {
                       try {
@@ -1118,14 +1146,32 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                 }
               });
               usedNativeCDP = true;
+            } catch (sessionErr) {
+              if (
+                sessionErr instanceof DialogOpenedError ||
+                isCdpOutcomeUncertainError(sessionErr)
+              ) {
+                rendererBlocked = true;
+              }
+              throw sessionErr;
             } finally {
-              if (shouldLockScroll) {
-                await executeInPage({ tabId }, 'inPageLockScroll', [false]).catch(() => {});
+              if (
+                shouldLockScroll &&
+                !rendererBlocked &&
+                !cdpSessionManager.getPendingDialog(tabId)
+              ) {
+                await executeInPage({ tabId }, 'inPageLockScroll', [false], 500).catch(() => {});
               }
             }
           } catch (cdpErr) {
-            if (probeArmed) {
-              await executeInPage(targetScope, 'inPageReadDeliveryProbe', [true]).catch(() => {});
+            const skipProbeCleanup =
+              cdpErr instanceof DialogOpenedError ||
+              isCdpOutcomeUncertainError(cdpErr) ||
+              Boolean(cdpSessionManager.getPendingDialog(tabId));
+            if (probeArmed && !skipProbeCleanup) {
+              await executeInPage(targetScope, 'inPageReadDeliveryProbe', [true], 500).catch(
+                () => {},
+              );
             }
             if (cdpErr instanceof PointerTargetError)
               return pointerFailure(cdpErr, actionDispatched);
@@ -1136,10 +1182,15 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               throw cdpErr;
             }
             if (isCdpOutcomeUncertainError(cdpErr)) {
+              const lateDialog = cdpSessionManager.getPendingDialog(tabId);
+              if (lateDialog) {
+                throw new DialogOpenedError(lateDialog, 'after');
+              }
               let isCaptcha = false;
               try {
-                const checkRes = (await executeInPage({ tabId }, 'inPageCheckCaptcha', []))?.[0]
-                  ?.result;
+                const checkRes = (
+                  await executeInPage({ tabId }, 'inPageCheckCaptcha', [], 500)
+                )?.[0]?.result;
                 isCaptcha = Boolean(checkRes?.detected);
               } catch {}
               if (isCaptcha) {

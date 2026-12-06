@@ -312,7 +312,7 @@
       // Respond to ping message
       if (
         request.action === 'chrome_screenshot_ping' ||
-        String(request.action || '').startsWith('mcp_ping_')
+        request.action === 'mcp_ping_screenshot_helper'
       ) {
         sendResponse({ status: 'pong' });
         return false; // Synchronous response
@@ -375,15 +375,19 @@
 
         setTimeout(() => {
           try {
+            const canScroll = maxScrollY <= 0 || window.scrollY > 0;
             // GoFullPage standard: scroll cleanly back to (0, 0) ready for slice 0
             window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
             setTimeout(() => {
               try {
                 const settledDims = getDocumentDimensions();
+                const { footers, otherFixed } = categorizeFixedAndStickyElements();
                 sendResponse({
                   success: true,
                   totalWidth: settledDims.totalWidth,
                   totalHeight: settledDims.totalHeight,
+                  hasBottomOrFloatingFixed: footers.length > 0 || otherFixed.length > 0,
+                  canScroll,
                 });
               } catch (error) {
                 safeRespond(sendResponse, { success: false, error: formatError(error) });

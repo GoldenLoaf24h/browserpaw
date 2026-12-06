@@ -13,6 +13,18 @@ export function popupReceiptOpeners(result: CallToolResult): Map<number, number 
     if (!isRecord(popup) || typeof popup.tabId !== 'number') continue;
     openers.set(popup.tabId, typeof popup.openerTabId === 'number' ? popup.openerTabId : undefined);
   }
+  const handover = payload && isRecord(payload.tabHandover) ? payload.tabHandover : null;
+  if (
+    handover &&
+    handover.handover === true &&
+    typeof handover.newTabId === 'number' &&
+    !openers.has(handover.newTabId)
+  ) {
+    openers.set(
+      handover.newTabId,
+      typeof handover.previousTabId === 'number' ? handover.previousTabId : undefined,
+    );
+  }
   return openers;
 }
 

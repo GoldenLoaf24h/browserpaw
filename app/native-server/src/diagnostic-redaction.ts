@@ -11,6 +11,18 @@ const hidden = '<redacted>';
 const sensitiveKey =
   /authorization|cookie|token|password|passphrase|secret|credential|apikey|session(id|key|value)|sessid|phpsessid|jsessionid|session|jwt|csrf|xsrf/i;
 
+const networkUrlCommands = new Set(['network list', 'network stop', 'network show']);
+const networkUrlFields = new Set([
+  'url',
+  'taburl',
+  'referer',
+  'referrer',
+  'origin',
+  'contentlocation',
+  'location',
+  'refresh',
+]);
+
 // Matches an opening tag whose attribute values may legitimately contain `>`
 // inside quotes, so a `>` in a quoted value must not terminate the tag early.
 const HTML_TAG =
@@ -24,6 +36,11 @@ function isSensitive(key: string) {
     (sensitiveKey.test(normalized) || /^auth$/i.test(normalized)) &&
     !/^cookies$|cookie(name|count)$/i.test(normalized)
   );
+}
+
+function isNetworkUrlField(command: string, key: string) {
+  if (!networkUrlCommands.has(command)) return false;
+  return networkUrlFields.has(key.replace(/[^a-z\d]/gi, '').toLowerCase());
 }
 
 function redactSemicolonPairs(text: string): string {
@@ -106,7 +123,7 @@ function redactValue(value: unknown, command: string): unknown {
           typeof label === 'string' &&
           (command === 'cookies list' || isSensitive(label)));
       if (fieldIsSensitive && item != null) return [key, hidden];
-      if (command === 'network list' && key === 'url' && typeof item === 'string')
+      if (isNetworkUrlField(command, key) && typeof item === 'string')
         return [key, redactText(item, true)];
       if (
         (/^(?:request|response)Body$/i.test(key) ||

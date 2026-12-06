@@ -179,6 +179,22 @@ export class SessionTabAffinityManager {
           chrome.tabs.onCreated.addListener((tab: chrome.tabs.Tab) => {
             if (typeof tab.id === 'number') {
               const url = tab.url || (tab as any).pendingUrl;
+              const parentId = tab.openerTabId;
+              const isBrowserNewTabPage =
+                tab.title === 'New Tab' ||
+                tab.title === '新标签页' ||
+                (typeof url === 'string' && /^(chrome|edge|chrome-search):\/\//i.test(url.trim()));
+              // Strict ownership inheritance: an agent-opened popup often fires onCreated
+              // before its initial URL commits (url/pendingUrl momentarily empty or about:blank).
+              // Register ownership synchronously while still refusing to route lineage/affinity
+              // to blank tabs below.
+              if (
+                typeof parentId === 'number' &&
+                !isBrowserNewTabPage &&
+                tabGroupManager.isAgentTab(parentId)
+              ) {
+                tabGroupManager.registerAgentTab(tab.id);
+              }
               const isNewTab =
                 isNewTabUrl(url) || tab.title === 'New Tab' || tab.title === '新标签页';
               // Blank or user-opened new tabs must NEVER be registered in lineage or hijack affinity
@@ -193,14 +209,7 @@ export class SessionTabAffinityManager {
                 } catch {}
               }
 
-              const parentId = tab.openerTabId;
               if (typeof parentId === 'number') {
-                // Strict ownership inheritance: only confirmed agent tabs pass ownership to children.
-                // Pure session-affinity access on a user parent MUST NEVER turn popup children into owned tabs!
-                if (tabGroupManager.isAgentTab(parentId)) {
-                  tabGroupManager.registerAgentTab(tab.id);
-                }
-
                 const existingLineage = this.tabLineage.get(tab.id);
                 if (!existingLineage) {
                   this.tabLineage.set(tab.id, {
@@ -317,6 +326,12 @@ export class SessionTabAffinityManager {
       this.persistState();
     }
 
+    // 1. Strict ownership: ONLY confirmed agent parent can confer agent ownership to child tab!
+    // Register synchronously before returning handover so immediate inventory reads see isAgentManaged: true.
+    if (tabGroupManager.isAgentTab(parentTabId)) {
+      tabGroupManager.registerAgentTab(childTabId);
+    }
+
     // Auto-group child tab into parent's tab group when parent has a valid group
     if (typeof chrome !== 'undefined' && chrome.tabs?.get) {
       try {
@@ -324,12 +339,6 @@ export class SessionTabAffinityManager {
           .get(parentTabId)
           .then(async (pTab) => {
             const hasValidGroup = pTab && typeof pTab.groupId === 'number' && pTab.groupId > 0;
-            // 1. Strict ownership: ONLY confirmed agent parent can confer agent ownership to child tab!
-            // Pure affinity or group membership NEVER confers ownership!
-            if (tabGroupManager.isAgentTab(parentTabId)) {
-              tabGroupManager.registerAgentTab(childTabId);
-            }
-
             // 2. UI Group inheritance: inherit parent's tab group if parent is grouped
             if (
               hasValidGroup &&
@@ -418,6 +427,9 @@ export class SessionTabAffinityManager {
       if (isCancelled || handoverResolved || !details) return;
       if (details.sourceTabId === parentTabId && typeof details.tabId === 'number') {
         navConfirmedChildTabIds.add(details.tabId);
+        if (tabGroupManager.isAgentTab(parentTabId)) {
+          tabGroupManager.registerAgentTab(details.tabId);
+        }
         notifyWaiters();
         if (typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
           chrome.tabs

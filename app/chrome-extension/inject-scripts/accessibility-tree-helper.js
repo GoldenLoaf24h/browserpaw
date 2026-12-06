@@ -36,7 +36,7 @@ export function installAccessibilityTreeHelper() {
       if (
         request &&
         (request.action === 'chrome_read_page_ping' ||
-          String(request.action || '').startsWith('mcp_ping_'))
+          request.action === 'mcp_ping_accessibility_tree_helper')
       ) {
         sendResponse({ status: 'pong' });
         return false;

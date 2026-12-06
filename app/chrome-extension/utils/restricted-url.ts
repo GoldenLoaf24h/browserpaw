@@ -261,7 +261,17 @@ export async function assertFrameInjectable(tabId: number, frameId: number): Pro
  */
 export const PING_ACTION_PREFIX = 'mcp_ping_';
 
+const HELPER_PING_ACTIONS: Record<string, string> = {
+  'inject-scripts/accessibility-tree-helper.js': `${PING_ACTION_PREFIX}accessibility_tree_helper`,
+  'inject-scripts/keyboard-helper.js': `${PING_ACTION_PREFIX}keyboard_helper`,
+  'inject-scripts/network-helper.js': `${PING_ACTION_PREFIX}network_helper`,
+  'inject-scripts/screenshot-helper.js': `${PING_ACTION_PREFIX}screenshot_helper`,
+};
+
 export function pingActionForFiles(files: string[]): string {
+  if (files.length === 1 && HELPER_PING_ACTIONS[files[0]]) {
+    return HELPER_PING_ACTIONS[files[0]];
+  }
   let hash = 5381;
   const key = files.join(',');
   for (let i = 0; i < key.length; i++) {

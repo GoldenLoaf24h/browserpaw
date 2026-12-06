@@ -1,5 +1,5 @@
-import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
+import { raceCdp } from '@/utils/race-cdp';
 
 /**
  * Track last known cursor position per tab for smooth humanized trajectories
@@ -39,34 +39,26 @@ export async function dispatchMouseMovement(
   humanize = false,
 ): Promise<void> {
   if (!humanize) {
-    // Dispatch 5 intermediate approach steps tightly within 35px radius (strictly <= 48px check radius)
-
-    // with 25ms frame-pacing to reduce Chromium input coalescing.
-
+    // Dispatch 3 distinct nearby approach steps within 48px radius with light
+    // inter-step pacing, racing against native dialogs and bounded timeout.
     const deltas = [
-      { dx: -28, dy: -14 },
-
       { dx: -18, dy: -9 },
-
-      { dx: -10, dy: -5 },
-
-      { dx: -4, dy: -2 },
-
+      { dx: -8, dy: -4 },
       { dx: 0, dy: 0 },
     ];
 
-    for (const d of deltas) {
-      await cdpSessionManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
+    for (let i = 0; i < deltas.length; i++) {
+      const d = deltas[i];
+      await raceCdp(tabId, 'Input.dispatchMouseEvent', {
         type: 'mouseMoved',
-
         x: Math.round(targetX + d.dx),
-
         y: Math.round(targetY + d.dy),
-
         modifiers: modifierMask,
       });
 
-      await new Promise((r) => setTimeout(r, 25));
+      if (i < deltas.length - 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
     }
 
     lastMousePosMap.set(tabId, { x: targetX, y: targetY });
@@ -87,13 +79,10 @@ export async function dispatchMouseMovement(
   for (let i = 0; i < points.length; i++) {
     const pt = points[i];
 
-    await cdpSessionManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
+    await raceCdp(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseMoved',
-
       x: pt.x,
-
       y: pt.y,
-
       modifiers: modifierMask,
     });
 
@@ -112,18 +101,18 @@ export async function dispatchMouseMovement(
     { dx: 0, dy: 0 },
   ];
 
-  for (const d of localDeltas) {
-    await cdpSessionManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
+  for (let i = 0; i < localDeltas.length; i++) {
+    const d = localDeltas[i];
+    await raceCdp(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseMoved',
-
       x: Math.round(targetX + d.dx),
-
       y: Math.round(targetY + d.dy),
-
       modifiers: modifierMask,
     });
 
-    await new Promise((r) => setTimeout(r, 15));
+    if (i < localDeltas.length - 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
   }
 
   lastMousePosMap.set(tabId, { x: targetX, y: targetY });

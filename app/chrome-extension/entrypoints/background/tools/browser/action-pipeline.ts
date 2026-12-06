@@ -43,9 +43,14 @@ export async function dispatchActionPress(
   dispatch: CdpMouseDispatch,
   press: Record<string, unknown>,
   afterPress?: () => Promise<void>,
+  compensateDispatch: CdpMouseDispatch = dispatch,
 ) {
-  if (!afterPress) return dispatchMousePressRelease(dispatch, press);
-  const guard = createMousePressGuard(dispatch, { ...press, type: 'mouseReleased', buttons: 0 });
+  if (!afterPress) return dispatchMousePressRelease(dispatch, press, undefined, compensateDispatch);
+  const guard = createMousePressGuard(
+    dispatch,
+    { ...press, type: 'mouseReleased', buttons: 0 },
+    compensateDispatch,
+  );
   try {
     await guard.press(press);
     await afterPress();

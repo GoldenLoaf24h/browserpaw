@@ -435,6 +435,16 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
   });
 
   describe('4. Full-Page Capture End-to-End Execution Flow', () => {
+    beforeEach(() => {
+      vi.spyOn(chrome.tabs, 'get').mockImplementation(
+        async (tabId) => ({ id: tabId, active: true }) as chrome.tabs.Tab,
+      );
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
     it('executes fullPage screenshot with warmup, slice prep, dynamic height check, and clean cleanup', async () => {
       const { screenshotTool } = await import('../entrypoints/background/tools/browser/screenshot');
       (screenshotTool as any).resolveAffinityTab = async () => ({

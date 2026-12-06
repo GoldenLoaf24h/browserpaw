@@ -5840,4 +5840,115 @@ describe('BrowserTaskManager', () => {
     const afterApply = JSON.parse(fs.readFileSync(path.join(storageDir, 'tasks.json'), 'utf8'));
     expect(afterApply.tasks['finished-pending']).toBeUndefined();
   });
+
+  it('adopts a top-level tabHandover popup after bounded inventory retry once documentId commits', async () => {
+    const storageDir = testDir('handover-retry-adopt');
+    const closed: number[] = [];
+    let inventoryReadsAfterClick = 0;
+    let clicked = false;
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') return opened(120, String(args.url));
+      if (name === 'get_windows_and_tabs') {
+        if (!clicked) {
+          return live([tab(120, 'https://handover-parent.example/')]);
+        }
+        inventoryReadsAfterClick += 1;
+        // First post-click inventory read observes the popup while loading without documentId;
+        // second read observes the committed documentId and agent ownership.
+        const popupTab =
+          inventoryReadsAfterClick === 1
+            ? {
+                tabId: 121,
+                url: 'about:blank',
+                browserInstanceId: 'browser-1',
+                title: '',
+                status: 'loading',
+                isAgentManaged: true,
+                openerTabId: 120,
+              }
+            : tab(121, 'https://handover-child.example/', true, 'doc-121', 'browser-1', 120);
+        return live([tab(120, 'https://handover-parent.example/'), popupTab]);
+      }
+      if (name === 'chrome_interact_index') {
+        clicked = true;
+        return result({
+          success: true,
+          tabId: args.tabId,
+          tabHandover: {
+            handover: true,
+            previousTabId: 120,
+            newTabId: 121,
+            url: 'https://handover-child.example/',
+          },
+        });
+      }
+      if (name === 'browserpaw_set_owned_viewport') return viewport();
+      if (name === 'chrome_close_tabs') {
+        closed.push(...(args.tabIds as number[]));
+        return result({ success: true, closedTabIds: args.tabIds });
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'Handover retry' });
+    await manager.execute({
+      action: 'open',
+      taskId: task!.id,
+      url: 'https://handover-parent.example/',
+    });
+    await manager.callTool(task!.id, 'chrome_interact_index', { action: 'click' });
+
+    expect(inventoryReadsAfterClick).toBeGreaterThanOrEqual(2);
+    const status = await manager.execute({ action: 'status', taskId: task!.id });
+    expect(status.task?.pages).toEqual([
+      expect.objectContaining({ tabId: 120, ownership: 'owned' }),
+      expect.objectContaining({ tabId: 121, ownership: 'owned', openerTabId: 120 }),
+    ]);
+
+    const finished = await manager.execute({ action: 'finish', taskId: task!.id });
+    expect(finished.ok).toBe(true);
+    expect(closed).toEqual([120, 121]);
+  });
+
+  it('never adopts a top-level tabHandover popup whose opener is not owned by the task', async () => {
+    const storageDir = testDir('handover-unowned-opener');
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') return opened(130, String(args.url));
+      if (name === 'get_windows_and_tabs') {
+        return live([
+          tab(130, 'https://owned-parent.example/'),
+          tab(131, 'https://user-popup.example/', true, 'doc-131', 'browser-1', 10),
+        ]);
+      }
+      if (name === 'chrome_interact_index') {
+        return result({
+          success: true,
+          tabId: args.tabId,
+          tabHandover: {
+            handover: true,
+            previousTabId: 10,
+            newTabId: 131,
+            url: 'https://user-popup.example/',
+          },
+        });
+      }
+      if (name === 'browserpaw_set_owned_viewport') return viewport();
+      throw new Error(`unexpected ${name}`);
+    });
+
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'Unowned handover' });
+    await manager.execute({
+      action: 'open',
+      taskId: task!.id,
+      url: 'https://owned-parent.example/',
+    });
+    await manager.callTool(task!.id, 'chrome_interact_index', { action: 'click' });
+
+    const status = await manager.execute({ action: 'status', taskId: task!.id });
+    expect(status.task?.pages).toEqual([
+      expect.objectContaining({ tabId: 130, ownership: 'owned' }),
+    ]);
+  });
 });

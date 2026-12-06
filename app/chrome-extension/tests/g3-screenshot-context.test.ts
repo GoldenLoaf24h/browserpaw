@@ -415,6 +415,21 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
         const capture = vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({
           data: VALID_PNG_1.split(',')[1],
         });
+        const debugCapture = vi
+          .spyOn(cdpSessionManager, 'sendDebuggerCommand')
+          .mockImplementation(async (_id: number, method: string) => {
+            if (method === 'Page.getLayoutMetrics') {
+              return {
+                cssVisualViewport: {
+                  clientWidth: 1000,
+                  clientHeight: 900,
+                  pageX: 30,
+                  pageY: 60,
+                },
+              } as any;
+            }
+            return { data: VALID_PNG_1.split(',')[1] } as any;
+          });
 
         const res = await screenshotTool.execute({
           tabId,
@@ -431,10 +446,18 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
           expect(capture).not.toHaveBeenCalled();
         } else {
           expect(chrome.tabs.captureVisibleTab).not.toHaveBeenCalled();
-          expect(capture).toHaveBeenCalledWith(tabId, 'Page.captureScreenshot', {
-            format: 'png',
-            fromSurface: true,
-          });
+          expect(debugCapture).toHaveBeenCalledWith(
+            tabId,
+            'Page.captureScreenshot',
+            expect.objectContaining({
+              format: 'png',
+              fromSurface: true,
+              captureBeyondViewport: false,
+              clip: { x: 30, y: 60, width: 1000, height: 900, scale: 1 },
+            }),
+            1500,
+          );
+          expect(capture).not.toHaveBeenCalled();
         }
         const metadata = JSON.parse((res.content[0] as any).text);
         expect(metadata).toMatchObject({
@@ -579,6 +602,9 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
       const capture = vi
         .spyOn(cdpSessionManager, 'sendDebuggerCommand')
         .mockImplementation(async (_id, method, _params, timeoutMs) => {
+          if (method === 'Page.startScreencast' || method === 'Page.stopScreencast') {
+            return {};
+          }
           if (method !== 'Page.captureScreenshot') {
             throw new Error(`Unexpected method: ${method}`);
           }
@@ -595,7 +621,12 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
 
       expect(response.isError).toBeFalsy();
       expect(captures).toBe(2);
-      expect(capture.mock.calls[1][3]).toBe(5000);
+      const screenshotCalls = capture.mock.calls.filter(
+        ([, method]) => method === 'Page.captureScreenshot',
+      );
+      expect(screenshotCalls).toHaveLength(2);
+      expect(screenshotCalls[0][3]).toBe(1500);
+      expect(screenshotCalls[1][3]).toBe(5000);
       expect(metadata.cdpCaptureWarmupRetry).toBe(true);
       expect(metadata.cdpCaptureWarning).toBeUndefined();
     });

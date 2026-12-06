@@ -72,6 +72,8 @@ export function isCdpOutcomeUncertainError(err: unknown): boolean {
 
 export type CdpMouseDispatch = (params: Record<string, unknown>) => Promise<unknown>;
 
+export const COMPENSATING_RELEASE_TIMEOUT_MS = 400;
+
 export interface MousePressGuard {
   /** Dispatches the press; compensation is armed before dispatch because a timed-out press may still land. */
   press(params: Record<string, unknown>): Promise<void>;
@@ -90,6 +92,7 @@ export interface MousePressGuard {
 export function createMousePressGuard(
   dispatch: CdpMouseDispatch,
   releaseParams: Record<string, unknown>,
+  compensateDispatch: CdpMouseDispatch = dispatch,
 ): MousePressGuard {
   let pressAttempted = false;
   let released = false;
@@ -117,7 +120,7 @@ export function createMousePressGuard(
       try {
         // Always state the released bitmask explicitly, even for callers whose
         // normal release omitted `buttons`.
-        await dispatch({ ...releaseParams, buttons: 0 });
+        await compensateDispatch({ ...releaseParams, buttons: 0 });
       } catch {
         // Best effort only: the caller's original error must survive.
       }
@@ -133,10 +136,12 @@ export async function dispatchMousePressRelease(
   dispatch: CdpMouseDispatch,
   pressParams: Record<string, unknown>,
   releaseParams?: Record<string, unknown>,
+  compensateDispatch: CdpMouseDispatch = dispatch,
 ): Promise<void> {
   const guard = createMousePressGuard(
     dispatch,
     releaseParams ?? { ...pressParams, type: 'mouseReleased', buttons: 0 },
+    compensateDispatch,
   );
   try {
     await guard.press(pressParams);

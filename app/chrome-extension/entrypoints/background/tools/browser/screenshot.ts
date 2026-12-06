@@ -24,11 +24,11 @@ import { scrubUrl } from '@/utils/url-sanitizer';
 import { snapshotCacheManager } from '@/utils/snapshot-cache-manager';
 import {
   SCREENSHOT_CONSTANTS,
-  ScreenshotRoiValidationError,
   assertValidPageDetails,
   captureElementScreenshot,
   captureFullPageScreenshot,
   resolveRoiCropRect,
+  type ScreenshotCaptureClip,
   type ScreenshotCaptureTransport,
   type ScreenshotPageDetails,
   type ScreenshotToolParams,
@@ -55,6 +55,15 @@ export {
 
 const BACKGROUND_CAPTURE_WARMUP_TIMEOUT_MS = 1500;
 const BACKGROUND_CAPTURE_RETRY_TIMEOUT_MS = 5000;
+const ACTIVE_BEYOND_CAPTURE_TIMEOUT_MS = 10_000;
+const BACKGROUND_SCREENCAST_CONTROL_TIMEOUT_MS = 1000;
+const BACKGROUND_SCREENCAST_WAKEUP_PARAMS = {
+  format: 'jpeg',
+  quality: 10,
+  maxWidth: 16,
+  maxHeight: 16,
+  everyNthFrame: 1,
+} as const;
 
 class ScreenshotDomChangedError extends Error {
   constructor(
@@ -490,86 +499,61 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       // === Path -1: Sub-region ROI crop (lossless zoom / crop) ===
       const roiInput = args.region || (args as any).crop;
       if (!assetHandled && roiInput) {
-        try {
-          const tabId = tab.id!;
-          const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
-          await cdpSessionManager.withSession(tabId, 'screenshot-roi', async () => {
-            const metrics: any = await cdpSessionManager.sendCommand(
-              tabId,
-              'Page.getLayoutMetrics',
-              {},
-            );
-            const viewport = metrics?.cssVisualViewport ||
-              metrics?.cssLayoutViewport ||
-              metrics?.layoutViewport ||
-              metrics?.visualViewport || {
-                clientWidth: 1280,
-                clientHeight: 800,
-                pageX: 0,
-                pageY: 0,
-              };
-            const vw = Math.round(viewport.clientWidth || 1280);
-            const vh = Math.round(viewport.clientHeight || 800);
-            const pageX = Number(viewport.pageX || 0);
-            const pageY = Number(viewport.pageY || 0);
-
-            const {
-              x0: rx0,
-              y0: ry0,
-              x1: rx1,
-              y1: ry1,
-            } = resolveRoiCropRect(roiInput, {
-              width: vw,
-              height: vh,
-            });
-            const w = rx1 - rx0;
-            const h = ry1 - ry0;
-
+        const tabId = tab.id!;
+        const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+        await cdpSessionManager.withSession(tabId, 'screenshot-roi', async () => {
+          const runRoi = async () => {
+            const viewport = await this.readCdpViewportClip(tabId, tab.active === false);
+            const crop = resolveRoiCropRect(roiInput, viewport);
+            const width = crop.x1 - crop.x0;
+            const height = crop.y1 - crop.y0;
             const cdpFormat = saveRequested || format === 'png' ? 'png' : 'jpeg';
             const cdpQuality =
               cdpFormat === 'jpeg' && typeof args.quality === 'number'
                 ? Math.max(0, Math.min(100, Math.round(args.quality)))
                 : 85;
-
-            const shot: any = await cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', {
+            const roiParams = {
               format: cdpFormat,
               quality: cdpQuality,
               captureBeyondViewport: false,
               fromSurface: true,
               clip: {
-                x: pageX + rx0,
-                y: pageY + ry0,
-                width: w,
-                height: h,
+                x: viewport.x + crop.x0,
+                y: viewport.y + crop.y0,
+                width,
+                height,
                 scale: 1,
               },
-            });
-            if (shot?.data) {
-              const rawDataUrl = `data:${shot.mimeType || targetMimeType};base64,${shot.data}`;
-              if (saveRequested) {
-                fullResolutionPngDataUrl = await convertImageToPng(rawDataUrl);
-              }
-              finalImageDataUrl = await normalizeImageToCssDimensions(
-                rawDataUrl,
-                w,
-                h,
-                targetMimeType,
-                qualityFraction,
-              );
-              finalImageWidthCss = w;
-              finalImageHeightCss = h;
-              elementCropOrigin = { x: rx0, y: ry0 };
-              elementOriginalCrop = { width: w, height: h };
-              assetHandled = true;
-              results.roi = { x0: rx0, y0: ry0, x1: rx1, y1: ry1, width: w, height: h };
+            };
+            const shot: any =
+              tab.active === false
+                ? await this.sendBoundedCaptureScreenshot(tabId, roiParams)
+                : await cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', roiParams);
+            if (!shot?.data) throw new Error('ROI capture returned empty data');
+            const rawDataUrl = `data:${shot.mimeType || targetMimeType};base64,${shot.data}`;
+            if (saveRequested) {
+              fullResolutionPngDataUrl = await convertImageToPng(rawDataUrl);
             }
-          });
-        } catch (roiErr) {
-          if (roiErr instanceof ScreenshotRoiValidationError) {
-            throw roiErr;
+            finalImageDataUrl = await normalizeImageToCssDimensions(
+              rawDataUrl,
+              width,
+              height,
+              targetMimeType,
+              qualityFraction,
+            );
+            finalImageWidthCss = width;
+            finalImageHeightCss = height;
+            elementCropOrigin = { x: crop.x0, y: crop.y0 };
+            elementOriginalCrop = { width, height };
+            assetHandled = true;
+            results.roi = { ...crop, width, height };
+          };
+          if (tab.active === false) {
+            await this.withBackgroundCompositorWakeup(tabId, runRoi);
+          } else {
+            await runRoi();
           }
-          console.warn('ROI crop capture failed, falling through:', roiErr);
-        }
+        });
       }
 
       // CDP path: simple viewport capture (no fullPage, no selector, no targetIndex, no som)
@@ -650,34 +634,18 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
                 scale: 1,
               },
             };
-            let shot: any;
-            if (tab.active === false) {
-              try {
-                shot = await cdpSessionManager.sendDebuggerCommand(
-                  tabId,
-                  'Page.captureScreenshot',
-                  captureParams,
-                  BACKGROUND_CAPTURE_WARMUP_TIMEOUT_MS,
-                );
-              } catch (warmupError) {
-                const message =
-                  warmupError instanceof Error ? warmupError.message : String(warmupError);
-                if (!message.includes('CDP_SEND_TIMEOUT')) throw warmupError;
-                results.cdpCaptureWarmupRetry = true;
-                shot = await cdpSessionManager.sendDebuggerCommand(
-                  tabId,
-                  'Page.captureScreenshot',
-                  captureParams,
-                  BACKGROUND_CAPTURE_RETRY_TIMEOUT_MS,
-                );
-              }
-            } else {
-              shot = await cdpSessionManager.sendCommand(
-                tabId,
-                'Page.captureScreenshot',
-                captureParams,
-              );
-            }
+            const shot: any =
+              tab.active === false
+                ? await this.withBackgroundCompositorWakeup(tabId, () =>
+                    this.sendBoundedCaptureScreenshot(tabId, captureParams, () => {
+                      results.cdpCaptureWarmupRetry = true;
+                    }),
+                  )
+                : await cdpSessionManager.sendCommand(
+                    tabId,
+                    'Page.captureScreenshot',
+                    captureParams,
+                  );
             const base64Data = typeof shot?.data === 'string' ? shot.data : '';
             if (!base64Data) {
               throw new Error('CDP Page.captureScreenshot returned empty data');
@@ -801,7 +769,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
         if (fullPage) {
           this.logInfo('Capturing full page...');
-          const fullCapture = await this._captureFullPage(tab.id!, args, pageDetails, tab.windowId);
+          const fullCapture = await this._captureFullPage(tab.id!, args, pageDetails);
           try {
             await restorePreparedPage();
           } catch (restoreErr) {
@@ -822,7 +790,6 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             tab.id!,
             args,
             pageDetails.devicePixelRatio,
-            tab.windowId,
             async () => {
               if (!pageStateProbeAvailable) return;
               try {
@@ -1340,13 +1307,17 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       )?.value;
     };
     try {
-      return await send();
+      const firstResult = await send();
+      if (firstResult === undefined) {
+        throw new Error(`screenshot helper returned no response for ${message?.action}`);
+      }
+      return firstResult;
     } catch (firstErr) {
       console.warn(
         `screenshot helper no answer for ${message?.action}; re-injecting once`,
         firstErr instanceof Error ? firstErr.message : firstErr,
       );
-      await this.injectScreenshotHelper(tabId);
+      await this.injectScreenshotHelper(tabId, true);
       await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
       return send();
     }
@@ -1359,7 +1330,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       : [{ frameId: 0 }];
   }
 
-  private async injectScreenshotHelper(tabId: number): Promise<void> {
+  private async injectScreenshotHelper(tabId: number, force = false): Promise<void> {
     const frames = await this.getScreenshotFrames(tabId);
     await Promise.all(
       frames.map((frame) =>
@@ -1367,13 +1338,152 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         this.injectContentScript(
           tabId,
           ['inject-scripts/screenshot-helper.js'],
-          false,
+          force,
           'ISOLATED',
           true,
           [frame.frameId],
         ),
       ),
     );
+  }
+
+  private activeBackgroundCaptureCounts = new Map<number, number>();
+
+  private async withBackgroundCompositorWakeup<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
+    const existingCount = this.activeBackgroundCaptureCounts.get(tabId) ?? 0;
+    if (existingCount > 0) {
+      this.activeBackgroundCaptureCounts.set(tabId, existingCount + 1);
+      try {
+        return await fn();
+      } finally {
+        const remaining = (this.activeBackgroundCaptureCounts.get(tabId) ?? 1) - 1;
+        if (remaining <= 0) this.activeBackgroundCaptureCounts.delete(tabId);
+        else this.activeBackgroundCaptureCounts.set(tabId, remaining);
+      }
+    }
+
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    let screencastStarted = false;
+    this.activeBackgroundCaptureCounts.set(tabId, 1);
+    try {
+      try {
+        await cdpSessionManager.sendDebuggerCommand(
+          tabId,
+          'Page.startScreencast',
+          BACKGROUND_SCREENCAST_WAKEUP_PARAMS,
+          BACKGROUND_SCREENCAST_CONTROL_TIMEOUT_MS,
+        );
+        screencastStarted = true;
+      } catch {
+        // Best-effort compositor wake-up; continue with bounded capture if unavailable.
+      }
+      return await fn();
+    } finally {
+      const remaining = (this.activeBackgroundCaptureCounts.get(tabId) ?? 1) - 1;
+      if (remaining <= 0) this.activeBackgroundCaptureCounts.delete(tabId);
+      else this.activeBackgroundCaptureCounts.set(tabId, remaining);
+      if (screencastStarted) {
+        await cdpSessionManager
+          .sendDebuggerCommand(
+            tabId,
+            'Page.stopScreencast',
+            {},
+            BACKGROUND_SCREENCAST_CONTROL_TIMEOUT_MS,
+          )
+          .catch(() => {});
+      }
+    }
+  }
+
+  private async withFullPageCaptureSession<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (tab?.active !== false) {
+      return fn();
+    }
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    return cdpSessionManager.withSession(tabId, 'screenshot-fullpage', () =>
+      this.withBackgroundCompositorWakeup(tabId, fn),
+    );
+  }
+
+  private async captureBeyondViewportPng(
+    tab: chrome.tabs.Tab,
+    clip: ScreenshotCaptureClip,
+  ): Promise<string> {
+    if (typeof tab.id !== 'number') {
+      throw new Error('Cannot capture beyond viewport without a valid tab ID');
+    }
+    const tabId = tab.id;
+    const isBackground = tab.active === false;
+    const params = {
+      format: 'png',
+      captureBeyondViewport: true,
+      fromSurface: true,
+      clip,
+    };
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    const runCapture = async () =>
+      isBackground
+        ? this.sendBoundedCaptureScreenshot(tabId, params)
+        : cdpSessionManager.sendDebuggerCommand(
+            tabId,
+            'Page.captureScreenshot',
+            params,
+            ACTIVE_BEYOND_CAPTURE_TIMEOUT_MS,
+          );
+
+    const shot: any = this.activeBackgroundCaptureCounts.has(tabId)
+      ? await runCapture()
+      : await cdpSessionManager.withSession(tabId, 'screenshot-fullpage-cdp', () =>
+          isBackground ? this.withBackgroundCompositorWakeup(tabId, runCapture) : runCapture(),
+        );
+    if (!shot?.data) {
+      throw new Error('CDP beyond-viewport captureScreenshot returned empty data');
+    }
+    await this.assertCaptureTargetStable(tab, false);
+    return `data:image/png;base64,${shot.data}`;
+  }
+
+  private async sendBoundedCaptureScreenshot(
+    tabId: number,
+    params: Record<string, unknown>,
+    onWarmupTimeout?: () => void,
+  ): Promise<any> {
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    try {
+      return await cdpSessionManager.sendDebuggerCommand(
+        tabId,
+        'Page.captureScreenshot',
+        params,
+        BACKGROUND_CAPTURE_WARMUP_TIMEOUT_MS,
+      );
+    } catch (warmupError) {
+      const message = warmupError instanceof Error ? warmupError.message : String(warmupError);
+      if (!message.includes('CDP_SEND_TIMEOUT')) throw warmupError;
+      onWarmupTimeout?.();
+      return await cdpSessionManager.sendDebuggerCommand(
+        tabId,
+        'Page.captureScreenshot',
+        params,
+        BACKGROUND_CAPTURE_RETRY_TIMEOUT_MS,
+      );
+    }
+  }
+
+  private async readCdpViewportClip(tabId: number, bounded = true) {
+    const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+    const metrics = bounded
+      ? await cdpSessionManager.sendDebuggerCommand(tabId, 'Page.getLayoutMetrics', {}, 1000)
+      : await cdpSessionManager.sendCommand(tabId, 'Page.getLayoutMetrics', {});
+    const viewport = metrics?.cssVisualViewport ?? metrics?.cssLayoutViewport;
+    const width = Math.round(viewport?.clientWidth);
+    const height = Math.round(viewport?.clientHeight);
+    const x = Number(viewport?.pageX);
+    const y = Number(viewport?.pageY);
+    if (![width, height, x, y].every(Number.isFinite) || width <= 0 || height <= 0) {
+      throw new Error(`Screenshot could not resolve CSS viewport metrics for tab ${tabId}`);
+    }
+    return { x, y, width, height, scale: 1 };
   }
 
   private async captureTabPng(tab: chrome.tabs.Tab): Promise<string> {
@@ -1392,12 +1502,20 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       // in the window, causing an active window data leak. Use CDP Page.captureScreenshot instead.
       const tabId = tab.id;
       const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
-      const shot: any = await cdpSessionManager.withSession(tabId, 'screenshot-bg', async () => {
-        return await cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', {
+      const captureSlice = async () => {
+        const clip = await this.readCdpViewportClip(tabId);
+        return await this.sendBoundedCaptureScreenshot(tabId, {
           format: 'png',
+          captureBeyondViewport: false,
           fromSurface: true,
+          clip,
         });
-      });
+      };
+      const shot: any = this.activeBackgroundCaptureCounts.has(tabId)
+        ? await captureSlice()
+        : await cdpSessionManager.withSession(tabId, 'screenshot-bg', () =>
+            this.withBackgroundCompositorWakeup(tabId, captureSlice),
+          );
       if (!shot?.data)
         throw new Error('CDP captureScreenshot returned empty data for background tab');
       await this.assertCaptureTargetStable(tab, false);
@@ -1493,6 +1611,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     sendHelperMessage: (tabId, message) => this.sendToHelperWithRetry(tabId, message),
     sendMessage: (tabId, message) => this.sendMessageToTab(tabId, message),
     captureTabPng: (tab) => this.captureTabPngWithRetry(tab),
+    captureBeyondViewportPng: (tab, clip) => this.captureBeyondViewportPng(tab, clip),
+    withCaptureSession: (tabId, fn) => this.withFullPageCaptureSession(tabId, fn),
     logInfo: (message) => this.logInfo(message),
   };
 
@@ -1500,7 +1620,6 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     tabId: number,
     options: ScreenshotToolParams,
     pageDpr: number,
-    windowId?: number,
     onTargetPositioned?: () => Promise<void>,
   ) {
     return captureElementScreenshot(
@@ -1508,7 +1627,6 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       tabId,
       options,
       pageDpr,
-      windowId,
       onTargetPositioned,
     );
   }
@@ -1517,15 +1635,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     tabId: number,
     options: ScreenshotToolParams,
     initialPageDetails: ScreenshotPageDetails,
-    windowId?: number,
   ) {
-    return captureFullPageScreenshot(
-      this.captureTransport,
-      tabId,
-      options,
-      initialPageDetails,
-      windowId,
-    );
+    return captureFullPageScreenshot(this.captureTransport, tabId, options, initialPageDetails);
   }
 }
 

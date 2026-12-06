@@ -713,7 +713,22 @@ export class BrowserTaskManager {
             ),
           );
         }
-        const popupSync = await this.syncOwnedPopups(taskId, after, popupReceiptOpeners(result));
+        const receiptOpeners = popupReceiptOpeners(result);
+        let popupSync = await this.syncOwnedPopups(taskId, after, receiptOpeners);
+        if (receiptOpeners.size > 0) {
+          for (const delayMs of [100, 150, 200]) {
+            if (
+              !this.hasPendingOwnedPopupReceipt(taskId, after, receiptOpeners, popupSync.busyTabIds)
+            ) {
+              break;
+            }
+            if (signal?.aborted) break;
+            await this.delayWithSignal(delayMs, signal);
+            if (signal?.aborted) break;
+            after = await this.readInventory(sessionId, signal);
+            popupSync = await this.syncOwnedPopups(taskId, after, receiptOpeners);
+          }
+        }
         await this.refreshDownloads(taskId, after, result, target.tabId);
         if (popupSync.budgetExceeded) {
           (result as CallToolResult & { _meta?: Record<string, unknown> })._meta = {
@@ -2683,6 +2698,49 @@ export class BrowserTaskManager {
       );
       if (added > 0) await this.ledgerStore.persist();
       return { added, busyTabIds, budgetExceeded: this.budgetDiagnostic(task) };
+    });
+  }
+
+  private hasPendingOwnedPopupReceipt(
+    taskId: string,
+    inventory: BrowserInventory,
+    receiptOpeners: Map<number, number | undefined>,
+    busyTabIds: number[],
+  ): boolean {
+    const task = this.ledgerStore.current.tasks[taskId];
+    if (!task) return false;
+    const ownedIds = new Set(
+      task.pages
+        .filter((page) => page.ownership === 'owned' && page.state === 'active')
+        .map((page) => page.tabId),
+    );
+    const trackedIds = new Set(task.pages.map((page) => page.tabId));
+    const busy = new Set(busyTabIds);
+    const observedById = new Map(inventory.tabs.map((tab) => [tab.tabId, tab]));
+    for (const [popupTabId, receiptOpener] of receiptOpeners) {
+      if (trackedIds.has(popupTabId) || busy.has(popupTabId)) continue;
+      const observed = observedById.get(popupTabId);
+      const openerTabId = receiptOpener ?? observed?.openerTabId;
+      if (openerTabId === undefined || !ownedIds.has(openerTabId)) continue;
+      if (!observed) return true;
+      if (observed.isAgentManaged === true && !observed.documentId) return true;
+      if (!observed.documentId && observed.status === 'loading') return true;
+    }
+    return false;
+  }
+
+  private delayWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 

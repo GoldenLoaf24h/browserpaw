@@ -352,7 +352,7 @@ if (window.__NETWORK_CAPTURE_HELPER_INITIALIZED__) {
     // Respond to ping message
     if (
       request.action === 'chrome_network_request_ping' ||
-      String(request.action || '').startsWith('mcp_ping_')
+      request.action === 'mcp_ping_network_helper'
     ) {
       sendResponse({ status: 'pong' });
       return false; // Synchronous response

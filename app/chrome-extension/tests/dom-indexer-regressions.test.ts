@@ -399,7 +399,7 @@ describe('dom-indexer regressions', () => {
       expect(a.startsWith(PING_ACTION_PREFIX)).toBe(true);
     });
 
-    it('every shipped helper answers the mcp_ping_ prefix so no tool waits out the 300ms timeout', async () => {
+    it('every shipped helper answers only its own file-specific mcp_ping action without wildcard hijacking', async () => {
       const fs = await import('node:fs');
       const dir = 'inject-scripts';
       const helpers = fs
@@ -410,7 +410,15 @@ describe('dom-indexer regressions', () => {
       expect(helpers.length).toBeGreaterThanOrEqual(4);
       for (const helper of helpers) {
         const src = fs.readFileSync(`${dir}/${helper}`, 'utf-8');
-        expect(src.includes('mcp_ping_'), `${helper} must answer the file-set ping`).toBe(true);
+        const expectedPing = pingActionForFiles([`inject-scripts/${helper}`]);
+        expect(
+          src.includes(expectedPing),
+          `${helper} must answer its exact ping action ${expectedPing}`,
+        ).toBe(true);
+        expect(
+          src.includes("startsWith('mcp_ping_')"),
+          `${helper} must not hijack other helpers via startsWith('mcp_ping_')`,
+        ).toBe(false);
       }
     });
   });

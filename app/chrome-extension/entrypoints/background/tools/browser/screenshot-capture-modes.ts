@@ -280,11 +280,36 @@ export function assertValidPageDetails(details: unknown): ScreenshotPageDetails 
   return candidate as ScreenshotPageDetails;
 }
 
+const MAX_CDP_CHUNK_PHYSICAL_PX = 12_000;
+
+export interface ScreenshotCaptureClip {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+}
+
 export interface ScreenshotCaptureTransport {
   sendHelperMessage(tabId: number, message: object): Promise<any>;
   sendMessage(tabId: number, message: object): Promise<any>;
   captureTabPng(tab: chrome.tabs.Tab): Promise<string>;
+  captureBeyondViewportPng?(tab: chrome.tabs.Tab, clip: ScreenshotCaptureClip): Promise<string>;
+  withCaptureSession?<T>(tabId: number, fn: () => Promise<T>): Promise<T>;
   logInfo(message: string): void;
+}
+
+async function resolveTargetTab(tabId: number): Promise<chrome.tabs.Tab> {
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (tab?.id !== tabId) {
+    throw new Error(`Target tab ${tabId} is no longer available`);
+  }
+  return tab;
+}
+
+async function captureTargetTabPng(transport: ScreenshotCaptureTransport, tabId: number) {
+  const tab = await resolveTargetTab(tabId);
+  return transport.captureTabPng(tab);
 }
 
 export async function captureElementScreenshot(
@@ -292,7 +317,6 @@ export async function captureElementScreenshot(
   tabId: number,
   options: ScreenshotToolParams,
   pageDpr: number,
-  windowId?: number,
   onTargetPositioned?: () => Promise<void>,
 ): Promise<{
   dataUrl: string;
@@ -437,14 +461,7 @@ export async function captureElementScreenshot(
     await onTargetPositioned();
   }
 
-  const targetTab = await Promise.resolve(
-    typeof chrome !== 'undefined' && chrome.tabs?.get ? chrome.tabs.get(tabId) : null,
-  ).catch(() => null);
-  const visibleCaptureDataUrl = targetTab
-    ? await transport.captureTabPng(targetTab)
-    : typeof windowId === 'number'
-      ? await chrome.tabs.captureVisibleTab(windowId, { format: 'png' })
-      : await chrome.tabs.captureVisibleTab({ format: 'png' });
+  const visibleCaptureDataUrl = await captureTargetTabPng(transport, tabId);
   if (!visibleCaptureDataUrl) {
     throw new Error('Failed to capture visible tab for element cropping');
   }
@@ -547,7 +564,6 @@ export async function captureFullPageScreenshot(
   tabId: number,
   options: ScreenshotToolParams,
   initialPageDetails: ScreenshotPageDetails,
-  windowId?: number,
 ): Promise<{
   dataUrl: string;
   widthCss: number;
@@ -575,9 +591,10 @@ export async function captureFullPageScreenshot(
   }
 
   // 1. Warmup page: quick down-and-up scroll to trigger lazy loading, IntersectionObserver & skeleton screens
+  let warmupResp: any;
   try {
     transport.logInfo('Warming up page for lazy loading and skeleton rendering...');
-    const warmupResp = await transport.sendHelperMessage(tabId, {
+    warmupResp = await transport.sendHelperMessage(tabId, {
       action: TOOL_MESSAGE_TYPES.SCREENSHOT_WARMUP_PAGE,
     });
     if (warmupResp && typeof warmupResp.totalHeight === 'number' && warmupResp.totalHeight > 0) {
@@ -615,16 +632,6 @@ export async function captureFullPageScreenshot(
   // width that is actually visible and report the shortfall as coverage.
   const stitchWidthPx = Math.max(1, Math.min(totalWidthPx, Math.round(viewportWidthCss * dpr)));
 
-  // Ensure initial scroll position is (0, 0) before slice 0
-  await transport
-    .sendMessage(tabId, {
-      action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
-      x: 0,
-      y: 0,
-      scrollDelay: 50,
-    })
-    .catch(() => {});
-
   const capturedParts: { dataUrl: string; y: number }[] = [];
   let currentScrollYCss = 0;
   let capturedHeightPx = 0;
@@ -632,112 +639,187 @@ export async function captureFullPageScreenshot(
   let previousPartYOffsetPx: number | undefined;
   let scrollBlocked = false;
 
-  while (capturedHeightPx < totalHeightPx && partIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
-    const isLastStep =
-      currentScrollYCss + viewportHeightCss >=
-      limitedHeightCss - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE;
-
-    transport.logInfo(
-      `Capturing part ${partIndex + 1}... (${Math.round((capturedHeightPx / totalHeightPx) * 100)}%) [lastStep: ${isLastStep}]`,
-    );
-
-    // 1. Scroll to slice position FIRST (part 0 skips scroll if already at top)
-    // Executing scroll first triggers scroll events, lazy loading, and sticky header activation
-    if (currentScrollYCss > 0) {
-      const scrollResp = await transport.sendMessage(tabId, {
-        action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
-        x: 0,
-        y: currentScrollYCss,
-        scrollDelay: SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS,
-      });
-
-      // 2. Dynamic height change recovery: detect page expansion/collapse between steps
-      if (
-        scrollResp &&
-        typeof scrollResp.totalHeight === 'number' &&
-        Math.abs(scrollResp.totalHeight - totalHeightCss) > 5
-      ) {
-        const diff = scrollResp.totalHeight - totalHeightCss;
-        transport.logInfo(
-          `Dynamic height change detected: ${diff > 0 ? '+' : ''}${diff}px (old: ${totalHeightCss}, new: ${scrollResp.totalHeight})`,
-        );
-        totalHeightCss = scrollResp.totalHeight;
-        limitedHeightCss = Math.min(totalHeightCss, maxHeightPx / dpr);
-        totalHeightPx = limitedHeightCss * dpr;
-      }
-
-      if (scrollResp && typeof scrollResp.newScrollY === 'number') {
-        currentScrollYCss = scrollResp.newScrollY;
-      }
-    }
-
-    const yOffsetPx = currentScrollYCss * dpr;
+  const runCaptureLoop = async () => {
+    let capturedWithBeyondViewport = false;
     if (
-      capturedParts.length > 0 &&
-      previousPartYOffsetPx !== undefined &&
-      Math.abs(yOffsetPx - previousPartYOffsetPx) <= SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE
+      warmupResp?.hasBottomOrFloatingFixed === false &&
+      warmupResp?.canScroll !== false &&
+      typeof transport.captureBeyondViewportPng === 'function'
     ) {
-      scrollBlocked = true;
-      transport.logInfo(
-        `Scroll position did not advance (${currentScrollYCss}px); stopping full-page capture to avoid duplicate slices.`,
-      );
-      break;
+      try {
+        const targetTab = await resolveTargetTab(tabId);
+        const clipWidthCss = Math.max(1, Math.min(totalWidthCss, viewportWidthCss));
+        const maxChunkCssHeight = Math.max(
+          viewportHeightCss,
+          Math.floor(MAX_CDP_CHUNK_PHYSICAL_PX / Math.max(1, dpr)),
+        );
+        const fastParts: { dataUrl: string; y: number }[] = [];
+        let yCss = 0;
+        let fastCapturedHeightPx = 0;
+        let fastPartIndex = 0;
+
+        while (
+          yCss < limitedHeightCss - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE &&
+          fastPartIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS
+        ) {
+          const remainingCss = limitedHeightCss - yCss;
+          const chunkHeightCss = Math.max(1, Math.min(maxChunkCssHeight, remainingCss));
+          const dataUrl = await transport.captureBeyondViewportPng(targetTab, {
+            x: 0,
+            y: yCss,
+            width: clipWidthCss,
+            height: chunkHeightCss,
+            scale: 1,
+          });
+          if (!dataUrl) {
+            throw new Error('CDP beyond-viewport full-page chunk returned empty data');
+          }
+          const yOffsetPx = Math.round(yCss * dpr);
+          fastParts.push({ dataUrl, y: yOffsetPx });
+          const imgForHeight = await createImageBitmapFromUrl(dataUrl);
+          const effectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
+          imgForHeight.close?.();
+          fastCapturedHeightPx = yOffsetPx + effectiveHeightPx;
+          yCss += chunkHeightCss;
+          fastPartIndex++;
+        }
+
+        if (fastParts.length > 0) {
+          capturedParts.push(...fastParts);
+          capturedHeightPx = fastCapturedHeightPx;
+          partIndex = fastPartIndex;
+          capturedWithBeyondViewport = true;
+          transport.logInfo(
+            `Captured full page via chunked CDP captureBeyondViewport (${fastParts.length} chunk(s))`,
+          );
+        }
+      } catch (cdpFastErr) {
+        transport.logInfo(
+          `CDP captureBeyondViewport full-page fast path fell back to scroll-stitch: ${
+            cdpFastErr instanceof Error ? cdpFastErr.message : String(cdpFastErr)
+          }`,
+        );
+      }
     }
 
-    // 3. Prepare slice in DOM: GoFullPage StyleStack fixed header hiding / sticky conversion / bottom banner management
-    // Executed AFTER scrolling so elements that become sticky/fixed on scroll are accurately detected and handled
-    await transport
-      .sendHelperMessage(tabId, {
-        action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
-        stepIndex: partIndex,
-        isLastStep,
-      })
-      .catch((err) => {
-        console.warn(`prepareSlice failed on step ${partIndex}:`, err);
-      });
+    if (capturedWithBeyondViewport) return;
 
-    // 4. Ensure rendering after DOM updates
-    await new Promise((resolve) =>
-      setTimeout(resolve, SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS),
-    );
-
-    // 5. Capture with quota retry
-    const targetTab = await Promise.resolve(
-      typeof chrome !== 'undefined' && chrome.tabs?.get ? chrome.tabs.get(tabId) : null,
-    ).catch(() => null);
-    const dataUrl = targetTab
-      ? await transport.captureTabPng(targetTab)
-      : typeof windowId === 'number'
-        ? await chrome.tabs.captureVisibleTab(windowId, { format: 'png' })
-        : await chrome.tabs.captureVisibleTab({ format: 'png' });
-    if (!dataUrl) throw new Error('captureVisibleTab returned empty during full page capture');
-
-    capturedParts.push({ dataUrl, y: yOffsetPx });
-    previousPartYOffsetPx = yOffsetPx;
-
-    // 6. Immediately pop slice-specific fixed modifications so DOM returns to natural state before next scroll
+    // Ensure initial scroll position is (0, 0) before slice 0
     await transport
       .sendMessage(tabId, {
-        action: TOOL_MESSAGE_TYPES.SCREENSHOT_POP_SLICE_FIXED,
+        action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
+        x: 0,
+        y: 0,
+        scrollDelay: 50,
       })
       .catch(() => {});
 
-    const imgForHeight = await createImageBitmapFromUrl(dataUrl);
-    const lastPartEffectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
-    imgForHeight.close?.();
-    capturedHeightPx = yOffsetPx + lastPartEffectiveHeightPx;
+    while (capturedHeightPx < totalHeightPx && partIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
+      const isLastStep =
+        currentScrollYCss + viewportHeightCss >=
+        limitedHeightCss - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE;
 
-    if (capturedHeightPx >= totalHeightPx - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) break;
+      transport.logInfo(
+        `Capturing part ${partIndex + 1}... (${Math.round((capturedHeightPx / totalHeightPx) * 100)}%) [lastStep: ${isLastStep}]`,
+      );
 
-    currentScrollYCss += viewportHeightCss;
-    // Prevent overscrolling past the document height for the next scroll command
-    if (
-      currentScrollYCss > limitedHeightCss - viewportHeightCss &&
-      currentScrollYCss < limitedHeightCss
-    ) {
-      currentScrollYCss = limitedHeightCss - viewportHeightCss;
+      // 1. Scroll to slice position FIRST (part 0 skips scroll if already at top)
+      // Executing scroll first triggers scroll events, lazy loading, and sticky header activation
+      if (currentScrollYCss > 0) {
+        const scrollResp = await transport.sendMessage(tabId, {
+          action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
+          x: 0,
+          y: currentScrollYCss,
+          scrollDelay: SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS,
+        });
+
+        // 2. Dynamic height change recovery: detect page expansion/collapse between steps
+        if (
+          scrollResp &&
+          typeof scrollResp.totalHeight === 'number' &&
+          Math.abs(scrollResp.totalHeight - totalHeightCss) > 5
+        ) {
+          const diff = scrollResp.totalHeight - totalHeightCss;
+          transport.logInfo(
+            `Dynamic height change detected: ${diff > 0 ? '+' : ''}${diff}px (old: ${totalHeightCss}, new: ${scrollResp.totalHeight})`,
+          );
+          totalHeightCss = scrollResp.totalHeight;
+          limitedHeightCss = Math.min(totalHeightCss, maxHeightPx / dpr);
+          totalHeightPx = limitedHeightCss * dpr;
+        }
+
+        if (scrollResp && typeof scrollResp.newScrollY === 'number') {
+          currentScrollYCss = scrollResp.newScrollY;
+        }
+      }
+
+      const yOffsetPx = currentScrollYCss * dpr;
+      if (
+        capturedParts.length > 0 &&
+        previousPartYOffsetPx !== undefined &&
+        Math.abs(yOffsetPx - previousPartYOffsetPx) <= SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE
+      ) {
+        scrollBlocked = true;
+        transport.logInfo(
+          `Scroll position did not advance (${currentScrollYCss}px); stopping full-page capture to avoid duplicate slices.`,
+        );
+        break;
+      }
+
+      // 3. Prepare slice in DOM: GoFullPage StyleStack fixed header hiding / sticky conversion / bottom banner management
+      // Executed AFTER scrolling so elements that become sticky/fixed on scroll are accurately detected and handled
+      await transport
+        .sendHelperMessage(tabId, {
+          action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
+          stepIndex: partIndex,
+          isLastStep,
+        })
+        .catch((err) => {
+          console.warn(`prepareSlice failed on step ${partIndex}:`, err);
+        });
+
+      // 4. Ensure rendering after DOM updates
+      await new Promise((resolve) =>
+        setTimeout(resolve, SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS),
+      );
+
+      // 5. Capture with quota retry
+      const dataUrl = await captureTargetTabPng(transport, tabId);
+      if (!dataUrl) throw new Error('captureVisibleTab returned empty during full page capture');
+
+      capturedParts.push({ dataUrl, y: yOffsetPx });
+      previousPartYOffsetPx = yOffsetPx;
+
+      // 6. Immediately pop slice-specific fixed modifications so DOM returns to natural state before next scroll
+      await transport
+        .sendMessage(tabId, {
+          action: TOOL_MESSAGE_TYPES.SCREENSHOT_POP_SLICE_FIXED,
+        })
+        .catch(() => {});
+
+      const imgForHeight = await createImageBitmapFromUrl(dataUrl);
+      const lastPartEffectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
+      imgForHeight.close?.();
+      capturedHeightPx = yOffsetPx + lastPartEffectiveHeightPx;
+
+      if (capturedHeightPx >= totalHeightPx - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) break;
+
+      currentScrollYCss += viewportHeightCss;
+      // Prevent overscrolling past the document height for the next scroll command
+      if (
+        currentScrollYCss > limitedHeightCss - viewportHeightCss &&
+        currentScrollYCss < limitedHeightCss
+      ) {
+        currentScrollYCss = limitedHeightCss - viewportHeightCss;
+      }
+      partIndex++;
     }
-    partIndex++;
+  };
+
+  if (typeof transport.withCaptureSession === 'function') {
+    await transport.withCaptureSession(tabId, runCaptureLoop);
+  } else {
+    await runCaptureLoop();
   }
 
   if (partIndex >= SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {

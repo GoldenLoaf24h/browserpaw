@@ -402,7 +402,7 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
       return true; // Indicates async response is expected
     } else if (
       request.action === 'chrome_keyboard_ping' ||
-      String(request.action || '').startsWith('mcp_ping_')
+      request.action === 'mcp_ping_keyboard_helper'
     ) {
       sendResponse({ status: 'pong', initialized: true }); // Respond that it's initialized
       return false; // Synchronous response
