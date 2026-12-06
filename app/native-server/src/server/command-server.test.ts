@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,7 @@ jest.mock('node:os', () => ({
 }));
 
 import { Server, getBridgeToken } from './index';
+import { TOKEN_DIR } from './token';
 import type { NativeMessagingHost } from '../native-messaging-host';
 import { dispatchCommand } from '../command-dispatch';
 import { BrowserTaskManager, type BrowserCall } from '../browser-tasks';
@@ -505,6 +506,34 @@ describe('CLI host transport', () => {
     }
   });
 
+  it('does not delete a host.json that a newer instance has replaced', async () => {
+    const holder = new Server();
+    await holder.start(0, host);
+    const discoveryPath = join(TOKEN_DIR, 'host.json');
+    expect(JSON.parse(readFileSync(discoveryPath, 'utf8'))).toMatchObject({
+      instanceId: holder.instanceId,
+    });
+
+    const newerInstanceId = randomUUID();
+    writeFileSync(
+      discoveryPath,
+      JSON.stringify({
+        port: 54321,
+        pid: process.pid,
+        version: '5.1.0',
+        protocol: 1,
+        service: 'browserpaw-native-host',
+        instanceId: newerInstanceId,
+      }),
+      { encoding: 'utf8' },
+    );
+
+    await holder.stop();
+
+    const remaining = JSON.parse(readFileSync(discoveryPath, 'utf8'));
+    expect(remaining.instanceId).toBe(newerInstanceId);
+  });
+
   it('reports in-flight request stages and removes completed request state', async () => {
     let release!: () => void;
     let entered!: () => void;
@@ -825,5 +854,89 @@ describe('CLI host transport', () => {
     );
     expect(oversizedStream.status).toBe(400);
     expect(oversizedStream.body).toContain('too large');
+  });
+
+  it('registers a request before lock resolution so cancel and restart observe it in flight', async () => {
+    const requestId = randomUUID();
+    let entered!: () => void;
+    let release!: (value: unknown) => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<unknown>((resolve) => {
+      release = resolve;
+    });
+    extensionCall.mockImplementationOnce(async () => {
+      entered();
+      return gate;
+    });
+    dispatch.mockClear();
+    const run = post(['window', 'close', '5'], requestId);
+    try {
+      await started;
+      const statusResponse = await fetch(
+        `http://127.0.0.1:${server.port}/v1/requests/${requestId}`,
+        { headers: { 'x-browserpaw-token': getBridgeToken() } },
+      );
+      expect(statusResponse.status).toBe(200);
+      expect(await statusResponse.json()).toMatchObject({ requestId, stage: 'dispatching' });
+
+      const restart = await fetch(`http://127.0.0.1:${server.port}/v1/restart`, {
+        method: 'POST',
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      });
+      expect(restart.status).toBe(409);
+
+      const cancel = await fetch(`http://127.0.0.1:${server.port}/v1/cancel`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-browserpaw-token': getBridgeToken() },
+        body: JSON.stringify({ requestId }),
+      });
+      expect(cancel.status).toBe(200);
+      expect(await cancel.json()).toMatchObject({ cancelled: true });
+    } finally {
+      release(
+        extensionPayload({ browserInstanceId: 'browser-1', windows: [{ windowId: 5, tabs: [] }] }),
+      );
+    }
+    const runResponse = await run;
+    expect(runResponse.status).toBe(499);
+    expect(dispatch).not.toHaveBeenCalled();
+    const after = await fetch(`http://127.0.0.1:${server.port}/v1/requests/${requestId}`, {
+      headers: { 'x-browserpaw-token': getBridgeToken() },
+    });
+    expect(after.status).toBe(404);
+  });
+
+  it('accepts a Host header without :80 when the server listens on port 80', async () => {
+    const realPort = server.port!;
+    const addressSpy = jest
+      .spyOn((server as unknown as { server: http.Server }).server, 'address')
+      .mockReturnValue({ address: '127.0.0.1', family: 'IPv4', port: 80 } as never);
+    const statusFor = (hostHeader: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: realPort,
+            path: '/ping',
+            method: 'GET',
+            headers: { host: hostHeader },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+    try {
+      expect(await statusFor('127.0.0.1')).toBe(200);
+      expect(await statusFor('127.0.0.1:80')).toBe(200);
+      expect(await statusFor('evil.example')).toBe(403);
+    } finally {
+      addressSpy.mockRestore();
+    }
   });
 });

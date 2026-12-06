@@ -641,6 +641,12 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   const name = isCommand(subcommand) ? subcommand : isCommand(qualified) ? qualified : argv[0];
   if (!isCommand(name)) throw new Error('Unknown command. Run browserpaw help.');
   const command = commandSpec(name);
+  // Errors must never echo inline `--option=value` payloads: a mistyped flag can
+  // carry a secret (`--token=SECRET`) and CLI failures are logged and persisted.
+  const label = (token: string) => {
+    const separator = token.indexOf('=');
+    return separator === -1 ? token : token.slice(0, separator);
+  };
   const contextual: CommandOptionSpec[] = [
     ...(command.context.task ? [{ name: 'task', takesValue: true }] : []),
     ...(command.context.tab ? [{ name: 'tab', takesValue: true }] : []),
@@ -675,10 +681,10 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
     if (!option) {
       if (key === 'task' || key === 'tab' || key === 'frame')
         throw new Error(`${name} does not accept --${key}.`);
-      throw new Error(`Unknown option ${token} for ${name}.`);
+      throw new Error(`Unknown option ${label(token)} for ${name}.`);
     }
     if (options[key] !== undefined && !repeated.has(key))
-      throw new Error(`Repeated option ${token}.`);
+      throw new Error(`Repeated option ${label(token)}.`);
     if (!option.takesValue) {
       if (inlineValue !== undefined) throw new Error(`Option --${key} does not take a value.`);
       options[key] = true;
@@ -686,7 +692,7 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
     }
     const value = inlineValue ?? input[++index];
     if (value === undefined || (inlineValue === undefined && value.startsWith('--')))
-      throw new Error(`Missing value for ${token}.`);
+      throw new Error(`Missing value for ${label(token)}.`);
     options[key] = repeated.has(key) ? [...((options[key] as string[]) ?? []), value] : value;
   }
   if (name === 'tabs' && options.windows) {

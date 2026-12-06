@@ -1,6 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { access, readFile, copyFile, lstat, open } from 'node:fs/promises';
-import { constants, lstatSync } from 'node:fs';
+import { constants, lstatSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
@@ -199,21 +199,129 @@ export function resultData(result: BackendResult): Fields | undefined {
   }
 }
 
+const HOST_DISCOVERY_LIMIT = 4096;
+const HOST_IDENTITY_ERROR = 'BrowserPaw host identity check failed.';
+type HostDiscovery = {
+  port: number;
+  instanceId?: string;
+  pid?: number;
+  version?: string;
+  buildFingerprint?: string;
+};
+
+// Per-process caches. A CLI invocation is short-lived, so these only save work
+// inside one command; they also stop us from re-reading host.json or re-hashing
+// host.cjs on every requestHost/ensureHostMatchesCliVersion call.
+let hostDiscoveryCache: HostDiscovery | undefined;
+let verifiedHostKey: string | undefined;
+const fingerprintCache = new Map<string, string | undefined>();
+
+export function __resetHostCachesForTests(): void {
+  hostDiscoveryCache = undefined;
+  verifiedHostKey = undefined;
+  fingerprintCache.clear();
+}
+
+/**
+ * Read host.json defensively: reject symlinks and oversized files, and treat
+ * corrupt JSON or an invalid shape as "no discovery file" so a bad file cannot
+ * crash every CLI command. The token is only ever sent after /ping proves the
+ * peer is the BrowserPaw Native Host we expect.
+ */
+export function readHostDiscovery(): HostDiscovery | undefined {
+  if (hostDiscoveryCache) return hostDiscoveryCache;
+  const path = resolve(outputRoot(), '..', 'host.json');
+  let info;
+  try {
+    info = lstatSync(path, { throwIfNoEntry: false });
+  } catch {
+    return undefined;
+  }
+  if (!info || info.isSymbolicLink() || !info.isFile() || info.size > HOST_DISCOVERY_LIMIT)
+    return undefined;
+  let configuration: Fields;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isFields(parsed)) return undefined;
+    configuration = parsed;
+  } catch {
+    return undefined;
+  }
+  const port = Number(configuration.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+  const instanceId =
+    typeof configuration.instanceId === 'string' ? configuration.instanceId : undefined;
+  const pid =
+    typeof configuration.pid === 'number' && Number.isInteger(configuration.pid)
+      ? configuration.pid
+      : undefined;
+  hostDiscoveryCache = {
+    port,
+    ...(instanceId ? { instanceId } : {}),
+    ...(pid ? { pid } : {}),
+    ...(typeof configuration.version === 'string' ? { version: configuration.version } : {}),
+    ...(typeof configuration.buildFingerprint === 'string'
+      ? { buildFingerprint: configuration.buildFingerprint }
+      : {}),
+  };
+  return hostDiscoveryCache;
+}
+
+function resolveHostPort(): number {
+  const port = Number(
+    process.env.BROWSERPAW_PORT || readHostDiscovery()?.port || DEFAULT_SERVER_PORT,
+  );
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    throw new Error('Invalid BROWSERPAW_PORT.');
+  return port;
+}
+
+/**
+ * Prove the peer on `port` is the expected Native Host before the bridge token
+ * is attached to a request. Cached per (port, instanceId, pid) so one CLI run
+ * performs at most one /ping per host identity.
+ *
+ * Only host.json files written by a modern host carry `instanceId`. Legacy
+ * host.json (port/pid only) exposes no identity we can prove, so we keep the old
+ * behaviour for it instead of breaking every command while such a host runs.
+ * When an `instanceId` is present we fail closed: a stale host.json whose port
+ * now serves a different listener is rejected before the token is sent.
+ */
+async function verifyHostPeer(port: number, discovery: HostDiscovery | undefined) {
+  if (!discovery?.instanceId || discovery.port !== port) return;
+  const key = `${port}|${discovery.instanceId}|${discovery.pid ?? ''}`;
+  if (verifiedHostKey === key) return;
+  const response = await fetch(`http://127.0.0.1:${port}/ping`, {
+    method: 'GET',
+    redirect: 'error',
+    signal: AbortSignal.timeout(2000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(HOST_IDENTITY_ERROR);
+  }
+  let info: unknown;
+  try {
+    info = await response.json();
+  } catch {
+    throw new Error(HOST_IDENTITY_ERROR);
+  }
+  if (!isFields(info)) throw new Error(HOST_IDENTITY_ERROR);
+  if (info.service !== 'browserpaw-native-host') throw new Error(HOST_IDENTITY_ERROR);
+  if (info.instanceId !== discovery.instanceId) throw new Error(HOST_IDENTITY_ERROR);
+  if (discovery.pid !== undefined && info.pid !== undefined && info.pid !== discovery.pid)
+    throw new Error(HOST_IDENTITY_ERROR);
+  verifiedHostKey = key;
+}
+
 export async function requestHost(
   route: string,
   body?: Fields,
   timeout = 360000,
   signal?: AbortSignal,
 ) {
-  const configuration: Fields = await readFile(resolve(outputRoot(), '..', 'host.json'), 'utf8')
-    .then((value) => JSON.parse(value) as Fields)
-    .catch((error) => {
-      if (error.code !== 'ENOENT') throw error;
-      return {};
-    });
-  const port = Number(process.env.BROWSERPAW_PORT || configuration.port || DEFAULT_SERVER_PORT);
-  if (!Number.isInteger(port) || port < 1 || port > 65535)
-    throw new Error('Invalid BROWSERPAW_PORT.');
+  const port = resolveHostPort();
+  await verifyHostPeer(port, readHostDiscovery());
   const timeLimit = AbortSignal.timeout(timeout);
   return fetch(`http://127.0.0.1:${port}/v1/${route}`, {
     method: body ? 'POST' : 'GET',
@@ -576,6 +684,46 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
   return { ...receipt, ...revealed, ...(view.outputPath ? { outputPath: view.outputPath } : {}) };
 }
 
+/**
+ * Batch steps run in the Native Host, whose cwd is not the caller's. Resolve
+ * relative `upload FILE...` operands and `download --out` paths against the
+ * CLI's cwd so they point at the files the user actually meant. Operates on the
+ * already-parsed input and leaves argv untouched.
+ */
+function absolutizeBatchInput(input: unknown): unknown {
+  if (!Array.isArray(input)) return input;
+  return input.map((step) => {
+    if (!Array.isArray(step) || step.some((part) => typeof part !== 'string')) return step;
+    const args = step as string[];
+    let parsed: ParsedCommand;
+    try {
+      parsed = parseCommand(args);
+    } catch {
+      return step;
+    }
+    if (parsed.name === 'upload') {
+      const [target, ...files] = parsed.operands;
+      if (target === undefined || !files.length) return step;
+      // Preserve step-level flags (--click/--tab/--task/...) and use `--` so a
+      // relative path can never be misread as an option token.
+      const stepOptions = Object.entries(parsed.options).flatMap(([key, value]) =>
+        value === true ? ['--' + key] : ['--' + key, String(value)],
+      );
+      return ['upload', ...stepOptions, '--', target, ...files.map((file) => resolve(file))];
+    }
+    if (parsed.name === 'download' && typeof parsed.options.out === 'string') {
+      const out = resolve(parsed.options.out);
+      const index = args.findIndex((token) => token === '--out' || token.startsWith('--out='));
+      if (index === -1) return step;
+      const next = args.slice();
+      if (next[index] === '--out') next[index + 1] = out;
+      else next[index] = '--out=' + out;
+      return next;
+    }
+    return step;
+  });
+}
+
 async function inputFor(command: ParsedCommand) {
   const file =
     command.name === 'batch' || command.name === 'recipe save'
@@ -620,16 +768,24 @@ async function readCommandInput(source: AsyncIterable<Buffer | string>) {
 }
 
 async function fileFingerprint(path: string): Promise<string | undefined> {
-  return readFile(path)
+  let stats;
+  try {
+    stats = statSync(path);
+  } catch {
+    return undefined;
+  }
+  const key = `${path}\0${stats.mtimeMs}\0${stats.size}`;
+  if (fingerprintCache.has(key)) return fingerprintCache.get(key);
+  const fingerprint = await readFile(path)
     .then((bytes) => createHash('sha256').update(bytes).digest('hex').slice(0, 16))
     .catch(() => undefined);
+  fingerprintCache.set(key, fingerprint);
+  return fingerprint;
 }
 
 async function ensureHostMatchesCliVersion(): Promise<void> {
   const root = resolve(outputRoot(), '..');
-  const hostInfo: Fields | undefined = await readFile(join(root, 'host.json'), 'utf8')
-    .then((value) => JSON.parse(value) as Fields)
-    .catch(() => undefined);
+  const hostInfo = readHostDiscovery();
   if (typeof hostInfo?.version !== 'string') return;
   const expectedFingerprint = await fileFingerprint(join(__dirname, 'host.cjs'));
   const olderHost = isNewerVersion(CURRENT_VERSION, hostInfo.version);
@@ -676,9 +832,11 @@ async function ensureHostMatchesCliVersion(): Promise<void> {
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 150));
-    const refreshed: Fields | undefined = await readFile(join(root, 'host.json'), 'utf8')
-      .then((value) => JSON.parse(value) as Fields)
-      .catch(() => undefined);
+    // The host rewrites host.json with a new instanceId after restart, so drop
+    // the cached discovery (and the verified-peer key) before re-reading it.
+    hostDiscoveryCache = undefined;
+    verifiedHostKey = undefined;
+    const refreshed = readHostDiscovery();
     if (
       refreshed?.version === CURRENT_VERSION &&
       (expectedFingerprint === undefined || refreshed.buildFingerprint === expectedFingerprint)
@@ -829,6 +987,11 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     }
     command = parseCommand(argv);
     json = command.options.json === true;
+    // `--out=` would otherwise resolve to the cwd and fail with EPERM/EEXIST.
+    // Only real path destinations are affected; commands that treat --out as a
+    // flag (e.g. `recipe show --out`) parse it as boolean, not a string.
+    if (typeof command.options.out === 'string' && !command.options.out.trim())
+      return failure(2, 'invalid_arguments', '--out requires a non-empty path.');
     if (command.name === 'search') {
       const { options, operands } = command;
       const query = operands.join(' ').trim();
@@ -1095,7 +1258,8 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       if (argv[index] === '--out') argv[index + 1] = out;
       else argv[index] = '--out=' + out;
     }
-    const input = await inputFor(command);
+    const parsedInput = await inputFor(command);
+    const input = command.name === 'batch' ? absolutizeBatchInput(parsedInput) : parsedInput;
     if (!command.options.task && !process.env.BROWSERPAW_TASK) {
       await ensureHostMatchesCliVersion();
     }

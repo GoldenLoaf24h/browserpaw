@@ -331,18 +331,3 @@ export function detectInstalledBrowsers(): BrowserType[] {
 
   return detectedBrowsers;
 }
-
-/**
- * Get all supported browser configs
- */
-export function getAllBrowserConfigs(): BrowserConfig[] {
-  return Object.values(BrowserType).map((browser) => getBrowserConfig(browser));
-}
-
-/**
- * Parse browser type from string
- */
-export function parseBrowserType(browserStr: string): BrowserType | undefined {
-  const normalized = browserStr.toLowerCase();
-  return Object.values(BrowserType).find((type) => type === normalized);
-}

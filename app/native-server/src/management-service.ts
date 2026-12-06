@@ -473,11 +473,15 @@ function sha256(value: Buffer | string): string {
 function downloadHttps(url: string, maxBytes: number, timeoutMs: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const fail = (error: Error) => {
+    function settle(operation: () => void) {
       if (settled) return;
       settled = true;
-      reject(error);
-    };
+      clearTimeout(deadline);
+      operation();
+    }
+    function fail(error: Error) {
+      settle(() => reject(error));
+    }
     const request = https.request(
       url,
       {
@@ -505,13 +509,13 @@ function downloadHttps(url: string, maxBytes: number, timeoutMs: number): Promis
           }
           chunks.push(chunk);
         });
-        response.on('end', () => {
-          if (settled) return;
-          settled = true;
-          resolve(Buffer.concat(chunks));
-        });
+        response.on('end', () => settle(() => resolve(Buffer.concat(chunks))));
         response.on('error', fail);
       },
+    );
+    const deadline = setTimeout(
+      () => request.destroy(new Error('Mirror request timed out')),
+      timeoutMs,
     );
     request.on('timeout', () => request.destroy(new Error('Mirror request timed out')));
     request.on('error', fail);
@@ -859,13 +863,18 @@ function countTree(directory: string, depth = 0): { files: number; bytes: number
 
 async function activeTaskIds(homeDir: string): Promise<Set<string>> {
   const ids = new Set<string>();
+  let loaded: Awaited<ReturnType<typeof readTaskLedger>>;
   try {
-    const loaded = await readTaskLedger(taskLedgerFile(homeDir));
-    for (const task of Object.values(loaded.ledger.tasks)) {
-      if (task.status === 'active' || (task.status as string) === 'paused') ids.add(task.id);
-    }
-  } catch {
-    // An unreadable ledger must not block cache diagnostics.
+    loaded = await readTaskLedger(taskLedgerFile(homeDir));
+  } catch (error) {
+    // Only a missing ledger means there are no active tasks. Any other read,
+    // parse or permission failure must fail closed so cache cleanup cannot
+    // delete the outputs of tasks that are still running.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ids;
+    throw error;
+  }
+  for (const task of Object.values(loaded.ledger.tasks)) {
+    if (task.status === 'active' || (task.status as string) === 'paused') ids.add(task.id);
   }
   return ids;
 }
@@ -1120,6 +1129,216 @@ async function installBundledForRestore(
   }
 }
 
+type ManagementHandler = (
+  params: Record<string, unknown>,
+  homeDir: string,
+  context: ManagementContext,
+) => Promise<ManagementResponseEnvelope> | ManagementResponseEnvelope;
+
+const managementHandlers: Record<string, ManagementHandler> = {
+  get_insights: (_params, homeDir) => {
+    const active = loadLearnedWorkflows(homeDir, {
+      includeCandidates: false,
+      includeBundled: false,
+    }).filter((workflow) => workflow.status === 'active').length;
+    return { ok: true, data: computeInsights(homeDir, active) };
+  },
+  marketplace_list: (_params, homeDir, context) => ({
+    ok: true,
+    data: marketplaceState(homeDir, context.catalogPath),
+  }),
+  marketplace_install: async (params, homeDir, context) => {
+    const id = requireId(params);
+    const entry = catalogEntryFor(homeDir, id, context.catalogPath);
+    if (!entry) throw new ManagementError(`Unknown marketplace plugin: ${id}`, 'unknown_plugin');
+    const result = await installPlugin(homeDir, entry, {
+      bundledDir: context.bundledDir,
+    });
+    syncLearnedRouting(homeDir);
+    const state = marketplaceState(homeDir, context.catalogPath);
+    const plugin = state.plugins.find((item) => item.id === id);
+    const payload: MarketplaceMutationPayload = {
+      ...(plugin ? { plugin } : {}),
+      installSource: result.installSource,
+      ...(result.warnings.length ? { warnings: result.warnings } : {}),
+      state,
+    };
+    return { ok: true, data: payload };
+  },
+  marketplace_toggle: (params, homeDir, context) => {
+    const id = requireId(params);
+    if (typeof params.enabled !== 'boolean')
+      throw new ManagementError('enabled must be a boolean.', 'invalid_params');
+    togglePlugin(homeDir, id, params.enabled);
+    syncLearnedRouting(homeDir);
+    const state = marketplaceState(homeDir, context.catalogPath);
+    const plugin = state.plugins.find((item) => item.id === id);
+    return {
+      ok: true,
+      data: {
+        ...(plugin ? { plugin } : {}),
+        state,
+      } satisfies MarketplaceMutationPayload,
+    };
+  },
+  marketplace_uninstall: (params, homeDir, context) => {
+    const id = requireId(params);
+    uninstallPlugin(homeDir, id);
+    syncLearnedRouting(homeDir);
+    return {
+      ok: true,
+      data: {
+        state: marketplaceState(homeDir, context.catalogPath),
+      } satisfies MarketplaceMutationPayload,
+    };
+  },
+  marketplace_import: async (params, homeDir, context) => {
+    const rawText =
+      typeof params.jsonText === 'string'
+        ? params.jsonText
+        : params.definition !== undefined
+          ? JSON.stringify(params.definition)
+          : undefined;
+    if (!rawText)
+      throw new ManagementError('jsonText or definition is required.', 'invalid_params');
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_SKILL_BYTES)
+      throw new ManagementError(
+        'Imported definition must not exceed 256 KiB.',
+        'definition_too_large',
+      );
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new ManagementError('Imported definition is not valid JSON.', 'invalid_definition');
+    }
+    if (!isRecord(parsed))
+      throw new ManagementError('Imported definition must be an object.', 'invalid_definition');
+    let importedId: string;
+    if (Array.isArray(parsed.steps) && isRecord(parsed.source)) {
+      const definition = parsed as unknown as SkillDefinition;
+      importedId = requireId({ id: definition.id });
+      await validateAndStoreSkillDefinition(homeDir, definition);
+    } else if (Array.isArray(parsed.steps)) {
+      const recipe = validateSavedRecipe(parsed);
+      assertNoStoredCredentials(parsed);
+      ensureDirectory(recipesDirectory(homeDir));
+      atomicWrite(
+        savedRecipeFilePath(recipe.id, homeDir),
+        serializeSavedRecipe({ ...recipe, status: 'active' }),
+      );
+      importedId = recipe.id;
+    } else {
+      throw new ManagementError('Unsupported import payload.', 'invalid_definition');
+    }
+    syncLearnedRouting(homeDir);
+    const state = marketplaceState(homeDir, context.catalogPath);
+    const plugin = state.plugins.find((item) => item.id === importedId);
+    return {
+      ok: true,
+      data: {
+        ...(plugin ? { plugin } : {}),
+        installSource: 'custom',
+        state,
+      } satisfies MarketplaceMutationPayload,
+    };
+  },
+  preferences_get: (_params, homeDir) => ({
+    ok: true,
+    data: { preferences: readNativePreferences(homeDir) },
+  }),
+  preferences_set: (params, homeDir) => {
+    const patch: Partial<NativePreferences> = {};
+    if (params.pureCore !== undefined) patch.pureCore = params.pureCore as boolean;
+    if (params.mirrorEnabled !== undefined) patch.mirrorEnabled = params.mirrorEnabled as boolean;
+    if (Object.prototype.hasOwnProperty.call(params, 'customMirrorBase'))
+      patch.customMirrorBase = params.customMirrorBase as string;
+    const preferences = writeNativePreferences(homeDir, patch);
+    syncLearnedRouting(homeDir);
+    return { ok: true, data: { preferences } };
+  },
+  backup_export: (params, homeDir) => ({ ok: true, data: exportBackup(homeDir, params) }),
+  backup_preview: (params) => {
+    const bundle = parseBundleParams(params);
+    const preview: BackupPreviewPayload = {
+      valid: true,
+      appVersion: bundle.appVersion,
+      exportedAt: bundle.exportedAt,
+      settingsCount: Object.keys(bundle.extensionSettings).length,
+      builtinSkillIds: [...bundle.installedSkillIds],
+      customSkillIds: bundle.customSkills.map((item) => item.id),
+      customRecipeIds: bundle.customRecipes.map((item) => item.id),
+      hasSitePolicy: Boolean(bundle.extensionSettings.agentSitePolicy),
+      mirrorEnabled: bundle.nativePreferences.mirrorEnabled,
+    };
+    return { ok: true, data: preview };
+  },
+  backup_import: async (params, homeDir, context) => {
+    const bundle = parseBundleParams(params);
+    const warnings: string[] = [];
+    const preferencesPatch: Partial<NativePreferences> = {
+      pureCore: bundle.nativePreferences.pureCore,
+      mirrorEnabled: bundle.nativePreferences.mirrorEnabled,
+    };
+    if (bundle.nativePreferences.customMirrorBase)
+      preferencesPatch.customMirrorBase = bundle.nativePreferences.customMirrorBase;
+    writeNativePreferences(homeDir, preferencesPatch);
+    const restoredBuiltins: string[] = [];
+    for (const id of bundle.installedSkillIds) {
+      if (await installBundledForRestore(homeDir, id, context, warnings)) restoredBuiltins.push(id);
+    }
+    const restoredCustomSkills: string[] = [];
+    for (const item of bundle.customSkills) {
+      if (restoreCustomSkill(homeDir, item.id, item.record, warnings))
+        restoredCustomSkills.push(item.id);
+    }
+    const restoredCustomRecipes: string[] = [];
+    for (const item of bundle.customRecipes) {
+      if (restoreCustomRecipe(homeDir, item.id, item.recipe, warnings))
+        restoredCustomRecipes.push(item.id);
+    }
+    syncLearnedRouting(homeDir);
+    const result: BackupImportResult = {
+      appliedExtensionSettings: bundle.extensionSettings,
+      restoredBuiltins,
+      restoredCustomSkills,
+      restoredCustomRecipes,
+      warnings,
+    };
+    return { ok: true, data: result };
+  },
+  diagnostics_summary: async (_params, homeDir, context) => ({
+    ok: true,
+    data: await diagnosticsSummary(homeDir, context),
+  }),
+  diagnostics_clean_out: async (_params, homeDir) => ({
+    ok: true,
+    data: await cleanOutCache(homeDir),
+  }),
+  diagnostics_doctor: async (_params, homeDir, context) => {
+    if (!context.host?.isConnected)
+      throw new ManagementError('Browser extension is disconnected.', 'extension_disconnected');
+    let doctor: Record<string, unknown> | null = null;
+    try {
+      const response = await context.host.sendRequestToExtensionAndWait(
+        { name: TOOL_NAMES.BROWSER.DOCTOR, args: { verbose: true } },
+        NativeMessageType.CALL_TOOL,
+        8000,
+      );
+      doctor =
+        response?.status === 'success' && response.data ? tryParseCallResult(response.data) : null;
+    } catch (error) {
+      throw new ManagementError(`Doctor failed: ${errorMessage(error)}`, 'doctor_failed');
+    }
+    if (!doctor) throw new ManagementError('Doctor returned no diagnostics.', 'doctor_failed');
+    extensionProbeCache = { host: context.host, at: Date.now(), value: doctor };
+    return {
+      ok: true,
+      data: { doctor, diagnostics: await diagnosticsSummary(homeDir, context) },
+    };
+  },
+};
+
 export async function handleManagementOperation(
   request: ManagementRequestPayload,
   context: ManagementContext = {},
@@ -1129,212 +1348,16 @@ export async function handleManagementOperation(
     if (!isRecord(request) || typeof request.action !== 'string')
       throw new ManagementError('Management action is required.', 'invalid_request');
     const params = requireParams(request);
-    switch (request.action) {
-      case 'get_insights': {
-        const active = loadLearnedWorkflows(homeDir, {
-          includeCandidates: false,
-          includeBundled: false,
-        }).filter((workflow) => workflow.status === 'active').length;
-        return { ok: true, data: computeInsights(homeDir, active) };
-      }
-      case 'marketplace_list':
-        return { ok: true, data: marketplaceState(homeDir, context.catalogPath) };
-      case 'marketplace_install': {
-        const id = requireId(params);
-        const entry = catalogEntryFor(homeDir, id, context.catalogPath);
-        if (!entry)
-          throw new ManagementError(`Unknown marketplace plugin: ${id}`, 'unknown_plugin');
-        const result = await installPlugin(homeDir, entry, {
-          bundledDir: context.bundledDir,
-        });
-        syncLearnedRouting(homeDir);
-        const state = marketplaceState(homeDir, context.catalogPath);
-        const plugin = state.plugins.find((item) => item.id === id);
-        const payload: MarketplaceMutationPayload = {
-          ...(plugin ? { plugin } : {}),
-          installSource: result.installSource,
-          ...(result.warnings.length ? { warnings: result.warnings } : {}),
-          state,
-        };
-        return { ok: true, data: payload };
-      }
-      case 'marketplace_toggle': {
-        const id = requireId(params);
-        if (typeof params.enabled !== 'boolean')
-          throw new ManagementError('enabled must be a boolean.', 'invalid_params');
-        togglePlugin(homeDir, id, params.enabled);
-        syncLearnedRouting(homeDir);
-        const state = marketplaceState(homeDir, context.catalogPath);
-        const plugin = state.plugins.find((item) => item.id === id);
-        return {
-          ok: true,
-          data: {
-            ...(plugin ? { plugin } : {}),
-            state,
-          } satisfies MarketplaceMutationPayload,
-        };
-      }
-      case 'marketplace_uninstall': {
-        const id = requireId(params);
-        uninstallPlugin(homeDir, id);
-        syncLearnedRouting(homeDir);
-        return {
-          ok: true,
-          data: {
-            state: marketplaceState(homeDir, context.catalogPath),
-          } satisfies MarketplaceMutationPayload,
-        };
-      }
-      case 'marketplace_import': {
-        const rawText =
-          typeof params.jsonText === 'string'
-            ? params.jsonText
-            : params.definition !== undefined
-              ? JSON.stringify(params.definition)
-              : undefined;
-        if (!rawText)
-          throw new ManagementError('jsonText or definition is required.', 'invalid_params');
-        if (Buffer.byteLength(rawText, 'utf8') > MAX_SKILL_BYTES)
-          throw new ManagementError(
-            'Imported definition must not exceed 256 KiB.',
-            'definition_too_large',
-          );
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(rawText);
-        } catch {
-          throw new ManagementError('Imported definition is not valid JSON.', 'invalid_definition');
-        }
-        if (!isRecord(parsed))
-          throw new ManagementError('Imported definition must be an object.', 'invalid_definition');
-        let importedId: string;
-        if (Array.isArray(parsed.steps) && isRecord(parsed.source)) {
-          const definition = parsed as unknown as SkillDefinition;
-          importedId = requireId({ id: definition.id });
-          await validateAndStoreSkillDefinition(homeDir, definition);
-        } else if (Array.isArray(parsed.steps)) {
-          const recipe = validateSavedRecipe(parsed);
-          assertNoStoredCredentials(parsed);
-          ensureDirectory(recipesDirectory(homeDir));
-          atomicWrite(
-            savedRecipeFilePath(recipe.id, homeDir),
-            serializeSavedRecipe({ ...recipe, status: 'active' }),
-          );
-          importedId = recipe.id;
-        } else {
-          throw new ManagementError('Unsupported import payload.', 'invalid_definition');
-        }
-        syncLearnedRouting(homeDir);
-        const state = marketplaceState(homeDir, context.catalogPath);
-        const plugin = state.plugins.find((item) => item.id === importedId);
-        return {
-          ok: true,
-          data: {
-            ...(plugin ? { plugin } : {}),
-            installSource: 'custom',
-            state,
-          } satisfies MarketplaceMutationPayload,
-        };
-      }
-      case 'preferences_get':
-        return { ok: true, data: { preferences: readNativePreferences(homeDir) } };
-      case 'preferences_set': {
-        const patch: Partial<NativePreferences> = {};
-        if (params.pureCore !== undefined) patch.pureCore = params.pureCore as boolean;
-        if (params.mirrorEnabled !== undefined)
-          patch.mirrorEnabled = params.mirrorEnabled as boolean;
-        if (Object.prototype.hasOwnProperty.call(params, 'customMirrorBase'))
-          patch.customMirrorBase = params.customMirrorBase as string;
-        const preferences = writeNativePreferences(homeDir, patch);
-        syncLearnedRouting(homeDir);
-        return { ok: true, data: { preferences } };
-      }
-      case 'backup_export':
-        return { ok: true, data: exportBackup(homeDir, params) };
-      case 'backup_preview': {
-        const bundle = parseBundleParams(params);
-        const preview: BackupPreviewPayload = {
-          valid: true,
-          appVersion: bundle.appVersion,
-          exportedAt: bundle.exportedAt,
-          settingsCount: Object.keys(bundle.extensionSettings).length,
-          builtinSkillIds: [...bundle.installedSkillIds],
-          customSkillIds: bundle.customSkills.map((item) => item.id),
-          customRecipeIds: bundle.customRecipes.map((item) => item.id),
-          hasSitePolicy: Boolean(bundle.extensionSettings.agentSitePolicy),
-          mirrorEnabled: bundle.nativePreferences.mirrorEnabled,
-        };
-        return { ok: true, data: preview };
-      }
-      case 'backup_import': {
-        const bundle = parseBundleParams(params);
-        const warnings: string[] = [];
-        const preferencesPatch: Partial<NativePreferences> = {
-          pureCore: bundle.nativePreferences.pureCore,
-          mirrorEnabled: bundle.nativePreferences.mirrorEnabled,
-        };
-        if (bundle.nativePreferences.customMirrorBase)
-          preferencesPatch.customMirrorBase = bundle.nativePreferences.customMirrorBase;
-        writeNativePreferences(homeDir, preferencesPatch);
-        const restoredBuiltins: string[] = [];
-        for (const id of bundle.installedSkillIds) {
-          if (await installBundledForRestore(homeDir, id, context, warnings))
-            restoredBuiltins.push(id);
-        }
-        const restoredCustomSkills: string[] = [];
-        for (const item of bundle.customSkills) {
-          if (restoreCustomSkill(homeDir, item.id, item.record, warnings))
-            restoredCustomSkills.push(item.id);
-        }
-        const restoredCustomRecipes: string[] = [];
-        for (const item of bundle.customRecipes) {
-          if (restoreCustomRecipe(homeDir, item.id, item.recipe, warnings))
-            restoredCustomRecipes.push(item.id);
-        }
-        syncLearnedRouting(homeDir);
-        const result: BackupImportResult = {
-          appliedExtensionSettings: bundle.extensionSettings,
-          restoredBuiltins,
-          restoredCustomSkills,
-          restoredCustomRecipes,
-          warnings,
-        };
-        return { ok: true, data: result };
-      }
-      case 'diagnostics_summary':
-        return { ok: true, data: await diagnosticsSummary(homeDir, context) };
-      case 'diagnostics_clean_out':
-        return { ok: true, data: await cleanOutCache(homeDir) };
-      case 'diagnostics_doctor': {
-        if (!context.host?.isConnected)
-          throw new ManagementError('Browser extension is disconnected.', 'extension_disconnected');
-        let doctor: Record<string, unknown> | null = null;
-        try {
-          const response = await context.host.sendRequestToExtensionAndWait(
-            { name: TOOL_NAMES.BROWSER.DOCTOR, args: { verbose: true } },
-            NativeMessageType.CALL_TOOL,
-            8000,
-          );
-          doctor =
-            response?.status === 'success' && response.data
-              ? tryParseCallResult(response.data)
-              : null;
-        } catch (error) {
-          throw new ManagementError(`Doctor failed: ${errorMessage(error)}`, 'doctor_failed');
-        }
-        if (!doctor) throw new ManagementError('Doctor returned no diagnostics.', 'doctor_failed');
-        extensionProbeCache = { host: context.host, at: Date.now(), value: doctor };
-        return {
-          ok: true,
-          data: { doctor, diagnostics: await diagnosticsSummary(homeDir, context) },
-        };
-      }
-      default:
-        throw new ManagementError(
-          `Unsupported management action: ${String(request.action)}`,
-          'unsupported_action',
-        );
+    const handler = Object.prototype.hasOwnProperty.call(managementHandlers, request.action)
+      ? managementHandlers[request.action]
+      : undefined;
+    if (!handler) {
+      throw new ManagementError(
+        `Unsupported management action: ${String(request.action)}`,
+        'unsupported_action',
+      );
     }
+    return await handler(params, homeDir, context);
   } catch (error) {
     return {
       ok: false,

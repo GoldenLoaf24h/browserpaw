@@ -683,6 +683,19 @@ describe('Native management backend', () => {
       expect(fs.existsSync(path.join(homeDir, 'out', 'task-active'))).toBe(true);
       expect(fs.existsSync(path.join(homeDir, 'out', 'task-stale'))).toBe(false);
     });
+
+    it('fails closed instead of deleting buckets when the task ledger is corrupt', async () => {
+      fs.writeFileSync(path.join(homeDir, 'tasks.json'), '{not-json');
+
+      const cleaned = await handleManagementOperation(
+        { action: 'diagnostics_clean_out', params: {} },
+        { homeDir },
+      );
+
+      expect(cleaned.ok).toBe(false);
+      expect(fs.existsSync(path.join(homeDir, 'out', 'task-active'))).toBe(true);
+      expect(fs.existsSync(path.join(homeDir, 'out', 'task-stale'))).toBe(true);
+    });
   });
 
   describe('setup and native messaging wiring', () => {

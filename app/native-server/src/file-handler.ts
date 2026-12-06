@@ -10,6 +10,26 @@ import * as dns from 'dns';
 import { FileLeaseStore } from './file-lease-store';
 
 /**
+ * Reject symbolic links and Windows junctions before a path is created or used.
+ * Missing paths are allowed; every other lstat failure is propagated.
+ */
+function assertNotLinkOrJunction(target: string): void {
+  try {
+    if (fs.lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Refusing to use a linked or junctioned temporary path: ${target}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+}
+
+function comparablePath(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
  * Parses IPv6 address into 8 16-bit numeric blocks, supporting compression (::)
  * and embedded IPv4 notations (::ffff:127.0.0.1 or ::ffff:7f00:1).
  */
@@ -114,6 +134,48 @@ export function isPrivateOrBlockedIp(ip: string): boolean {
       return isPrivateOrBlockedIp(v4);
     }
 
+    // IPv4-compatible ::a.b.c.d (deprecated ::/96) - common SSRF bypass form
+    if (
+      blocks[0] === 0 &&
+      blocks[1] === 0 &&
+      blocks[2] === 0 &&
+      blocks[3] === 0 &&
+      blocks[4] === 0 &&
+      blocks[5] === 0
+    ) {
+      return true;
+    }
+
+    // IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0/96)
+    if (
+      blocks[0] === 0 &&
+      blocks[1] === 0 &&
+      blocks[2] === 0 &&
+      blocks[3] === 0 &&
+      blocks[4] === 0xffff &&
+      blocks[5] === 0
+    ) {
+      return true;
+    }
+
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (
+      blocks[0] === 0x0064 &&
+      blocks[1] === 0xff9b &&
+      blocks[2] === 0 &&
+      blocks[3] === 0 &&
+      blocks[4] === 0 &&
+      blocks[5] === 0
+    ) {
+      return true;
+    }
+
+    // NAT64 local-use prefix 64:ff9b:1::/48
+    if (blocks[0] === 0x0064 && blocks[1] === 0xff9b && blocks[2] === 1) return true;
+
+    // Site-local unicast fec0::/10 (deprecated RFC 3879)
+    if ((blocks[0] & 0xffc0) === 0xfec0) return true;
+
     // 6to4 encapsulation (2002::/16) - embeds IPv4 in blocks 1 and 2
     if (blocks[0] === 0x2002) {
       const v4 = `${(blocks[1] >> 8) & 0xff}.${blocks[1] & 0xff}.${(blocks[2] >> 8) & 0xff}.${blocks[2] & 0xff}`;
@@ -128,6 +190,9 @@ export function isPrivateOrBlockedIp(ip: string): boolean {
 
     // Discard-only 100::/64 (RFC 6666)
     if (blocks[0] === 0x0100 && blocks[1] === 0 && blocks[2] === 0 && blocks[3] === 0) return true;
+
+    // Teredo tunneling 2001:0::/32 (RFC 4380)
+    if (blocks[0] === 0x2001 && blocks[1] === 0x0000) return true;
 
     // Documentation 2001:db8::/32 (RFC 3849)
     if (blocks[0] === 0x2001 && blocks[1] === 0x0db8) return true;
@@ -411,8 +476,11 @@ export class FileHandler {
       Number.isFinite(options.downloadTimeoutMs) && Number(options.downloadTimeoutMs) > 0
         ? Number(options.downloadTimeoutMs)
         : 30000;
+    assertNotLinkOrJunction(this.tempDir);
     if (!fs.existsSync(this.tempDir)) {
-      fs.mkdirSync(this.tempDir, { recursive: true });
+      fs.mkdirSync(this.tempDir, { recursive: true, mode: 0o700 });
+    } else if (process.platform !== 'win32') {
+      fs.chmodSync(this.tempDir, 0o700);
     }
     this.leaseStore = new FileLeaseStore({
       rootDir: this.tempDir,
@@ -450,8 +518,11 @@ export class FileHandler {
     const resolvedTempDir = path.resolve(this.tempDir);
     // Isolate each request inside its own unique subdirectory using randomUUID
     // to preserve the original filename/extension on disk without collision across concurrent requests.
+    assertNotLinkOrJunction(resolvedTempDir);
     const requestDir = path.join(resolvedTempDir, crypto.randomUUID());
-    fs.mkdirSync(requestDir, { recursive: true });
+    assertNotLinkOrJunction(requestDir);
+    fs.mkdirSync(requestDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') fs.chmodSync(requestDir, 0o700);
 
     const resolvedPath = path.resolve(requestDir, rawName);
 
@@ -668,7 +739,7 @@ export class FileHandler {
       if (!response.body) throw new Error('Download response has no body');
 
       // Stream response to disk with running size counter to avoid OOM and event loop blocking
-      const stream = fs.createWriteStream(finalFilePath);
+      const stream = fs.createWriteStream(finalFilePath, { mode: 0o600 });
       fileStream = stream;
       let downloadedBytes = 0;
 
@@ -777,7 +848,7 @@ export class FileHandler {
       );
 
       // Save to file asynchronously to prevent blocking the event loop
-      await fs.promises.writeFile(filePath, buffer);
+      await fs.promises.writeFile(filePath, buffer, { mode: 0o600 });
 
       return {
         success: true,
@@ -969,14 +1040,20 @@ export class FileHandler {
       const now = this.now();
       const oneHour = 60 * 60 * 1000;
       const activeDirectories = new Set(
-        this.leaseStore.list().map((lease) => path.dirname(path.resolve(lease.filePath))),
+        this.leaseStore
+          .list()
+          .map((lease) => comparablePath(path.dirname(path.resolve(lease.filePath)))),
       );
 
+      assertNotLinkOrJunction(this.tempDir);
       const entries = fs.readdirSync(this.tempDir);
       for (const entry of entries) {
         const entryPath = path.join(this.tempDir, entry);
         try {
-          if (this.leaseStore.isMetadataPath(entryPath) || activeDirectories.has(entryPath)) {
+          if (
+            this.leaseStore.isMetadataPath(entryPath) ||
+            activeDirectories.has(comparablePath(entryPath))
+          ) {
             continue;
           }
           const lstats = fs.lstatSync(entryPath);

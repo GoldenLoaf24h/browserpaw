@@ -11,6 +11,7 @@ import {
 } from './skill-read-program';
 import { syncInstalledSkillRouting } from './skill-install';
 import { readNativePreferences } from './preferences';
+import { assertNoPersistedSecrets } from './secret-scan';
 
 export type RecipeInputType = 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -75,8 +76,6 @@ export interface RoutingSyncResult {
 const RECIPE_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
 const PLACEHOLDER_PATTERN = /\{\{([a-zA-Z0-9_-]+)\}\}/g;
-const CREDENTIAL_QUERY_PARAM =
-  /(?:^|[^a-z0-9])(?:password|passwd|secret|token|api[_-]?key|apikey|cookie|authorization|auth[_-]?token|session[_-]?id|credential)(?:$|[^a-z0-9])/i;
 const INPUT_TYPES = new Set<RecipeInputType>([
   'string',
   'integer',
@@ -179,22 +178,21 @@ export function skillsDirectory(homeDir = browserPawHome()): string {
   return path.join(homeDir, 'skills');
 }
 
-export function savedRecipeFilePath(id: unknown, homeDir = browserPawHome()): string {
+function recipeFilePath(id: unknown, homeDir: string, suffix: string): string {
   if (typeof id !== 'string' || !RECIPE_ID_PATTERN.test(id)) {
     throw new Error(
       'Recipe ID must begin with a lowercase letter and contain only letters, digits, or hyphens.',
     );
   }
-  return path.join(recipesDirectory(homeDir), `${id}.json`);
+  return path.join(recipesDirectory(homeDir), `${id}${suffix}`);
+}
+
+export function savedRecipeFilePath(id: unknown, homeDir = browserPawHome()): string {
+  return recipeFilePath(id, homeDir, '.json');
 }
 
 export function candidateRecipeFilePath(id: unknown, homeDir = browserPawHome()): string {
-  if (typeof id !== 'string' || !RECIPE_ID_PATTERN.test(id)) {
-    throw new Error(
-      'Recipe ID must begin with a lowercase letter and contain only letters, digits, or hyphens.',
-    );
-  }
-  return path.join(recipesDirectory(homeDir), `${id}.candidate.json`);
+  return recipeFilePath(id, homeDir, '.candidate.json');
 }
 
 export const RECIPE_MAX_BYTES = 256 * 1024;
@@ -330,43 +328,7 @@ export function domainMatchesHost(hostname: string, domain: string): boolean {
 }
 
 export function assertNoStoredCredentials(value: unknown): void {
-  if (typeof value === 'string') {
-    if (
-      /\b(?:sk|ghp|github_pat|xox[baprs])_[A-Za-z0-9_-]{10,}\b/i.test(value) ||
-      /\bAKIA[0-9A-Z]{16}\b/.test(value) ||
-      /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/i.test(value) ||
-      /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/.test(value)
-    ) {
-      throw new Error('Do not persist credential-like values in a recipe');
-    }
-    try {
-      const url = new URL(value);
-      if (url.username || url.password) throw new Error('Recipe URLs must not contain userinfo');
-      for (const keyName of url.searchParams.keys()) {
-        if (CREDENTIAL_QUERY_PARAM.test(keyName)) {
-          throw new Error(`Do not persist credential query parameter: ${keyName}`);
-        }
-      }
-    } catch (error) {
-      if (error instanceof Error && /Recipe URLs|credential/.test(error.message)) throw error;
-    }
-    return;
-  }
-  if (Array.isArray(value)) {
-    value.forEach(assertNoStoredCredentials);
-    return;
-  }
-  if (!value || typeof value !== 'object') return;
-  for (const [key, item] of Object.entries(value)) {
-    if (
-      /^(authorization|auth|api.?key|access.?token|cookie|password|secret|token|session.?id|tab.?id|document.?id|file.?path)$/i.test(
-        key,
-      )
-    ) {
-      throw new Error(`Do not persist credentials or ephemeral identity: ${key}`);
-    }
-    assertNoStoredCredentials(item);
-  }
+  assertNoPersistedSecrets(value, 'recipe');
 }
 
 export function isVerifiedSkillPayload(input: unknown): boolean {
@@ -782,6 +744,25 @@ function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL): RankedRoute 
   return best;
 }
 
+const RECIPE_FILE_PATTERN = /^[a-z][a-z0-9-]{0,63}(?:\.candidate)?\.json$/;
+const SKILL_FILE_PATTERN = /^[a-z][a-z0-9-]{0,63}\.json$/;
+
+function readJsonDirectory(
+  directory: string,
+  pattern: RegExp,
+  maxBytes?: number,
+): Array<{ file: string; fullPath: string; parsed: unknown }> {
+  if (!fs.existsSync(directory) || fs.lstatSync(directory).isSymbolicLink()) return [];
+  return fs
+    .readdirSync(directory)
+    .filter((name) => pattern.test(name))
+    .sort()
+    .map((file) => {
+      const fullPath = path.join(directory, file);
+      return { file, fullPath, parsed: readJsonSafe(fullPath, maxBytes) };
+    });
+}
+
 export function loadLearnedWorkflows(
   homeDir = browserPawHome(),
   options: { includeCandidates?: boolean; includeBundled?: boolean; bundledDir?: string } = {},
@@ -790,56 +771,47 @@ export function loadLearnedWorkflows(
   const byId = new Map<string, LearnedWorkflowSummary>();
   const suppressedBundledIds = new Set<string>();
   const recipesDir = recipesDirectory(homeDir);
-  if (fs.existsSync(recipesDir) && !fs.lstatSync(recipesDir).isSymbolicLink()) {
-    for (const file of fs
-      .readdirSync(recipesDir)
-      .filter((name) => /^[a-z][a-z0-9-]{0,63}(?:\.candidate)?\.json$/.test(name))
-      .sort()) {
-      const fullPath = path.join(recipesDir, file);
-      const parsed = readJsonSafe(fullPath, 256 * 1024);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      const rec = parsed as SavedRecipe;
-      if (
-        typeof rec.id !== 'string' ||
-        !RECIPE_ID_PATTERN.test(rec.id) ||
-        !Array.isArray(rec.steps) ||
-        !rec.steps.every(
-          (step) => Array.isArray(step) && step.every((part) => typeof part === 'string'),
-        )
+  for (const { file, fullPath, parsed } of readJsonDirectory(
+    recipesDir,
+    RECIPE_FILE_PATTERN,
+    256 * 1024,
+  )) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const rec = parsed as SavedRecipe;
+    if (
+      typeof rec.id !== 'string' ||
+      !RECIPE_ID_PATTERN.test(rec.id) ||
+      !Array.isArray(rec.steps) ||
+      !rec.steps.every(
+        (step) => Array.isArray(step) && step.every((part) => typeof part === 'string'),
       )
-        continue;
-      const candidateFile = file.endsWith('.candidate.json');
-      const status = candidateFile || rec.status === 'candidate' ? 'candidate' : 'active';
-      if (status === 'candidate' && !options.includeCandidates) continue;
-      if (byId.has(rec.id)) continue;
-      const inputs = savedRecipeInputs(rec);
-      const domains = rec.domains?.length ? rec.domains : inferDomainsFromSteps(rec.steps);
-      byId.set(rec.id, {
-        id: rec.id,
-        kind: 'recipe',
-        status,
-        name: rec.name || rec.id,
-        description:
-          rec.description || `Saved BrowserPaw CLI workflow (${rec.steps.length} steps).`,
-        domains,
-        keywords: rec.keywords ?? [],
-        routes: recipeRoutes(rec),
-        inputs,
-        ...(rec.notes ? { notes: rec.notes } : {}),
-        command: formatRunCommand(rec.id, inputs),
-        sourcePath: fullPath,
-      });
-    }
+    )
+      continue;
+    const candidateFile = file.endsWith('.candidate.json');
+    const status = candidateFile || rec.status === 'candidate' ? 'candidate' : 'active';
+    if (status === 'candidate' && !options.includeCandidates) continue;
+    if (byId.has(rec.id)) continue;
+    const inputs = savedRecipeInputs(rec);
+    const domains = rec.domains?.length ? rec.domains : inferDomainsFromSteps(rec.steps);
+    byId.set(rec.id, {
+      id: rec.id,
+      kind: 'recipe',
+      status,
+      name: rec.name || rec.id,
+      description: rec.description || `Saved BrowserPaw CLI workflow (${rec.steps.length} steps).`,
+      domains,
+      keywords: rec.keywords ?? [],
+      routes: recipeRoutes(rec),
+      inputs,
+      ...(rec.notes ? { notes: rec.notes } : {}),
+      command: formatRunCommand(rec.id, inputs),
+      sourcePath: fullPath,
+    });
   }
 
   const skillsDir = skillsDirectory(homeDir);
   if (fs.existsSync(skillsDir) && !fs.lstatSync(skillsDir).isSymbolicLink()) {
-    for (const file of fs
-      .readdirSync(skillsDir)
-      .filter((name) => /^[a-z][a-z0-9-]{0,63}\.json$/.test(name))
-      .sort()) {
-      const fullPath = path.join(skillsDir, file);
-      const parsed = readJsonSafe(fullPath);
+    for (const { file, fullPath, parsed } of readJsonDirectory(skillsDir, SKILL_FILE_PATTERN)) {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
       const record = parsed as {
         id?: string;
@@ -922,12 +894,11 @@ export function loadLearnedWorkflows(
   if (includeBundled || options.includeCandidates) {
     const bundledDir = options.bundledDir ?? resolveBundledRecipesDirectory(homeDir);
     if (bundledDir && fs.existsSync(bundledDir) && !fs.lstatSync(bundledDir).isSymbolicLink()) {
-      for (const file of fs
-        .readdirSync(bundledDir)
-        .filter((name) => /^[a-z][a-z0-9-]{0,63}\.json$/.test(name))
-        .sort()) {
-        const fullPath = path.join(bundledDir, file);
-        const parsed = readJsonSafe(fullPath, 256 * 1024);
+      for (const { fullPath, parsed } of readJsonDirectory(
+        bundledDir,
+        SKILL_FILE_PATTERN,
+        256 * 1024,
+      )) {
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
         const def = parsed as {
           id?: string;

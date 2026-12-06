@@ -15,6 +15,7 @@ import {
   assertReadOnlyDomConfig,
   programHash,
 } from './skill-read-program';
+import { assertNoPersistedSecrets } from './secret-scan';
 
 type JsonObject = Record<string, unknown>;
 interface SkillVerification {
@@ -96,6 +97,32 @@ const allowedTools = new Set([
 const hash = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const SKILL_RECORD_MAX_BYTES = 4 * 1024 * 1024;
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      // Busy-wait fallback when Atomics.wait is unavailable.
+    }
+  }
+}
+
+function renameWithRetrySync(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RENAME_CODES.has(code) || attempt >= 5) throw error;
+      sleepSync(10 * (attempt + 1));
+    }
+  }
+}
+
 const stable = (value: unknown): string =>
   JSON.stringify(value, (_key, item) =>
     item && typeof item === 'object' && !Array.isArray(item)
@@ -142,41 +169,6 @@ function resolvedInputs(schema: JsonObject, inputs: unknown): JsonObject {
       : inputs;
   checkWithDefaults(schema, value, 'input');
   return value as JsonObject;
-}
-
-function assertNoCredentials(value: unknown): void {
-  if (!value || typeof value !== 'object') return;
-  for (const [key, item] of Object.entries(value)) {
-    if (
-      /^(authorization|auth|api.?key|access.?token|cookie|password|secret|token|session.?id|tab.?id|document.?id|file.?path)$/i.test(
-        key,
-      )
-    ) {
-      throw new Error(`Do not persist credentials or ephemeral identity: ${key}`);
-    }
-    if (typeof item === 'string') {
-      if (
-        /\b(?:sk|ghp|github_pat|xox[baprs])_[A-Za-z0-9_-]{10,}\b/i.test(item) ||
-        /\bAKIA[0-9A-Z]{16}\b/.test(item) ||
-        /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/i.test(item) ||
-        /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/.test(item)
-      ) {
-        throw new Error('Do not persist credential-like values in a skill');
-      }
-      try {
-        const url = new URL(item);
-        if (url.username || url.password) throw new Error('Skill URLs must not contain userinfo');
-        for (const keyName of url.searchParams.keys()) {
-          if (/token|key|secret|password|auth|cookie/i.test(keyName)) {
-            throw new Error('Skill URLs must not contain credential query parameters');
-          }
-        }
-      } catch (error) {
-        if (error instanceof Error && error.message.startsWith('Skill URLs')) throw error;
-      }
-    }
-    assertNoCredentials(item);
-  }
 }
 
 function unsupported(message: string): never {
@@ -370,6 +362,10 @@ export class BrowserSkillStore {
     string,
     { mtimeMs: number; size: number; definition: SkillDefinition }
   >();
+  private readonly recordCache = new Map<
+    string,
+    { mtimeMs: number; size: number; record: SkillRecord }
+  >();
 
   constructor(options: {
     root?: string;
@@ -508,6 +504,10 @@ export class BrowserSkillStore {
     if (!stat.isFile()) throw new InvalidSkillRecordError('Skill record must be a regular file');
     if (stat.size > SKILL_RECORD_MAX_BYTES)
       throw new InvalidSkillRecordError('Skill record too large');
+    const cached = this.recordCache.get(filename);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return structuredClone(cached.record);
+    }
     const text = fs.readFileSync(filename, 'utf8');
     let record: SkillRecord;
     try {
@@ -529,6 +529,11 @@ export class BrowserSkillStore {
           'Skill content changed; propose and verify a new version',
         );
     }
+    this.recordCache.set(filename, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      record: structuredClone(record),
+    });
     return record;
   }
 
@@ -544,7 +549,8 @@ export class BrowserSkillStore {
     }
     try {
       fs.writeFileSync(temporary, serialized, { flag: 'wx', mode: 0o600 });
-      fs.renameSync(temporary, destination);
+      renameWithRetrySync(temporary, destination);
+      this.recordCache.delete(destination);
     } finally {
       if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
     }
@@ -890,7 +896,7 @@ export class BrowserSkillStore {
     if (Buffer.byteLength(JSON.stringify(definition)) > 128 * 1024)
       throw new Error('Skill definition exceeds 128 KiB');
     this.assertSupportedDefinition(definition);
-    assertNoCredentials(definition);
+    assertNoPersistedSecrets(definition, 'skill');
     if (
       !definition.source ||
       !['agent', 'builtin'].includes(definition.source.type) ||

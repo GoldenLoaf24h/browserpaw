@@ -146,6 +146,14 @@ export async function runBuild(): Promise<void> {
     splitting: false,
     clean: false,
     noExternal: [/.*/],
+    // Safe minification: never mangle identifiers. test/live/chrome-cli.mjs
+    // pins `/\bDEFAULT_SERVER_PORT\s*=\s*12307\b/` in both cli.cjs and host.cjs,
+    // and the host is copied standalone by cli-setup.ts.
+    esbuildOptions(options) {
+      options.minifyWhitespace = true;
+      options.minifySyntax = true;
+      options.minifyIdentifiers = false;
+    },
   });
 
   copyCliClientFiles(path.join(__dirname, '..'), distDir);

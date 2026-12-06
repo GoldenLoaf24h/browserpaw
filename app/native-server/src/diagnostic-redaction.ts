@@ -9,7 +9,14 @@ const diagnosticCommands = new Set([
 ]);
 const hidden = '<redacted>';
 const sensitiveKey =
-  /authorization|cookie|token|password|passphrase|secret|credential|apikey|session(id|key|value)|jwt|csrf|xsrf/i;
+  /authorization|cookie|token|password|passphrase|secret|credential|apikey|session(id|key|value)|sessid|phpsessid|jsessionid|session|jwt|csrf|xsrf/i;
+
+// Matches an opening tag whose attribute values may legitimately contain `>`
+// inside quotes, so a `>` in a quoted value must not terminate the tag early.
+const HTML_TAG =
+  /<([a-zA-Z][\w:-]*)((?:\s+[^\s=/>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)(\s*)(\/?)>/g;
+const HTML_ATTRIBUTE = /([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+const HTML_ATTRIBUTE_VALUE = /([\w:-]+)(\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/g;
 
 function isSensitive(key: string) {
   const normalized = key.replace(/[^a-z\d]/gi, '');
@@ -19,11 +26,57 @@ function isSensitive(key: string) {
   );
 }
 
+function redactSemicolonPairs(text: string): string {
+  const pattern = text.includes(';')
+    ? /(^|;\s*)([A-Za-z0-9_.~+-]+)=([^;\s]*)/gm
+    : /(^|;\s*)([A-Za-z0-9_.~+-]+)=([^;\s&]*)/gm;
+  return text.replace(pattern, (whole, prefix: string, key: string) => {
+    try {
+      return isSensitive(decodeURIComponent(key)) ? `${prefix}${key}=${hidden}` : whole;
+    } catch {
+      return `${prefix}${key}=${hidden}`;
+    }
+  });
+}
+
+function redactHtmlAttributes(text: string): string {
+  return text.replace(
+    HTML_TAG,
+    (whole, tagName: string, attributes: string, trailing: string, selfClosing: string) => {
+      if (!attributes) return whole;
+      let sensitive = false;
+      let passwordInput = false;
+      const lowerTag = tagName.toLowerCase();
+      for (const match of attributes.matchAll(HTML_ATTRIBUTE)) {
+        const name = match[1].toLowerCase();
+        const value = match[2] ?? match[3] ?? match[4] ?? '';
+        if ((name === 'name' || name === 'id' || name === 'key') && isSensitive(value)) {
+          sensitive = true;
+          break;
+        }
+        if (lowerTag === 'input') {
+          if (name === 'type' && /^password$/i.test(value)) passwordInput = true;
+          else if (name === 'autocomplete' && /^(?:current-password|new-password)$/i.test(value))
+            passwordInput = true;
+        }
+      }
+      if (!sensitive && !passwordInput) return whole;
+      const secretAttribute = lowerTag === 'meta' ? /^(?:content|value)$/i : /^value$/i;
+      const redacted = attributes.replace(
+        HTML_ATTRIBUTE_VALUE,
+        (attribute, name: string, separator: string) =>
+          secretAttribute.test(name) ? `${name}${separator}"${hidden}"` : attribute,
+      );
+      return `<${tagName}${redacted}${trailing}${selfClosing}>`;
+    },
+  );
+}
+
 function redactText(text: string, redactAllQueryValues = false) {
-  return text
+  const redacted = text
     .replace(/\b(?:Bearer|Basic)\s+[A-Za-z\d._~+/=-]+/gi, hidden)
     .replace(/\beyJ[A-Za-z\d_-]+\.[A-Za-z\d_-]+\.[A-Za-z\d_-]+\b/g, hidden)
-    .replace(/([?&])([^#=&\s]+)=([^#&\s]*)/g, (whole, prefix, key) => {
+    .replace(/([?&])([^#=&?\s]{1,128})=([^#&\s]*)/g, (whole, prefix, key) => {
       try {
         return redactAllQueryValues || isSensitive(decodeURIComponent(key))
           ? prefix + key + '=' + hidden
@@ -32,11 +85,11 @@ function redactText(text: string, redactAllQueryValues = false) {
         return prefix + key + '=' + hidden;
       }
     })
-    .replace(/(https?:\/\/)[^/?#\s]+@/gi, '$1' + hidden + '@')
-    .replace(
-      /^(\s*(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*).+$/gim,
-      '$1' + hidden,
-    );
+    .replace(/(https?:\/\/)[^/?#\s]+@/gi, '$1' + hidden + '@');
+  return redactSemicolonPairs(redactHtmlAttributes(redacted)).replace(
+    /^(\s*(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*).+$/gim,
+    '$1' + hidden,
+  );
 }
 
 function redactValue(value: unknown, command: string): unknown {

@@ -1,10 +1,14 @@
 import Ajv, { type ValidateFunction } from 'ajv';
-import addFormats from 'ajv-formats';
 
-const ajv = addFormats(new Ajv({ strict: false, validateSchema: false, allErrors: true }));
-const defaultingAjv = addFormats(
-  new Ajv({ strict: false, validateSchema: false, allErrors: true, useDefaults: true }),
-);
+// No JSON Schema "format" keywords are used in packages/shared/src/tools.ts, so
+// ajv-formats is dead weight in both bundles. Keep Ajv's built-in behaviour.
+const ajv = new Ajv({ strict: false, validateSchema: false, allErrors: true });
+const defaultingAjv = new Ajv({
+  strict: false,
+  validateSchema: false,
+  allErrors: true,
+  useDefaults: true,
+});
 const compiledValidators = new WeakMap<object, ValidateFunction>();
 const compiledDefaultingValidators = new WeakMap<object, ValidateFunction>();
 

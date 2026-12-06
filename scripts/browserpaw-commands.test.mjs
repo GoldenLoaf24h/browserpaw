@@ -162,3 +162,29 @@ test('every registered command is reachable in COMMAND_TOPICS help groups', () =
   );
   assert.deepEqual(stale, []);
 });
+
+test('parse errors never echo inline option values that may contain secrets', () => {
+  const secret = 'SECRETVALUE';
+  const cases = [
+    ['click', '4', `--unknown=${secret}`],
+    ['click', '2', '--tab=3', `--tab=${secret}`],
+  ];
+  for (const args of cases) {
+    assert.throws(
+      () => parseCommand(args),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.doesNotMatch(error.message, new RegExp(secret));
+        return true;
+      },
+    );
+  }
+  assert.throws(
+    () => parseCommand(['click', '4', `--unknown=${secret}`]),
+    /Unknown option --unknown for click\./,
+  );
+  assert.throws(
+    () => parseCommand(['click', '2', '--tab=3', `--tab=${secret}`]),
+    /Repeated option --tab\./,
+  );
+});

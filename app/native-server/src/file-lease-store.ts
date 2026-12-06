@@ -61,6 +61,43 @@ export interface FileLeaseOperationResult {
 
 const METADATA_FILE = '.file-leases.json';
 const DEFAULT_PENDING_TTL_MS = 60 * 60 * 1000;
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      // Busy-wait fallback when Atomics.wait is unavailable.
+    }
+  }
+}
+
+/** Windows can briefly hold a handle on the metadata file; retry transient rename failures. */
+function renameSyncWithRetry(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RENAME_CODES.has(code) || attempt >= 5) throw error;
+      sleepSync(10 * (attempt + 1));
+    }
+  }
+}
+
+function assertNotLinkedRoot(target: string): void {
+  try {
+    if (fs.lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Refusing to use a linked or junctioned lease root: ${target}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+}
 
 function normalizedPath(value: string): string {
   const resolved = path.resolve(value);
@@ -102,7 +139,8 @@ export class FileLeaseStore {
     this.metadataPath = path.join(this.rootDir, METADATA_FILE);
     this.now = options.now || Date.now;
 
-    fs.mkdirSync(this.rootDir, { recursive: true });
+    assertNotLinkedRoot(this.rootDir);
+    fs.mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
     this.load();
     this.cleanupExpired();
   }
@@ -161,13 +199,26 @@ export class FileLeaseStore {
       return { success: false, error: 'delivery must be selected or unknown' };
     }
 
-    record.retained = true;
+    const snapshot = this.snapshotLeases();
     record.delivery = options.delivery || record.delivery;
     record.keep = Boolean(options.keep || record.keep);
     if (options.consumer) record.consumer = { ...options.consumer };
     record.updatedAt = this.now();
-    record.expiresAt = undefined;
-    this.persist();
+    const hasRetainedEvidence =
+      record.keep ||
+      record.delivery === 'selected' ||
+      record.delivery === 'unknown' ||
+      record.retained;
+    if (hasRetainedEvidence) {
+      record.retained = true;
+      record.expiresAt = undefined;
+    }
+    try {
+      this.persist();
+    } catch (error) {
+      this.restoreLeases(snapshot);
+      throw error;
+    }
     return { success: true, lease: cloneLease(record), handle: handleFromLease(record) };
   }
 
@@ -175,9 +226,15 @@ export class FileLeaseStore {
     if (this.metadataError) return this.unhealthyResult();
     const record = this.find(ref);
     if (!record) return { success: false, error: 'Lease not found' };
+    const snapshot = this.snapshotLeases();
     record.updatedAt = this.now();
     record.expiresAt = undefined;
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.restoreLeases(snapshot);
+      throw error;
+    }
     return { success: true, lease: cloneLease(record), handle: handleFromLease(record) };
   }
 
@@ -186,7 +243,13 @@ export class FileLeaseStore {
     const record = this.find(ref);
     if (!record) return { success: false, error: 'Lease not found' };
     this.releaseRecord(record);
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.leases.set(record.leaseId, record);
+      throw error;
+    }
+    this.removeFileAndDirectory(record.filePath);
     return {
       success: true,
       released: 1,
@@ -209,7 +272,13 @@ export class FileLeaseStore {
       return { success: true, released: 0 };
     }
     this.releaseRecord(record);
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.leases.set(record.leaseId, record);
+      throw error;
+    }
+    this.removeFileAndDirectory(record.filePath);
     return {
       success: true,
       released: 1,
@@ -235,43 +304,56 @@ export class FileLeaseStore {
     }
 
     let released = 0;
-    for (const record of Array.from(this.leases.values())) {
-      const update = active.get(record.leaseId);
-      if (update) {
-        const hasRetainedEvidence =
-          update.delivery === 'selected' || update.delivery === 'unknown' || record.retained;
-        if (!hasRetainedEvidence) continue;
-        record.retained = true;
-        if (update.delivery === 'selected' || update.delivery === 'unknown') {
-          record.delivery = update.delivery;
+    const releasedRecords: FileLeaseRecord[] = [];
+    const snapshot = this.snapshotLeases();
+    try {
+      for (const record of Array.from(this.leases.values())) {
+        const update = active.get(record.leaseId);
+        if (update) {
+          const hasRetainedEvidence =
+            update.delivery === 'selected' || update.delivery === 'unknown' || record.retained;
+          if (!hasRetainedEvidence) continue;
+          record.retained = true;
+          if (update.delivery === 'selected' || update.delivery === 'unknown') {
+            record.delivery = update.delivery;
+          }
+          record.keep = Boolean(update.keep || update.consumer?.keep || record.keep);
+          if (update.consumer) record.consumer = { ...update.consumer };
+          record.updatedAt = this.now();
+          record.expiresAt = undefined;
+          continue;
         }
-        record.keep = Boolean(update.keep || update.consumer?.keep || record.keep);
-        if (update.consumer) record.consumer = { ...update.consumer };
-        record.updatedAt = this.now();
-        record.expiresAt = undefined;
-        continue;
+        if (record.retained && !record.keep) {
+          this.releaseRecord(record);
+          releasedRecords.push(record);
+          released++;
+        }
       }
-      if (record.retained && !record.keep) {
-        this.releaseRecord(record);
-        released++;
-      }
+      this.persist();
+    } catch (error) {
+      this.restoreLeases(snapshot);
+      throw error;
     }
-    this.persist();
+    for (const record of releasedRecords) this.removeFileAndDirectory(record.filePath);
     return { success: true, released, leases: this.list() };
   }
 
   cleanupExpired(): void {
     if (this.metadataError) return;
-    let changed = false;
     const now = this.now();
-    for (const record of Array.from(this.leases.values())) {
-      const expired = !record.retained && now - record.updatedAt > DEFAULT_PENDING_TTL_MS;
-      if (expired) {
-        this.releaseRecord(record);
-        changed = true;
-      }
+    const expiredRecords = Array.from(this.leases.values()).filter(
+      (record) => !record.retained && now - record.updatedAt > DEFAULT_PENDING_TTL_MS,
+    );
+    if (expiredRecords.length === 0) return;
+    const snapshot = this.snapshotLeases();
+    for (const record of expiredRecords) this.releaseRecord(record);
+    try {
+      this.persist();
+    } catch (error) {
+      this.restoreLeases(snapshot);
+      throw error;
     }
-    if (changed) this.persist();
+    for (const record of expiredRecords) this.removeFileAndDirectory(record.filePath);
   }
 
   private load(): void {
@@ -321,7 +403,7 @@ export class FileLeaseStore {
     const temporaryPath = `${this.metadataPath}.${crypto.randomUUID()}.tmp`;
     try {
       fs.writeFileSync(temporaryPath, payload, { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(temporaryPath, this.metadataPath);
+      renameSyncWithRetry(temporaryPath, this.metadataPath);
     } catch (error) {
       try {
         fs.unlinkSync(temporaryPath);
@@ -346,7 +428,15 @@ export class FileLeaseStore {
 
   private releaseRecord(record: FileLeaseRecord): void {
     this.leases.delete(record.leaseId);
-    this.removeFileAndDirectory(record.filePath);
+  }
+
+  private snapshotLeases(): Map<string, FileLeaseRecord> {
+    return new Map(Array.from(this.leases, ([leaseId, record]) => [leaseId, cloneLease(record)]));
+  }
+
+  private restoreLeases(snapshot: Map<string, FileLeaseRecord>): void {
+    this.leases.clear();
+    for (const [leaseId, record] of snapshot) this.leases.set(leaseId, record);
   }
 
   private removeFileAndDirectory(filePath: string): void {

@@ -32,8 +32,11 @@ class CommandLockError extends Error {
 }
 
 const EXTENSION_STATUS_TTL_MS = 2000;
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const BODY_READ_TIMEOUT_MS = 15_000;
 
 type RequestStage = 'dispatching' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
+type ServerLifecycle = 'stopped' | 'starting' | 'running' | 'stopping';
 
 interface RequestState {
   controller: AbortController;
@@ -56,17 +59,32 @@ function send(reply: ServerResponse, code: number, payload: unknown) {
   reply.end(JSON.stringify(payload));
 }
 
-async function body(request: IncomingMessage) {
-  const max = 8 * 1024 * 1024;
-  if (Number(request.headers['content-length']) > max)
+async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+  if (Number(request.headers['content-length']) > MAX_BODY_BYTES)
     throw new CommandError('Request body is too large.');
   let size = 0;
   const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > max) throw new CommandError('Request body is too large.');
-    chunks.push(chunk);
+  let timedOut = false;
+  // Absolute deadline for the whole body read so a slow/stalled client cannot
+  // pin a connection open through the keep-alive window.
+  const timer = setTimeout(() => {
+    timedOut = true;
+    request.destroy(new Error('Request body read timed out.'));
+  }, BODY_READ_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    for await (const chunk of request) {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) throw new CommandError('Request body is too large.');
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (timedOut) throw new CommandError('Request body read timed out.');
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
+  if (timedOut) throw new CommandError('Request body read timed out.');
   try {
     const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
@@ -76,10 +94,38 @@ async function body(request: IncomingMessage) {
   }
 }
 
+function abortedError(): Error {
+  return Object.assign(new Error('Request cancelled.'), { name: 'AbortError' });
+}
+
+const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120];
+
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        !code ||
+        !['EPERM', 'EBUSY', 'EACCES'].includes(code) ||
+        attempt >= RENAME_RETRY_DELAYS_MS.length
+      )
+        throw error;
+      await delay(RENAME_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
 export class Server {
   readonly instanceId = randomUUID();
   private host: NativeMessagingHost | null = null;
+  private lifecycle: ServerLifecycle = 'stopped';
   private starting?: Promise<void>;
+  private stopping?: Promise<void>;
+  private startAbort?: AbortController;
+  private discoveryOwned = false;
   private buildFingerprint?: string;
   private extensionStatus?: ExtensionStatusProbe;
   private readonly requests = new Map<string, RequestState>();
@@ -88,12 +134,21 @@ export class Server {
   private readonly server = createServer((request, reply) => {
     void this.dispatch(request, reply).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
+      // A body-read timeout destroys the request/socket; never write a
+      // response to an already-destroyed or completed reply.
+      if (reply.destroyed || reply.writableEnded) return;
       if (error instanceof CommandLockError)
         send(reply, error.status, { code: error.code, message });
       else if (error instanceof CommandError) send(reply, 400, { code: error.code, message });
       else send(reply, 500, { code: 'command_failed', message });
     });
   });
+
+  constructor() {
+    this.server.headersTimeout = 10_000;
+    this.server.requestTimeout = 300_000;
+    this.server.maxConnections = 128;
+  }
 
   get isRunning() {
     return this.server.listening;
@@ -110,18 +165,43 @@ export class Server {
   }
 
   async start(port: number, host: NativeMessagingHost): Promise<void> {
-    if (this.isRunning) return;
-    if (this.starting) return this.starting;
+    if (this.lifecycle === 'running') return;
+    if (this.lifecycle === 'starting' && this.starting) return this.starting;
+    if (this.lifecycle === 'stopping' && this.stopping) await this.stopping;
+    // `lifecycle` may have become 'running' while we awaited a concurrent stop.
+    if ((this.lifecycle as ServerLifecycle) === 'running') return;
+
+    this.lifecycle = 'starting';
     this.setNativeHost(host);
-    this.starting = (async () => {
+    const abort = new AbortController();
+    this.startAbort = abort;
+    const run = this.performStart(port, abort.signal);
+    this.starting = run;
+    try {
+      await run;
+      if (!abort.signal.aborted && this.lifecycle === 'starting') this.lifecycle = 'running';
+    } catch (error) {
+      if (this.lifecycle === 'starting') this.lifecycle = 'stopped';
+      throw error;
+    } finally {
+      if (this.starting === run) this.starting = undefined;
+      if (this.startAbort === abort) this.startAbort = undefined;
+      if (abort.signal.aborted && this.lifecycle === 'starting') this.lifecycle = 'stopped';
+    }
+  }
+
+  private async performStart(port: number, signal: AbortSignal): Promise<void> {
+    try {
       await initializeBridgeToken();
+      if (signal.aborted) return;
       const maxAttempts = port > 0 ? 15 : 1;
       for (let attempt = 1; ; attempt++) {
         try {
           await new Promise<void>((resolve, reject) => {
-            this.server.once('error', reject);
+            const onError = (error: unknown) => reject(error);
+            this.server.once('error', onError);
             this.server.listen(port, '127.0.0.1', () => {
-              this.server.removeListener('error', reject);
+              this.server.removeListener('error', onError);
               resolve();
             });
           });
@@ -129,13 +209,22 @@ export class Server {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE' && attempt < maxAttempts) {
             await delay(150);
+            if (signal.aborted) return;
             continue;
           }
           throw error;
         }
       }
+      if (signal.aborted) {
+        await this.closeServerConnections();
+        return;
+      }
       this.buildFingerprint ??= await this.computeBuildFingerprint();
-      const temporary = this.discoveryPath + '.' + process.pid + '.tmp';
+      if (signal.aborted) {
+        await this.closeServerConnections();
+        return;
+      }
+      const temporary = this.discoveryPath + '.' + process.pid + '.' + randomUUID() + '.tmp';
       try {
         await writeFile(
           temporary,
@@ -150,29 +239,94 @@ export class Server {
           }),
           { flag: 'wx', mode: 0o600 },
         );
-        await rename(temporary, this.discoveryPath);
+        if (signal.aborted) {
+          await this.closeServerConnections();
+          return;
+        }
+        await renameWithRetry(temporary, this.discoveryPath);
+        this.discoveryOwned = true;
       } catch (error) {
-        await this.stop();
+        await this.closeServerConnections();
         throw error;
       } finally {
         await rm(temporary, { force: true });
       }
-    })();
-    try {
-      await this.starting;
-    } finally {
-      this.starting = undefined;
+    } catch (error) {
+      await this.closeServerConnections();
+      throw error;
     }
   }
 
   async stop(): Promise<void> {
-    this.invalidateExtensionStatus();
-    for (const request of this.requests.values()) request.controller.abort();
+    if (this.lifecycle === 'stopping' && this.stopping) return this.stopping;
+    const wasStarting = this.lifecycle === 'starting';
+    this.lifecycle = 'stopping';
+    this.startAbort?.abort();
+    const run = (async () => {
+      if (wasStarting && this.starting) {
+        try {
+          await this.starting;
+        } catch {
+          // start() reports its own failure to the original caller.
+        }
+      }
+      this.invalidateExtensionStatus();
+      for (const request of this.requests.values()) request.controller.abort();
+      await this.closeServerConnections();
+      await this.removeHostJson();
+      if (this.lifecycle === 'stopping') this.lifecycle = 'stopped';
+    })();
+    this.stopping = run;
+    try {
+      await run;
+    } finally {
+      if (this.stopping === run) this.stopping = undefined;
+    }
+  }
+
+  private async closeServerConnections(): Promise<void> {
     if (!this.server.listening) return;
     await new Promise<void>((resolve, reject) => {
       this.server.close((error) => (error ? reject(error) : resolve()));
-      this.server.closeAllConnections();
+      this.server.closeAllConnections?.();
     });
+  }
+
+  private async removeHostJson(): Promise<void> {
+    try {
+      const raw = await readFile(this.discoveryPath, 'utf8');
+      let info: { instanceId?: unknown; pid?: unknown } | undefined;
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        info =
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? (parsed as { instanceId?: unknown; pid?: unknown })
+            : undefined;
+      } catch {
+        info = undefined;
+      }
+      // A newer Host may have replaced host.json with its own instanceId. In
+      // that case we must never delete it, even if this process originally
+      // owned the file.
+      const hasForeignInstance =
+        info !== undefined &&
+        typeof info.instanceId === 'string' &&
+        info.instanceId !== this.instanceId;
+      const matchesInstance = info !== undefined && info.instanceId === this.instanceId;
+      const matchesLegacyPid =
+        info !== undefined && info.instanceId === undefined && info.pid === process.pid;
+      // When the file is unreadable but we did write it and it was not replaced,
+      // it is still safe to remove.
+      const ownedButUnreadable = info === undefined && this.discoveryOwned;
+      if (!hasForeignInstance && (matchesInstance || matchesLegacyPid || ownedButUnreadable))
+        await rm(this.discoveryPath, { force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        // Never fail shutdown because of a discovery-file race.
+      }
+    } finally {
+      this.discoveryOwned = false;
+    }
   }
 
   private invalidateExtensionStatus() {
@@ -244,7 +398,9 @@ export class Server {
 
   private async dispatch(request: IncomingMessage, reply: ServerResponse) {
     const host = request.headers.host;
-    if (host !== `127.0.0.1:${this.port}` || request.headers.origin)
+    const port = this.port;
+    const allowedHosts = port === 80 ? ['127.0.0.1', '127.0.0.1:80'] : [`127.0.0.1:${port}`];
+    if (!host || !allowedHosts.includes(host) || request.headers.origin)
       return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
     if (request.method === 'GET' && request.url === '/ping')
       return send(reply, 200, {
@@ -320,7 +476,7 @@ export class Server {
     }
     if (request.url !== '/v1/run' && request.url !== '/v1/cancel')
       return send(reply, 404, { code: 'not_found' });
-    const { requestId, argv, input } = await body(request);
+    const { requestId, argv, input } = await readJsonBody(request);
     if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId))
       throw new CommandError('Expected a valid request ID.');
     if (request.url === '/v1/cancel') {
@@ -342,43 +498,82 @@ export class Server {
       throw new CommandError(error instanceof Error ? error.message : String(error));
     }
     const batch = command.name === 'batch' ? batchCommands(input, command.options) : undefined;
-    const keys = await this.resolveCommandLocks(batch ? [command, ...batch] : [command]);
-    if (this.requests.has(requestId) || [...keys].some((key) => this.context.has(key)))
+    if (this.requests.has(requestId))
       return send(reply, 409, {
         code: 'busy',
         message: 'A command is already running for this page, task, or profile command group.',
       });
+
+    // Register request state and the disconnect hook BEFORE resolving locks so
+    // that /v1/cancel and /v1/restart observe in-flight requests immediately,
+    // even while lock resolution is still awaiting the task ledger or extension.
     const controller = new AbortController();
+    const startedAt = Date.now();
     const requestState: RequestState = {
       controller,
       command: command.name,
-      startedAt: Date.now(),
+      startedAt,
       stage: 'dispatching',
-      stageStartedAt: Date.now(),
-      stages: [{ stage: 'dispatching', at: Date.now() }],
+      stageStartedAt: startedAt,
+      stages: [{ stage: 'dispatching', at: startedAt }],
     };
-    const abort = () => {
-      if (requestState.stage === 'dispatching') {
+    const markCancelled = () => {
+      if (requestState.stage !== 'cancelled') {
         requestState.stage = 'cancelled';
         requestState.stageStartedAt = Date.now();
         requestState.stages.push({ stage: 'cancelled', at: requestState.stageStartedAt });
       }
       controller.abort();
     };
+    const abort = () => {
+      if (requestState.stage === 'dispatching') markCancelled();
+      else controller.abort();
+    };
     let active = true;
+    const owned = new Set<string>();
+    let keys = new Set<string>();
     const reserveTab = (tabId: number) => {
       if (!active) return false;
       const key = `tab:${tabId}`;
-      if (keys.has(key)) return true;
+      if (keys.has(key) || owned.has(key)) return true;
       if (this.context.has(key)) return false;
       this.context.add(key);
+      owned.add(key);
       keys.add(key);
       return true;
     };
     this.requests.set(requestId, requestState);
-    for (const key of keys) this.context.add(key);
     reply.once('close', abort);
     try {
+      if (controller.signal.aborted) {
+        markCancelled();
+        return send(reply, 499, { code: 'cancelled', message: 'Request cancelled.' });
+      }
+      try {
+        keys = await this.resolveCommandLocks(
+          batch ? [command, ...batch] : [command],
+          controller.signal,
+        );
+      } catch (error) {
+        if (controller.signal.aborted) {
+          markCancelled();
+          return send(reply, 499, { code: 'cancelled', message: 'Request cancelled.' });
+        }
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        markCancelled();
+        return send(reply, 499, { code: 'cancelled', message: 'Request cancelled.' });
+      }
+      if ([...keys].some((key) => this.context.has(key)))
+        return send(reply, 409, {
+          code: 'busy',
+          message: 'A command is already running for this page, task, or profile command group.',
+        });
+      for (const key of keys) {
+        this.context.add(key);
+        owned.add(key);
+      }
       const result = await commandTabReservation.run(reserveTab, () =>
         dispatchCommand(command, controller.signal, input, batch),
       );
@@ -387,19 +582,29 @@ export class Server {
       requestState.stages.push({ stage: 'completed', at: requestState.stageStartedAt });
       send(reply, 200, { result });
     } catch (error) {
-      requestState.stage = controller.signal.aborted ? 'cancelled' : 'failed';
+      if (controller.signal.aborted) {
+        markCancelled();
+        return send(reply, 499, { code: 'cancelled', message: 'Request cancelled.' });
+      }
+      requestState.stage = 'failed';
       requestState.stageStartedAt = Date.now();
-      requestState.stages.push({ stage: requestState.stage, at: requestState.stageStartedAt });
+      requestState.stages.push({ stage: 'failed', at: requestState.stageStartedAt });
       throw error;
     } finally {
       active = false;
       reply.removeListener('close', abort);
       this.requests.delete(requestId);
-      for (const key of keys) this.context.delete(key);
+      for (const key of owned) this.context.delete(key);
     }
   }
 
-  private async resolveCommandLocks(commands: ParsedCommand[]): Promise<Set<string>> {
+  private async resolveCommandLocks(
+    commands: ParsedCommand[],
+    signal?: AbortSignal,
+  ): Promise<Set<string>> {
+    const checkAbort = () => {
+      if (signal?.aborted) throw abortedError();
+    };
     const keys = new Set<string>();
     const taskIds = new Set<string>();
     for (const { name, operands, options } of commands) {
@@ -415,6 +620,7 @@ export class Server {
         // A missing or unreadable ledger still keeps the task-level lock.
       }
     }
+    checkAbort();
     if (ledger) {
       for (const taskId of taskIds) {
         const task = ledger.tasks[taskId];
@@ -431,7 +637,9 @@ export class Server {
       }
     }
 
-    const mutation = await this.resolveCommandMutationTabs(commands);
+    checkAbort();
+    const mutation = await this.resolveCommandMutationTabs(commands, signal);
+    checkAbort();
     if (mutation.tabIds.size > 0) {
       try {
         ledger ??= (await readTaskLedger(taskLedgerFile())).ledger;
@@ -442,6 +650,7 @@ export class Server {
           `Cannot verify active task pages before ${mutation.command}; refusing to mutate their tabs: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+      checkAbort();
       const conflicts = [...mutation.tabIds].flatMap((tabId) => {
         const owners = Object.values(ledger!.tasks).filter(
           (task) =>
@@ -471,7 +680,11 @@ export class Server {
 
   private async resolveCommandMutationTabs(
     commands: ParsedCommand[],
+    signal?: AbortSignal,
   ): Promise<{ command: string; tabIds: Set<number>; browserInstanceId?: string }> {
+    const checkAbort = () => {
+      if (signal?.aborted) throw abortedError();
+    };
     const tabIds = new Set<number>();
     const windowIds = new Set<number>();
     const groupIds = new Set<number>();
@@ -503,7 +716,8 @@ export class Server {
     const commandLabel = [...names].join('/');
     let browserInstanceId: string | undefined;
     if (windowIds.size > 0 || groupIds.size > 0 || (explicitGroupTabs && tabIds.size > 0)) {
-      const inventory = await this.extensionCommandData('get_windows_and_tabs', {});
+      const inventory = await this.extensionCommandData('get_windows_and_tabs', {}, signal);
+      checkAbort();
       browserInstanceId =
         typeof inventory.browserInstanceId === 'string' && inventory.browserInstanceId
           ? inventory.browserInstanceId
@@ -539,7 +753,8 @@ export class Server {
       }
     }
     if (groupIds.size > 0) {
-      const listing = await this.extensionCommandData('chrome_tab_group_list', {});
+      const listing = await this.extensionCommandData('chrome_tab_group_list', {}, signal);
+      checkAbort();
       const groups = Array.isArray(listing.groups) ? listing.groups : [];
       for (const groupId of groupIds) {
         const group = groups.find(
@@ -568,6 +783,7 @@ export class Server {
   private async extensionCommandData(
     name: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     if (!this.host?.isConnected)
       throw new CommandLockError(
@@ -580,7 +796,9 @@ export class Server {
         { name, args },
         NativeMessageType.CALL_TOOL,
         15000,
+        signal,
       );
+      if (signal?.aborted) throw abortedError();
       if (response?.status !== 'success' || !response.data)
         throw new Error(response?.error || 'extension request failed');
       if (response.data.isError === true) throw new Error('extension tool returned an error');
@@ -588,6 +806,7 @@ export class Server {
       if (!data) throw new Error('extension tool returned no JSON payload');
       return data;
     } catch (error) {
+      if (signal?.aborted) throw abortedError();
       throw new CommandLockError(
         409,
         'tab_scope_unresolved',

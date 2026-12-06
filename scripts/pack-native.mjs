@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
-export const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+import { loadPackAssets, resolveRepoRoot } from './lib/repo.mjs';
+
+export const repoRoot = resolveRepoRoot();
 
 export const REQUIRED_NATIVE_PACKAGE_FILES = Object.freeze([
   'LICENSE',
@@ -20,12 +22,6 @@ export const REQUIRED_NATIVE_PACKAGE_DIRECTORIES = Object.freeze([
   'dist/v5/recipes',
   'dist/v5/skill',
 ]);
-
-async function loadPackAssets(root) {
-  const modulePath = resolve(root, 'app/native-server/scripts/pack-assets.cjs');
-  const loaded = await import(pathToFileURL(modulePath).href);
-  return loaded.default || loaded;
-}
 
 function parsePackJson(stdout) {
   const text = String(stdout || '').trim();
@@ -93,20 +89,32 @@ function assertSafePackFilename(filename) {
   }
 }
 
+function resolveNpmCli() {
+  const execPath = process.env.npm_execpath;
+  if (execPath && execPath.endsWith('npm-cli.js')) return execPath;
+  return resolve(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+}
+
+function runPackViaNpm(npmArgs, npmOptions) {
+  const npmCli = resolveNpmCli();
+  // Run the npm CLI through Node itself so no shell is ever involved (a shell on
+  // Windows is the source of quoting/injection risk). If the resolved CLI is
+  // missing we still spawn a direct npm binary with shell disabled.
+  if (existsSync(npmCli))
+    return spawnSync(process.execPath, [npmCli, ...npmArgs], { ...npmOptions, shell: false });
+  return spawnSync('npm', npmArgs, { ...npmOptions, shell: false });
+}
+
 export async function packNativeTarball(options = {}) {
   const root = options.repoRoot || repoRoot;
   const packageRoot = resolve(root, 'app/native-server');
   const packDestination = resolve(options.packDestination || packageRoot);
   mkdirSync(packDestination, { recursive: true });
 
+  if (/[&|<>^"]/.test(packDestination))
+    throw new Error(`Unsafe --pack-destination path: ${packDestination}`);
   const args = ['pack', '--ignore-scripts', '--json', '--pack-destination', packDestination];
-  const runNpm =
-    options.runNpm ||
-    ((npmArgs, npmOptions) =>
-      spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', npmArgs, {
-        ...npmOptions,
-        shell: process.platform === 'win32',
-      }));
+  const runNpm = options.runNpm || runPackViaNpm;
   const packed = runNpm(args, {
     cwd: packageRoot,
     encoding: 'utf8',

@@ -142,14 +142,83 @@ describe('token: Native Bridge credentials lifecycle & isolation', () => {
   });
 
   it('fails explicitly on permission error and does not fall back to memory token', async () => {
-    const writeSpy = jest
-      .spyOn(fs.promises, 'writeFile')
-      .mockRejectedValueOnce({ code: 'EACCES', message: 'permission denied' } as any);
+    const realOpen = fs.promises.open.bind(fs.promises);
+    const writeSpy = jest.spyOn(fs.promises, 'open').mockImplementation(((...args: any[]) => {
+      if (args[1] === 'wx') {
+        return Promise.reject(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+      }
+      return realOpen(args[0], args[1], args[2]);
+    }) as typeof fs.promises.open);
     try {
       await expect(initializeBridgeToken()).rejects.toMatchObject({ code: 'EACCES' });
       expect(() => getBridgeToken()).toThrow(/not initialized/i);
     } finally {
       writeSpy.mockRestore();
+    }
+  });
+
+  it('adopts the winner token when a concurrent init wins the exclusive create', async () => {
+    const winner = crypto.randomBytes(32).toString('hex');
+    const realOpen = fs.promises.open.bind(fs.promises);
+    let readOpens = 0;
+    let createAttempts = 0;
+    const spy = jest.spyOn(fs.promises, 'open').mockImplementation(((...args: any[]) => {
+      const [target, flags] = args;
+      const isTokenFile =
+        typeof target === 'string' && path.resolve(target) === path.resolve(TOKEN_FILE);
+      if (isTokenFile && flags === 'wx') {
+        createAttempts += 1;
+        // Simulate the rival host winning the race and landing its token first.
+        fs.writeFileSync(TOKEN_FILE, winner, { encoding: 'utf8', mode: 0o600 });
+        return Promise.reject(Object.assign(new Error('EEXIST'), { code: 'EEXIST' }));
+      }
+      if (isTokenFile) {
+        readOpens += 1;
+        if (readOpens === 1) {
+          return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+        }
+      }
+      return realOpen(args[0], args[1], args[2]);
+    }) as typeof fs.promises.open);
+    try {
+      const token = await initializeBridgeToken();
+      expect(createAttempts).toBe(1);
+      expect(token).toBe(winner);
+      expect(getBridgeToken()).toBe(winner);
+      expect(fs.readFileSync(TOKEN_FILE, 'utf8').trim()).toBe(winner);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('retries a transient truncated read during initialization before trusting the token', async () => {
+    const token = crypto.randomBytes(32).toString('hex');
+    fs.mkdirSync(TOKEN_DIR, { recursive: true });
+    fs.writeFileSync(TOKEN_FILE, token, { encoding: 'utf8', mode: 0o600 });
+    const realOpen = fs.promises.open.bind(fs.promises);
+    let readCalls = 0;
+    const spy = jest.spyOn(fs.promises, 'open').mockImplementation(((...args: any[]) => {
+      const handlePromise = realOpen(args[0], args[1], args[2]) as Promise<any>;
+      const isTokenFile =
+        typeof args[0] === 'string' && path.resolve(args[0]) === path.resolve(TOKEN_FILE);
+      if (!isTokenFile || args[1] === 'wx') return handlePromise;
+      return handlePromise.then((handle) => {
+        const realRead = handle.read.bind(handle);
+        handle.read = async (buffer: Buffer, offset: number, length: number, position: number) => {
+          readCalls += 1;
+          if (readCalls === 1) {
+            Buffer.from(token.slice(0, 5)).copy(buffer, offset);
+            return { bytesRead: 5, buffer };
+          }
+          return realRead(buffer, offset, length, position);
+        };
+        return handle;
+      });
+    }) as typeof fs.promises.open);
+    try {
+      await expect(initializeBridgeToken()).resolves.toBe(token);
+    } finally {
+      spy.mockRestore();
     }
   });
 
@@ -187,5 +256,38 @@ describe('token: Native Bridge credentials lifecycle & isolation', () => {
     expect(isValidBridgeToken('short')).toBe(false);
     expect(isValidBridgeToken('')).toBe(false);
     expect(isValidBridgeToken(null as any)).toBe(false);
+  });
+
+  it('leaves no temporary token files behind after an atomic write', async () => {
+    await initializeBridgeToken();
+    const leftovers = fs.readdirSync(TOKEN_DIR).filter((name) => name.endsWith('.tmp'));
+    expect(leftovers).toEqual([]);
+  });
+
+  it('retries a transient truncated token read before returning the value', () => {
+    const token = crypto.randomBytes(32).toString('hex');
+    fs.mkdirSync(TOKEN_DIR, { recursive: true });
+    fs.writeFileSync(TOKEN_FILE, token, { encoding: 'utf8', mode: 0o600 });
+    const realReadSync = fs.readSync.bind(fs);
+    let calls = 0;
+    const spy = jest.spyOn(fs, 'readSync').mockImplementation(((
+      fd: number,
+      target: Buffer,
+      offset: number,
+      length: number,
+      position: number,
+    ) => {
+      calls += 1;
+      if (calls === 1) {
+        Buffer.from(token.slice(0, 5)).copy(target, offset);
+        return 5;
+      }
+      return realReadSync(fd, target, offset, length, position);
+    }) as typeof fs.readSync);
+    try {
+      expect(readBridgeToken()).toBe(token);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

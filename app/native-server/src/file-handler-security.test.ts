@@ -13,6 +13,7 @@ import {
   MAX_DOWNLOAD_SIZE,
   assertNotSensitivePath,
   assertSafeUrl,
+  isPrivateOrBlockedIp,
   safeLookup,
 } from './file-handler';
 
@@ -272,4 +273,30 @@ describe('bounded URL downloads', () => {
     expect(pipeCap.success).toBe(false);
     expect(pipeCap.error).toContain('700KB');
   });
+});
+
+describe('IPv6 SSRF blocking', () => {
+  it.each([
+    '::8.8.8.8',
+    '::127.0.0.1',
+    '::ffff:0:8.8.8.8',
+    '::ffff:0:127.0.0.1',
+    '64:ff9b::8.8.8.8',
+    '64:ff9b::169.254.169.254',
+    '64:ff9b:1::8.8.8.8',
+    'fec0::1',
+    'fec0:ffff::1',
+    '::ffff:127.0.0.1',
+    '2001:0::1',
+    '2001:0:4136:e378:8000:63bf:3fff:fdd2',
+  ])('blocks %s', (address) => {
+    expect(isPrivateOrBlockedIp(address)).toBe(true);
+  });
+
+  it.each(['2606:4700:4700::1111', '2001:4860:4860::8888'])(
+    'allows public address %s',
+    (address) => {
+      expect(isPrivateOrBlockedIp(address)).toBe(false);
+    },
+  );
 });

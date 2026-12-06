@@ -1,8 +1,8 @@
 import { lstatSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ParsedCommand } from 'chrome-mcp-shared';
+import { batchCommands } from './batch-parse';
 import { argumentCount, CommandError } from './command-utils';
-import { batchCommands } from './commands-batch';
 import { assertNotSensitivePath } from './file-handler';
 import {
   browserPawHome,

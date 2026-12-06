@@ -445,4 +445,31 @@ describe('BrowserPaw setup transaction', () => {
       ),
     });
   });
+
+  it('quarantines a corrupt installation.json so setup and doctor recover cleanly', async () => {
+    const recordPath = path.join(homeDir, 'installation.json');
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.writeFileSync(recordPath, '{not valid json', 'utf8');
+
+    const doctorReport = await manageInstallation(parseCommand(['doctor']), requestHost);
+    expect(doctorReport).toMatchObject({
+      issues: expect.arrayContaining([
+        expect.objectContaining({ code: 'installation_record_corrupt' }),
+      ]),
+    });
+
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const repaired = await manageInstallation(
+        parseCommand(['setup', '--browser', 'chromium', '--no-skill']),
+        requestHost,
+      );
+      expect(repaired).toMatchObject({ installed: true });
+    } finally {
+      errSpy.mockRestore();
+    }
+    expect(
+      fs.readdirSync(homeDir).some((name) => name.startsWith('installation.json.corrupt.')),
+    ).toBe(true);
+  });
 });

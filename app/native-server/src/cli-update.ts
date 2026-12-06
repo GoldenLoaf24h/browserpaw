@@ -7,7 +7,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -403,13 +402,13 @@ export function resolveActiveManagedCli(
 }
 
 function readStateWithCorruptRecovery(statePath: string): UpdateState | undefined {
-  const { readJson } = require('./cli-files.cjs');
+  const { readJson, renameWithRetry } = require('./cli-files.cjs');
   try {
     return readJson(statePath) as UpdateState | undefined;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     const backup = `${statePath}.corrupt.${Date.now()}-${process.pid}`;
-    renameSync(statePath, backup);
+    renameWithRetry(statePath, backup);
     console.error(
       `BrowserPaw update state was corrupt; moved it to ${backup} and started from empty state.`,
     );
@@ -540,7 +539,7 @@ async function installManagedRelease(
   homeDir: string,
   manifest: Required<RegistryManifest>,
 ): Promise<ManagedCliInstall> {
-  const { ensureDirectory } = require('./cli-files.cjs');
+  const { ensureDirectory, renameWithRetry } = require('./cli-files.cjs');
   const root = versionsRoot(homeDir);
   ensureDirectory(root);
   const staging = join(root, `.staging-${randomUUID()}`);
@@ -559,14 +558,14 @@ async function installManagedRelease(
       }
     }
     const existed = existsSync(target);
-    if (existed) renameSync(target, backup);
+    if (existed) renameWithRetry(target, backup);
     try {
-      renameSync(extractedPkgDir, target);
+      renameWithRetry(extractedPkgDir, target);
       removeBackup = true;
     } catch (error) {
       if (existed && existsSync(backup)) {
         try {
-          renameSync(backup, target);
+          renameWithRetry(backup, target);
           removeBackup = true;
         } catch {
           // Preserve backup if restore fails.

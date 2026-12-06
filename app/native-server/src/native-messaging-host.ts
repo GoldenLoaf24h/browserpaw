@@ -14,6 +14,67 @@ const MAX_BUFFERED_BYTES = 128 * MAX_MESSAGE_SIZE_BYTES;
 const MAX_CHUNK_COUNT = 256;
 const MAX_QUEUED_MESSAGES = 100;
 const CHUNK_TIMEOUT_MS = 30000;
+const FRAME_BODY_TIMEOUT_MS = 15000;
+const OUTPUT_DRAIN_TIMEOUT_MS = 15000;
+const EOF_IN_FLIGHT_TIMEOUT_MS = 5000;
+const MAX_OUTPUT_QUEUE_BYTES = 32 * 1024 * 1024;
+const MAX_CONTROL_QUEUE_BYTES = 2 * 1024 * 1024;
+const RETIRED_CHUNK_RETENTION_MS = CHUNK_TIMEOUT_MS;
+const RETIRED_CHUNK_HIGH_WATER = 1000;
+const IS_TEST_ENVIRONMENT = process.env.NODE_ENV === 'test';
+
+// Control/handshake frames must always get through even when the data queue is
+// saturated, so they flow through a dedicated high-priority queue.
+const CONTROL_MESSAGE_TYPES = new Set<string>([
+  NativeMessageType.CANCEL_TOOL,
+  NativeMessageType.ERROR_FROM_NATIVE_HOST,
+  NativeMessageType.SERVER_STARTED,
+  NativeMessageType.SERVER_STOPPED,
+  'pong_to_extension',
+  'server_info_response',
+]);
+
+function isControlMessage(message: unknown): boolean {
+  const type = (message as { type?: unknown } | undefined)?.type;
+  return typeof type === 'string' && CONTROL_MESSAGE_TYPES.has(type);
+}
+
+function responseTypeForInbound(message: { type?: unknown }): string {
+  switch (message?.type) {
+    case NativeMessageType.MANAGEMENT_OPERATION:
+      return NativeMessageType.MANAGEMENT_OPERATION_RESPONSE;
+    case 'get_server_info':
+    case 'get_token':
+      return 'server_info_response';
+    case 'file_operation':
+    case 'file_operation_result':
+    case 'file_operation_response':
+      return 'file_operation_response';
+    default:
+      return 'file_operation_response';
+  }
+}
+
+function startPortFromMessage(message: any): number {
+  const raw = message?.payload?.port;
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 65535) return raw;
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) return parsed;
+  }
+  return getBrowserPawPort();
+}
+
+function jsonEscapedCharBytes(code: number): number {
+  if (code === 0x22 || code === 0x5c) return 2; // " and \
+  if (code < 0x20) {
+    if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) return 2;
+    return 6; // \u00XX
+  }
+  if (code < 0x80) return 1;
+  if (code < 0x800) return 2;
+  return 3; // BMP char (surrogate pairs handled by the caller)
+}
 
 interface PendingRequest {
   resolve: (value: any) => void;
@@ -58,15 +119,20 @@ function frameMessage(body: Buffer): Buffer {
 export class NativeMessagingHost {
   private associatedServer: Server | null = null;
   private pendingRequests: Map<string, PendingRequest> = new Map();
+  private readonly inFlightHandlers = new Set<Promise<void>>();
   private incomingChunks = new Map<string, ChunkRecord>();
   private retiredChunks = new Map<string, number>();
   private incomingBytes = 0;
   private outputQueue: OutgoingMessage[] = [];
   private outputBytes = 0;
+  private controlQueue: OutgoingMessage[] = [];
+  private controlBytes = 0;
   private outputBlocked = false;
   private outputFlushing = false;
   private outputError?: Error;
+  private drainTimer?: NodeJS.Timeout;
   private resumeOutput = () => {
+    this.clearDrainTimer();
     this.outputBlocked = false;
     this.flushOutput();
   };
@@ -86,60 +152,121 @@ export class NativeMessagingHost {
   }
 
   private setupMessageHandling(): void {
-    let buffer = Buffer.alloc(0);
+    let chunks: Buffer[] = [];
+    let bufferedBytes = 0;
     let expectedLength = -1;
+    let frameBodyTimer: NodeJS.Timeout | undefined;
     const MAX_MESSAGES_PER_TICK = 100; // Safety guard to avoid long-running loops per readable tick
+
+    const clearFrameBodyTimer = () => {
+      if (frameBodyTimer) {
+        clearTimeout(frameBodyTimer);
+        frameBodyTimer = undefined;
+      }
+    };
+
+    const resetInput = () => {
+      chunks = [];
+      bufferedBytes = 0;
+      expectedLength = -1;
+      clearFrameBodyTimer();
+    };
+
+    // Copy exactly `count` bytes off the chunk queue. Only allocates when a
+    // frame spans multiple chunks, so steady-state parsing never re-concatenates
+    // the whole buffered input (avoiding O(N^2) growth on fragmented stdin).
+    const takeBytes = (count: number): Buffer => {
+      bufferedBytes -= count;
+      if (chunks.length > 0 && chunks[0]!.length === count) return chunks.shift()!;
+      const output = Buffer.allocUnsafe(count);
+      let offset = 0;
+      while (offset < count) {
+        const head = chunks[0]!;
+        const needed = count - offset;
+        if (head.length <= needed) {
+          head.copy(output, offset);
+          offset += head.length;
+          chunks.shift();
+        } else {
+          head.copy(output, offset, 0, needed);
+          chunks[0] = head.subarray(needed);
+          offset += needed;
+        }
+      }
+      return output;
+    };
+
+    const armFrameBodyTimer = () => {
+      clearFrameBodyTimer();
+      frameBodyTimer = setTimeout(() => {
+        frameBodyTimer = undefined;
+        console.error(
+          `[NativeHost] Stalled Native Messaging frame body: ${expectedLength} bytes were not received in time`,
+        );
+        resetInput();
+        this.sendError('Native Messaging frame body timed out');
+      }, FRAME_BODY_TIMEOUT_MS);
+      frameBodyTimer.unref?.();
+    };
+
+    const readHeaderIfAvailable = (): boolean => {
+      if (expectedLength !== -1) return true;
+      if (bufferedBytes < 4) return false;
+      const header = takeBytes(4);
+      expectedLength = header.readUInt32LE(0);
+      if (expectedLength <= 0 || expectedLength > MAX_MESSAGE_SIZE_BYTES) {
+        console.error(
+          `[NativeHost] Fatal protocol framing error: invalid message length ${expectedLength} (cap: ${MAX_MESSAGE_SIZE_BYTES})`,
+        );
+        this.sendError(`Invalid message length: ${expectedLength} (exceeds Chrome 1MB limit)`);
+        resetInput();
+        if (!IS_TEST_ENVIRONMENT) {
+          setTimeout(() => process.exit(1), 50);
+        }
+        return false;
+      }
+      armFrameBodyTimer();
+      return true;
+    };
+
+    const dispatchFrame = (messageBuffer: Buffer) => {
+      let message: any;
+      try {
+        message = JSON.parse(messageBuffer.toString());
+      } catch (error: any) {
+        this.sendError(`Failed to parse message: ${error.message}`);
+        return;
+      }
+      const handler = this.handleMessage(message)
+        .catch((error: any) => {
+          const errMsg = error instanceof Error ? error.message : String(error);
+          console.error('Unhandled error processing native message:', error);
+          if (message && typeof message === 'object' && message.requestId) {
+            this.sendMessage({
+              type: responseTypeForInbound(message),
+              responseToRequestId: message.requestId,
+              error: errMsg,
+            });
+          } else {
+            this.sendError(`Unhandled error processing message: ${errMsg}`);
+          }
+        })
+        .finally(() => {
+          this.inFlightHandlers.delete(handler);
+        });
+      this.inFlightHandlers.add(handler);
+    };
 
     const processAvailable = () => {
       let processed = 0;
       while (processed < MAX_MESSAGES_PER_TICK) {
-        // Read length header when needed
-        if (expectedLength === -1) {
-          if (buffer.length < 4) break; // not enough for header
-          expectedLength = buffer.readUInt32LE(0);
-          buffer = buffer.slice(4);
-
-          // Validate length header: Chrome strictly caps messages at 1MB
-          if (expectedLength <= 0 || expectedLength > MAX_MESSAGE_SIZE_BYTES) {
-            console.error(
-              `[NativeHost] Fatal protocol framing error: invalid message length ${expectedLength} (cap: ${MAX_MESSAGE_SIZE_BYTES})`,
-            );
-            this.sendError(`Invalid message length: ${expectedLength} (exceeds Chrome 1MB limit)`);
-            expectedLength = -1;
-            buffer = Buffer.alloc(0);
-            if (process.env.NODE_ENV !== 'test') {
-              setTimeout(() => process.exit(1), 50);
-            }
-            break;
-          }
-        }
-
-        // Wait for complete body
-        if (buffer.length < expectedLength) break;
-
-        const messageBuffer = buffer.slice(0, expectedLength);
-        buffer = buffer.slice(expectedLength);
+        if (!readHeaderIfAvailable()) break;
+        if (bufferedBytes < expectedLength) break;
+        const messageBuffer = takeBytes(expectedLength);
         expectedLength = -1;
+        clearFrameBodyTimer();
         processed++;
-
-        try {
-          const message = JSON.parse(messageBuffer.toString());
-          this.handleMessage(message).catch((error: any) => {
-            const errMsg = error instanceof Error ? error.message : String(error);
-            console.error('Unhandled error processing native message:', error);
-            if (message && typeof message === 'object' && message.requestId) {
-              this.sendMessage({
-                type: 'file_operation_response',
-                responseToRequestId: message.requestId,
-                error: errMsg,
-              });
-            } else {
-              this.sendError(`Unhandled error processing message: ${errMsg}`);
-            }
-          });
-        } catch (error: any) {
-          this.sendError(`Failed to parse message: ${error.message}`);
-        }
+        dispatchFrame(messageBuffer);
       }
 
       // If we hit the cap but still have at least one complete message pending, schedule to continue soon
@@ -148,25 +275,72 @@ export class NativeMessagingHost {
       }
     };
 
+    // Synchronously drain every complete frame still buffered at EOF.
+    const drainOnEnd = () => {
+      let guard = 0;
+      while (guard++ < 100000) {
+        if (!readHeaderIfAvailable()) break;
+        if (bufferedBytes < expectedLength) break;
+        const messageBuffer = takeBytes(expectedLength);
+        expectedLength = -1;
+        clearFrameBodyTimer();
+        dispatchFrame(messageBuffer);
+      }
+    };
+
     stdin.on('readable', () => {
       let chunk;
       while ((chunk = stdin.read()) !== null) {
-        buffer = Buffer.concat([buffer, chunk]);
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        chunks.push(buffer);
+        bufferedBytes += buffer.length;
         processAvailable();
       }
     });
 
     stdin.on('end', () => {
-      this.cleanup();
+      void this.finishOnEnd(drainOnEnd);
     });
 
     stdin.on('error', () => {
+      clearFrameBodyTimer();
       this.cleanup();
     });
 
     stdout.on('error', (error) => {
       this.failOutput(error);
       this.cleanup();
+    });
+  }
+
+  private async finishOnEnd(drain: () => void): Promise<void> {
+    try {
+      drain();
+    } catch {
+      // Draining is best-effort; cleanup below always runs.
+    }
+    // Wait for handlers dispatched by drain() to settle so their responses are
+    // queued before we flush and shut down.
+    await this.awaitInFlightHandlers(EOF_IN_FLIGHT_TIMEOUT_MS);
+    await this.flushOutputWithTimeout(OUTPUT_DRAIN_TIMEOUT_MS);
+    this.cleanup();
+  }
+
+  private async awaitInFlightHandlers(timeoutMs: number): Promise<void> {
+    if (this.inFlightHandlers.size === 0) return;
+    const pending = Promise.all(
+      [...this.inFlightHandlers].map((promise) => promise.catch(() => undefined)),
+    );
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      void pending.then(finish, finish);
+      const timer = setTimeout(finish, Math.max(0, timeoutMs));
+      timer.unref?.();
     });
   }
 
@@ -177,12 +351,24 @@ export class NativeMessagingHost {
       this.incomingChunks.delete(chunkId);
       this.incomingBytes -= record.bytes;
     }
-    this.retiredChunks.set(chunkId, Date.now() + CHUNK_TIMEOUT_MS);
-    if (this.retiredChunks.size > MAX_QUEUED_MESSAGES) {
-      const oldest = this.retiredChunks.keys().next().value;
-      if (oldest !== undefined) this.retiredChunks.delete(oldest);
-    }
+    this.retiredChunks.set(chunkId, Date.now() + RETIRED_CHUNK_RETENTION_MS);
+    this.pruneRetiredChunks();
     return record;
+  }
+
+  private pruneRetiredChunks(now: number = Date.now()): void {
+    // Evict expired entries first so recent (still-useful) retirements survive.
+    for (const [chunkId, expiresAt] of this.retiredChunks) {
+      if (expiresAt <= now) this.retiredChunks.delete(chunkId);
+    }
+    // Only enforce a hard upper bound when unexpired entries themselves flood.
+    if (this.retiredChunks.size > RETIRED_CHUNK_HIGH_WATER) {
+      let excess = this.retiredChunks.size - RETIRED_CHUNK_HIGH_WATER;
+      for (const chunkId of this.retiredChunks.keys()) {
+        if (excess-- <= 0) break;
+        this.retiredChunks.delete(chunkId);
+      }
+    }
   }
 
   private reportChunkFailure(
@@ -352,7 +538,7 @@ export class NativeMessagingHost {
           // An explicit extension port wins; otherwise honor the same
           // environment configuration (CHROME_MCP_PORT > MCP_HTTP_PORT) that
           // HTTP-only clients resolve.
-          await this.startServer(getBrowserPawPort());
+          await this.startServer(startPortFromMessage(message));
           break;
         case NativeMessageType.STOP:
           await this.stopServer();
@@ -466,6 +652,23 @@ export class NativeMessagingHost {
       const requestId = uuidv4(); // Generate unique request ID
       let settled = false;
       let timeoutId: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        signal?.removeEventListener('abort', onAbort);
+      };
+      // Single idempotent settle path: every terminal branch delegates here so
+      // timeout/abort cleanup is not duplicated at each early return.
+      const settleOnce = (run: () => void) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        run();
+      };
+      const resolveOnce = (value: any) => settleOnce(() => resolve(value));
+      const rejectOnce = (error: unknown) => settleOnce(() => reject(error));
       const onAbort = () => {
         if (settled) return;
         const pending = this.pendingRequests.get(requestId);
@@ -491,22 +694,6 @@ export class NativeMessagingHost {
           );
         }, CANCEL_ACK_TIMEOUT_MS);
         if (pending) pending.timeoutId = timeoutId;
-      };
-      const cleanup = () => {
-        if (timeoutId) clearTimeout(timeoutId);
-        signal?.removeEventListener('abort', onAbort);
-      };
-      const resolveOnce = (value: any) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(value);
-      };
-      const rejectOnce = (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(error);
       };
 
       let serialized: string;
@@ -579,6 +766,11 @@ export class NativeMessagingHost {
       return;
     }
     try {
+      // A requested port change must actually move the listener; otherwise the
+      // extension would keep talking to a stale port.
+      if (server.isRunning && server.port !== port) {
+        await server.stop();
+      }
       await server.start(port, this);
 
       this.sendMessage({
@@ -626,15 +818,27 @@ export class NativeMessagingHost {
       if (this.outputError) throw this.outputError;
       const messageString = preSerialized ?? JSON.stringify(message);
       const bytes = Buffer.byteLength(messageString);
-      if (bytes > MAX_ASSEMBLED_BYTES || this.outputQueue.length >= MAX_QUEUED_MESSAGES) {
+      if (bytes > MAX_ASSEMBLED_BYTES) {
         throw new RangeError('Native Messaging output limit exceeded');
       }
+      const control = isControlMessage(message);
+      if (!control && this.outputQueue.length >= MAX_QUEUED_MESSAGES)
+        throw new RangeError('Native Messaging output limit exceeded');
       const frames = this.encodeFrames(message, messageString, bytes);
       const bufferedBytes = frames.reduce((sum, frame) => sum + frame.length, 0);
-      if (this.outputBytes + bufferedBytes > MAX_BUFFERED_BYTES)
-        throw new RangeError('Native Messaging output buffer limit exceeded');
-      this.outputQueue.push({ frames, bytes: bufferedBytes, requestId });
-      this.outputBytes += bufferedBytes;
+      if (control) {
+        // Reserved priority lane: a saturated data queue must never drop a
+        // cancel, error, or handshake frame.
+        if (this.controlBytes + bufferedBytes > MAX_CONTROL_QUEUE_BYTES)
+          throw new RangeError('Native Messaging control buffer limit exceeded');
+        this.controlQueue.push({ frames, bytes: bufferedBytes, requestId });
+        this.controlBytes += bufferedBytes;
+      } else {
+        if (this.outputBytes + bufferedBytes > MAX_OUTPUT_QUEUE_BYTES)
+          throw new RangeError('Native Messaging output buffer limit exceeded');
+        this.outputQueue.push({ frames, bytes: bufferedBytes, requestId });
+        this.outputBytes += bufferedBytes;
+      }
       this.flushOutput();
     } catch (error) {
       console.error('[NativeHost] Failed to queue Native Messaging output:', error);
@@ -659,8 +863,6 @@ export class NativeMessagingHost {
 
     if (bytes >= CHUNK_THRESHOLD_BYTES) {
       const chunkId = uuidv4();
-      const slices: string[] = [];
-      let start = 0;
       const totalChars = messageString.length;
 
       const sampleEnvelope = {
@@ -673,62 +875,48 @@ export class NativeMessagingHost {
         requestId: message.requestId,
       };
       const envelopeOverhead = Buffer.byteLength(JSON.stringify(sampleEnvelope), 'utf8');
-      const targetChunkBytes = MAX_CHUNK_ENVELOPE_BYTES - envelopeOverhead - 256;
-      if (targetChunkBytes <= 0)
-        throw new RangeError('Native Messaging chunk envelope is too large');
+      // Budget the escaped JSON bytes directly (no repeated JSON.stringify in a
+      // shrinking loop). The margin covers per-chunk index/total digits.
+      const budget = MAX_CHUNK_ENVELOPE_BYTES - envelopeOverhead - 64;
+      if (budget <= 0) throw new RangeError('Native Messaging chunk envelope is too large');
 
-      while (start < totalChars) {
-        let end = Math.min(totalChars, start + targetChunkBytes);
-
-        // Prevent splitting a UTF-16 surrogate pair
-        if (
-          end < totalChars &&
-          messageString.charCodeAt(end - 1) >= 0xd800 &&
-          messageString.charCodeAt(end - 1) <= 0xdbff
-        ) {
-          end--;
-        }
-
-        while (end > start) {
-          const candidateSlice = messageString.slice(start, end);
-          const env = { ...sampleEnvelope, chunk: candidateSlice };
-          const envBytes = Buffer.byteLength(JSON.stringify(env), 'utf8');
-
-          if (envBytes <= MAX_CHUNK_ENVELOPE_BYTES) {
-            break;
+      const slices: string[] = [];
+      let index = 0;
+      while (index < totalChars) {
+        let cursor = index;
+        let accumulated = 0;
+        while (cursor < totalChars) {
+          const code = messageString.charCodeAt(cursor);
+          let units = 1;
+          let cost: number;
+          if (code >= 0xd800 && code <= 0xdbff) {
+            const next = messageString.charCodeAt(cursor + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+              units = 2;
+              cost = 4;
+            } else {
+              cost = 6;
+            }
+          } else if (code >= 0xdc00 && code <= 0xdfff) {
+            cost = 6;
+          } else {
+            cost = jsonEscapedCharBytes(code);
           }
-
-          const excess = envBytes - MAX_CHUNK_ENVELOPE_BYTES;
-          const trimChars = Math.max(1, Math.ceil(excess / 3));
-          end -= trimChars;
-
-          if (
-            end < totalChars &&
-            messageString.charCodeAt(end - 1) >= 0xd800 &&
-            messageString.charCodeAt(end - 1) <= 0xdbff
-          ) {
-            end--;
-          }
+          if (cursor > index && accumulated + cost > budget) break;
+          accumulated += cost;
+          cursor += units;
         }
-
-        if (end <= start) {
-          end =
-            start + 1 < totalChars &&
-            messageString.charCodeAt(start) >= 0xd800 &&
-            messageString.charCodeAt(start) <= 0xdbff
-              ? start + 2
-              : start + 1;
-        }
-
-        slices.push(messageString.slice(start, end));
+        slices.push(messageString.slice(index, cursor));
         if (slices.length > MAX_CHUNK_COUNT)
           throw new RangeError('Too many Native Messaging chunks');
-        start = end;
+        index = cursor;
       }
 
-      return slices.map((chunk, index) =>
+      return slices.map((chunk, chunkIndex) =>
         frameMessage(
-          Buffer.from(JSON.stringify({ ...sampleEnvelope, chunk, index, total: slices.length })),
+          Buffer.from(
+            JSON.stringify({ ...sampleEnvelope, chunk, index: chunkIndex, total: slices.length }),
+          ),
         ),
       );
     }
@@ -736,22 +924,35 @@ export class NativeMessagingHost {
   }
 
   private dropQueuedRequest(requestId: string): void {
-    const index = this.outputQueue.findIndex((message) => message.requestId === requestId);
-    if (index === -1) return;
-    const [message] = this.outputQueue.splice(index, 1);
-    this.outputBytes -= message.bytes;
+    const dataIndex = this.outputQueue.findIndex((message) => message.requestId === requestId);
+    if (dataIndex !== -1) {
+      const [message] = this.outputQueue.splice(dataIndex, 1);
+      this.outputBytes -= message.bytes;
+      return;
+    }
+    const controlIndex = this.controlQueue.findIndex((message) => message.requestId === requestId);
+    if (controlIndex !== -1) {
+      const [message] = this.controlQueue.splice(controlIndex, 1);
+      this.controlBytes -= message.bytes;
+    }
   }
 
   private flushOutput(): void {
     if (this.outputFlushing || this.outputBlocked || this.outputError) return;
     this.outputFlushing = true;
     try {
-      while (this.outputQueue.length > 0 && !this.outputError) {
-        const message = this.outputQueue[0];
+      while (!this.outputError) {
+        const useControl = this.controlQueue.length > 0;
+        const message = useControl ? this.controlQueue[0] : this.outputQueue[0];
+        if (!message) break;
         const frame = message.frames.shift()!;
         message.bytes -= frame.length;
-        this.outputBytes -= frame.length;
-        if (!message.frames.length) this.outputQueue.shift();
+        if (useControl) this.controlBytes -= frame.length;
+        else this.outputBytes -= frame.length;
+        if (!message.frames.length) {
+          if (useControl) this.controlQueue.shift();
+          else this.outputQueue.shift();
+        }
         const pending = message.requestId ? this.pendingRequests.get(message.requestId) : undefined;
         if (pending) pending.dispatched = true;
         const writable = stdout.write(frame, (error) => {
@@ -760,6 +961,7 @@ export class NativeMessagingHost {
         if (!writable && !this.outputError) {
           this.outputBlocked = true;
           stdout.once('drain', this.resumeOutput);
+          this.armDrainTimer();
           return;
         }
       }
@@ -770,13 +972,52 @@ export class NativeMessagingHost {
     }
   }
 
+  private armDrainTimer(): void {
+    this.clearDrainTimer();
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = undefined;
+      if (this.outputBlocked) this.failOutput(new Error('Native Messaging stdout drain timed out'));
+    }, OUTPUT_DRAIN_TIMEOUT_MS);
+    this.drainTimer.unref?.();
+  }
+
+  private clearDrainTimer(): void {
+    if (this.drainTimer) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = undefined;
+    }
+  }
+
+  private async flushOutputWithTimeout(timeoutMs: number): Promise<void> {
+    if (this.outputQueue.length === 0 && this.controlQueue.length === 0) return;
+    this.flushOutput();
+    const deadline = Date.now() + timeoutMs;
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (
+          (this.outputQueue.length === 0 && this.controlQueue.length === 0) ||
+          this.outputError ||
+          Date.now() >= deadline
+        ) {
+          resolve();
+          return;
+        }
+        setTimeout(check, 25).unref?.();
+      };
+      setTimeout(check, 25).unref?.();
+    });
+  }
+
   private failOutput(error: Error): void {
     if (this.outputError) return;
     this.outputError = error;
     this.isConnected = false;
+    this.clearDrainTimer();
     stdout.removeListener('drain', this.resumeOutput);
     this.outputQueue.length = 0;
     this.outputBytes = 0;
+    this.controlQueue.length = 0;
+    this.controlBytes = 0;
     console.error('[NativeHost] Native Messaging output failed:', error);
     const pendingRequests = this.pendingRequests;
     this.pendingRequests = new Map();
@@ -806,9 +1047,12 @@ export class NativeMessagingHost {
    */
   private cleanup(): void {
     this.isConnected = false;
+    this.clearDrainTimer();
     stdout.removeListener('drain', this.resumeOutput);
     this.outputQueue.length = 0;
     this.outputBytes = 0;
+    this.controlQueue.length = 0;
+    this.controlBytes = 0;
     // Reject all pending requests
     this.pendingRequests.forEach((pending) => {
       clearTimeout(pending.timeoutId);
@@ -823,6 +1067,13 @@ export class NativeMessagingHost {
     this.incomingChunks.clear();
     this.retiredChunks.clear();
     this.incomingBytes = 0;
+
+    if (IS_TEST_ENVIRONMENT) {
+      if (this.associatedServer?.isRunning) {
+        void this.associatedServer.stop().catch(() => undefined);
+      }
+      return;
+    }
 
     setTimeout(() => process.exit(0), 1000).unref();
 

@@ -289,4 +289,51 @@ describe('backing file leases', () => {
     expect(fs.existsSync(prepared.filePath)).toBe(true);
     expect(restarted.getLeaseRecoveryError()).toContain('metadata');
   });
+
+  it('does not retain a lease when keep is false and no delivery evidence exists', async () => {
+    const first = createHandler();
+    const pending = await prepare(first, 'not-kept.txt');
+    const result = await first.handleFileRequest({
+      action: 'retainFileLease',
+      assetId: pending.assetId,
+      leaseId: pending.leaseId,
+      keep: false,
+      tabId: 4,
+      documentId: 'doc-4',
+    });
+    expect(result.success).toBe(true);
+    expect(result.lease.retained).toBe(false);
+
+    now += 61 * 60 * 1000;
+    const restarted = createHandler();
+    expect(fs.existsSync(pending.filePath)).toBe(false);
+  });
+
+  it('matches retained lease directories case-insensitively on Windows', async () => {
+    if (process.platform !== 'win32') return;
+    const handler = createHandler();
+    const prepared = await prepare(handler, 'case-retained.txt');
+    await handler.handleFileRequest({
+      action: 'retainFileLease',
+      assetId: prepared.assetId,
+      leaseId: prepared.leaseId,
+      delivery: 'selected',
+      tabId: 21,
+      documentId: 'doc-21',
+    });
+
+    const metadataPath = path.join(root, METADATA_FILE);
+    const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+    metadata.leases[0].filePath = metadata.leases[0].filePath.toUpperCase();
+    fs.writeFileSync(metadataPath, JSON.stringify(metadata), 'utf8');
+
+    const restarted = createHandler();
+    const directory = path.dirname(prepared.filePath);
+    const old = new Date(now - 2 * 60 * 60 * 1000);
+    fs.utimesSync(directory, old, old);
+    now += 25 * 60 * 60 * 1000;
+    restarted.cleanupOldFiles();
+
+    expect(fs.existsSync(prepared.filePath)).toBe(true);
+  });
 });

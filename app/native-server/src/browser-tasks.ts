@@ -26,7 +26,12 @@ import {
   readBrowserInventory,
   taskInventory,
 } from './browser-task-inventory';
-import { BrowserTaskLedger } from './browser-task-ledger';
+import {
+  BrowserTaskLedger,
+  hasTask,
+  isForbiddenTaskId,
+  MAX_ACTIVE_TASKS,
+} from './browser-task-ledger';
 import {
   evalNavigationEvidence,
   isDelayedNavigationLoading,
@@ -231,7 +236,7 @@ export class BrowserTaskManager {
         case 'open':
           return await this.open(args, sessionId, signal);
         case 'borrow':
-          return await this.borrow(args, sessionId);
+          return await this.borrow(args, sessionId, signal);
         case 'handOff':
           return await this.handOff(args, sessionId, signal);
         case 'finish':
@@ -277,43 +282,35 @@ export class BrowserTaskManager {
     sessionId: string,
     action: 'start' | 'read' | 'clear' | RecipeRecordingStep | RecipeRecordingWarning,
   ): Promise<(NonNullable<BrowserTask['recipeRecording']> & { limitExceeded?: true }) | undefined> {
-    return this.withTaskLock(taskId, () =>
-      this.ledgerStore.withLock(async () => {
-        await this.ledgerStore.ensureLoaded();
-        const task = this.requireTask(taskId);
-        this.assertTaskAccess(task, sessionId);
-        const previous = task.recipeRecording;
-        if (action === 'read') return previous;
-        if (action === 'start') {
-          this.requireActiveTask(task);
-          if (previous)
-            throw new Error('Finalize the existing recording before starting another one.');
-          task.recipeRecording = { steps: [] };
-        } else if (action === 'clear') {
-          if (!previous) return undefined;
-          delete task.recipeRecording;
+    return this.withAuthorizedTask(taskId, sessionId, async (task) => {
+      const previous = task.recipeRecording;
+      if (action === 'read') return previous;
+      if (action === 'start') {
+        this.requireActiveTask(task);
+        if (previous)
+          throw new Error('Finalize the existing recording before starting another one.');
+        task.recipeRecording = { steps: [] };
+      } else if (action === 'clear') {
+        if (!previous) return undefined;
+        delete task.recipeRecording;
+      } else {
+        if (task.status !== 'active' || !previous) return undefined;
+        if (previous.steps.length >= MAX_RECORDED_RECIPE_STEPS)
+          return { ...previous, limitExceeded: true };
+        if (typeof action === 'object' && 'code' in action) {
+          const warnings = previous.warnings ?? [];
+          if (warnings.length >= MAX_RECORDED_RECIPE_STEPS) return previous;
+          task.recipeRecording = { ...previous, warnings: [...warnings, action] };
         } else {
-          if (task.status !== 'active' || !previous) return undefined;
-          if (previous.steps.length >= MAX_RECORDED_RECIPE_STEPS)
-            return { ...previous, limitExceeded: true };
-          if (typeof action === 'object' && 'code' in action) {
-            const warnings = previous.warnings ?? [];
-            if (warnings.length >= MAX_RECORDED_RECIPE_STEPS) return previous;
-            task.recipeRecording = { ...previous, warnings: [...warnings, action] };
-          } else {
-            task.recipeRecording = { ...previous, steps: [...previous.steps, action] };
-          }
+          task.recipeRecording = { ...previous, steps: [...previous.steps, action] };
         }
-        try {
-          await this.ledgerStore.persist();
-        } catch (error) {
-          if (previous) task.recipeRecording = previous;
-          else delete task.recipeRecording;
-          throw error;
-        }
-        return action === 'clear' ? previous : task.recipeRecording;
-      }),
-    );
+      }
+      await this.persistOrRollback(() => () => {
+        if (previous) task.recipeRecording = previous;
+        else delete task.recipeRecording;
+      });
+      return action === 'clear' ? previous : task.recipeRecording;
+    });
   }
 
   async callTool(
@@ -452,13 +449,17 @@ export class BrowserTaskManager {
       }
       task.updatedAt = event.endedAt;
     };
-    const current = this.ledgerStore.current.tasks[taskId];
+    const current = hasTask(this.ledgerStore.current, taskId)
+      ? this.ledgerStore.current.tasks[taskId]
+      : undefined;
     if (current) apply(current);
     appendEventLog({ type: 'task_action', taskId, ...event });
     void this.ledgerStore
       .withLock(async () => {
         await this.ledgerStore.ensureLoaded();
-        const task = this.ledgerStore.current.tasks[taskId];
+        const task = hasTask(this.ledgerStore.current, taskId)
+          ? this.ledgerStore.current.tasks[taskId]
+          : undefined;
         if (!task) return;
         apply(task);
         try {
@@ -583,7 +584,7 @@ export class BrowserTaskManager {
 
       let before: BrowserInventory;
       try {
-        before = await this.readInventory(sessionId);
+        before = await this.readInventory(sessionId, signal);
       } catch (error) {
         if (cancellationReason()) return cancelledResult(undefined, false, error);
         return blockedMutationResult(error);
@@ -703,7 +704,7 @@ export class BrowserTaskManager {
         if (result.isError && tryParseCallResult(result)?.code === 'domain_policy_blocked')
           return result;
         await this.refreshDownloads(taskId, before, result, target.tabId);
-        let after = await this.readInventory(sessionId);
+        let after = await this.readInventory(sessionId, signal);
         if (name !== 'chrome_close_tabs') assertTaskPageDomain(task, after, target.tabId);
         if (observingPendingDocument && !pendingIdentityCanBeAdopted(task, target, after)) {
           return blockedMutationResult(
@@ -887,6 +888,14 @@ export class BrowserTaskManager {
       const maxPages =
         args.maxPages === undefined ? DEFAULT_MAX_PAGES : requiredNumber(args.maxPages, 'maxPages');
       if (maxPages > MAX_TASK_PAGES) throw new Error(`maxPages must be at most ${MAX_TASK_PAGES}.`);
+      const activeCount = Object.values(this.ledgerStore.current.tasks).filter(
+        (candidate) => candidate.status === 'active',
+      ).length;
+      if (activeCount >= MAX_ACTIVE_TASKS) {
+        throw new Error(
+          `Too many active tasks (${activeCount}); finish or cancel tasks before starting another one (limit ${MAX_ACTIVE_TASKS}).`,
+        );
+      }
       const allowDomains = normalizeTaskDomains(args.allowDomains, '--allow-domain');
       const denyDomains = normalizeTaskDomains(args.denyDomains, '--deny-domain');
       const now = Date.now();
@@ -910,14 +919,15 @@ export class BrowserTaskManager {
         pendingCreations: [],
       };
       this.ledgerStore.current.tasks[task.id] = task;
-      try {
-        await this.ledgerStore.persist();
-      } catch (error) {
-        delete this.ledgerStore.current.tasks[task.id];
-        throw new Error(
-          `Task was not started because ledger persistence failed: ${errorMessage(error)}`,
-        );
-      }
+      await this.persistOrRollback(
+        () => () => {
+          delete this.ledgerStore.current.tasks[task.id];
+        },
+        (error) =>
+          new Error(
+            `Task was not started because ledger persistence failed: ${errorMessage(error)}`,
+          ),
+      );
       return {
         ok: true,
         action: 'start',
@@ -931,12 +941,12 @@ export class BrowserTaskManager {
     args: Record<string, unknown>,
     sessionId?: string,
   ): Promise<BrowserTaskResult> {
-    return this.ledgerStore.withLock(async () => {
-      await this.ledgerStore.ensureLoaded();
-      const task = this.requireTask(args.taskId);
-      this.assertTaskAccess(task, sessionId);
-      return { ok: true, action: 'status', task: taskInventory(task) };
-    });
+    const taskId = requiredString(args.taskId, 'taskId');
+    return this.withLedgerTask(taskId, sessionId, (task) => ({
+      ok: true,
+      action: 'status',
+      task: taskInventory(task),
+    }));
   }
 
   private async prune(
@@ -987,6 +997,10 @@ export class BrowserTaskManager {
           (pending) =>
             now - pending.createdAt >= olderThanMs && (task.status !== 'active' || stale),
         );
+        const remainingPending =
+          stalePending.length > 0
+            ? task.pendingCreations.filter((pending) => !stalePending.includes(pending))
+            : task.pendingCreations;
         if (stalePending.length > 0) {
           removedPendingCreations.push({
             taskId: task.id,
@@ -994,9 +1008,7 @@ export class BrowserTaskManager {
             oldestAgeMs: Math.max(...stalePending.map((pending) => now - pending.createdAt)),
           });
           if (!dryRun) {
-            task.pendingCreations = task.pendingCreations.filter(
-              (pending) => !stalePending.includes(pending),
-            );
+            task.pendingCreations = remainingPending;
             changed = true;
           }
         }
@@ -1006,7 +1018,7 @@ export class BrowserTaskManager {
             stale &&
             !task.pages.some((page) => page.ownership === 'owned' && page.state === 'active') &&
             !task.pages.some((page) => page.ownership === 'owned' && Boolean(page.recovery)) &&
-            task.pendingCreations.length === 0;
+            remainingPending.length === 0;
           if (canRemove) {
             removedTasks.push({
               id: task.id,
@@ -1018,7 +1030,8 @@ export class BrowserTaskManager {
                 : 'terminal_without_browser_instance',
             });
             if (!dryRun) {
-              delete this.ledgerStore.current.tasks[task.id];
+              if (hasTask(this.ledgerStore.current, task.id))
+                delete this.ledgerStore.current.tasks[task.id];
               changed = true;
             }
           }
@@ -1069,10 +1082,7 @@ export class BrowserTaskManager {
     if (observe && !adopt) {
       throw new Error('Use task resume --adopt --observe to observe the verified page.');
     }
-    return this.withTaskLock(taskId, async () => {
-      await this.ledgerStore.ensureLoaded();
-      const task = this.requireTask(taskId);
-      this.assertTaskAccess(task, sessionId);
+    return this.withTaskSession(taskId, sessionId, async (task) => {
       const cancelled = this.cancelledTaskResult('resume', task);
       if (cancelled) return cancelled;
       this.requireActiveTask(task);
@@ -1090,7 +1100,7 @@ export class BrowserTaskManager {
           task: taskInventory(task),
         };
       }
-      const inventory = await this.readInventory(sessionId);
+      const inventory = await this.readInventory(sessionId, signal);
       const popupSync = await this.syncOwnedPopups(
         taskId,
         inventory,
@@ -1407,20 +1417,16 @@ export class BrowserTaskManager {
     const taskId = requiredString(args.taskId, 'taskId');
     return this.withTaskLock(taskId, () =>
       this.ledgerStore.withLock(async () => {
-        await this.ledgerStore.ensureLoaded();
-        const task = this.requireTask(taskId);
+        const task = await this.loadTask(taskId);
         const cancelled = this.cancelledTaskResult('takeOver', task);
         if (cancelled) return cancelled;
         this.requireActiveTask(task);
         const previousOwnerSessionId = task.ownerSessionId;
         task.ownerSessionId = sessionId;
         task.updatedAt = Date.now();
-        try {
-          await this.ledgerStore.persist();
-        } catch (error) {
+        await this.persistOrRollback(() => () => {
           task.ownerSessionId = previousOwnerSessionId;
-          throw error;
-        }
+        });
         return {
           ok: true,
           action: 'takeOver',
@@ -1438,10 +1444,7 @@ export class BrowserTaskManager {
   ): Promise<BrowserTaskResult> {
     const taskId = requiredString(args.taskId, 'taskId');
     const url = requiredString(args.url, 'url');
-    return this.withTaskLock(taskId, async () => {
-      await this.ledgerStore.ensureLoaded();
-      const task = this.requireTask(taskId);
-      this.assertTaskAccess(task, sessionId);
+    return this.withTaskSession(taskId, sessionId, async (task) => {
       const cancelled = this.cancelledTaskResult('open', task, signal);
       if (cancelled) return cancelled;
       this.requireActiveTask(task);
@@ -1570,7 +1573,7 @@ export class BrowserTaskManager {
         task: BrowserTaskInventory;
       };
       try {
-        let inventory = await this.readInventory(sessionId);
+        let inventory = await this.readInventory(sessionId, signal);
         let observed = inventory.tabs.find((tab) => tab.tabId === tabId);
         if (isInitialOpenNavigationPending(observed)) {
           inventory = await waitForInitialOpenNavigation(
@@ -1976,18 +1979,16 @@ export class BrowserTaskManager {
   private async borrow(
     args: Record<string, unknown>,
     sessionId?: string,
+    signal?: AbortSignal,
   ): Promise<BrowserTaskResult> {
     const taskId = requiredString(args.taskId, 'taskId');
     const tabId = requiredNumber(args.tabId, 'tabId');
-    return this.withTaskLock(taskId, async () => {
-      await this.ledgerStore.ensureLoaded();
-      const task = this.requireTask(taskId);
-      this.assertTaskAccess(task, sessionId);
-      const cancelled = this.cancelledTaskResult('borrow', task);
+    return this.withTaskSession(taskId, sessionId, async (task) => {
+      const cancelled = this.cancelledTaskResult('borrow', task, signal);
       if (cancelled) return cancelled;
       this.requireActiveTask(task);
       if (!this.reserveTab(tabId)) throw new Error(`Another command is running on tab ${tabId}.`);
-      const inventory = await this.readInventory(sessionId);
+      const inventory = await this.readInventory(sessionId, signal);
       const observed = inventory.tabs.find((tab) => tab.tabId === tabId);
       if (!observed) throw new Error(`Tab ${tabId} does not exist`);
       assertTaskPageDomain(task, inventory, tabId);
@@ -2085,10 +2086,7 @@ export class BrowserTaskManager {
   ): Promise<BrowserTaskResult> {
     const taskId = requiredString(args.taskId, 'taskId');
     const tabId = requiredNumber(args.tabId, 'tabId');
-    return this.withTaskLock(taskId, async () => {
-      await this.ledgerStore.ensureLoaded();
-      const task = this.requireTask(taskId);
-      this.assertTaskAccess(task, sessionId);
+    return this.withTaskSession(taskId, sessionId, async (task) => {
       const cancelled = this.cancelledTaskResult('handOff', task, signal);
       if (cancelled) return cancelled;
       this.requireActiveTask(task);
@@ -2099,7 +2097,7 @@ export class BrowserTaskManager {
       if (!this.reserveTab(tabId)) throw new Error(`Another command is running on tab ${tabId}.`);
       let inventory: BrowserInventory;
       try {
-        inventory = await this.readInventory(sessionId);
+        inventory = await this.readInventory(sessionId, signal);
       } catch (error) {
         const failure = blockedMutationResult(error);
         return {
@@ -2161,10 +2159,7 @@ export class BrowserTaskManager {
   ): Promise<BrowserTaskResult> {
     const taskId = requiredString(args.taskId, 'taskId');
     const keep = this.numberArray(args.keep, 'keep');
-    return this.withTaskLock(taskId, async () => {
-      await this.ledgerStore.ensureLoaded();
-      const task = this.requireTask(taskId);
-      this.assertTaskAccess(task, sessionId);
+    return this.withTaskSession(taskId, sessionId, async (task) => {
       let completedActions = 0;
       const requestCancellation = (): BrowserTaskResult | undefined =>
         signal?.aborted
@@ -2216,7 +2211,7 @@ export class BrowserTaskManager {
       const keepSet = new Set(keep);
       let inventory: BrowserInventory;
       try {
-        inventory = await this.readInventory(sessionId);
+        inventory = await this.readInventory(sessionId, signal);
       } catch (error) {
         const failure = blockedMutationResult(error);
         return {
@@ -2476,10 +2471,7 @@ export class BrowserTaskManager {
     sessionId?: string,
   ): Promise<BrowserTaskResult> {
     const taskId = requiredString(args.taskId, 'taskId');
-    return this.ledgerStore.withLock(async () => {
-      await this.ledgerStore.ensureLoaded();
-      const task = this.requireTask(taskId);
-      this.assertTaskAccess(task, sessionId);
+    return this.withLedgerTask(taskId, sessionId, async (task) => {
       if (task.status === 'finished') throw new Error(`Task ${taskId} is finished`);
       if (task.status === 'cancelled') {
         return {
@@ -2517,12 +2509,9 @@ export class BrowserTaskManager {
       if (JSON.stringify(task.downloads || []) !== JSON.stringify(downloads)) {
         const previous = task.downloads;
         task.downloads = downloads;
-        try {
-          await this.ledgerStore.persist();
-        } catch (error) {
+        await this.persistOrRollback(() => () => {
           task.downloads = previous;
-          throw error;
-        }
+        });
       }
     });
   }
@@ -2532,9 +2521,78 @@ export class BrowserTaskManager {
   }
 
   private resolveTask(taskId: string): BrowserTask {
-    const task = this.ledgerStore.current.tasks[taskId];
-    if (!task) throw new Error(`Unknown task: ${taskId}`);
+    if (isForbiddenTaskId(taskId)) throw new Error(`Invalid task id: ${taskId}`);
+    const ledger = this.ledgerStore.current;
+    if (!hasTask(ledger, taskId)) throw new Error(`Unknown task: ${taskId}`);
+    return ledger.tasks[taskId];
+  }
+
+  /**
+   * Serializes a task operation behind both the per-task queue and the ledger
+   * lock, then loads the ledger, resolves the task and enforces ownership.
+   */
+  private async withAuthorizedTask<T>(
+    taskId: string,
+    sessionId: string | undefined,
+    operation: (task: BrowserTask) => Promise<T> | T,
+  ): Promise<T> {
+    return this.withTaskLock(taskId, () =>
+      this.ledgerStore.withLock(async () => {
+        return operation(await this.loadAuthorizedTask(taskId, sessionId));
+      }),
+    );
+  }
+
+  /**
+   * Serializes a task operation behind only the per-task queue (no ledger lock),
+   * for operations that acquire the ledger lock themselves in smaller windows.
+   */
+  private async withTaskSession<T>(
+    taskId: string,
+    sessionId: string | undefined,
+    operation: (task: BrowserTask) => Promise<T>,
+  ): Promise<T> {
+    return this.withTaskLock(taskId, async () =>
+      operation(await this.loadAuthorizedTask(taskId, sessionId)),
+    );
+  }
+
+  /** Runs an operation while holding only the ledger lock for its whole body. */
+  private async withLedgerTask<T>(
+    taskId: string,
+    sessionId: string | undefined,
+    operation: (task: BrowserTask) => Promise<T> | T,
+  ): Promise<T> {
+    return this.ledgerStore.withLock(async () =>
+      operation(await this.loadAuthorizedTask(taskId, sessionId)),
+    );
+  }
+
+  /** Loads the ledger and resolves a task the caller's session may operate on. */
+  private async loadAuthorizedTask(taskId: string, sessionId?: string): Promise<BrowserTask> {
+    const task = await this.loadTask(taskId);
+    this.assertTaskAccess(task, sessionId);
     return task;
+  }
+
+  /** Loads the ledger and resolves a task without enforcing ownership. */
+  private async loadTask(taskId: string): Promise<BrowserTask> {
+    await this.ledgerStore.ensureLoaded();
+    return this.requireTask(taskId);
+  }
+
+  /** Persists the ledger, restoring the snapshot produced by `mutate` on failure. */
+  private async persistOrRollback(
+    mutate: () => () => void,
+    wrapError?: (error: unknown) => Error,
+  ): Promise<void> {
+    const rollback = mutate();
+    try {
+      await this.ledgerStore.persist();
+    } catch (error) {
+      rollback();
+      throw wrapError ? wrapError(error) : error;
+    }
   }
 
   private cancelledTaskResult(

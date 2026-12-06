@@ -4,6 +4,27 @@ const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const STALE_LOCK_AGE_MS = 10 * 60 * 1000;
+const MAX_JSON_FILE_BYTES = 4 * 1024 * 1024;
+const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120];
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function sleepSync(milliseconds) {
+  const shared = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(shared), 0, 0, milliseconds);
+}
+
+function renameWithRetry(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (!RENAME_RETRY_CODES.has(error.code) || attempt >= RENAME_RETRY_DELAYS_MS.length)
+        throw error;
+      sleepSync(RENAME_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
 
 function assertNoLinks(target) {
   let current = path.resolve(target);
@@ -32,7 +53,10 @@ function readJson(target) {
   assertNoLinks(target);
   const stat = fs.lstatSync(target, { throwIfNoEntry: false });
   if (!stat) return undefined;
+  if (stat.isSymbolicLink()) throw new Error(`Symlink or junction forbidden: ${target}`);
   if (!stat.isFile()) throw new Error(`Not a regular file: ${target}`);
+  if (stat.size > MAX_JSON_FILE_BYTES)
+    throw new Error(`JSON file exceeds ${MAX_JSON_FILE_BYTES} byte limit: ${target}`);
   return JSON.parse(fs.readFileSync(target, 'utf8'));
 }
 
@@ -43,8 +67,14 @@ function atomicWrite(target, data) {
     `.${path.basename(target)}.${randomUUID()}.tmp`,
   );
   try {
-    fs.writeFileSync(temporary, data, { flag: 'wx', mode: 0o600 });
-    fs.renameSync(temporary, target);
+    const descriptor = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      fs.writeFileSync(descriptor, data);
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    renameWithRetry(temporary, target);
   } finally {
     fs.rmSync(temporary, { force: true });
   }
@@ -98,15 +128,24 @@ function readProcessIdentity(pid) {
   return undefined;
 }
 
-function ownerExited(owner) {
+function ownerExited(owner, now = Date.now()) {
   try {
     process.kill(owner.pid, 0);
   } catch (error) {
-    return error.code === 'ESRCH';
+    // ESRCH means the process is gone. EPERM means it exists but is not ours;
+    // treat it as alive instead of throwing. Any other unexpected error keeps
+    // the lock conservative (not reaped).
+    if (error.code === 'ESRCH') return true;
+    if (error.code !== 'EPERM') return false;
   }
-  if (typeof owner.processIdentity !== 'string') return false;
-  const currentIdentity = readProcessIdentity(owner.pid);
-  return currentIdentity !== undefined && currentIdentity !== owner.processIdentity;
+  if (typeof owner.processIdentity === 'string') {
+    const currentIdentity = readProcessIdentity(owner.pid);
+    return currentIdentity !== undefined && currentIdentity !== owner.processIdentity;
+  }
+  // Without a process identity we can still recover locks left behind after a
+  // PID was reused by an unrelated process: fall back to the lock's age.
+  const createdAt = Date.parse(owner.createdAt);
+  return Number.isFinite(createdAt) && now - createdAt > STALE_LOCK_AGE_MS;
 }
 
 function sameFile(left, right) {
@@ -258,4 +297,12 @@ function acquireLock(target, { verifyProcessIdentity = false } = {}) {
   return unlock;
 }
 
-module.exports = { assertNoLinks, ensureDirectory, readJson, atomicWrite, acquireLock };
+module.exports = {
+  assertNoLinks,
+  ensureDirectory,
+  readJson,
+  atomicWrite,
+  renameWithRetry,
+  acquireLock,
+  MAX_JSON_FILE_BYTES,
+};

@@ -1,7 +1,15 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type RequestListener, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import {
@@ -855,5 +863,211 @@ describe('Extension version compatibility and CLI status reporting', () => {
     });
     expect(receipt.data.items).toBeUndefined();
     expect(receipt.data.observation).not.toHaveProperty('data');
+  });
+
+  it('refuses to send the bridge token when /ping reports a different instanceId', async () => {
+    const token = 'e'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const routes: string[] = [];
+    let leakedToken: string | undefined;
+    const fakeHost = await startHttpServer((req, res) => {
+      routes.push(req.url ?? '');
+      if (req.method === 'GET' && req.url === '/ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            service: 'browserpaw-native-host',
+            protocol: 1,
+            pid: process.pid,
+            instanceId: 'instance-B',
+          }),
+        );
+        return;
+      }
+      leakedToken = req.headers['x-browserpaw-token'] as string | undefined;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          protocol: 1,
+          version: CURRENT_VERSION,
+          connected: true,
+          pid: process.pid,
+          port: fakeHost.port,
+          extension: { manifestVersion: CURRENT_VERSION },
+        }),
+      );
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({
+        port: fakeHost.port,
+        pid: process.pid,
+        version: CURRENT_VERSION,
+        protocol: 1,
+        service: 'browserpaw-native-host',
+        instanceId: 'instance-A',
+      }),
+    );
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['status', '--json'])).toBe(3);
+    expect(routes).toContain('/ping');
+    expect(routes.some((route) => route.startsWith('/v1/'))).toBe(false);
+    expect(leakedToken).toBeUndefined();
+  });
+
+  it('refuses to send the bridge token when /ping reports a foreign service', async () => {
+    const token = 'e'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const routes: string[] = [];
+    let leakedToken: string | undefined;
+    const fakeHost = await startHttpServer((req, res) => {
+      routes.push(req.url ?? '');
+      if (req.method === 'GET' && req.url === '/ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({ status: 'ok', service: 'some-other-service', instanceId: 'instance-A' }),
+        );
+        return;
+      }
+      leakedToken = req.headers['x-browserpaw-token'] as string | undefined;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ connected: true }));
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({
+        port: fakeHost.port,
+        pid: process.pid,
+        version: CURRENT_VERSION,
+        instanceId: 'instance-A',
+      }),
+    );
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['status', '--json'])).toBe(3);
+    expect(routes.some((route) => route.startsWith('/v1/'))).toBe(false);
+    expect(leakedToken).toBeUndefined();
+  });
+
+  it('falls back to the configured port when host.json is corrupt instead of crashing', async () => {
+    const token = 'e'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const fakeHost = await startHttpServer((req, res) => {
+      if (req.headers['x-browserpaw-token'] !== token) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/v1/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            protocol: 1,
+            version: CURRENT_VERSION,
+            connected: true,
+            pid: process.pid,
+            port: fakeHost.port,
+            extension: { manifestVersion: CURRENT_VERSION },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(join(homeDir, 'host.json'), '{"port": 1,');
+    process.env.BROWSERPAW_PORT = String(fakeHost.port);
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['status', '--json'])).toBe(0);
+  });
+
+  it('treats corrupt, oversized, and symlinked host.json as missing discovery', async () => {
+    const client = await import('./command-client');
+    client.__resetHostCachesForTests();
+    writeFileSync(join(homeDir, 'host.json'), '{"port": 1,');
+    expect(client.readHostDiscovery()).toBeUndefined();
+
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: 12307, instanceId: 'x', pad: 'x'.repeat(5000) }),
+    );
+    client.__resetHostCachesForTests();
+    expect(client.readHostDiscovery()).toBeUndefined();
+
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: 12307, instanceId: 'instance-ok' }),
+    );
+    client.__resetHostCachesForTests();
+    expect(client.readHostDiscovery()).toMatchObject({ port: 12307, instanceId: 'instance-ok' });
+
+    rmSync(join(homeDir, 'host.json'));
+    const target = join(homeDir, 'real-discovery.json');
+    writeFileSync(target, JSON.stringify({ port: 12307, instanceId: 'symlinked' }));
+    try {
+      symlinkSync(target, join(homeDir, 'host.json'), 'file');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EPERM' || code === 'EACCES' || code === 'ENOSYS') return;
+      throw error;
+    }
+    client.__resetHostCachesForTests();
+    expect(client.readHostDiscovery()).toBeUndefined();
+  });
+
+  it('rejects an empty --out value before it resolves to the working directory', async () => {
+    const runCommands = await loadRunCommands();
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    expect(
+      await runCommands(['download', '--url', 'https://example.test/file', '--out=', '--json']),
+    ).toBe(2);
+  });
+
+  it('absolutizes relative upload and download --out paths inside batch steps', async () => {
+    const token = 'e'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    let captured: { input?: unknown } | undefined;
+    const fakeHost = await startHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(chunk as Buffer));
+      req.on('end', () => {
+        captured = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { input?: unknown };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ result: { content: [], structuredContent: { ok: true } } }));
+      });
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const stepsFile = join(homeDir, 'steps.json');
+    writeFileSync(
+      stepsFile,
+      JSON.stringify([
+        ['upload', '#file', 'relative-upload.txt', '--click'],
+        ['download', '--url', 'https://example.test/file', '--out', 'relative-download.txt'],
+      ]),
+    );
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['batch', stepsFile, '--task', 'tsk', '--json'])).toBe(0);
+    expect(captured?.input).toEqual([
+      ['upload', '--click', '--', '#file', resolve('relative-upload.txt')],
+      ['download', '--url', 'https://example.test/file', '--out', resolve('relative-download.txt')],
+    ]);
   });
 });

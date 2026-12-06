@@ -3,14 +3,16 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   accessSync,
+  closeSync,
   constants,
   cpSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   writeFileSync,
   lstatSync,
@@ -49,10 +51,14 @@ const installationRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'));
 export { CHROME_WEB_STORE_EXTENSION_ID };
 const files = ['host.cjs', 'run_host.bat', 'run_host.sh'];
-const { acquireLock, assertNoLinks } = require('./cli-files.cjs') as {
-  acquireLock(path: string): () => void;
-  assertNoLinks(path: string): void;
-};
+const { acquireLock, assertNoLinks, atomicWrite, readJson, renameWithRetry } =
+  require('./cli-files.cjs') as {
+    acquireLock(path: string): () => void;
+    assertNoLinks(path: string): void;
+    atomicWrite(path: string, data: string | Buffer): void;
+    readJson(path: string): any;
+    renameWithRetry(from: string, to: string): void;
+  };
 type SkillMode = 'managed' | 'disabled' | 'plugin';
 
 interface Installation {
@@ -166,12 +172,6 @@ function scanPluginCaches(): { scanned: number; drift: PluginCacheDrift[] } {
   return { scanned, drift };
 }
 
-function readJson(path: string) {
-  assertNoLinks(path);
-  if (!existsSync(path)) return undefined;
-  return JSON.parse(readFileSync(path, 'utf8'));
-}
-
 function hasLearnedData(root: string): boolean {
   for (const directory of ['skills', 'recipes']) {
     try {
@@ -184,13 +184,46 @@ function hasLearnedData(root: string): boolean {
 }
 
 function writeJson(path: string, value: unknown) {
-  assertNoLinks(path);
-  const temporary = path + '.' + randomUUID() + '.tmp';
+  atomicWrite(path, JSON.stringify(value, null, 2) + '\n');
+}
+
+function isValidInstallationRecord(raw: unknown): raw is Installation {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.version !== 'string' || !record.version) return false;
+  if (typeof record.extensionId !== 'string' || !record.extensionId) return false;
+  if (!Array.isArray(record.browsers)) return false;
+  return record.browsers.every(
+    (browser) => browser === BrowserType.CHROME || browser === BrowserType.CHROMIUM,
+  );
+}
+
+function readInstallationRecord(
+  path: string,
+  quarantineCorrupt = false,
+): { record?: Installation; corrupt: boolean } {
   try {
-    writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-    renameSync(temporary, path);
-  } finally {
-    rmSync(temporary, { force: true });
+    const raw = readJson(path);
+    if (raw === undefined) return { corrupt: false };
+    if (isValidInstallationRecord(raw)) return { record: raw, corrupt: false };
+    if (quarantineCorrupt) {
+      const backup = `${path}.corrupt.${Date.now()}-${process.pid}`;
+      renameWithRetry(path, backup);
+      console.error(
+        `BrowserPaw installation record was invalid; moved it to ${backup} and recovered.`,
+      );
+    }
+    return { corrupt: true };
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    if (quarantineCorrupt) {
+      const backup = `${path}.corrupt.${Date.now()}-${process.pid}`;
+      renameWithRetry(path, backup);
+      console.error(
+        `BrowserPaw installation record was corrupt; moved it to ${backup} and recovered.`,
+      );
+    }
+    return { corrupt: true };
   }
 }
 
@@ -277,11 +310,11 @@ function replaceDirectory(destination: string, prepare: (staging: string) => voi
   mkdirSync(staging);
   try {
     prepare(staging);
-    if (existsSync(destination)) renameSync(destination, backup);
+    if (existsSync(destination)) renameWithRetry(destination, backup);
     try {
-      renameSync(staging, destination);
+      renameWithRetry(staging, destination);
     } catch (error) {
-      if (existsSync(backup)) renameSync(backup, destination);
+      if (existsSync(backup)) renameWithRetry(backup, destination);
       throw error;
     }
     try {
@@ -300,8 +333,14 @@ function replaceHostFile(destination: string, file: string, bytes: Buffer, mode:
   if (existsSync(target) && readFileSync(target).equals(bytes)) return;
   const staging = target + '.' + randomUUID() + '.tmp';
   try {
-    writeFileSync(staging, bytes, { flag: 'wx', mode });
-    renameSync(staging, target);
+    const fd = openSync(staging, 'wx', mode);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameWithRetry(staging, target);
   } finally {
     rmSync(staging, { force: true });
   }
@@ -358,7 +397,7 @@ export function syncInstalledHostFromDist(
   version: string,
 ): boolean {
   const recordPath = join(root, 'installation.json');
-  const previous: Installation | undefined = readJson(recordPath);
+  const { record: previous } = readInstallationRecord(recordPath, false);
   if (!previous) return false;
   for (const file of files) {
     if (!existsSync(join(sourceDistDir, file))) return false;
@@ -367,7 +406,7 @@ export function syncInstalledHostFromDist(
   assertNoLinks(root);
   const unlock = acquireLock(join(root, '.installation.lock'));
   try {
-    const current: Installation | undefined = readJson(recordPath);
+    const { record: current } = readInstallationRecord(recordPath, false);
     if (!current) return false;
     if (current.systemRegistration) checkSystemRuntime(root);
     const extensionSource = join(sourceDistDir, 'extension');
@@ -439,7 +478,7 @@ export async function manageInstallation(
     if (!existsSync(recordPath)) return { installed: false };
     const unlock = acquireLock(join(root, '.installation.lock'));
     try {
-      const previous: Installation | undefined = readJson(recordPath);
+      const { record: previous } = readInstallationRecord(recordPath, true);
       if (!previous) return { installed: false };
       for (const browser of previous.browsers)
         unregister(root, browser, previous.extensionId, previous.systemRegistration);
@@ -484,14 +523,20 @@ export async function manageInstallation(
     }
   }
   if (command.name === 'doctor') {
-    let previous: Installation | undefined = readJson(recordPath);
+    const initialRecord = readInstallationRecord(recordPath, false);
+    let previous: Installation | undefined = initialRecord.record;
     if (command.options.fix && !previous) throw new Error('Run browserpaw setup first.');
     const issues: Array<{ code: string; message: string }> = [];
     const addIssue = (code: string, message: string) => issues.push({ code, message });
+    if (initialRecord.corrupt)
+      addIssue(
+        'installation_record_corrupt',
+        'The installation record is corrupt; run browserpaw setup to rebuild it.',
+      );
     if (command.options.fix && previous) {
       const unlock = acquireLock(join(root, '.installation.lock'));
       try {
-        previous = readJson(recordPath);
+        previous = readInstallationRecord(recordPath, false).record;
         if (!previous) throw new Error('Run browserpaw setup first.');
         if (previous.systemRegistration) checkSystemRuntime(root);
         for (const browser of previous.browsers) {
@@ -693,7 +738,7 @@ export async function manageInstallation(
   assertNoLinks(root);
   const unlock = acquireLock(join(root, '.installation.lock'));
   try {
-    const previous: Installation | undefined = readJson(recordPath);
+    const { record: previous } = readInstallationRecord(recordPath, true);
     const browser = command.options.browser;
     if (
       browser !== undefined &&

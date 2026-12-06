@@ -13,18 +13,18 @@ import {
   realpathSync,
 } from 'node:fs';
 import { resolve, join, relative, dirname, sep, isAbsolute, win32 } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import process from 'node:process';
 import os from 'node:os';
 import console from 'node:console';
 
 import { REQUIRED_STEP_NAMES, sourceFingerprint } from './verify.mjs';
+import { loadPackAssets, resolveRepoRoot, walkDirectory } from './lib/repo.mjs';
 export { REQUIRED_STEP_NAMES };
 
-export const repoRoot = resolve(dirname(dirname(fileURLToPath(import.meta.url))));
+export const repoRoot = resolveRepoRoot();
 export const defaultOutDir = resolve(repoRoot, 'app/chrome-extension/.output/chrome-mv3');
-export const defaultSrcDir = resolve(repoRoot, 'app/chrome-extension');
 export const REQUIRED_VERIFICATION_EVIDENCE = Object.freeze([
   'extensionBuildId',
   'extensionArtifactDigest',
@@ -65,22 +65,9 @@ export function isPathInsideRelative(relPath) {
 }
 
 export function scanDirectoryFiles(dir, excludeDirs = new Set(), baseDir = dir) {
-  const result = [];
-  if (!existsSync(dir)) return result;
-
-  const entries = readdirSync(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const fullPath = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (!excludeDirs.has(entry.name)) {
-        result.push(...scanDirectoryFiles(fullPath, excludeDirs, baseDir));
-      }
-    } else if (entry.isFile()) {
-      const relPath = relative(baseDir, fullPath).split(sep).join('/');
-      result.push({ fullPath, relPath });
-    }
-  }
-  return result;
+  // Public name kept for pack-assets.cjs; implementation lives in repo.mjs so
+  // every script walks the tree identically.
+  return walkDirectory(dir, excludeDirs, baseDir);
 }
 
 export function calculateExtensionSourceFingerprint(root = repoRoot) {
@@ -734,12 +721,6 @@ function assertManagedDeploymentTarget(targetDir) {
   if (unmanaged) {
     throw new Error(`Deployment target contains an unmanaged file: ${unmanaged.relPath}`);
   }
-}
-
-async function loadPackAssets(root) {
-  const modulePath = resolve(root, 'app/native-server/scripts/pack-assets.cjs');
-  const loaded = await import(pathToFileURL(modulePath).href);
-  return loaded.default || loaded;
 }
 
 export async function getCanonicalVerificationEvidence(root = repoRoot, packAssetsOverride) {

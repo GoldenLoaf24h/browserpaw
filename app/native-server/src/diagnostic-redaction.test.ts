@@ -1,6 +1,7 @@
 import type { CallToolResult } from 'chrome-mcp-shared';
 import { parseCommand } from 'chrome-mcp-shared';
-import { protectDiagnosticResult } from './diagnostic-redaction';
+import { performance } from 'node:perf_hooks';
+import { protectDiagnosticResult, redactDiagnosticText } from './diagnostic-redaction';
 import { assertBatchStep } from './command-utils';
 
 describe('diagnostic result redaction', () => {
@@ -68,5 +69,76 @@ describe('diagnostic result redaction', () => {
     expect(result.structuredContent?.file).toEqual({ bytes: Buffer.byteLength(body) });
     expect(JSON.stringify(result)).not.toContain('opaque-fixture');
     expect(JSON.stringify(result)).toContain('Accept');
+  });
+
+  it('masks sensitive HTML input and meta values in either attribute order', () => {
+    const data = diagnostic({
+      first: '<input name="password" value="opaque-fixture">',
+      second: "<input value='opaque-fixture' id='sessionId'>",
+      meta: '<meta name="csrf-token" content="opaque-fixture">',
+      ordinary: '<input name="theme" value="dark">',
+    });
+    const result = protectDiagnosticResult(parseCommand(['network', 'show', 'fixture']), data);
+    expect(JSON.stringify(result)).not.toContain('opaque-fixture');
+    expect(JSON.stringify(result)).toContain('dark');
+  });
+
+  it('masks semicolon-delimited cookie pairs while preserving ordinary pairs', () => {
+    const data = diagnostic({
+      cookie: 'sessionId=opaque-fixture; theme=dark; csrf_token=opaque-fixture',
+      note: 'theme=dark; lang=en',
+    });
+    const result = protectDiagnosticResult(parseCommand(['cookies', 'list']), data);
+    expect(JSON.stringify(result)).not.toContain('opaque-fixture');
+    expect(JSON.stringify(result)).toContain('theme=dark');
+    expect(JSON.stringify(result)).toContain('lang=en');
+  });
+
+  it('preserves subsequent query parameters on URLs containing sensitive query keys', () => {
+    const data = diagnostic({
+      requests: [{ url: 'https://example.test/path?token=opaque-fixture&view=1' }],
+    });
+    const result = protectDiagnosticResult(parseCommand(['network', 'list']), data);
+    expect(result.structuredContent).toMatchObject({
+      requests: [{ url: 'https://example.test/path?token=<redacted>&view=<redacted>' }],
+      redacted: true,
+    });
+  });
+
+  it('masks password inputs and autocomplete password fields even without sensitive names', () => {
+    const data = diagnostic({
+      typed: '<input type="password" value="opaque-fixture">',
+      currentPassword: '<input autocomplete="current-password" value="opaque-fixture">',
+      newPassword: "<input autocomplete='new-password' value='opaque-fixture'>",
+      quotedGt: '<input title="a>b" type="password" value="opaque-fixture">',
+      ordinary: '<input type="text" value="dark">',
+    });
+    const result = protectDiagnosticResult(parseCommand(['network', 'show', 'fixture']), data);
+    const json = JSON.stringify(result);
+    expect(json).not.toContain('opaque-fixture');
+    expect(json).toContain('dark');
+    // The quoted `>` must survive parsing rather than truncating the tag.
+    expect(json).toContain('a>b');
+  });
+
+  it('masks bare session-style cookie names while preserving ordinary pairs', () => {
+    const data = diagnostic({
+      note: 'session=opaque-fixture; sessid=opaque-fixture; PHPSESSID=opaque-fixture; JSESSIONID=opaque-fixture; theme=dark; lang=en',
+    });
+    const result = protectDiagnosticResult(parseCommand(['cookies', 'list']), data);
+    const json = JSON.stringify(result);
+    expect(json).not.toContain('opaque-fixture');
+    expect(json).toContain('theme=dark');
+    expect(json).toContain('lang=en');
+  });
+
+  it('redacts a long run of bare question marks in linear time', () => {
+    const input = '?'.repeat(16000);
+    redactDiagnosticText('?'.repeat(1000));
+    const start = performance.now();
+    const output = redactDiagnosticText(input);
+    const elapsed = performance.now() - start;
+    expect(output).toBe(input);
+    expect(elapsed).toBeLessThan(5);
   });
 });

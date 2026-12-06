@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { BrowserTaskManager, type BrowserCall, type BrowserTaskResult } from './browser-tasks';
+import { MAX_LEDGER_BYTES, readTaskLedger, writeTaskLedger } from './browser-task-ledger';
 import { reserveCommandTab, withCommandTabReservation } from './command-tab-reservation';
 
 const USER_TAB = {
@@ -5692,5 +5693,151 @@ describe('BrowserTaskManager', () => {
     const persisted = JSON.parse(fs.readFileSync(path.join(storageDir, 'tasks.json'), 'utf8'));
     expect(persisted.tasks['finished-old']).toBeUndefined();
     expect(persisted.tasks['active-old'].status).toBe('cancelled');
+  });
+
+  it('rejects prototype-key task ids instead of resolving inherited objects', async () => {
+    const storageDir = testDir('prototype-task-id');
+    const manager = new BrowserTaskManager({ call: jest.fn<BrowserCall>(), storageDir });
+    for (const taskId of ['__proto__', 'constructor', 'prototype']) {
+      const result = await manager.execute({ action: 'status', taskId });
+      expect(result.ok).toBe(false);
+      expect(result.error).toBe(`Invalid task id: ${taskId}`);
+    }
+  });
+
+  it('quarantines a ledger whose task entry is null instead of bricking the subsystem', async () => {
+    const storageDir = testDir('null-task-ledger');
+    fs.writeFileSync(
+      path.join(storageDir, 'tasks.json'),
+      JSON.stringify({ version: 1, tasks: { 'task-null': null } }),
+    );
+    const stderr = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const manager = new BrowserTaskManager({ call: jest.fn<BrowserCall>(), storageDir });
+      expect((await manager.execute({ action: 'list' })).tasks).toEqual([]);
+      expect(
+        fs.readdirSync(storageDir).some((name) => name.startsWith('tasks.json.corrupt.')),
+      ).toBe(true);
+      expect((await manager.execute({ action: 'start', name: 'After schema recovery' })).ok).toBe(
+        true,
+      );
+      expect(stderr).toHaveBeenCalledWith(
+        expect.stringMatching(/task ledger was corrupt.*started with an empty ledger/),
+      );
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it('upgrades a v4 ledger missing pendingCreations and a paused status without quarantining', async () => {
+    const storageDir = testDir('v4-upgrade');
+    const ledgerFile = path.join(storageDir, 'tasks.json');
+    const now = Date.now();
+    const legacyTask = {
+      id: 'legacy-task',
+      name: 'Legacy task',
+      status: 'paused',
+      maxPages: 8,
+      createdAt: now,
+      updatedAt: now,
+      pages: [],
+    };
+    fs.writeFileSync(
+      ledgerFile,
+      JSON.stringify({ version: 1, tasks: { 'legacy-task': legacyTask } }),
+    );
+    const stderr = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const loaded = await readTaskLedger(ledgerFile, { quarantineCorrupt: true });
+      expect(loaded.changed).toBe(true);
+      expect(loaded.ledger.tasks['legacy-task'].status).toBe('active');
+      expect(loaded.ledger.tasks['legacy-task'].pendingCreations).toEqual([]);
+
+      const manager = new BrowserTaskManager({ call: jest.fn<BrowserCall>(), storageDir });
+      const listed = await manager.execute({ action: 'list' });
+      expect(listed.tasks?.map((entry) => entry.id)).toEqual(['legacy-task']);
+      expect(
+        fs.readdirSync(storageDir).some((name) => name.startsWith('tasks.json.corrupt.')),
+      ).toBe(false);
+      const status = await manager.execute({ action: 'status', taskId: 'legacy-task' });
+      expect(status.task).toMatchObject({ status: 'active', pendingCreations: [] });
+      const persisted = JSON.parse(fs.readFileSync(ledgerFile, 'utf8'));
+      expect(persisted.tasks['legacy-task']).toMatchObject({
+        status: 'active',
+        pendingCreations: [],
+      });
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it('refuses to write a ledger that exceeds MAX_LEDGER_BYTES', async () => {
+    const storageDir = testDir('oversize-ledger');
+    const ledgerFile = path.join(storageDir, 'tasks.json');
+    const now = Date.now();
+    const ledger = {
+      version: 1 as const,
+      tasks: {
+        'big-task': {
+          id: 'big-task',
+          name: 'x'.repeat(MAX_LEDGER_BYTES),
+          status: 'active' as const,
+          maxPages: 8,
+          createdAt: now,
+          updatedAt: now,
+          pages: [],
+          pendingCreations: [],
+        },
+      },
+    };
+    await expect(writeTaskLedger(ledgerFile, ledger as never)).rejects.toThrow(
+      /exceeds the .*-byte limit/i,
+    );
+    expect(fs.existsSync(ledgerFile)).toBe(false);
+  });
+
+  it('reports terminal tasks as prunable in dry-run when only stale pending creations remain', async () => {
+    const storageDir = testDir('prune-dry-run-pending');
+    const now = Date.now();
+    const stale = now - 2 * 60 * 60 * 1000;
+    const tasks = {
+      'finished-pending': {
+        id: 'finished-pending',
+        name: 'Finished task with a stale receipt',
+        status: 'finished',
+        maxPages: 8,
+        createdAt: stale,
+        updatedAt: stale,
+        finishedAt: stale,
+        pages: [],
+        pendingCreations: [
+          { requestedUrl: 'https://example.com/', createdAt: stale, reason: 'open_unconfirmed' },
+        ],
+      },
+    };
+    fs.writeFileSync(
+      path.join(storageDir, 'tasks.json'),
+      JSON.stringify({ version: 1, tasks }, null, 2),
+    );
+    const call = jest.fn<BrowserCall>(async (name) => {
+      if (name === 'get_windows_and_tabs') return live([], 'browser-1');
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+
+    const dryRun = await manager.execute({ action: 'prune', olderThanHours: 1, dryRun: true });
+    expect(dryRun.prune?.dryRun).toBe(true);
+    expect(dryRun.prune?.removedPendingCreations.map(({ taskId }) => taskId)).toEqual([
+      'finished-pending',
+    ]);
+    expect(dryRun.prune?.removedTasks.map(({ id }) => id)).toEqual(['finished-pending']);
+    const afterDryRun = JSON.parse(fs.readFileSync(path.join(storageDir, 'tasks.json'), 'utf8'));
+    expect(afterDryRun.tasks['finished-pending'].pendingCreations).toHaveLength(1);
+
+    const applied = await manager.execute({ action: 'prune', olderThanHours: 1 });
+    expect(applied.prune?.removedTasks.map(({ id }) => id)).toEqual(['finished-pending']);
+    const afterApply = JSON.parse(fs.readFileSync(path.join(storageDir, 'tasks.json'), 'utf8'));
+    expect(afterApply.tasks['finished-pending']).toBeUndefined();
   });
 });
