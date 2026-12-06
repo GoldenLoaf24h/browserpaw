@@ -183,15 +183,19 @@ async function hydrateValidityFromSessionStorage(): Promise<void> {
 
 export async function ensureScreenshotValidityHydrated(force = false): Promise<void> {
   if (force) {
+    validityClearGeneration += 1;
     validityHydrated = false;
     validityHydratePromise = null;
     locallyModifiedTabs.clear();
   }
   if (validityHydrated) return;
   if (!validityHydratePromise) {
-    validityHydratePromise = hydrateValidityFromSessionStorage().finally(() => {
-      validityHydratePromise = null;
+    const hydration = hydrateValidityFromSessionStorage().finally(() => {
+      if (validityHydratePromise === hydration) {
+        validityHydratePromise = null;
+      }
     });
+    validityHydratePromise = hydration;
   }
   await validityHydratePromise;
 }
@@ -571,11 +575,6 @@ export function createScreenshotCapture(input: {
   locallyModifiedTabs.add(input.tabId);
   persistValidityState();
   return record;
-}
-
-export function getScreenshotCapture(captureId: string): ScreenshotCaptureRecord | undefined {
-  pruneCaptures();
-  return captures.get(captureId);
 }
 
 export function validateScreenshotCapture(

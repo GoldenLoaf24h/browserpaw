@@ -622,13 +622,6 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
         width: 300,
         height: 128,
       },
-      {
-        label: 'rejected ROI fallback',
-        args: { region: { x0: 100, y0: 50, x1: NaN, y1: 650 } },
-        accepted: false,
-        width: 1429,
-        height: 804,
-      },
     ])('uses accepted results.roi for $label', async ({ args, accepted, width, height }) => {
       vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_id, _owner, fn) =>
         fn(),
@@ -665,6 +658,31 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
         expect(ctx.cropHeight).toBe(600);
         expect(scaleCoordinates(width / 2, height / 2, ctx)).toMatchObject({ x: 800, y: 350 });
       }
+    });
+
+    it('rejects a non-finite ROI cleanly instead of silently falling back to a full viewport', async () => {
+      vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_id, _owner, fn) =>
+        fn(),
+      );
+      vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(
+        async (_id, method, _params: any) => {
+          if (method === 'Page.getLayoutMetrics') {
+            return {
+              cssVisualViewport: { clientWidth: 1600, clientHeight: 900, pageX: 0, pageY: 0 },
+            };
+          }
+          return {} as any;
+        },
+      );
+
+      const res = await screenshotTool.execute({
+        tabId,
+        format: 'png',
+        region: { x0: 100, y0: 50, x1: NaN, y1: 650 },
+      });
+
+      expect(res.isError).toBe(true);
+      expect(String((res.content[0] as any).text)).toMatch(/finite|region/i);
     });
 
     it.each([false, true])(

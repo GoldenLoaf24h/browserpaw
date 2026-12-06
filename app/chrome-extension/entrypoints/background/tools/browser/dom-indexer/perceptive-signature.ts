@@ -45,6 +45,13 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
 
   function isVisibleInViewport(el: Element): boolean {
     if (!el || !(el instanceof Element)) return false;
+    if (!el.isConnected) return false;
+    if (
+      typeof (el as any).checkVisibility === 'function' &&
+      !(el as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    ) {
+      return false;
+    }
     if (isElementHiddenInComposedTree(el, win, { cache })) {
       return false;
     }
@@ -240,11 +247,15 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
   if (!progress) {
     const textNodes = doc.createTreeWalker(doc.body || doc, NodeFilter.SHOW_TEXT);
     const checked = new Set<Element>();
+    const MAX_PROGRESS_TEXT_NODES = 4000;
+    let scannedTextNodes = 0;
     for (let node = textNodes.nextNode(); node; node = textNodes.nextNode()) {
+      if (++scannedTextNodes > MAX_PROGRESS_TEXT_NODES) break;
       const parent = node.parentElement;
       const text = node.textContent?.trim();
       if (
         !parent ||
+        !parent.isConnected ||
         !text ||
         text.length > MAX_PROGRESS_TEXT_LENGTH ||
         parent.closest('time, [datetime], progress, [role~="progressbar"], script, style, template')

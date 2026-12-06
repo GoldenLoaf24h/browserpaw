@@ -941,40 +941,6 @@ export function detectSingleExpression(code: string): string | null {
 }
 
 /**
- * Detect if user code is a single `const|let|var <ident> = <expr>` declaration
- * so it can auto-return the declared variable.
- */
-export function detectSingleVarDeclaration(code: string): string | null {
-  const analyzed = analyzeSource(code);
-  if (analyzed.invalid || analyzed.topTokens.length < 4) return null;
-
-  const trimmedTokens = stripTrailingSemicolons(analyzed.topTokens);
-  if (trimmedTokens.length < 4) return null;
-
-  const [declKw, varIdent, eqTok, ...rhsTokens] = trimmedTokens;
-  if (
-    declKw.kind !== 'ident' ||
-    (declKw.value !== 'const' && declKw.value !== 'let' && declKw.value !== 'var')
-  ) {
-    return null;
-  }
-  if (
-    varIdent.kind !== 'ident' ||
-    varIdent.value.startsWith('#') ||
-    RESERVED_VAR_NAMES.has(varIdent.value)
-  ) {
-    return null;
-  }
-  if (eqTok.kind !== 'punct' || eqTok.value !== '=') {
-    return null;
-  }
-  if (!isSingleExpressionTokens(rhsTokens, false)) {
-    return null;
-  }
-  return varIdent.value;
-}
-
-/**
  * Prepare user code for execution inside a function body and report whether an
  * AsyncFunction wrapper is required (top-level or nested `await` usage).
  */

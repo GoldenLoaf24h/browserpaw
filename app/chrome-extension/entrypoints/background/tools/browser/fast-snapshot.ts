@@ -120,8 +120,6 @@ export interface PawFastCache {
   snapshot?: (options?: FastSnapshotOptions) => FastSnapshotResult | null;
 }
 
-export type ClawFastCache = PawFastCache;
-
 export function inPageValidateObservedGuard(index: number, expected: unknown[]): boolean {
   const cache = getPawFastCache();
   const actual = cache.guard?.(findIndexedElement(index));
@@ -845,6 +843,35 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       hasTextTruncated = true;
       omittedTextChars += rawVal.length;
       return;
+    }
+    // Cheap pre-filter: a Range measurement forces layout on every text node.
+    // Reuse the memoized parent border-box rect and skip nodes whose parent lies
+    // entirely outside the viewport (the text cannot be visible in that case).
+    if (checkViewport) {
+      const parentRect = getCachedBoundingRect(parent);
+      if (
+        parentRect.width > 0 &&
+        parentRect.height > 0 &&
+        (parentRect.bottom <= -pad ||
+          parentRect.top >= window.innerHeight + pad ||
+          parentRect.right <= -pad ||
+          parentRect.left >= window.innerWidth + pad)
+      ) {
+        // Only skip when the parent actually clips its children. With
+        // `overflow: visible` text can spill outside the parent's border box and
+        // still be on screen, so a parent-only viewport test would drop it.
+        let clipsOverflow = false;
+        try {
+          const parentStyle = window.getComputedStyle(parent);
+          clipsOverflow = [parentStyle.overflow, parentStyle.overflowX, parentStyle.overflowY].some(
+            (value) =>
+              value === 'hidden' || value === 'clip' || value === 'scroll' || value === 'auto',
+          );
+        } catch {
+          // Access to computed style is best-effort; keep the node when unknown.
+        }
+        if (clipsOverflow) return;
+      }
     }
     const pushText = (val: string, omitted: number) => {
       if (omitted > 0) {

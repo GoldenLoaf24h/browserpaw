@@ -146,7 +146,7 @@ function findFrontModalCandidates(win: Window): ModalCandidate[] {
     const canHitTest = hasUsableHitTest(doc, vpWidth, vpHeight);
 
     for (const d of positionedCandidates) {
-      if (!d || isElementHiddenInComposedTree(d, win)) continue;
+      if (!d || isLikelyNonOverlayLeaf(d) || isElementHiddenInComposedTree(d, win)) continue;
       let style: CSSStyleDeclaration;
       try {
         style = win.getComputedStyle(d);
@@ -809,6 +809,7 @@ function modalPortalRoots(
   const all = querySelectorAllDeep('*', win.document);
   return all.filter((el): el is HTMLElement => {
     if (!isHTMLElementInWindow(el, win) || el === blocker) return false;
+    if (isLikelyNonOverlayLeaf(el)) return false;
     if (
       (!el.matches(portalSelector) && !isOverlaySurfaceElement(el)) ||
       !elementIsVisibleForScope(el, win)
@@ -863,6 +864,57 @@ const NON_SCROLL_CONTAINER_TAGS = new Set([
   'video',
   'audio',
 ]);
+
+// Inline / leaf tags essentially never host a modal or portal surface on their
+// own. Skipping them before style and hit-test work avoids full-DOM layout
+// thrashing; explicit dialog semantics (role / aria-modal / popover) opt back in.
+const NON_OVERLAY_TAGS = new Set([
+  'span',
+  'b',
+  'i',
+  'em',
+  'strong',
+  'small',
+  'svg',
+  'path',
+  'img',
+  'br',
+  'hr',
+  'option',
+  'code',
+  'td',
+  'th',
+  'tr',
+  'li',
+  'a',
+]);
+
+const PORTAL_OVERLAY_MARKER =
+  /(modal|dialog|drawer|portal|overlay|backdrop|popover|sheet|mask|scrim)/i;
+
+function isLikelyNonOverlayLeaf(el: Element): boolean {
+  if (
+    el.hasAttribute('role') ||
+    el.hasAttribute('aria-modal') ||
+    el.hasAttribute('popover') ||
+    el.hasAttribute('data-portal')
+  ) {
+    return false;
+  }
+  const tag = (el.tagName || '').toLowerCase();
+  if (!NON_OVERLAY_TAGS.has(tag)) return false;
+  // A span/a/li that carries a modal/overlay class or id is a real overlay
+  // surface, not a throwaway inline leaf, so it must stay in the candidate set.
+  const identity = [
+    typeof el.className === 'string' ? el.className : el.getAttribute('class') || '',
+    el.id,
+    el.getAttribute('data-testid'),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (identity && PORTAL_OVERLAY_MARKER.test(identity)) return false;
+  return true;
+}
 
 function isSecondaryScrollChrome(el: HTMLElement, win: Window): boolean {
   const tag = (el.tagName || '').toLowerCase();
@@ -922,6 +974,9 @@ function scrollContainersInRoots(roots: Element[], win: Window): HTMLElement[] {
       if (el === win.document.body || el === win.document.documentElement) continue;
       const tag = (el.tagName || '').toLowerCase();
       if (NON_SCROLL_CONTAINER_TAGS.has(tag)) continue;
+      // Vertical scroll containers must actually scroll vertically. A wide table
+      // that only overflows horizontally (overflow-x: auto) must not be counted
+      // as the page's vertical scroll container.
       if (!(el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 2)) continue;
       let style: CSSStyleDeclaration;
       try {

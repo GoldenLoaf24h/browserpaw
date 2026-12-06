@@ -1,6 +1,6 @@
 import { ToolExecutor } from '../../../common/tool-handler';
 import type { ToolResult } from '../../../common/tool-handler';
-import { TIMEOUTS, ERROR_MESSAGES } from '../../../common/constants';
+import { ERROR_MESSAGES } from '../../../common/constants';
 import { sessionTabAffinity } from '../../../utils/session-tab-affinity';
 import {
   assertFrameInjectable,

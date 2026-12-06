@@ -25,7 +25,6 @@
   --welcome-line: rgba(29, 29, 31, 0.09);
   --welcome-blue: #007aff;
   --welcome-green: #248a3d;
-  --welcome-green-tint: rgba(52, 199, 89, 0.14);
   --welcome-red: #d70015;
   display: grid;
   align-items: center;

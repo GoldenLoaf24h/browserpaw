@@ -6,7 +6,6 @@ import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
 import {
   canvasToDataURL,
   createImageBitmapFromUrl,
-  cropAndResizeImage,
   compressImage,
   overlayCoordinateGrid,
   smartCompressForTransport,
@@ -25,14 +24,17 @@ import { scrubUrl } from '@/utils/url-sanitizer';
 import { snapshotCacheManager } from '@/utils/snapshot-cache-manager';
 import {
   SCREENSHOT_CONSTANTS,
+  ScreenshotRoiValidationError,
   assertValidPageDetails,
   captureElementScreenshot,
   captureFullPageScreenshot,
+  resolveRoiCropRect,
   type ScreenshotCaptureTransport,
   type ScreenshotPageDetails,
   type ScreenshotToolParams,
 } from './screenshot-capture-modes';
 import {
+  clampBitmapCropRect,
   clampCanvasDimensions,
   convertImageToPng,
   fitScreenshotToBudget,
@@ -215,14 +217,18 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     let originalScroll: { x: number; y: number } | null = null;
     let didPreparePage = false;
     const restorePreparedPage = async () => {
-      didPreparePage = false;
       const response = await this.sendToHelperWithRetry(tab.id!, {
         action: TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE,
         ...(originalScroll ? { scrollX: originalScroll.x, scrollY: originalScroll.y } : {}),
       });
       if (response?.success !== true) {
-        throw new Error('Screenshot helper did not acknowledge page restoration');
+        throw new Error(
+          response?.error
+            ? `Screenshot helper failed to restore page: ${response.error}`
+            : 'Screenshot helper did not acknowledge page restoration',
+        );
       }
+      didPreparePage = false;
     };
     let didInjectSoM = false;
     let pageDetails: ScreenshotPageDetails | undefined;
@@ -339,23 +345,26 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         }
         if (asset.dataUrl && asset.dataUrl.startsWith('data:')) {
           const img = await createImageBitmapFromUrl(asset.dataUrl);
-          finalImageWidthCss = img.width;
-          finalImageHeightCss = img.height;
-          if (saveRequested) {
-            fullResolutionPngDataUrl = await convertImageToPng(
+          try {
+            finalImageWidthCss = img.width;
+            finalImageHeightCss = img.height;
+            if (saveRequested) {
+              fullResolutionPngDataUrl = await convertImageToPng(
+                asset.dataUrl,
+                img.width,
+                img.height,
+              );
+            }
+            finalImageDataUrl = await normalizeImageToCssDimensions(
               asset.dataUrl,
               img.width,
               img.height,
+              targetMimeType,
+              qualityFraction,
             );
+          } finally {
+            if (typeof (img as any).close === 'function') (img as any).close();
           }
-          finalImageDataUrl = await normalizeImageToCssDimensions(
-            asset.dataUrl,
-            img.width,
-            img.height,
-            targetMimeType,
-            qualityFraction,
-          );
-          if (typeof (img as any).close === 'function') (img as any).close();
           assetHandled = true;
           results.assetKind = asset.kind;
           results.assetSrc = scrubUrl(asset.src || '');
@@ -406,16 +415,30 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           const raw = await createImageBitmapFromUrl(visibleDataUrl);
           const scaleX = raw.width / viewport.viewportWidth;
           const scaleY = raw.height / viewport.viewportHeight;
-          const { width: cropW, height: cropH } = clampCanvasDimensions(crop.w, crop.h);
+          const sourceCrop = clampBitmapCropRect(
+            {
+              x: crop.x * scaleX,
+              y: crop.y * scaleY,
+              width: crop.w * scaleX,
+              height: crop.h * scaleY,
+            },
+            raw,
+          );
+          const sourceCropWidthCss = Math.max(1, Math.round(sourceCrop.width / scaleX));
+          const sourceCropHeightCss = Math.max(1, Math.round(sourceCrop.height / scaleY));
+          const { width: cropW, height: cropH } = clampCanvasDimensions(
+            sourceCropWidthCss,
+            sourceCropHeightCss,
+          );
           const cropped = new OffscreenCanvas(cropW, cropH);
           const cctx = cropped.getContext('2d');
           if (!cctx) throw new Error('OffscreenCanvas 2d context failed (asset fallback)');
           cctx.drawImage(
             raw,
-            crop.x * scaleX,
-            crop.y * scaleY,
-            crop.w * scaleX,
-            crop.h * scaleY,
+            sourceCrop.x,
+            sourceCrop.y,
+            sourceCrop.width,
+            sourceCrop.height,
             0,
             0,
             cropW,
@@ -427,19 +450,16 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             qualityFraction,
           );
           if (saveRequested) {
-            const fullCrop = clampCanvasDimensions(
-              Math.round(crop.w * scaleX),
-              Math.round(crop.h * scaleY),
-            );
+            const fullCrop = clampCanvasDimensions(sourceCrop.width, sourceCrop.height);
             const fullCanvas = new OffscreenCanvas(fullCrop.width, fullCrop.height);
             const fullCtx = fullCanvas.getContext('2d');
             if (fullCtx) {
               fullCtx.drawImage(
                 raw,
-                crop.x * scaleX,
-                crop.y * scaleY,
-                crop.w * scaleX,
-                crop.h * scaleY,
+                sourceCrop.x,
+                sourceCrop.y,
+                sourceCrop.width,
+                sourceCrop.height,
                 0,
                 0,
                 fullCrop.width,
@@ -452,12 +472,12 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           finalImageWidthCss = cropW;
           finalImageHeightCss = cropH;
           elementCropOrigin = {
-            x: crop.x,
-            y: crop.y,
+            x: Math.round(sourceCrop.x / scaleX),
+            y: Math.round(sourceCrop.y / scaleY),
           };
           elementOriginalCrop = {
-            width: crop.w,
-            height: crop.h,
+            width: sourceCropWidthCss,
+            height: sourceCropHeightCss,
           };
           assetHandled = true;
           results.assetKind = asset.kind;
@@ -493,56 +513,15 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             const pageX = Number(viewport.pageX || 0);
             const pageY = Number(viewport.pageY || 0);
 
-            let rx0 = 0,
-              ry0 = 0,
-              rx1 = vw,
-              ry1 = vh;
-            if (Array.isArray(roiInput) && roiInput.length === 4) {
-              const [a, b, c, d] = roiInput.map(Number);
-              let isYminFirst = true;
-              if ((a > vh || c > vh) && a <= vw && c <= vw) isYminFirst = false;
-              else if ((b > vh || d > vh) && b <= vw && d <= vw) isYminFirst = true;
-              const ymin = isYminFirst ? Math.min(a, c) : Math.min(b, d);
-              const ymax = isYminFirst ? Math.max(a, c) : Math.max(b, d);
-              const xmin = isYminFirst ? Math.min(b, d) : Math.min(a, c);
-              const xmax = isYminFirst ? Math.max(b, d) : Math.max(a, c);
-              const maxVal = Math.max(a, b, c, d);
-              if (maxVal <= 1.0 && maxVal > 0) {
-                rx0 = Math.round(xmin * vw);
-                rx1 = Math.round(xmax * vw);
-                ry0 = Math.round(ymin * vh);
-                ry1 = Math.round(ymax * vh);
-              } else if (maxVal <= 1000 && (ymax > vh || xmax > vw)) {
-                rx0 = Math.round((xmin / 1000) * vw);
-                rx1 = Math.round((xmax / 1000) * vw);
-                ry0 = Math.round((ymin / 1000) * vh);
-                ry1 = Math.round((ymax / 1000) * vh);
-              } else {
-                rx0 = Math.round(xmin);
-                rx1 = Math.round(xmax);
-                ry0 = Math.round(ymin);
-                ry1 = Math.round(ymax);
-              }
-            } else if (typeof roiInput === 'object' && roiInput !== null) {
-              const rawX0 = roiInput.x0 ?? roiInput.xmin ?? roiInput.left ?? 0;
-              const rawY0 = roiInput.y0 ?? roiInput.ymin ?? roiInput.top ?? 0;
-              const rawX1 =
-                roiInput.x1 ??
-                roiInput.xmax ??
-                (typeof roiInput.width === 'number' ? rawX0 + roiInput.width : vw);
-              const rawY1 =
-                roiInput.y1 ??
-                roiInput.ymax ??
-                (typeof roiInput.height === 'number' ? rawY0 + roiInput.height : vh);
-              rx0 = Math.round(Number(rawX0));
-              rx1 = Math.round(Number(rawX1));
-              ry0 = Math.round(Number(rawY0));
-              ry1 = Math.round(Number(rawY1));
-            }
-            rx0 = Math.max(0, Math.min(vw - 1, rx0));
-            ry0 = Math.max(0, Math.min(vh - 1, ry0));
-            rx1 = Math.max(rx0 + 1, Math.min(vw, rx1));
-            ry1 = Math.max(ry0 + 1, Math.min(vh, ry1));
+            const {
+              x0: rx0,
+              y0: ry0,
+              x1: rx1,
+              y1: ry1,
+            } = resolveRoiCropRect(roiInput, {
+              width: vw,
+              height: vh,
+            });
             const w = rx1 - rx0;
             const h = ry1 - ry0;
 
@@ -586,6 +565,9 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             }
           });
         } catch (roiErr) {
+          if (roiErr instanceof ScreenshotRoiValidationError) {
+            throw roiErr;
+          }
           console.warn('ROI crop capture failed, falling through:', roiErr);
         }
       }
@@ -820,7 +802,13 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         if (fullPage) {
           this.logInfo('Capturing full page...');
           const fullCapture = await this._captureFullPage(tab.id!, args, pageDetails, tab.windowId);
-          await restorePreparedPage();
+          try {
+            await restorePreparedPage();
+          } catch (restoreErr) {
+            const message = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+            results.pageRestoreError = message;
+            console.error('Failed to restore page after full-page screenshot:', restoreErr);
+          }
           finalImageDataUrl = fullCapture.dataUrl;
           finalImageWidthCss = fullCapture.widthCss;
           finalImageHeightCss = fullCapture.heightCss;
@@ -835,6 +823,19 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             args,
             pageDetails.devicePixelRatio,
             tab.windowId,
+            async () => {
+              if (!pageStateProbeAvailable) return;
+              try {
+                preCaptureState = await readScreenshotPageState(tab.id!);
+              } catch (refreshErr) {
+                pageStateProbeAvailable = false;
+                preCaptureState = undefined;
+                console.warn(
+                  'Failed to refresh screenshot baseline after element scroll:',
+                  refreshErr,
+                );
+              }
+            },
           );
           finalImageDataUrl = elementCapture.dataUrl;
           finalImageWidthCss = elementCapture.widthCss;
@@ -1091,8 +1092,11 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       if (didPreparePage) {
         try {
           await restorePreparedPage();
+          delete results.pageRestoreError;
         } catch (err) {
-          console.warn('Failed to reset page, tab might have closed:', err);
+          const message = err instanceof Error ? err.message : String(err);
+          results.pageRestoreError = message;
+          console.error('Failed to reset page after screenshot:', err);
         }
       }
 
@@ -1396,6 +1400,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       });
       if (!shot?.data)
         throw new Error('CDP captureScreenshot returned empty data for background tab');
+      await this.assertCaptureTargetStable(tab, false);
       return `data:image/png;base64,${shot.data}`;
     }
 
@@ -1404,7 +1409,53 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         ? await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' })
         : await chrome.tabs.captureVisibleTab({ format: 'png' });
     if (!dataUrl) throw new Error('captureVisibleTab returned empty image');
+    await this.assertCaptureTargetStable(tab, true);
     return dataUrl;
+  }
+
+  /**
+   * captureVisibleTab has no tab id argument. If the active tab or the target
+   * document changes between the pre-check and the capture, the returned image
+   * belongs to another page. Never return that image as the target's screenshot.
+   */
+  private async assertCaptureTargetStable(tab: chrome.tabs.Tab, requireActive: boolean) {
+    const tabId = tab.id;
+    if (typeof tabId !== 'number') return;
+    if (typeof chrome === 'undefined' || typeof chrome.tabs?.get !== 'function') return;
+
+    let current: chrome.tabs.Tab | undefined;
+    try {
+      current = await chrome.tabs.get(tabId);
+    } catch {
+      return;
+    }
+    if (!current) return;
+    if (current.id !== tabId) {
+      throw new Error(`Screenshot target tab ${tabId} changed during capture`);
+    }
+    if (tab.url && current.url && current.url !== tab.url) {
+      throw new Error(
+        `Screenshot target tab ${tabId} navigated during capture (${scrubUrl(tab.url)} -> ${scrubUrl(current.url)})`,
+      );
+    }
+
+    if (
+      requireActive &&
+      typeof tab.windowId === 'number' &&
+      typeof chrome.tabs.query === 'function'
+    ) {
+      let activeTab: chrome.tabs.Tab | undefined;
+      try {
+        activeTab = (await chrome.tabs.query({ active: true, windowId: tab.windowId }))[0];
+      } catch {
+        return;
+      }
+      if (activeTab && activeTab.id !== tabId) {
+        throw new Error(
+          `Screenshot target tab ${tabId} is no longer active (active tab is ${activeTab.id})`,
+        );
+      }
+    }
   }
 
   /**
@@ -1450,8 +1501,16 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     options: ScreenshotToolParams,
     pageDpr: number,
     windowId?: number,
+    onTargetPositioned?: () => Promise<void>,
   ) {
-    return captureElementScreenshot(this.captureTransport, tabId, options, pageDpr, windowId);
+    return captureElementScreenshot(
+      this.captureTransport,
+      tabId,
+      options,
+      pageDpr,
+      windowId,
+      onTargetPositioned,
+    );
   }
 
   _captureFullPage(

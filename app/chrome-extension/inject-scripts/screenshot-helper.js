@@ -11,115 +11,128 @@
 // the alive listener resolves the message channel.
 
 (() => {
-  // StyleStack: safely record and restore inline styles, classes, and injected stylesheets
-  const StyleStack = {
-    _stack: [],
-    _fixedStack: [],
-    _styleSheets: [],
-    _sliceStyleSheets: [],
+  // StyleStack: safely record and restore inline styles, classes, and injected stylesheets.
+  // The isolated world survives extension re-injection, so reuse an existing stack
+  // instead of replacing it with an empty one and losing pre-reinjection page state.
+  const existingStyleStack = window.__mcpStyleStack;
+  const StyleStack =
+    existingStyleStack &&
+    typeof existingStyleStack.add === 'function' &&
+    typeof existingStyleStack.addFixed === 'function' &&
+    typeof existingStyleStack.addStyleSheet === 'function' &&
+    typeof existingStyleStack.popAllFixed === 'function' &&
+    typeof existingStyleStack.popAll === 'function' &&
+    Array.isArray(existingStyleStack._stack)
+      ? existingStyleStack
+      : {
+          _stack: [],
+          _fixedStack: [],
+          _styleSheets: [],
+          _sliceStyleSheets: [],
 
-    // Record beforeCss and apply inline styles with !important
-    add(el, styles) {
-      if (!el || !el.style) return;
-      const beforeCss = el.style.cssText;
-      for (const [prop, val] of Object.entries(styles)) {
-        const kebab = prop.replace(/([a-zA-Z])(?=[A-Z])/g, '$1-').toLowerCase();
-        try {
-          el.style.setProperty(kebab, val, 'important');
-        } catch {
-          el.style[prop] = val;
-        }
-      }
-      this._stack.push({ el, before: beforeCss });
-    },
-
-    addFixed(el, styles, options = {}) {
-      if (!el || !el.style) return;
-      const beforeCss = el.style.cssText;
-      const hadOriginalId =
-        typeof el.hasAttribute === 'function' ? el.hasAttribute('id') : Boolean(el.id);
-      const originalId = hadOriginalId ? el.getAttribute('id') : null;
-      const addedId = options.addedId || false;
-      for (const [prop, val] of Object.entries(styles)) {
-        const kebab = prop.replace(/([a-zA-Z])(?=[A-Z])/g, '$1-').toLowerCase();
-        try {
-          el.style.setProperty(kebab, val, 'important');
-        } catch {
-          el.style[prop] = val;
-        }
-      }
-      this._fixedStack.push({ el, before: beforeCss, addedId, hadOriginalId, originalId });
-    },
-
-    addStyleSheet(css) {
-      const styleEl = document.createElement('style');
-      styleEl.type = 'text/css';
-      styleEl.appendChild(document.createTextNode(css));
-      const parent = document.head || document.documentElement || document.body;
-      if (parent) {
-        parent.appendChild(styleEl);
-        this._styleSheets.push(styleEl);
-      }
-    },
-
-    addSliceStyleSheet(css) {
-      const styleEl = document.createElement('style');
-      styleEl.type = 'text/css';
-      styleEl.appendChild(document.createTextNode(css));
-      const parent = document.head || document.documentElement || document.body;
-      if (parent) {
-        parent.appendChild(styleEl);
-        this._sliceStyleSheets.push(styleEl);
-      }
-    },
-
-    // Pop all fixed slice modifications (restores elements before applying next slice rules)
-    popAllFixed() {
-      while (this._fixedStack.length > 0) {
-        const item = this._fixedStack.pop();
-        if (item && item.el) {
-          item.el.style.cssText = item.before;
-          if (item.addedId) {
-            if (item.hadOriginalId && item.originalId !== null) {
-              item.el.setAttribute('id', item.originalId);
-            } else {
-              item.el.removeAttribute('id');
+          // Record beforeCss and apply inline styles with !important
+          add(el, styles) {
+            if (!el || !el.style) return;
+            const beforeCss = el.style.cssText;
+            for (const [prop, val] of Object.entries(styles)) {
+              const kebab = prop.replace(/([a-zA-Z])(?=[A-Z])/g, '$1-').toLowerCase();
+              try {
+                el.style.setProperty(kebab, val, 'important');
+              } catch {
+                el.style[prop] = val;
+              }
             }
-          }
-        }
-      }
-      while (this._sliceStyleSheets.length > 0) {
-        const sheet = this._sliceStyleSheets.pop();
-        if (sheet && sheet.parentNode) {
-          sheet.parentNode.removeChild(sheet);
-        }
-      }
-    },
+            this._stack.push({ el, before: beforeCss });
+          },
 
-    // 100% complete rollback of all DOM style mutations and added stylesheets
-    popAll() {
-      this.popAllFixed();
-      while (this._stack.length > 0) {
-        const item = this._stack.pop();
-        if (item && item.el) {
-          item.el.style.cssText = item.before;
-        }
-      }
-      while (this._styleSheets.length > 0) {
-        const sheet = this._styleSheets.pop();
-        if (sheet && sheet.parentNode) {
-          sheet.parentNode.removeChild(sheet);
-        }
-      }
-    },
-  };
+          addFixed(el, styles, options = {}) {
+            if (!el || !el.style) return;
+            const beforeCss = el.style.cssText;
+            const hadOriginalId =
+              typeof el.hasAttribute === 'function' ? el.hasAttribute('id') : Boolean(el.id);
+            const originalId = hadOriginalId ? el.getAttribute('id') : null;
+            const addedId = options.addedId || false;
+            for (const [prop, val] of Object.entries(styles)) {
+              const kebab = prop.replace(/([a-zA-Z])(?=[A-Z])/g, '$1-').toLowerCase();
+              try {
+                el.style.setProperty(kebab, val, 'important');
+              } catch {
+                el.style[prop] = val;
+              }
+            }
+            this._fixedStack.push({ el, before: beforeCss, addedId, hadOriginalId, originalId });
+          },
+
+          addStyleSheet(css) {
+            const styleEl = document.createElement('style');
+            styleEl.type = 'text/css';
+            styleEl.appendChild(document.createTextNode(css));
+            const parent = document.head || document.documentElement || document.body;
+            if (parent) {
+              parent.appendChild(styleEl);
+              this._styleSheets.push(styleEl);
+            }
+          },
+
+          addSliceStyleSheet(css) {
+            const styleEl = document.createElement('style');
+            styleEl.type = 'text/css';
+            styleEl.appendChild(document.createTextNode(css));
+            const parent = document.head || document.documentElement || document.body;
+            if (parent) {
+              parent.appendChild(styleEl);
+              this._sliceStyleSheets.push(styleEl);
+            }
+          },
+
+          // Pop all fixed slice modifications (restores elements before applying next slice rules)
+          popAllFixed() {
+            while (this._fixedStack.length > 0) {
+              const item = this._fixedStack.pop();
+              if (item && item.el) {
+                item.el.style.cssText = item.before;
+                if (item.addedId) {
+                  if (item.hadOriginalId && item.originalId !== null) {
+                    item.el.setAttribute('id', item.originalId);
+                  } else {
+                    item.el.removeAttribute('id');
+                  }
+                }
+              }
+            }
+            while (this._sliceStyleSheets.length > 0) {
+              const sheet = this._sliceStyleSheets.pop();
+              if (sheet && sheet.parentNode) {
+                sheet.parentNode.removeChild(sheet);
+              }
+            }
+          },
+
+          // 100% complete rollback of all DOM style mutations and added stylesheets
+          popAll() {
+            this.popAllFixed();
+            while (this._stack.length > 0) {
+              const item = this._stack.pop();
+              if (item && item.el) {
+                item.el.style.cssText = item.before;
+              }
+            }
+            while (this._styleSheets.length > 0) {
+              const sheet = this._styleSheets.pop();
+              if (sheet && sheet.parentNode) {
+                sheet.parentNode.removeChild(sheet);
+              }
+            }
+          },
+        };
 
   // Expose on window for debugging / test inspection
   if (typeof window !== 'undefined') {
     window.__mcpStyleStack = StyleStack;
   }
 
-  let originalOverflowStyle = '';
+  let originalOverflowStyle =
+    typeof window.__mcpOriginalOverflowStyle === 'string' ? window.__mcpOriginalOverflowStyle : '';
 
   // querySelectorAll('*') does not cross shadow boundaries; walk open shadow roots
   // (nested included) so shadow-DOM fixed/sticky elements are captured too.
@@ -289,7 +302,10 @@
   }
 
   // Listen for messages from the extension
-  const onScreenshotMessage = (request, _sender, sendResponse) => {
+  const onScreenshotMessage = (request, sender, sendResponse) => {
+    // Content scripts only accept messages from this extension. Fail closed if
+    // the sender identity is missing or a tab (web page) is the sender.
+    if (!sender || sender.id !== chrome.runtime.id || sender.tab) return false;
     if (!request || typeof request !== 'object') return false;
 
     try {
@@ -304,7 +320,10 @@
 
       // Prepare page for capture
       else if (request.action === 'preparePageForCapture') {
-        originalOverflowStyle = document.documentElement.style.overflow;
+        if (!originalOverflowStyle) {
+          originalOverflowStyle = document.documentElement.style.overflow;
+        }
+        window.__mcpOriginalOverflowStyle = originalOverflowStyle;
         // GoFullPage industrial scrollbar hiding via non-destructive CSS stylesheet
         // Avoids setting overflow: hidden on html/body which could freeze programmatic window.scrollTo
         StyleStack.addStyleSheet(
@@ -428,10 +447,30 @@
 
       // Reset page after capture: 100% restore original styles and DOM via StyleStack.popAll()
       else if (request.action === 'resetPageAfterCapture') {
-        document.documentElement.style.overflow = originalOverflowStyle;
-        StyleStack.popAll();
-        if (typeof request.scrollX !== 'undefined' && typeof request.scrollY !== 'undefined') {
-          window.scrollTo({ left: request.scrollX, top: request.scrollY, behavior: 'instant' });
+        const restoreErrors = [];
+        try {
+          document.documentElement.style.overflow = originalOverflowStyle;
+        } catch (error) {
+          restoreErrors.push(formatError(error));
+        }
+        try {
+          StyleStack.popAll();
+        } catch (error) {
+          restoreErrors.push(formatError(error));
+        }
+        try {
+          if (typeof request.scrollX !== 'undefined' && typeof request.scrollY !== 'undefined') {
+            window.scrollTo({ left: request.scrollX, top: request.scrollY, behavior: 'instant' });
+          }
+        } catch (error) {
+          restoreErrors.push(formatError(error));
+        }
+        if (restoreErrors.length > 0) {
+          safeRespond(sendResponse, {
+            success: false,
+            error: restoreErrors.join('; '),
+          });
+          return false;
         }
         sendResponse({ success: true });
         return false;

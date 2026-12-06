@@ -1,5 +1,4 @@
 import { defineConfig } from 'wxt';
-import tailwindcss from '@tailwindcss/vite';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 import { config } from 'dotenv';
 import { resolve } from 'path';
@@ -130,8 +129,6 @@ export default defineConfig({
   },
   vite: (env) => ({
     plugins: [
-      // TailwindCSS v4 Vite plugin – no PostCSS config required
-      tailwindcss(),
       // Auto-register SVG icons as Vue components; all icons are bundled locally
       Components({
         dts: false,

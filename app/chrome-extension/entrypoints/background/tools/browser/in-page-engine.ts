@@ -37,17 +37,23 @@ let callSequence = 0;
  */
 export const injectedTabs = new Set<number>();
 export const tabDocumentNamespaces = new Map<number, Set<string>>();
+const validatedTabState = new Map<number, { restricted: boolean; url: string }>();
+const validatedDocumentIds = new Map<number, Set<string>>();
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (changeInfo.status === 'loading') {
+    if (changeInfo.status === 'loading' || changeInfo.url) {
       injectedTabs.delete(tabId);
       tabDocumentNamespaces.delete(tabId);
+      validatedTabState.delete(tabId);
+      validatedDocumentIds.delete(tabId);
     }
   });
   chrome.tabs.onRemoved?.addListener((tabId) => {
     injectedTabs.delete(tabId);
     tabDocumentNamespaces.delete(tabId);
+    validatedTabState.delete(tabId);
+    validatedDocumentIds.delete(tabId);
   });
 }
 
@@ -154,9 +160,27 @@ export async function executeInPage<R = any>(
   // interact_index, batch_actions, etc. return a friendly error instead of the
   // raw "Cannot access a chrome:// URL" exception.
   if (typeof target.tabId === 'number') {
-    const tab = await chrome.tabs.get(target.tabId).catch(() => null);
-    if (isRestrictedChromeUrl(tab?.url) && !isChromiumErrorPageUrl(tab?.url)) {
-      throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(tab?.url));
+    const tabId = target.tabId;
+    const cachedTab = validatedTabState.get(tabId);
+    const cachedDocuments = validatedDocumentIds.get(tabId);
+    const documentsAlreadyValidated = Boolean(
+      target.documentIds?.length &&
+      cachedDocuments &&
+      target.documentIds.every((documentId) => cachedDocuments.has(documentId)),
+    );
+    if (!cachedTab && !documentsAlreadyValidated) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      // A failed lookup means we do not actually know whether the tab is
+      // restricted; do not cache a bogus "not restricted" verdict.
+      if (tab) {
+        const restricted = isRestrictedChromeUrl(tab.url) && !isChromiumErrorPageUrl(tab.url);
+        validatedTabState.set(tabId, { restricted, url: tab.url || '' });
+        if (restricted) {
+          throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(tab.url));
+        }
+      }
+    } else if (cachedTab?.restricted) {
+      throw new ExpectedPageRestrictionError(restrictedUrlErrorMessage(cachedTab.url));
     }
   }
 
@@ -216,14 +240,31 @@ export async function executeInPage<R = any>(
           }
         }
 
+        let validatedDocs = validatedDocumentIds.get(target.tabId);
+        if (!validatedDocs) {
+          validatedDocs = new Set<string>();
+          validatedDocumentIds.set(target.tabId, validatedDocs);
+        }
+        for (const frame of frames) {
+          if (frame.documentId) validatedDocs.add(frame.documentId);
+        }
+
         if (frames.some((frame) => frame.frameId === 0)) {
           injectedTabs.add(target.tabId);
         }
         break;
       } catch (err) {
+        // Injection failed: drop any cached validation for this tab so the next
+        // attempt re-validates instead of trusting stale state.
+        if (typeof target.tabId === 'number') {
+          validatedTabState.delete(target.tabId);
+          validatedDocumentIds.delete(target.tabId);
+        }
         if (typeof target.tabId === 'number' && isNavigationOrContextDestroyedError(err)) {
           injectedTabs.delete(target.tabId);
           tabDocumentNamespaces.delete(target.tabId);
+          validatedTabState.delete(target.tabId);
+          validatedDocumentIds.delete(target.tabId);
         }
         if (isShowingErrorPageError(err)) {
           return [
@@ -465,6 +506,7 @@ export async function executeInPage<R = any>(
   try {
     // 2) Poll: attach settle callbacks; every dispatcher stays synchronous.
     const deadline = Date.now() + timeoutMs;
+    let pollDelayMs = 2;
     while (Date.now() < deadline) {
       const pollResults = (await raceInjection(
         chrome.scripting.executeScript({
@@ -504,7 +546,8 @@ export async function executeInPage<R = any>(
       )) as unknown as chrome.scripting.InjectionResult<{ done: boolean }>[];
 
       if ((pollResults ?? []).every((r) => r?.result?.done)) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
+      pollDelayMs = pollDelayMs < 5 ? 5 : 10;
     }
 
     // 3) Retrieve: collect settled values and clean the box up.
@@ -547,6 +590,8 @@ export async function executeInPage<R = any>(
   } catch (err) {
     if (typeof target.tabId === 'number' && isNavigationOrContextDestroyedError(err)) {
       injectedTabs.delete(target.tabId);
+      validatedTabState.delete(target.tabId);
+      validatedDocumentIds.delete(target.tabId);
     }
     if (isShowingErrorPageError(err)) {
       return [

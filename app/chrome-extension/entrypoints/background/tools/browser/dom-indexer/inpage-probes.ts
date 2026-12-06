@@ -1,4 +1,5 @@
 import { describeAssetSource } from './asset-source';
+import { getFrameViewportOffset } from './frame-offset';
 import { findIndexedElement } from './index-state';
 import { describeHitTarget, interceptingElementAtPoint } from './pointer-reachability';
 
@@ -25,33 +26,7 @@ export async function inPageGetAssetImage(assetIndex: number): Promise<{
   // rect is relative to this frame's viewport; the background crops the
   // top-level capture, so also report the frame's cumulative viewport offset
   // (with border and zoom compensation) for the fallback path.
-  let frameOffsetX = 0;
-  let frameOffsetY = 0;
-  try {
-    let curWin: Window = window;
-    while (curWin !== curWin.top) {
-      if (curWin.frameElement) {
-        const fEl = curWin.frameElement;
-        const fRect = fEl.getBoundingClientRect();
-        const parentWin = curWin.parent || fEl.ownerDocument?.defaultView || window;
-        const fStyle =
-          typeof parentWin.getComputedStyle === 'function'
-            ? parentWin.getComputedStyle(fEl)
-            : undefined;
-        const borderLeft = parseFloat(fStyle?.borderLeftWidth || '0') || 0;
-        const borderTop = parseFloat(fStyle?.borderTopWidth || '0') || 0;
-        const zoom = parseFloat((fStyle as any)?.zoom || '1') || 1;
-
-        frameOffsetX += (fRect.left + borderLeft) / zoom;
-        frameOffsetY += (fRect.top + borderTop) / zoom;
-        curWin = curWin.parent;
-      } else {
-        break;
-      }
-    }
-  } catch {
-    // Cross-origin boundary fallback
-  }
+  const { x: frameOffsetX, y: frameOffsetY } = getFrameViewportOffset(window);
   const out: any = {
     success: false,
     reason: 'unsupported',

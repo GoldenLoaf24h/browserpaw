@@ -3,7 +3,6 @@ import {
   composedClosest,
   composedContains,
   composedParent,
-  extractComposedVisibleText,
   getShadowRoot,
   isCustomElement,
 } from './composed-dom';

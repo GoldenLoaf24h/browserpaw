@@ -138,4 +138,31 @@ describe('Action watchdog and confirmation trap observation', () => {
       [],
     );
   });
+
+  it('settles a hidden background tab via the quiet-window timer instead of maxTimeout', async () => {
+    const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'hidden');
+    const originalRaf = globalThis.requestAnimationFrame;
+    const originalCancelRaf = globalThis.cancelAnimationFrame;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    // Simulate a paused background-tab rAF loop: callbacks are never invoked.
+    (globalThis as any).requestAnimationFrame = vi.fn(() => 1);
+    (globalThis as any).cancelAnimationFrame = vi.fn();
+    try {
+      const started = performance.now();
+      const result = await inPageWaitForDOMSettle({
+        timeoutMs: 900,
+        quietPeriodMs: 80,
+        adaptiveMs: 20,
+      });
+      const elapsed = performance.now() - started;
+      expect(result.settled).toBe(true);
+      expect(result.durationMs).toBeLessThan(400);
+      expect(elapsed).toBeLessThan(400);
+    } finally {
+      if (hiddenDescriptor) Object.defineProperty(document, 'hidden', hiddenDescriptor);
+      else Reflect.deleteProperty(document as any, 'hidden');
+      (globalThis as any).requestAnimationFrame = originalRaf;
+      (globalThis as any).cancelAnimationFrame = originalCancelRaf;
+    }
+  });
 });

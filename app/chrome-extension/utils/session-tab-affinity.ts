@@ -39,6 +39,7 @@ export class SessionTabAffinityManager {
   private activeHandoverTrackers = new Set<
     (tab: chrome.tabs.Tab, activated: boolean, isCreated?: boolean) => void
   >();
+  private handoverWaiters = new Set<() => void>();
   private storageLoadedPromise: Promise<void> | null = null;
   private storageSaveQueue: Promise<void> = Promise.resolve();
 
@@ -292,7 +293,6 @@ export class SessionTabAffinityManager {
     if (childTabId === parentTabId) return;
     if (isNewTabUrl(url) || title === 'New Tab' || title === '新标签页') return; // Never hand over affinity to blank/new tab
 
-    const parentHadAffinity = Array.from(this.affinityMap.values()).includes(parentTabId);
     let modified = false;
     if (targetSessionId) {
       if (
@@ -355,12 +355,19 @@ export class SessionTabAffinityManager {
     sessionId?: string,
     _options?: { windowId?: number },
   ): TabHandoverTracker {
-    const startTime = Date.now();
     const effectiveSessionId = sessionId;
     const navConfirmedChildTabIds = new Set<number>();
     let detectedChildTab: chrome.tabs.Tab | null = null;
     let isCancelled = false;
     let handoverResolved = false;
+
+    const notifyWaiters = () => {
+      for (const wake of [...this.handoverWaiters]) {
+        try {
+          wake();
+        } catch {}
+      }
+    };
 
     const listener = (tab: chrome.tabs.Tab, activated: boolean, isCreated = false) => {
       if (
@@ -400,6 +407,7 @@ export class SessionTabAffinityManager {
 
         if (activated) {
           detectedChildTab = tab;
+          notifyWaiters();
         }
       }
     };
@@ -410,6 +418,7 @@ export class SessionTabAffinityManager {
       if (isCancelled || handoverResolved || !details) return;
       if (details.sourceTabId === parentTabId && typeof details.tabId === 'number') {
         navConfirmedChildTabIds.add(details.tabId);
+        notifyWaiters();
         if (typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
           chrome.tabs
             .get(details.tabId)
@@ -450,6 +459,7 @@ export class SessionTabAffinityManager {
         if (detectedChildTab && detectedChildTab.id === removedTabId) {
           detectedChildTab = null;
         }
+        notifyWaiters();
       }
     };
 
@@ -467,6 +477,7 @@ export class SessionTabAffinityManager {
     const cancel = () => {
       isCancelled = true;
       this.activeHandoverTrackers.delete(listener);
+      notifyWaiters();
       if (typeof chrome !== 'undefined') {
         if (chrome.webNavigation?.onCreatedNavigationTarget?.removeListener) {
           chrome.webNavigation.onCreatedNavigationTarget.removeListener(onNavTarget);
@@ -480,108 +491,119 @@ export class SessionTabAffinityManager {
     };
 
     const waitForHandover = async (timeoutMs = 1200): Promise<TabHandoverInfo | null> => {
-      try {
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-          if (isCancelled) return null;
-          if (detectedChildTab && typeof detectedChildTab.id === 'number') {
-            break;
-          }
-          if (
-            !detectedChildTab &&
-            navConfirmedChildTabIds.size > 0 &&
-            typeof chrome !== 'undefined' &&
-            chrome.tabs?.get
-          ) {
-            for (const cid of navConfirmedChildTabIds) {
-              try {
-                const cTab = await chrome.tabs.get(cid);
-                if (
-                  cTab &&
-                  cTab.active &&
-                  !isNewTabUrl(cTab.url || (cTab as any).pendingUrl) &&
-                  cTab.title !== 'New Tab' &&
-                  cTab.title !== '新标签页'
-                ) {
-                  listener(cTab, true, false);
-                  if (detectedChildTab) break;
-                }
-              } catch {}
-            }
-          }
-          await new Promise((r) => setTimeout(r, 60));
-        }
-
+      const deadline = Date.now() + timeoutMs;
+      while (true) {
         if (isCancelled) return null;
         if (detectedChildTab && typeof detectedChildTab.id === 'number') {
-          handoverResolved = true;
-          const childId = detectedChildTab.id;
-
-          if (typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
+          break;
+        }
+        if (
+          !detectedChildTab &&
+          navConfirmedChildTabIds.size > 0 &&
+          typeof chrome !== 'undefined' &&
+          chrome.tabs?.get
+        ) {
+          for (const cid of [...navConfirmedChildTabIds]) {
             try {
-              const liveCheck = await chrome.tabs.get(childId);
-              if (!liveCheck || typeof liveCheck.id !== 'number') {
-                return null;
+              const cTab = await chrome.tabs.get(cid);
+              if (
+                cTab &&
+                cTab.active &&
+                !isNewTabUrl(cTab.url || (cTab as any).pendingUrl) &&
+                cTab.title !== 'New Tab' &&
+                cTab.title !== '新标签页'
+              ) {
+                listener(cTab, true, false);
+                if (detectedChildTab) break;
               }
-            } catch {
-              return null;
-            }
+            } catch {}
           }
-
-          // 3. Briefly fetch updated tab state if url was blank or provisional
-          let finalUrl = detectedChildTab.url;
-          let finalTitle = detectedChildTab.title;
-          if (
-            (!finalUrl || finalUrl === 'about:blank' || finalUrl.startsWith('chrome://newtab')) &&
-            typeof chrome !== 'undefined' &&
-            chrome.tabs?.get
-          ) {
-            const urlPollDeadline = Date.now() + 450;
-            while (Date.now() < urlPollDeadline) {
-              try {
-                const freshTab = await Promise.race([
-                  chrome.tabs.get(childId),
-                  new Promise<null>((r) => setTimeout(() => r(null), 150)),
-                ]);
-                if (
-                  freshTab &&
-                  freshTab.url &&
-                  freshTab.url !== 'about:blank' &&
-                  !freshTab.url.startsWith('chrome://newtab')
-                ) {
-                  finalUrl = freshTab.url;
-                  finalTitle = freshTab.title;
-                  break;
-                }
-              } catch {}
-              await new Promise((r) => setTimeout(r, 60));
-            }
-          }
-
-          if (isNewTabUrl(finalUrl) || finalTitle === 'New Tab' || finalTitle === '新标签页') {
-            return null;
-          }
-          this.handleChildTabActivated(
-            childId,
-            parentTabId,
-            finalUrl,
-            finalTitle,
-            effectiveSessionId,
-          );
-
-          return {
-            handover: true,
-            previousTabId: parentTabId,
-            newTabId: childId,
-            url: finalUrl,
-            title: finalTitle,
-          };
+          if (detectedChildTab) break;
         }
 
-        return null;
-      } finally {
-        cancel();
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const wake = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            this.handoverWaiters.delete(wake);
+            resolve();
+          };
+          const timer = setTimeout(wake, remaining);
+          this.handoverWaiters.add(wake);
+        });
       }
+
+      if (isCancelled) return null;
+      if (detectedChildTab && typeof detectedChildTab.id === 'number') {
+        handoverResolved = true;
+        const childId = detectedChildTab.id;
+
+        if (typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
+          try {
+            const liveCheck = await chrome.tabs.get(childId);
+            if (!liveCheck || typeof liveCheck.id !== 'number') {
+              return null;
+            }
+          } catch {
+            return null;
+          }
+        }
+
+        // 3. Briefly fetch updated tab state if url was blank or provisional
+        let finalUrl = detectedChildTab.url;
+        let finalTitle = detectedChildTab.title;
+        if (
+          (!finalUrl || finalUrl === 'about:blank' || finalUrl.startsWith('chrome://newtab')) &&
+          typeof chrome !== 'undefined' &&
+          chrome.tabs?.get
+        ) {
+          const urlPollDeadline = Date.now() + 450;
+          while (Date.now() < urlPollDeadline) {
+            try {
+              const freshTab = await Promise.race([
+                chrome.tabs.get(childId),
+                new Promise<null>((r) => setTimeout(() => r(null), 150)),
+              ]);
+              if (
+                freshTab &&
+                freshTab.url &&
+                freshTab.url !== 'about:blank' &&
+                !freshTab.url.startsWith('chrome://newtab')
+              ) {
+                finalUrl = freshTab.url;
+                finalTitle = freshTab.title;
+                break;
+              }
+            } catch {}
+            await new Promise((r) => setTimeout(r, 60));
+          }
+        }
+
+        if (isNewTabUrl(finalUrl) || finalTitle === 'New Tab' || finalTitle === '新标签页') {
+          return null;
+        }
+        this.handleChildTabActivated(
+          childId,
+          parentTabId,
+          finalUrl,
+          finalTitle,
+          effectiveSessionId,
+        );
+
+        return {
+          handover: true,
+          previousTabId: parentTabId,
+          newTabId: childId,
+          url: finalUrl,
+          title: finalTitle,
+        };
+      }
+
+      return null;
     };
 
     return {
@@ -677,10 +699,6 @@ export class SessionTabAffinityManager {
   public async runSerialized<T>(key: string | number, op: () => Promise<T>): Promise<T> {
     const k = String(key);
     const prev = this.queueMap.get(k) || Promise.resolve();
-    let currentResolve: () => void;
-    const currentPromise = new Promise<void>((resolve) => {
-      currentResolve = resolve;
-    });
 
     const chained = prev
       .catch(() => {})
@@ -688,7 +706,6 @@ export class SessionTabAffinityManager {
         try {
           return await op();
         } finally {
-          currentResolve!();
           if (this.queueMap.get(k) === chained) {
             this.queueMap.delete(k);
           }

@@ -87,6 +87,54 @@ describe('Auto Tab Affinity Handover, Viewport Virtualization & Universal Framew
       expect(sessionTabAffinity.getAffinity('test-session')).toBe(200);
     });
 
+    it('wakes waitForHandover immediately when a child tab is created (no 60ms polling)', async () => {
+      const createdListeners: Array<(tab: any) => void> = [];
+
+      (globalThis as any).chrome = {
+        tabs: {
+          query: vi.fn(async () => [{ id: 100, windowId: 1 }]),
+          get: vi.fn(async (id: number) => ({
+            id,
+            windowId: 1,
+            active: id === 200,
+            url: 'https://example.com/child',
+            title: 'Child',
+          })),
+          onCreated: {
+            addListener: vi.fn((fn) => createdListeners.push(fn)),
+            removeListener: vi.fn(),
+          },
+          onActivated: { addListener: vi.fn(), removeListener: vi.fn() },
+          onRemoved: { addListener: vi.fn(), removeListener: vi.fn() },
+        },
+      };
+
+      sessionTabAffinity.setAffinity('event-session', 100);
+      const tracker = startHandoverTracking(100, 'event-session', { windowId: 1 });
+
+      const started = performance.now();
+      const pending = tracker.waitForHandover(800);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const childTab = {
+        id: 200,
+        openerTabId: 100,
+        windowId: 1,
+        active: true,
+        url: 'https://example.com/child',
+        title: 'Child',
+      };
+      for (const fn of [...createdListeners]) fn(childTab);
+
+      const result = await pending;
+      const elapsed = performance.now() - started;
+      expect(result?.handover).toBe(true);
+      expect(result?.newTabId).toBe(200);
+      // The legacy implementation polled every 60ms; the event-driven waiter
+      // must resolve on the same tick as tab creation.
+      expect(elapsed).toBeLessThan(55);
+      tracker.cancel();
+    });
+
     it('transfers affinity even when openerTabId is undefined (rel="noopener" / window.open without opener) with webNavigation sourceTabId proof', async () => {
       const createdListeners: Array<(tab: any) => void> = [];
       const activatedListeners: Array<(activeInfo: any) => void> = [];

@@ -39,8 +39,3 @@ export function screenshotOriginViolation(
   }
   return null;
 }
-
-export function dwell(ms: number | undefined): Promise<void> {
-  if (!ms || ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, Math.min(ms, 2000)));
-}

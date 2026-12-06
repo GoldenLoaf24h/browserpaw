@@ -29,6 +29,7 @@ export async function evaluateBatchAssertion(
   const deadline = Date.now() + Math.max(0, timeoutMs);
 
   let actualText = '';
+  let targetFound = false;
   let isVisible = false;
   let disabled = false;
   let ariaDisabled = false;
@@ -68,8 +69,9 @@ export async function evaluateBatchAssertion(
         if (match?.result) coords = match.result;
       }
       if (coords?.success) {
+        targetFound = true;
         isVisible = true;
-        actualText = String(coords.text ?? coords.value ?? '');
+        actualText = String(coords.text || coords.value || '');
         disabled = Boolean(coords.disabled);
         ariaDisabled = Boolean(coords.ariaDisabled);
         validity = coords.validity;
@@ -77,6 +79,7 @@ export async function evaluateBatchAssertion(
         checked = coords.checked;
         selected = coords.selected;
       } else {
+        targetFound = false;
         isVisible = false;
         actualText = '';
         disabled = false;
@@ -109,17 +112,23 @@ export async function evaluateBatchAssertion(
           deadlineAt,
         } as any);
         if (loc.success) {
+          targetFound = true;
           isVisible = true;
           actualText = String(loc.text ?? loc.value ?? '');
           disabled = Boolean((loc as any).disabled);
           ariaDisabled = Boolean((loc as any).ariaDisabled);
+          validity = (loc as any).validity;
+          invalidReason = (loc as any).invalidReason;
           checked = (loc as any).checked;
           selected = (loc as any).selected;
         } else if ((loc as any).notFound) {
+          targetFound = false;
           isVisible = false;
           actualText = '';
           disabled = false;
           ariaDisabled = false;
+          validity = undefined;
+          invalidReason = undefined;
           checked = undefined;
           selected = undefined;
         } else {
@@ -235,6 +244,7 @@ export async function evaluateBatchAssertion(
           if (match?.result) data = match.result;
         }
         if (data?.found) {
+          targetFound = true;
           isVisible = Boolean(data.visible);
           actualText = String(data.text || data.value || '');
           disabled = Boolean(data.disabled);
@@ -244,6 +254,7 @@ export async function evaluateBatchAssertion(
           checked = data.checked;
           selected = data.selected;
         } else {
+          targetFound = false;
           isVisible = false;
           actualText = '';
           disabled = false;
@@ -254,49 +265,55 @@ export async function evaluateBatchAssertion(
           selected = undefined;
         }
       }
+    } else {
+      targetFound = false;
+      isVisible = false;
+      actualText = '';
     }
 
     switch (condition) {
       case 'visible':
-        passed = isVisible;
+        passed = targetFound && isVisible;
         break;
       case 'not_visible':
         passed = !isVisible;
         break;
       case 'enabled':
-        passed = isVisible && !disabled && !ariaDisabled;
+        passed = targetFound && isVisible && !disabled && !ariaDisabled;
         break;
       case 'disabled':
-        passed = disabled || ariaDisabled;
+        passed = targetFound && (disabled || ariaDisabled);
         break;
       case 'valid':
-        passed = validity ? validity.valid : !invalidReason;
+        passed = targetFound && (validity ? validity.valid : !invalidReason);
         break;
       case 'invalid':
-        passed = validity ? !validity.valid : Boolean(invalidReason);
+        passed = targetFound && (validity ? !validity.valid : Boolean(invalidReason));
         break;
       case 'checked':
-        passed = checked !== undefined ? Boolean(checked) : Boolean(selected);
+        passed = targetFound && (checked !== undefined ? Boolean(checked) : Boolean(selected));
         break;
       case 'unchecked':
-        passed = checked !== undefined ? !checked : !selected;
+        passed =
+          targetFound &&
+          (checked !== undefined ? !checked : selected !== undefined ? !selected : false);
         break;
       case 'matches':
         try {
-          passed = new RegExp(expected).test(actualText);
+          passed = targetFound && new RegExp(expected).test(actualText);
         } catch {
           passed = false;
         }
         break;
       case 'equals':
-        passed = actualText.trim() === expected.trim();
+        passed = targetFound && actualText.trim() === expected.trim();
         break;
       case 'not_contains':
-        passed = !actualText.includes(expected);
+        passed = targetFound && !actualText.includes(expected);
         break;
       case 'contains':
       default:
-        passed = actualText.includes(expected);
+        passed = targetFound && actualText.includes(expected);
         break;
     }
 
@@ -306,13 +323,14 @@ export async function evaluateBatchAssertion(
     await new Promise((r) => setTimeout(r, Math.min(50, remaining)));
   }
 
+  const computedValid = targetFound ? (validity ? validity.valid : !invalidReason) : false;
   const assertion = {
     actionIndex,
     passed,
     condition,
     error: passed
       ? undefined
-      : `Assertion failed: expected "${expected}" with condition "${condition}", got "${actualText}" (visible=${isVisible}, disabled=${disabled || ariaDisabled}, valid=${validity ? validity.valid : !invalidReason}, checked=${checked})`,
+      : `Assertion failed: expected "${expected}" with condition "${condition}", got "${actualText}" (found=${targetFound}, visible=${isVisible}, disabled=${disabled || ariaDisabled}, valid=${computedValid}, checked=${checked})`,
   };
   const abortError =
     !passed && item.abortOnFailure !== false
@@ -324,10 +342,11 @@ export async function evaluateBatchAssertion(
     passed,
     condition,
     actualText,
+    found: targetFound,
     isVisible,
     disabled,
     ariaDisabled,
-    valid: validity ? validity.valid : !invalidReason,
+    valid: computedValid,
     invalidReason,
     checked,
     selected,

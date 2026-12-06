@@ -14,6 +14,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { stitchImages, MAX_CANVAS_DIM, MAX_CANVAS_AREA } from '../utils/image-utils';
 
+// The screenshot helper now fails closed unless the sender is this extension.
+const EXT_SENDER = { id: 'test-extension-id' };
+
 describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
   describe('1. StyleStack DOM & Slice Visibility Management (Content Script)', () => {
     let scriptContent: string;
@@ -136,7 +139,11 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
 
       const sendResponse = vi.fn();
       // Step 0, not last step
-      lastListener({ action: 'prepareSlice', stepIndex: 0, isLastStep: false }, {}, sendResponse);
+      lastListener(
+        { action: 'prepareSlice', stepIndex: 0, isLastStep: false },
+        EXT_SENDER,
+        sendResponse,
+      );
 
       const header = document.getElementById('main-header')!;
       const cookieBanner = document.getElementById('cookie-banner')!;
@@ -154,7 +161,11 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
 
       const sendResponse = vi.fn();
       // Step 1 (screen 2), not last step
-      lastListener({ action: 'prepareSlice', stepIndex: 1, isLastStep: false }, {}, sendResponse);
+      lastListener(
+        { action: 'prepareSlice', stepIndex: 1, isLastStep: false },
+        EXT_SENDER,
+        sendResponse,
+      );
 
       const header = document.getElementById('main-header')!;
       const sticky = document.getElementById('sticky-bar')!;
@@ -180,7 +191,11 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
 
       const sendResponse = vi.fn();
       // Step 2, isLastStep: true
-      lastListener({ action: 'prepareSlice', stepIndex: 2, isLastStep: true }, {}, sendResponse);
+      lastListener(
+        { action: 'prepareSlice', stepIndex: 2, isLastStep: true },
+        EXT_SENDER,
+        sendResponse,
+      );
 
       const header = document.getElementById('main-header')!;
       const cookieBanner = document.getElementById('cookie-banner')!;
@@ -204,12 +219,20 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
       const lastListener = messageListeners[messageListeners.length - 1][0];
 
       // Mutate via slice preparation
-      lastListener({ action: 'prepareSlice', stepIndex: 1, isLastStep: false }, {}, () => {});
+      lastListener(
+        { action: 'prepareSlice', stepIndex: 1, isLastStep: false },
+        EXT_SENDER,
+        () => {},
+      );
       expect(header.style.visibility).toBe('hidden');
 
       // Reset
       const sendResponse = vi.fn();
-      lastListener({ action: 'resetPageAfterCapture', scrollX: 0, scrollY: 0 }, {}, sendResponse);
+      lastListener(
+        { action: 'resetPageAfterCapture', scrollX: 0, scrollY: 0 },
+        EXT_SENDER,
+        sendResponse,
+      );
 
       expect(header.style.cssText).toBe(origHeaderCss);
       expect(sticky.style.cssText).toBe(origStickyCss);
@@ -232,7 +255,7 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
       try {
         vi.useFakeTimers();
         const sendResponse = vi.fn();
-        lastListener({ action: 'warmupPage' }, {}, sendResponse);
+        lastListener({ action: 'warmupPage' }, EXT_SENDER, sendResponse);
 
         vi.advanceTimersByTime(100);
         vi.advanceTimersByTime(100);
@@ -252,11 +275,15 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
       const header = document.getElementById('main-header')!;
       const origCss = header.style.cssText;
 
-      lastListener({ action: 'prepareSlice', stepIndex: 1, isLastStep: false }, {}, () => {});
+      lastListener(
+        { action: 'prepareSlice', stepIndex: 1, isLastStep: false },
+        EXT_SENDER,
+        () => {},
+      );
       expect(header.style.visibility).toBe('hidden');
 
       const sendResponse = vi.fn();
-      lastListener({ action: 'popSliceFixed' }, {}, sendResponse);
+      lastListener({ action: 'popSliceFixed' }, EXT_SENDER, sendResponse);
       expect(header.style.cssText).toBe(origCss);
       expect(sendResponse).toHaveBeenCalledWith({ success: true });
     });
@@ -328,7 +355,11 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
       const messageListeners = (chrome.runtime.onMessage.addListener as any).mock.calls;
       const lastListener = messageListeners[messageListeners.length - 1][0];
 
-      lastListener({ action: 'prepareSlice', stepIndex: 1, isLastStep: false }, {}, vi.fn());
+      lastListener(
+        { action: 'prepareSlice', stepIndex: 1, isLastStep: false },
+        EXT_SENDER,
+        vi.fn(),
+      );
 
       // Fixed header inside a shadow root is hidden exactly like a light-DOM header
       expect(shadowHeader.style.visibility).toBe('hidden');
@@ -337,7 +368,11 @@ describe('GoFullPage Industrial Full-Page Screenshot Engine', () => {
       // Fixed element inside a nested open shadow root is captured too
       expect(nestedFixed.style.visibility).toBe('hidden');
 
-      lastListener({ action: 'resetPageAfterCapture', scrollX: 0, scrollY: 0 }, {}, vi.fn());
+      lastListener(
+        { action: 'resetPageAfterCapture', scrollX: 0, scrollY: 0 },
+        EXT_SENDER,
+        vi.fn(),
+      );
 
       // StyleStack rollback restores shadow-DOM inline styles and preserves the original id
       expect(shadowHeader.style.cssText).toBe(origShadowHeaderCss);

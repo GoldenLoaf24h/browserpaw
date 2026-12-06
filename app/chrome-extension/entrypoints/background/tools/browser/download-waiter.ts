@@ -681,29 +681,3 @@ function observeScopedDownload(
       });
   });
 }
-
-/**
- * Polls chrome.downloads.search to resolve the full disk filepath of a download item.
- * Avoids returning a temporary or relative filename before Chrome has determined the target path.
- */
-export async function resolveDownloadedFilePath(
-  downloadId: number,
-  fallbackFilename: string,
-  maxWaitMs = 1500,
-): Promise<string> {
-  const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    try {
-      const [item] = await chrome.downloads.search({ id: downloadId });
-      if (item?.filename && item.filename.length > 0) {
-        return item.filename;
-      }
-    } catch {}
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  try {
-    const [item] = await chrome.downloads.search({ id: downloadId });
-    if (item?.filename) return item.filename;
-  } catch {}
-  return fallbackFilename;
-}

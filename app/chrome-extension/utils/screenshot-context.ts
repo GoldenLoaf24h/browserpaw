@@ -109,15 +109,19 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved?.addListener) {
 export const screenshotContextManager = {
   async ensureHydrated(force = false): Promise<void> {
     if (force) {
+      clearGeneration += 1;
       hydrated = false;
       hydratePromise = null;
       locallyModifiedTabs.clear();
     }
     if (hydrated) return;
     if (!hydratePromise) {
-      hydratePromise = hydrateFromSessionStorage().finally(() => {
-        hydratePromise = null;
+      const hydration = hydrateFromSessionStorage().finally(() => {
+        if (hydratePromise === hydration) {
+          hydratePromise = null;
+        }
       });
+      hydratePromise = hydration;
     }
     await hydratePromise;
   },

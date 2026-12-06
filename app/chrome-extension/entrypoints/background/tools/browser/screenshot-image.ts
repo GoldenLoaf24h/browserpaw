@@ -10,6 +10,56 @@ export { MAX_CANVAS_AREA, MAX_CANVAS_DIM } from '@/utils/image-utils';
 export const DEFAULT_SCREENSHOT_MAX_DIMENSION = 1568;
 export const DEFAULT_SCREENSHOT_MAX_PIXELS = 1_150_000;
 
+export interface BitmapCropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Clamp a physical-pixel crop rectangle to the decoded bitmap bounds.
+ * drawImage silently paints transparent pixels for out-of-bounds source
+ * rectangles, so callers must validate before cropping.
+ */
+export function clampBitmapCropRect(
+  rect: BitmapCropRect,
+  bitmap: { width: number; height: number },
+): BitmapCropRect {
+  const bitmapWidth = Number(bitmap?.width);
+  const bitmapHeight = Number(bitmap?.height);
+  if (
+    !Number.isFinite(bitmapWidth) ||
+    !Number.isFinite(bitmapHeight) ||
+    bitmapWidth <= 0 ||
+    bitmapHeight <= 0
+  ) {
+    throw new Error('Cannot crop screenshot: captured bitmap has invalid dimensions');
+  }
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height)
+  ) {
+    throw new Error('Cannot crop screenshot: crop rectangle contains non-finite values');
+  }
+  if (rect.width <= 0 || rect.height <= 0) {
+    throw new Error('Cannot crop screenshot: crop rectangle has zero or negative size');
+  }
+
+  const left = Math.max(0, Math.min(bitmapWidth, Math.round(rect.x)));
+  const top = Math.max(0, Math.min(bitmapHeight, Math.round(rect.y)));
+  const right = Math.max(0, Math.min(bitmapWidth, Math.round(rect.x + rect.width)));
+  const bottom = Math.max(0, Math.min(bitmapHeight, Math.round(rect.y + rect.height)));
+  if (right <= left || bottom <= top) {
+    throw new Error(
+      `Cannot crop screenshot: crop rectangle (${rect.x},${rect.y},${rect.width}x${rect.height}) does not intersect the captured image (${bitmapWidth}x${bitmapHeight})`,
+    );
+  }
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
 export function clampCanvasDimensions(
   width: number,
   height: number,

@@ -9,11 +9,6 @@ export const NATIVE_HOST = {
   DEFAULT_PORT: 12307,
 } as const;
 
-// Chrome Extension Icons
-export const ICONS = {
-  NOTIFICATION: 'icon/48.png',
-} as const;
-
 // Timeouts and Delays (in milliseconds)
 export const TIMEOUTS = {
   DEFAULT_WAIT: 1000,
@@ -52,25 +47,6 @@ export const SUCCESS_MESSAGES = {
   CONNECTION_ESTABLISHED: 'Connection established',
   SERVER_STARTED: 'Server started successfully',
   SERVER_STOPPED: 'Server stopped successfully',
-} as const;
-
-// File Extensions and MIME Types
-export const FILE_TYPES = {
-  STATIC_EXTENSIONS: [
-    '.css',
-    '.js',
-    '.png',
-    '.jpg',
-    '.jpeg',
-    '.gif',
-    '.svg',
-    '.ico',
-    '.woff',
-    '.woff2',
-    '.ttf',
-  ],
-  FILTERED_MIME_TYPES: ['text/html', 'text/css', 'text/javascript', 'application/javascript'],
-  IMAGE_FORMATS: ['png', 'jpeg'] as const,
 } as const;
 
 // Network Filtering

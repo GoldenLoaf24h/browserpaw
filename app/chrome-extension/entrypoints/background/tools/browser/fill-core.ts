@@ -326,6 +326,11 @@ async function runPhysicalFill(
   const sessionId = options.sessionId || options.sessionContext;
   const deadlineAt = options.deadlineAt;
   const signal = options.signal;
+  const dispatchState = {
+    textAttempted: false,
+    textDispatched: false,
+    enterDispatchAttempted: false,
+  };
   throwIfAborted(signal, 'before physical fill');
   const executeWithBudget = <R = any>(
     target: chrome.scripting.InjectionTarget,
@@ -410,7 +415,11 @@ async function runPhysicalFill(
   };
   const raceInput = <T = any>(_targetTabId: number, method: string, params: object) => {
     throwIfAborted(signal, `before ${method}`);
-    assertBudget(deadlineAt, `before ${method}`);
+    assertBudget(
+      deadlineAt,
+      `before ${method}`,
+      dispatchState.textAttempted ? 'unknown' : 'not_started',
+    );
     return raceCdp<T>(tabId, method, params, nestedTimeout(deadlineAt));
   };
   throwIfAborted(signal, 'before fill resolution');
@@ -423,11 +432,26 @@ async function runPhysicalFill(
       ? target
       : parseInt(target, 10)
     : undefined;
-  const explicitSelector = options.selector;
+  const explicitSelector = options.selector?.trim() || undefined;
   const isExplicitRef = typeof target === 'string' && /^(?:ref_|e)\d+$/i.test(target);
   const effectiveSelector =
     explicitSelector || (!isNumericIndex && !isExplicitRef ? String(target) : undefined);
   const selectorOrRef = !isNumericIndex ? String(target) : effectiveSelector;
+  const blockedFill = (message: string, path?: string): PhysicalFillResult => ({
+    success: false,
+    committed: false,
+    index: numericIndex,
+    ref: options.target,
+    selector: selectorOrRef,
+    filledText: '',
+    isTrusted: false,
+    method: 'cdp_native',
+    status: 'blocked',
+    retry: false,
+    error: message,
+    diagnostics: message,
+    resolutionPath: path,
+  });
 
   let targetX: number | undefined;
   let targetY: number | undefined;
@@ -595,6 +619,57 @@ async function runPhysicalFill(
       targetX = loc.x;
       targetY = loc.y;
       resolutionPath = loc.resolutionPath || 'unified_locator';
+    }
+  }
+
+  if (
+    numericIndex !== undefined &&
+    numericIndex > 0 &&
+    explicitSelector &&
+    coords?.success &&
+    resolutionPath !== 'selector_drift_recovery'
+  ) {
+    let selectorLoc: Awaited<ReturnType<typeof resolveTargetLocation>>;
+    try {
+      selectorLoc = await resolveTargetLocation(tabId, {
+        selector: explicitSelector,
+        preferComposer,
+        frameId: options.frameId,
+      });
+    } catch (error) {
+      rethrowIfDeadlineOrUncertain(error, deadlineAt, 'during index/selector agreement check');
+      return blockedFill(
+        `Index [${numericIndex}] and selector "${explicitSelector}" could not be reconciled: ${formatErrorForAgent(error, { maxFrames: 0 })}`,
+        'index_selector_mismatch',
+      );
+    }
+    if (!selectorLoc.success) {
+      return blockedFill(
+        `Index [${numericIndex}] and selector "${explicitSelector}" could not be reconciled: ${selectorLoc.error || 'selector did not resolve'}; no text was dispatched`,
+        'index_selector_mismatch',
+      );
+    }
+    const sameFrame =
+      selectorLoc.frameId === undefined ||
+      targetFrameId === undefined ||
+      selectorLoc.frameId === targetFrameId;
+    const selectorHasIndex = typeof selectorLoc.index === 'number' && selectorLoc.index > 0;
+    const sameIndex = selectorHasIndex && selectorLoc.index === numericIndex;
+    const samePoint =
+      typeof targetX === 'number' &&
+      typeof targetY === 'number' &&
+      Number.isFinite(selectorLoc.x) &&
+      Number.isFinite(selectorLoc.y) &&
+      Math.abs(selectorLoc.x - targetX) <= 2 &&
+      Math.abs(selectorLoc.y - targetY) <= 2;
+    // When the selector resolves to an index it must match the requested index
+    // exactly; matching only coordinates can sneak an overlay / label mismatch
+    // through. Coordinate agreement is the fallback only when no index exists.
+    if (!sameFrame || (selectorHasIndex ? !sameIndex : !samePoint)) {
+      return blockedFill(
+        `Index [${numericIndex}] and selector "${explicitSelector}" resolve to different elements${selectorLoc.index !== undefined ? ` (selector index [${selectorLoc.index}])` : ''}; no text was dispatched`,
+        'index_selector_mismatch',
+      );
     }
   }
 
@@ -879,8 +954,6 @@ async function runPhysicalFill(
       (coords.value === undefined && (!coords.text || coords.text.trim() === ''));
 
     let verification: any = null;
-    let textWasDispatched = false;
-    let textDispatchAttempted = false;
 
     // Phase M1 Instantaneous Occlusion Circuit Breaker & Live Target Re-resolution
     if (numericIndex !== undefined && numericIndex > 0) {
@@ -1057,14 +1130,14 @@ async function runPhysicalFill(
         if (clear === true || (clear !== false && !isKnownEmpty)) {
           await dispatchNativeSelectAll(tabId, nestedTimeout(deadlineAt));
           if (!textToFill) {
-            textDispatchAttempted = true;
+            dispatchState.textAttempted = true;
             await raceInput(tabId, 'Input.dispatchKeyEvent', {
               type: 'rawKeyDown',
               windowsVirtualKeyCode: 8,
               key: 'Backspace',
               code: 'Backspace',
             });
-            textWasDispatched = true;
+            dispatchState.textDispatched = true;
             await raceInput(tabId, 'Input.dispatchKeyEvent', {
               type: 'keyUp',
               windowsVirtualKeyCode: 8,
@@ -1076,9 +1149,9 @@ async function runPhysicalFill(
 
         // Whole-text insertion preserves linebreaks without triggering Enter handlers.
         if (textToFill) {
-          textDispatchAttempted = true;
+          dispatchState.textAttempted = true;
           await raceInput(tabId, 'Input.insertText', { text: String(textToFill) });
-          textWasDispatched = true;
+          dispatchState.textDispatched = true;
         }
 
         // Settle React/Vue microtasks
@@ -1144,23 +1217,53 @@ async function runPhysicalFill(
 
         // pressEnter if requested
         if (pressEnter) {
-          assertBudget(deadlineAt, 'before pressEnter mutation');
-          await raceInput(tabId, 'Input.dispatchKeyEvent', {
-            type: 'keyDown',
-            key: 'Enter',
-            code: 'Enter',
-            text: '\r',
-            unmodifiedText: '\r',
-            windowsVirtualKeyCode: 13,
-            nativeVirtualKeyCode: 13,
-          });
-          await raceInput(tabId, 'Input.dispatchKeyEvent', {
-            type: 'keyUp',
-            key: 'Enter',
-            code: 'Enter',
-            windowsVirtualKeyCode: 13,
-            nativeVirtualKeyCode: 13,
-          });
+          assertBudget(
+            deadlineAt,
+            'before pressEnter mutation',
+            dispatchState.textAttempted ? 'unknown' : 'not_started',
+          );
+          dispatchState.enterDispatchAttempted = true;
+          let keyDownError: unknown;
+          let keyUpError: unknown;
+          try {
+            await raceInput(tabId, 'Input.dispatchKeyEvent', {
+              type: 'keyDown',
+              key: 'Enter',
+              code: 'Enter',
+              text: '\r',
+              unmodifiedText: '\r',
+              windowsVirtualKeyCode: 13,
+              nativeVirtualKeyCode: 13,
+            });
+          } catch (error) {
+            keyDownError = error;
+          } finally {
+            try {
+              // Cleanup must run even after an abort/deadline. Use a direct CDP
+              // race rather than raceInput so budget checks cannot skip keyUp.
+              await raceCdp(
+                tabId,
+                'Input.dispatchKeyEvent',
+                {
+                  type: 'keyUp',
+                  key: 'Enter',
+                  code: 'Enter',
+                  windowsVirtualKeyCode: 13,
+                  nativeVirtualKeyCode: 13,
+                },
+                1000,
+              );
+            } catch (error) {
+              keyUpError = error;
+            }
+          }
+          if (keyDownError) {
+            if (keyUpError) {
+              console.warn('Enter keyUp cleanup failed after keyDown error:', keyUpError);
+            }
+            throw keyDownError;
+          }
+          if (keyUpError) throw keyUpError;
         }
       });
 
@@ -1254,7 +1357,7 @@ async function runPhysicalFill(
         }
         throw cdpErr;
       }
-      if (textDispatchAttempted && !textWasDispatched) {
+      if (dispatchState.textAttempted && !dispatchState.textDispatched) {
         const diagnostics = formatErrorForAgent(cdpErr, { maxFrames: 0 });
         return {
           success: false,
@@ -1272,7 +1375,7 @@ async function runPhysicalFill(
           resolutionPath,
         };
       }
-      if (textWasDispatched) {
+      if (dispatchState.textDispatched) {
         const observedLength =
           typeof verification?.currentValue === 'string'
             ? verification.currentValue.length
@@ -1293,6 +1396,27 @@ async function runPhysicalFill(
           resolutionPath,
         };
       }
+      if (dispatchState.enterDispatchAttempted) {
+        // Enter was already dispatched (or its keyUp failed); a synthetic
+        // inPageFillIndex(..., pressEnter) retry would press Enter a second
+        // time. Fail closed instead of double-submitting.
+        const diagnostics = formatErrorForAgent(cdpErr, { maxFrames: 0 });
+        return {
+          success: false,
+          committed: false,
+          index: numericIndex,
+          ref: options.target,
+          selector: selectorOrRef,
+          filledText: textToFill,
+          isTrusted: false,
+          method: 'cdp_native',
+          status: 'unknown',
+          retry: false,
+          error: `Enter was dispatched but its outcome is unknown: ${diagnostics}; inspect the page before retrying`,
+          diagnostics,
+          resolutionPath,
+        };
+      }
       console.warn(
         `[performPhysicalFill] CDP native fill failed on target [${target}], falling back to inPageFillIndex:`,
         cdpErr,
@@ -1301,7 +1425,7 @@ async function runPhysicalFill(
   }
 
   // Acknowledged and uncertain edits are both terminal. Only native preparation can fall back.
-  if (!filledViaCdp && numericIndex !== undefined) {
+  if (!filledViaCdp && numericIndex !== undefined && !dispatchState.enterDispatchAttempted) {
     outcome = {
       ...(await fillIndexedControl(numericIndex, targetFrameId, pressEnter)),
       method: 'synthetic_inpage',

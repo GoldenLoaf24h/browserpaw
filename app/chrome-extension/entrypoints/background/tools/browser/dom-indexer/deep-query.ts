@@ -261,34 +261,13 @@ function querySelectorAllDeepSingle(
       } catch {}
     }
 
-    let allEls: NodeListOf<Element>;
-    try {
-      allEls = currentRoot.querySelectorAll('*');
-    } catch {
-      return;
-    }
-
-    if (!firstOnly) {
-      if (isWildcard) {
-        for (let i = 0; i < allEls.length; i++) {
-          pushResult(allEls[i]);
-        }
-      } else {
-        try {
-          const matches = currentRoot.querySelectorAll(selector);
-          for (let i = 0; i < matches.length; i++) {
-            pushResult(matches[i]);
-          }
-        } catch {}
-      }
-    }
-
-    for (let i = 0; i < allEls.length; i++) {
-      const el = allEls[i];
+    // Descend into shadow roots / slot assignments for a single element. Returns
+    // true once a first-only match is found so callers can stop early.
+    const visitElement = (el: Element): boolean => {
       const shadow = shadowFor(el);
       if (shadow) {
         search(shadow);
-        if (firstOnly && results.length > 0) return;
+        if (firstOnly && results.length > 0) return true;
       }
       if (
         (el.tagName === 'SLOT' || el.tagName === 'slot') &&
@@ -297,10 +276,53 @@ function querySelectorAllDeepSingle(
         try {
           for (const assigned of (el as HTMLSlotElement).assignedElements({ flatten: true })) {
             inspectSlotted(assigned);
-            if (firstOnly && results.length > 0) return;
+            if (firstOnly && results.length > 0) return true;
           }
         } catch {}
       }
+      return false;
+    };
+
+    // First-only fast path: a light-DOM miss normally still materializes a full
+    // '*'-NodeList just to discover shadow hosts. Walk elements lazily instead so
+    // a large document is not scanned twice.
+    if (firstOnly) {
+      const ownerDoc = (currentRoot as any).ownerDocument || (currentRoot as Document);
+      if (!ownerDoc || typeof ownerDoc.createTreeWalker !== 'function') return;
+      const walker = ownerDoc.createTreeWalker(
+        currentRoot as unknown as Node,
+        1 /* NodeFilter.SHOW_ELEMENT */,
+      );
+      let node: Node | null = walker.nextNode();
+      while (node) {
+        if (visitElement(node as Element)) return;
+        node = walker.nextNode();
+      }
+      return;
+    }
+
+    let allEls: NodeListOf<Element>;
+    try {
+      allEls = currentRoot.querySelectorAll('*');
+    } catch {
+      return;
+    }
+
+    if (isWildcard) {
+      for (let i = 0; i < allEls.length; i++) {
+        pushResult(allEls[i]);
+      }
+    } else {
+      try {
+        const matches = currentRoot.querySelectorAll(selector);
+        for (let i = 0; i < matches.length; i++) {
+          pushResult(matches[i]);
+        }
+      } catch {}
+    }
+
+    for (let i = 0; i < allEls.length; i++) {
+      if (visitElement(allEls[i])) return;
     }
   }
 

@@ -5,7 +5,6 @@ import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES, formatErrorForAgent, type CaptureNetworkOptions } from 'chrome-mcp-shared';
 import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
 import {
-  raceCdp,
   DialogOpenedError,
   createDialogInterruptResponse,
   StalePageError,
@@ -18,7 +17,6 @@ import {
   captureGoalObservation,
 } from '@/utils/delta-helper';
 import { tabFaviconManager } from './tab-favicon';
-import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
 import { performPhysicalFill } from './fill-core';
 import { attachActionReceipt } from '@/utils/action-receipt';
 import {

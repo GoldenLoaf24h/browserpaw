@@ -305,12 +305,6 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
         let recordedLocator: RecordedLocator | undefined;
         let recordedClickDelivered = false;
 
-        let isMac = false;
-        try {
-          const platform = await chrome.runtime.getPlatformInfo();
-          isMac = platform?.os === 'mac';
-        } catch {}
-
         const preSignature = await sampleActionSignature(tabId);
 
         await ensureSnapshotBaseline(tabId, args.includeDelta);
@@ -912,7 +906,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                       success: false,
                       error: 'Field locator failed: missing ref, index, or selector',
                     });
-                    continue;
+                    break;
                   }
                   if (f > 0) {
                     // Dynamic settling: allow framework DOM mutations / re-render from previous field to settle
@@ -937,10 +931,18 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                         (args as any)?.deadlineAt ??
                         (args as any)?.deadline,
                     });
+                    const fieldStatus =
+                      fillRes.status === 'unknown' ||
+                      fillRes.interaction?.execution?.status === 'unknown' ||
+                      fillRes.submitResult?.status === 'unknown'
+                        ? 'unknown'
+                        : undefined;
+                    const fieldSuccess =
+                      fillRes.success && fillRes.committed !== false && fieldStatus !== 'unknown';
                     fillFormResults.push({
                       fieldIndex: f,
-                      success: fillRes.success && fillRes.committed !== false,
-                      status: fillRes.submitResult?.status === 'unknown' ? 'unknown' : undefined,
+                      success: fieldSuccess,
+                      status: fieldStatus,
                       committed: fillRes.committed,
                       ref: field.ref ?? field.index,
                       selector: field.selector,
@@ -949,6 +951,9 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                       ...(fillRes.interaction ? { interaction: fillRes.interaction } : {}),
                       error: fillRes.error || fillRes.diagnostics,
                     });
+                    if (!fieldSuccess || fieldStatus === 'unknown') {
+                      break;
+                    }
                   } catch (fillErr) {
                     if (fillErr instanceof BatchDocumentChangedError) {
                       throw Object.assign(fillErr, { output: { fields: fillFormResults } });
@@ -960,13 +965,19 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                     if (isCdpOutcomeUncertainError(fillErr)) {
                       throw fillErr;
                     }
+                    const fillErrUnknown =
+                      Boolean(fillErr) &&
+                      typeof fillErr === 'object' &&
+                      (fillErr as { status?: unknown }).status === 'unknown';
                     fillFormResults.push({
                       fieldIndex: f,
                       success: false,
+                      status: fillErrUnknown ? 'unknown' : undefined,
                       ref: field.ref ?? field.index,
                       selector: field.selector,
                       error: String(fillErr instanceof Error ? fillErr.message : fillErr),
                     });
+                    break;
                   }
                 }
                 const allFieldsPassed = fillFormResults.every((r) => r.success);
@@ -1103,8 +1114,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                     actionNote: scrollNote,
                   });
                   await cdpSessionManager.withSession(tabId, 'batch-actions-scroll', async () => {
-                    const STEPS = Math.abs(deltaY || deltaX) > 400 ? 14 : 10;
-                    const stepDelayMs = 18;
+                    const STEPS = Math.abs(deltaY || deltaX) > 400 ? 6 : 4;
+                    const stepDelayMs = 8;
                     let accumulatedX = 0;
                     let accumulatedY = 0;
                     for (let s = 1; s <= STEPS; s++) {
@@ -1152,7 +1163,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                   });
                   await new Promise((r) => setTimeout(r, 120));
                 } else {
-                  await new Promise((r) => setTimeout(r, 60));
+                  await new Promise((r) => setTimeout(r, 40));
                 }
                 stepOutput = {
                   scrolled: amount,

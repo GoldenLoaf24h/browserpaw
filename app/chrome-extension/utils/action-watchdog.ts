@@ -249,7 +249,10 @@ export function inPageWaitForDOMSettle(
 
     const settleFromQuietWindow = () => {
       if (isAutocomplete) return;
-      if (frames >= 2 || typeof requestAnimationFrame !== 'function') {
+      const hiddenTab = typeof document !== 'undefined' && (document as Document).hidden === true;
+      const rafUnavailable = typeof requestAnimationFrame !== 'function';
+      const rafStalled = frames === 0 && mutationCount === 0;
+      if (frames >= 2 || rafUnavailable || hiddenTab || rafStalled) {
         done(true);
       }
     };
@@ -313,12 +316,21 @@ export async function waitForPageSettle(
   const quietPeriodMs = Math.max(35, Math.min(options?.quietPeriodMs ?? 100, 2000));
   const adaptiveMs = options?.adaptiveMs !== undefined ? options.adaptiveMs : 30;
 
-  // Retrieve 100% accurate in-flight request status via CDP session manager Network tracking
+  // Retrieve in-flight request status via CDP session manager Network tracking.
+  // Query immediately: the action has already been dispatched, so an artificial
+  // 40ms sleep only delays every settled action.
   let hasActiveNet = options?.hasActiveRequests;
-  if (hasActiveNet === undefined) {
-    await new Promise((r) => setTimeout(r, 40));
+  let cdpSessionManager: typeof CDPSessionManagerInstance | null = null;
+  const readInFlight = (): boolean => {
     try {
-      const cdpSessionManager = await getCdpSessionManager();
+      return cdpSessionManager?.hasInFlightRequests(tabId) ?? false;
+    } catch {
+      return false;
+    }
+  };
+  if (hasActiveNet === undefined) {
+    try {
+      cdpSessionManager = await getCdpSessionManager();
       hasActiveNet = cdpSessionManager.hasInFlightRequests(tabId);
     } catch {
       hasActiveNet = false;
@@ -327,13 +339,9 @@ export async function waitForPageSettle(
 
   // If there are active in-flight requests, wait for them to reach quiescence before DOM settle
   if (hasActiveNet) {
-    await waitForNetworkQuiescence(tabId, Math.min(timeoutMs, 1000));
-    try {
-      const cdpSessionManager = await getCdpSessionManager();
-      hasActiveNet = cdpSessionManager.hasInFlightRequests(tabId);
-    } catch {
-      hasActiveNet = false;
-    }
+    // The request is already in flight, so the initial grace period is redundant.
+    await waitForNetworkQuiescence(tabId, Math.min(timeoutMs, 1000), 25, 120, 0);
+    hasActiveNet = readInFlight();
   }
 
   try {
@@ -366,6 +374,17 @@ export async function waitForPageSettle(
         networkSettled: !hasActiveNet,
         error: 'DOM settle observation returned an invalid settled state',
       };
+    }
+    // A fetch/XHR can start while the in-page DOM observer is running. Re-check
+    // once after settling instead of paying a fixed pre-settle sleep.
+    if (options?.hasActiveRequests === undefined && !hasActiveNet) {
+      try {
+        cdpSessionManager ??= await getCdpSessionManager();
+        if (cdpSessionManager.hasInFlightRequests(tabId)) {
+          await waitForNetworkQuiescence(tabId, Math.min(timeoutMs, 1000), 25, 120, 0);
+          hasActiveNet = cdpSessionManager.hasInFlightRequests(tabId);
+        }
+      } catch {}
     }
     settleRes.networkSettled = !hasActiveNet;
 
@@ -418,10 +437,9 @@ export async function waitForNetworkQuiescence(
     }
     await cdpSessionManager.enableNetworkDomain(tabId).catch(() => {});
 
-    // Brief initial grace delay allowing asynchronous onClick/mutation handlers
-    // to dispatch fetch/XHR network requests to Chromium
-    if (initialGraceMs > 0) {
-      await new Promise((r) => setTimeout(r, initialGraceMs));
+    const graceMs = Math.max(0, Math.min(initialGraceMs, maxWaitMs));
+    if (graceMs > 0) {
+      await new Promise((r) => setTimeout(r, graceMs));
     }
 
     // Fast path: if zero in-flight requests exist after initial grace, return immediately
@@ -429,36 +447,80 @@ export async function waitForNetworkQuiescence(
       return true;
     }
 
-    const deadline = Date.now() + Math.max(0, maxWaitMs - initialGraceMs);
-    let consecutiveQuietStart = 0;
+    const deadline = Date.now() + Math.max(0, maxWaitMs - graceMs);
+    return await new Promise<boolean>((resolve) => {
+      let done = false;
+      let quietStartedAt = 0;
+      let quietTimer: any = null;
+      let deadlineTimer: any = null;
+      let fallbackTimer: any = null;
 
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
-      const hasReq = cdpSessionManager.hasInFlightRequests(tabId);
-      if (hasReq) {
-        consecutiveQuietStart = 0;
-      } else {
-        if (consecutiveQuietStart === 0) {
-          consecutiveQuietStart = Date.now();
-        } else if (Date.now() - consecutiveQuietStart >= quietSlidingWindowMs) {
-          return true; // Successfully sustained zero active requests for quietSlidingWindowMs
+      const cleanup = () => {
+        if (quietTimer) clearTimeout(quietTimer);
+        if (deadlineTimer) clearTimeout(deadlineTimer);
+        if (fallbackTimer) clearInterval(fallbackTimer);
+        try {
+          cdpSessionManager.removeCdpEventObserver?.(observer);
+        } catch {}
+      };
+
+      const finish = (value: boolean) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve(value);
+      };
+
+      const evaluate = () => {
+        if (done) return;
+        const now = Date.now();
+        if (now >= deadline) {
+          finish(!cdpSessionManager.hasInFlightRequests(tabId));
+          return;
         }
-      }
-    }
-    return !cdpSessionManager.hasInFlightRequests(tabId);
+        if (cdpSessionManager.hasInFlightRequests(tabId)) {
+          quietStartedAt = 0;
+          if (quietTimer) {
+            clearTimeout(quietTimer);
+            quietTimer = null;
+          }
+          return;
+        }
+        if (quietStartedAt === 0) quietStartedAt = now;
+        const remaining = quietSlidingWindowMs - (now - quietStartedAt);
+        if (remaining <= 0) {
+          finish(true);
+          return;
+        }
+        if (!quietTimer) {
+          quietTimer = setTimeout(() => {
+            quietTimer = null;
+            evaluate();
+          }, remaining);
+        }
+      };
+
+      // CDP loadingFinished/loadingFailed events wake the waiter immediately.
+      // The interval is only a safety net for missed/unsupported events.
+      const observer = (observedTabId: number, method: string) => {
+        if (observedTabId !== tabId) return;
+        if (
+          method === 'Network.requestWillBeSent' ||
+          method === 'Network.loadingFinished' ||
+          method === 'Network.loadingFailed'
+        ) {
+          evaluate();
+        }
+      };
+
+      try {
+        cdpSessionManager.addCdpEventObserver?.(observer);
+      } catch {}
+      deadlineTimer = setTimeout(() => evaluate(), Math.max(0, deadline - Date.now()));
+      fallbackTimer = setInterval(evaluate, Math.max(100, pollIntervalMs));
+      evaluate();
+    });
   } catch {
     return true;
-  }
-}
-
-/**
- * Helper to check in-flight network requests for a tab via CDP session manager.
- */
-export async function hasActiveNetworkRequests(tabId: number): Promise<boolean> {
-  try {
-    const cdpSessionManager = await getCdpSessionManager();
-    return cdpSessionManager.hasInFlightRequests(tabId);
-  } catch {
-    return false;
   }
 }

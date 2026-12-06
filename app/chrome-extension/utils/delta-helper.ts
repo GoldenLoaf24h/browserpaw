@@ -34,16 +34,15 @@ async function fetchCurrentDomElements(tabId: number): Promise<{
   elements: any[];
   coverage: NonNullable<DomDiffResult['coverage']>;
 } | null> {
-  const results = await executeInPage<PrunedDOMTreeResult>(
-    { tabId, allFrames: true },
-    'inPageDOMPruner',
-    [
+  const [results, tab] = await Promise.all([
+    executeInPage<PrunedDOMTreeResult>({ tabId, allFrames: true }, 'inPageDOMPruner', [
       {
         viewportThreshold: 1000,
         highlight: false,
       },
-    ],
-  );
+    ]),
+    chrome.tabs.get(tabId).catch(() => null),
+  ]);
 
   if (!results || results.length === 0) return null;
 
@@ -54,7 +53,6 @@ async function fetchCurrentDomElements(tabId: number): Promise<{
     }
   }
 
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
   const successfulFrames = results.filter(
     (frame) => frame.result && !(frame.result as any).isErrorPage,
   ).length;
@@ -237,22 +235,21 @@ export async function captureChainedSnapshot(
   const maxItems = options?.maxItems ?? 10;
   const delayMs = options?.delayMs ?? 100;
 
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  const currentUrl = tab?.url || previousUrl;
+  if (delayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
 
-  const delta = await captureDeltaIfRequested(tabId, true, delayMs);
-
-  let activeElInfo: any = {};
-  try {
-    const activeRes = await executeInPage(
+  const [delta, activeRes, tab] = await Promise.all([
+    captureDeltaIfRequested(tabId, true, 0),
+    executeInPage(
       options?.frameId !== undefined ? { tabId, frameIds: [options.frameId] } : { tabId },
       'inPageGetActiveElementSummary',
       [],
-    );
-    if (activeRes?.[0]?.result) {
-      activeElInfo = activeRes[0].result;
-    }
-  } catch {}
+    ).catch(() => null),
+    chrome.tabs.get(tabId).catch(() => null),
+  ]);
+  const currentUrl = tab?.url || previousUrl;
+  const activeElInfo: any = activeRes?.[0]?.result ?? {};
 
   return {
     summary: summarizeChainedSnapshot(previousUrl, currentUrl, delta, activeElInfo, maxItems),

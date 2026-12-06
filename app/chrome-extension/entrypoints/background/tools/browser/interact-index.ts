@@ -67,6 +67,31 @@ import {
   settleBrowserAction,
 } from './action-pipeline';
 
+const SHORT_HANDOVER_WINDOW_MS = 120;
+const FULL_HANDOVER_WINDOW_MS = 800;
+
+/**
+ * Links, explicit new-window targets, submit controls and inline navigation
+ * handlers can open a child tab after the click. Everything else only needs a
+ * short confirmation window; navigationWatch extends it if navigation starts.
+ */
+function isNavigationProneTarget(coord: any): boolean {
+  if (!coord || coord.success === false) return true;
+  const tag = String(coord.tagName || '').toLowerCase();
+  const role = String(coord.role || '').toLowerCase();
+  const attrs = coord.attributes || {};
+  if (attrs.target === '_blank' || attrs.formtarget === '_blank') return true;
+  if (role === 'link') return true;
+  if ((tag === 'a' || tag === 'area') && attrs.href !== undefined) return true;
+  if (tag === 'input' && (coord.inputType === 'submit' || coord.inputType === 'image')) {
+    return true;
+  }
+  if (tag === 'button' && String(attrs.type || '').toLowerCase() === 'submit') return true;
+  if (attrs.formaction !== undefined) return true;
+  const inlineHandler = `${attrs.onclick || ''} ${attrs.onmousedown || ''} ${attrs.onmouseup || ''}`;
+  return /window\.open|location\.(?:href|assign|replace)|\.submit\s*\(/i.test(inlineHandler);
+}
+
 export interface InteractIndexParams {
   expectedGuard?: unknown[];
   index?: number;
@@ -1183,13 +1208,27 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             : undefined;
 
         // Spend the existing popup detection window before sampling the current document.
-        const [networkResult, tabHandover] = await Promise.all([
+        const handoverWait = (async () => {
+          if (!handoverTracker) return null;
+          const fullWindow =
+            isNavigationProneTarget(coordResult) || Boolean(navigationWatch?.state);
+          const firstWindow = fullWindow ? FULL_HANDOVER_WINDOW_MS : SHORT_HANDOVER_WINDOW_MS;
+          const first = await handoverTracker.waitForHandover(firstWindow);
+          if (first || fullWindow || !navigationWatch?.state) return first;
+          return handoverTracker.waitForHandover(FULL_HANDOVER_WINDOW_MS - firstWindow);
+        })();
+        const [networkResult, initialHandover] = await Promise.all([
           netCapture.waitForResult(),
-          handoverTracker ? handoverTracker.waitForHandover(800) : null,
+          handoverWait,
         ]);
+        // The handover promise races the network/settle window. If a child tab
+        // appeared just after that race settled, probe once more without waiting.
+        const tabHandover =
+          initialHandover ?? (handoverTracker ? await handoverTracker.waitForHandover(0) : null);
+        let pendingTabState: chrome.tabs.Tab | null = null;
         if (navigationWatch) {
-          const pending = await chrome.tabs.get(tabId).catch(() => null);
-          await navigationWatch.waitForCommit(signal, pending?.pendingUrl);
+          pendingTabState = await chrome.tabs.get(tabId).catch(() => null);
+          await navigationWatch.waitForCommit(signal, pendingTabState?.pendingUrl);
         }
         const observedNavigation = navigationWatch?.state;
         const canObserve = observedNavigation?.status !== 'pending';
@@ -1209,7 +1248,10 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             ? await captureGoalObservation(tabId, args.sessionId || args.sessionContext)
             : undefined;
 
-        const updatedTab = await chrome.tabs.get(tabId).catch(() => null);
+        const updatedTab =
+          navigationWatch?.state?.status === 'committed'
+            ? await chrome.tabs.get(tabId).catch(() => null)
+            : (pendingTabState ?? (await chrome.tabs.get(tabId).catch(() => null)));
         const currentUrl = updatedTab?.url || previousUrl;
         const navigation = navigationWatch?.state;
         const navigationPending =

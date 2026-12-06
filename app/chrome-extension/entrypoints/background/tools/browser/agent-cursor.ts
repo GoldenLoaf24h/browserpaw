@@ -32,13 +32,62 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
 let lastGlobalCursorPosition: { x: number; y: number; timestamp: number } | null = null;
 const lastTabCursorPositions = new Map<number, { x: number; y: number; timestamp: number }>();
 
-export function getLastGlobalCursorPosition(): { x: number; y: number } | null {
-  if (!lastGlobalCursorPosition) return null;
-  if (Date.now() - lastGlobalCursorPosition.timestamp > 300_000) {
-    lastGlobalCursorPosition = null;
-    return null;
+type AgentCursorMode = 'off' | 'auto' | 'always';
+let cachedCursorMode: AgentCursorMode | null = null;
+let cursorModeLoadPromise: Promise<void> | null = null;
+const tabActiveState = new Map<number, boolean>();
+const activeTabByWindow = new Map<number, number>();
+let tabStateListenersFor: typeof chrome.tabs | null = null;
+
+function normalizeCursorMode(value: unknown): AgentCursorMode {
+  return value === 'off' || value === 'auto' || value === 'always' ? value : 'always';
+}
+
+async function loadCursorMode(): Promise<void> {
+  if (cachedCursorMode !== null || cursorModeLoadPromise) {
+    await cursorModeLoadPromise;
+    return;
   }
-  return { x: lastGlobalCursorPosition.x, y: lastGlobalCursorPosition.y };
+  const storage = typeof chrome !== 'undefined' ? chrome.storage?.local : undefined;
+  if (!storage?.get) return;
+  cursorModeLoadPromise = (async () => {
+    try {
+      const data = await storage.get('agentCursorMode');
+      cachedCursorMode = normalizeCursorMode(data?.agentCursorMode);
+    } catch {
+      cachedCursorMode = 'always';
+    }
+  })();
+  await cursorModeLoadPromise;
+}
+
+function ensureTabStateListeners(): void {
+  if (typeof chrome === 'undefined' || !chrome.tabs || tabStateListenersFor === chrome.tabs) {
+    return;
+  }
+  tabStateListenersFor = chrome.tabs;
+  chrome.tabs.onActivated?.addListener?.((activeInfo: { tabId: number; windowId: number }) => {
+    const previousActive = activeTabByWindow.get(activeInfo.windowId);
+    if (previousActive !== undefined && previousActive !== activeInfo.tabId) {
+      tabActiveState.set(previousActive, false);
+    }
+    activeTabByWindow.set(activeInfo.windowId, activeInfo.tabId);
+    tabActiveState.set(activeInfo.tabId, true);
+  });
+  chrome.tabs.onRemoved?.addListener?.((tabId: number) => {
+    tabActiveState.delete(tabId);
+    for (const [windowId, activeTab] of activeTabByWindow) {
+      if (activeTab === tabId) activeTabByWindow.delete(windowId);
+    }
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.storage?.onChanged?.addListener) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === 'local' && changes.agentCursorMode) {
+      cachedCursorMode = normalizeCursorMode(changes.agentCursorMode.newValue);
+    }
+  });
 }
 
 export function cleanupPendingArrivals(tabId: number): void {
@@ -211,6 +260,10 @@ export async function animateAgentCursor(
     return;
   }
 
+  await loadCursorMode();
+  if (cachedCursorMode === 'off') return;
+  ensureTabStateListeners();
+
   const roundedX = Math.round(x);
   const roundedY = Math.round(y);
   const prevPos = lastTabCursorPositions.get(tabId) || lastGlobalCursorPosition;
@@ -223,13 +276,25 @@ export async function animateAgentCursor(
   const shouldWait = options.waitForArrival !== false;
   const sendImmediate = options.immediate === true;
 
-  let isBackground = false;
-  try {
-    if (typeof chrome !== 'undefined' && chrome.tabs?.get) {
-      const tab = await chrome.tabs.get(tabId).catch(() => null);
-      isBackground = Boolean(tab && !tab.active);
-    }
-  } catch {}
+  let isBackground = tabActiveState.get(tabId) === false;
+  if (tabActiveState.get(tabId) === undefined) {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.tabs?.get) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (tab) {
+          isBackground = !tab.active;
+          tabActiveState.set(tabId, Boolean(tab.active));
+          if (typeof tab.windowId === 'number' && tab.active) {
+            const previousActive = activeTabByWindow.get(tab.windowId);
+            if (previousActive !== undefined && previousActive !== tabId) {
+              tabActiveState.set(previousActive, false);
+            }
+            activeTabByWindow.set(tab.windowId, tabId);
+          }
+        }
+      }
+    } catch {}
+  }
 
   const movePayload = {
     type: 'AGENT_CURSOR_MOVE',

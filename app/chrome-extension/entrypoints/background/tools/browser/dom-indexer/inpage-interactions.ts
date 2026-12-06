@@ -2,6 +2,7 @@ import { composedClosest, composedContains, composedParent, isCustomElement } fr
 import { getDeepActiveElement } from './composed-focus';
 import { querySelectorAllDeep } from './deep-query';
 import { actionPointForElement, extractElementLocationDetails } from './element-location';
+import { getFrameViewportOffset } from './frame-offset';
 import {
   derefElement,
   findIndexedElement,
@@ -770,31 +771,7 @@ export function inPageGetIndexCropRect(
 
   const rawRect = el.getBoundingClientRect();
 
-  let frameOffsetX = 0;
-  let frameOffsetY = 0;
-  try {
-    let curWin: Window = window;
-    while (curWin !== curWin.top) {
-      if (curWin.frameElement) {
-        const fEl = curWin.frameElement;
-        const fRect = fEl.getBoundingClientRect();
-        const parentWin = curWin.parent || fEl.ownerDocument?.defaultView || window;
-        const fStyle =
-          typeof parentWin.getComputedStyle === 'function'
-            ? parentWin.getComputedStyle(fEl)
-            : undefined;
-        const borderLeft = parseFloat(fStyle?.borderLeftWidth || '0') || 0;
-        const borderTop = parseFloat(fStyle?.borderTopWidth || '0') || 0;
-        const zoom = parseFloat((fStyle as any)?.zoom || '1') || 1;
-
-        frameOffsetX += (fRect.left + borderLeft) / zoom;
-        frameOffsetY += (fRect.top + borderTop) / zoom;
-        curWin = curWin.parent;
-      } else {
-        break;
-      }
-    }
-  } catch {}
+  const { x: frameOffsetX, y: frameOffsetY } = getFrameViewportOffset(window);
 
   // Micro-element adaptive expansion (Midscene-inspired expandSearchArea)
   // For small elements (< 100x100), expand to retain surrounding table headers, labels, and context

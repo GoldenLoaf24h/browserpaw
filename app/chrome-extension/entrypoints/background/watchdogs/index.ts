@@ -1,7 +1,7 @@
 import { BaseWatchdog } from './base-watchdog';
-import { dialogWatchdog, DialogWatchdog } from './dialog-watchdog';
-import { downloadsWatchdog, DownloadsWatchdog } from './downloads-watchdog';
-import { crashWatchdog, CrashWatchdog } from './crash-watchdog';
+import { dialogWatchdog } from './dialog-watchdog';
+import { downloadsWatchdog } from './downloads-watchdog';
+import { crashWatchdog } from './crash-watchdog';
 
 export * from './base-watchdog';
 export * from './dialog-watchdog';

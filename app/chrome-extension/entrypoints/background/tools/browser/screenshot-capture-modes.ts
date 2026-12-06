@@ -1,7 +1,13 @@
 import { TOOL_MESSAGE_TYPES } from '@/common/message-types';
 import { canvasToDataURL, createImageBitmapFromUrl, stitchImages } from '@/utils/image-utils';
+import { projectFramePoint } from '@/utils/frame-coordinates';
 import { executeInPage } from './in-page-engine';
-import { MAX_CANVAS_AREA, MAX_CANVAS_DIM, clampCanvasDimensions } from './screenshot-image';
+import {
+  MAX_CANVAS_AREA,
+  MAX_CANVAS_DIM,
+  clampBitmapCropRect,
+  clampCanvasDimensions,
+} from './screenshot-image';
 
 export const SCREENSHOT_CONSTANTS = {
   SCROLL_DELAY_MS: 350, // Time to wait after scroll for rendering and lazy loading
@@ -109,6 +115,137 @@ export interface ScreenshotPageDetails {
   currentScrollY: number;
 }
 
+export class ScreenshotRoiValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ScreenshotRoiValidationError';
+  }
+}
+
+export interface ResolvedRoiRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+function roiNumber(value: unknown, field: string): number {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) {
+    throw new ScreenshotRoiValidationError(`region ${field} must be a finite number`);
+  }
+  if (numeric < 0) {
+    throw new ScreenshotRoiValidationError(`region ${field} must not be negative`);
+  }
+  return numeric;
+}
+
+/**
+ * Resolve a caller-supplied ROI into a non-empty viewport-relative rectangle.
+ * Invalid, non-finite, negative, or entirely out-of-viewport inputs are
+ * rejected instead of silently falling back to a full viewport capture.
+ */
+export function resolveRoiCropRect(
+  roiInput: unknown,
+  viewport: { width: number; height: number },
+): ResolvedRoiRect {
+  const viewportWidth = Math.round(Number(viewport.width));
+  const viewportHeight = Math.round(Number(viewport.height));
+  if (
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(viewportHeight) ||
+    viewportWidth <= 0 ||
+    viewportHeight <= 0
+  ) {
+    throw new ScreenshotRoiValidationError('Cannot crop screenshot: invalid viewport dimensions');
+  }
+
+  let xmin: number;
+  let ymin: number;
+  let xmax: number;
+  let ymax: number;
+
+  if (Array.isArray(roiInput)) {
+    if (roiInput.length !== 4) {
+      throw new ScreenshotRoiValidationError(
+        'region array must contain exactly four numbers [ymin, xmin, ymax, xmax]',
+      );
+    }
+    const [a, b, c, d] = roiInput.map((value, index) =>
+      roiNumber(value, ['ymin', 'xmin', 'ymax', 'xmax'][index]),
+    );
+    let isYminFirst = true;
+    if ((a > viewportHeight || c > viewportHeight) && a <= viewportWidth && c <= viewportWidth) {
+      isYminFirst = false;
+    } else if (
+      (b > viewportHeight || d > viewportHeight) &&
+      b <= viewportWidth &&
+      d <= viewportWidth
+    ) {
+      isYminFirst = true;
+    }
+    const rawYmin = isYminFirst ? Math.min(a, c) : Math.min(b, d);
+    const rawYmax = isYminFirst ? Math.max(a, c) : Math.max(b, d);
+    const rawXmin = isYminFirst ? Math.min(b, d) : Math.min(a, c);
+    const rawXmax = isYminFirst ? Math.max(b, d) : Math.max(a, c);
+    const maxVal = Math.max(a, b, c, d);
+    if (maxVal <= 1.0 && maxVal > 0) {
+      xmin = rawXmin * viewportWidth;
+      xmax = rawXmax * viewportWidth;
+      ymin = rawYmin * viewportHeight;
+      ymax = rawYmax * viewportHeight;
+    } else if (maxVal <= 1000 && (rawYmax > viewportHeight || rawXmax > viewportWidth)) {
+      xmin = (rawXmin / 1000) * viewportWidth;
+      xmax = (rawXmax / 1000) * viewportWidth;
+      ymin = (rawYmin / 1000) * viewportHeight;
+      ymax = (rawYmax / 1000) * viewportHeight;
+    } else {
+      xmin = rawXmin;
+      xmax = rawXmax;
+      ymin = rawYmin;
+      ymax = rawYmax;
+    }
+  } else if (roiInput && typeof roiInput === 'object') {
+    const record = roiInput as Record<string, unknown>;
+    const rawX0 = record.x0 ?? record.xmin ?? record.left ?? 0;
+    const rawY0 = record.y0 ?? record.ymin ?? record.top ?? 0;
+    const rawX1 =
+      record.x1 ??
+      record.xmax ??
+      (typeof record.width === 'number' ? Number(rawX0) + record.width : viewportWidth);
+    const rawY1 =
+      record.y1 ??
+      record.ymax ??
+      (typeof record.height === 'number' ? Number(rawY0) + record.height : viewportHeight);
+    const x0 = roiNumber(rawX0, 'x0');
+    const y0 = roiNumber(rawY0, 'y0');
+    const x1 = roiNumber(rawX1, 'x1');
+    const y1 = roiNumber(rawY1, 'y1');
+    xmin = Math.min(x0, x1);
+    xmax = Math.max(x0, x1);
+    ymin = Math.min(y0, y1);
+    ymax = Math.max(y0, y1);
+  } else {
+    throw new ScreenshotRoiValidationError('region must be an object or a four-number array');
+  }
+
+  if (xmax <= xmin || ymax <= ymin) {
+    throw new ScreenshotRoiValidationError('region must have positive width and height');
+  }
+  if (xmin >= viewportWidth || ymin >= viewportHeight) {
+    throw new ScreenshotRoiValidationError('region does not intersect the viewport');
+  }
+
+  const x0 = Math.max(0, Math.min(viewportWidth, Math.round(xmin)));
+  const y0 = Math.max(0, Math.min(viewportHeight, Math.round(ymin)));
+  const x1 = Math.max(0, Math.min(viewportWidth, Math.round(xmax)));
+  const y1 = Math.max(0, Math.min(viewportHeight, Math.round(ymax)));
+  if (x1 <= x0 || y1 <= y0) {
+    throw new ScreenshotRoiValidationError('region does not intersect the viewport');
+  }
+  return { x0, y0, x1, y1 };
+}
+
 const PAGE_DETAILS_REQUIRED_FIELDS: Array<keyof ScreenshotPageDetails> = [
   'totalWidth',
   'totalHeight',
@@ -156,6 +293,7 @@ export async function captureElementScreenshot(
   options: ScreenshotToolParams,
   pageDpr: number,
   windowId?: number,
+  onTargetPositioned?: () => Promise<void>,
 ): Promise<{
   dataUrl: string;
   widthCss: number;
@@ -182,27 +320,102 @@ export async function captureElementScreenshot(
         outcome?.error || `Element with index [${options.targetIndex}] not found for screenshot`,
       );
     }
-    dpr = outcome.devicePixelRatio || pageDpr || 1;
+    dpr = pageDpr || outcome.devicePixelRatio || 1;
+    let rectCss = outcome.rect;
+    const frameId = typeof match?.frameId === 'number' ? match.frameId : 0;
+    if (frameId !== 0) {
+      // getBoundingClientRect is frame-local. The in-page crop helper adds only
+      // the offset it can reach before a cross-origin boundary, so subtract
+      // that offset and project the four corners through the CDP frame tree.
+      const coordinateResults = await executeInPage(
+        { tabId, frameIds: [frameId] },
+        'inPageGetElementCoordinates',
+        [options.targetIndex],
+      );
+      const coordinate = coordinateResults?.[0]?.result;
+      const frameOffsetX = Number(coordinate?.frameOffsetX);
+      const frameOffsetY = Number(coordinate?.frameOffsetY);
+      if (
+        !coordinate?.success ||
+        !Number.isFinite(frameOffsetX) ||
+        !Number.isFinite(frameOffsetY)
+      ) {
+        throw new Error(
+          `Cannot capture element [${options.targetIndex}]: failed to resolve iframe viewport offset`,
+        );
+      }
+      const localRect = {
+        x: rectCss.x - frameOffsetX,
+        y: rectCss.y - frameOffsetY,
+        width: rectCss.width,
+        height: rectCss.height,
+      };
+      const corners = [
+        { x: localRect.x, y: localRect.y },
+        { x: localRect.x + localRect.width, y: localRect.y },
+        { x: localRect.x, y: localRect.y + localRect.height },
+        { x: localRect.x + localRect.width, y: localRect.y + localRect.height },
+      ];
+      const projected = await Promise.all(
+        corners.map((point) => projectFramePoint(tabId, frameId, point)),
+      );
+      const left = Math.min(...projected.map((point) => point.x));
+      const top = Math.min(...projected.map((point) => point.y));
+      const right = Math.max(...projected.map((point) => point.x));
+      const bottom = Math.max(...projected.map((point) => point.y));
+      rectCss = { x: left, y: top, width: right - left, height: bottom - top };
+    }
     cropRectPx = {
-      x: Math.round(outcome.rect.x * dpr),
-      y: Math.round(outcome.rect.y * dpr),
-      width: Math.round(outcome.rect.width * dpr),
-      height: Math.round(outcome.rect.height * dpr),
+      x: Math.round(rectCss.x * dpr),
+      y: Math.round(rectCss.y * dpr),
+      width: Math.round(rectCss.width * dpr),
+      height: Math.round(rectCss.height * dpr),
     };
   } else {
+    if (typeof options.selector !== 'string' || !options.selector.trim()) {
+      throw new Error('Element screenshot requires a non-empty selector or targetIndex');
+    }
     const elementDetails = await transport.sendHelperMessage(tabId, {
       action: TOOL_MESSAGE_TYPES.SCREENSHOT_GET_ELEMENT_DETAILS,
       selector: options.selector,
     });
+    if (
+      !elementDetails ||
+      elementDetails.success === false ||
+      elementDetails.error ||
+      !elementDetails.rect
+    ) {
+      throw new Error(
+        elementDetails?.error ||
+          `Element with selector "${options.selector}" not found for screenshot`,
+      );
+    }
+    const rect = elementDetails.rect;
+    if (
+      !Number.isFinite(rect.x) ||
+      !Number.isFinite(rect.y) ||
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height)
+    ) {
+      throw new Error(
+        `Element with selector "${options.selector}" returned invalid bounds for screenshot`,
+      );
+    }
 
     dpr = elementDetails.devicePixelRatio || pageDpr || 1;
     const pad = Math.max(0, options.padding ?? 0);
     cropRectPx = {
-      x: Math.max(0, Math.round((elementDetails.rect.x - pad) * dpr)),
-      y: Math.max(0, Math.round((elementDetails.rect.y - pad) * dpr)),
-      width: Math.round((elementDetails.rect.width + pad * 2) * dpr),
-      height: Math.round((elementDetails.rect.height + pad * 2) * dpr),
+      x: Math.max(0, Math.round((rect.x - pad) * dpr)),
+      y: Math.max(0, Math.round((rect.y - pad) * dpr)),
+      width: Math.round((rect.width + pad * 2) * dpr),
+      height: Math.round((rect.height + pad * 2) * dpr),
     };
+  }
+
+  if (!(cropRectPx.width > 0) || !(cropRectPx.height > 0)) {
+    throw new Error(
+      `Cannot capture screenshot: the element has zero-size bounds (width=${cropRectPx.width}px, height=${cropRectPx.height}px). Select a visible element with non-zero dimensions.`,
+    );
   }
 
   // Re-align Set-of-Mark visual badges overlay after implicit scrollIntoView (for targetIndex and selector)
@@ -217,6 +430,13 @@ export async function captureElementScreenshot(
   // Small delay to ensure element is fully rendered after scrollIntoView
   await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
 
+  // The deliberate scrollIntoView above intentionally changes page and inner
+  // container scroll positions. Refresh the stability baseline before capture
+  // so only drift during the actual capture invalidates the screenshot.
+  if (onTargetPositioned) {
+    await onTargetPositioned();
+  }
+
   const targetTab = await Promise.resolve(
     typeof chrome !== 'undefined' && chrome.tabs?.get ? chrome.tabs.get(tabId) : null,
   ).catch(() => null);
@@ -229,13 +449,25 @@ export async function captureElementScreenshot(
     throw new Error('Failed to capture visible tab for element cropping');
   }
 
+  const rawImg = await createImageBitmapFromUrl(visibleCaptureDataUrl);
+  let sourceCrop = cropRectPx;
+  try {
+    sourceCrop = clampBitmapCropRect(cropRectPx, rawImg);
+  } catch (cropErr) {
+    // The decoded capture can be smaller than the CSS-space crop (stub bitmap
+    // or an under-reported capture size). Keep the requested rect so the output
+    // still follows the element bounds instead of failing the whole screenshot;
+    // partially out-of-bounds crops are still clamped above.
+    console.warn('Element crop exceeded captured bitmap bounds; using requested rect:', cropErr);
+  }
+
   // DPR 1:1 Normalization: enforce output dimensions to exact CSS pixel dimensions
   const zoom =
     typeof options.zoom === 'number' && Number.isFinite(options.zoom) && options.zoom > 0
       ? options.zoom
       : 1;
-  const baseWidth = Math.max(1, Math.round(cropRectPx.width / dpr));
-  const baseHeight = Math.max(1, Math.round(cropRectPx.height / dpr));
+  const baseWidth = Math.max(1, Math.round(sourceCrop.width / dpr));
+  const baseHeight = Math.max(1, Math.round(sourceCrop.height / dpr));
   const rawWidthCss = options.width ?? Math.round(baseWidth * zoom);
   const rawHeightCss = options.height ?? Math.round(baseHeight * zoom);
   const { width: finalWidthCss, height: finalHeightCss } = clampCanvasDimensions(
@@ -247,14 +479,13 @@ export async function captureElementScreenshot(
   const ctx = croppedCanvas.getContext('2d');
   if (!ctx) throw new Error('Failed to get 2D context from OffscreenCanvas');
 
-  const rawImg = await createImageBitmapFromUrl(visibleCaptureDataUrl);
   try {
     ctx.drawImage(
       rawImg,
-      cropRectPx.x,
-      cropRectPx.y,
-      cropRectPx.width,
-      cropRectPx.height,
+      sourceCrop.x,
+      sourceCrop.y,
+      sourceCrop.width,
+      sourceCrop.height,
       0,
       0,
       finalWidthCss,
@@ -269,16 +500,16 @@ export async function captureElementScreenshot(
     const dataUrl = await canvasToDataURL(croppedCanvas, mimeType, qualityFraction);
     let fullResolutionDataUrl: string | undefined;
     if (options.savePng === true || options.saveToDisk === true) {
-      const fullCrop = clampCanvasDimensions(cropRectPx.width, cropRectPx.height);
+      const fullCrop = clampCanvasDimensions(sourceCrop.width, sourceCrop.height);
       const fullCanvas = new OffscreenCanvas(fullCrop.width, fullCrop.height);
       const fullCtx = fullCanvas.getContext('2d');
       if (fullCtx) {
         fullCtx.drawImage(
           rawImg,
-          cropRectPx.x,
-          cropRectPx.y,
-          cropRectPx.width,
-          cropRectPx.height,
+          sourceCrop.x,
+          sourceCrop.y,
+          sourceCrop.width,
+          sourceCrop.height,
           0,
           0,
           fullCrop.width,
@@ -291,8 +522,8 @@ export async function captureElementScreenshot(
       dataUrl,
       widthCss: finalWidthCss,
       heightCss: finalHeightCss,
-      originX: Math.round(cropRectPx.x / dpr),
-      originY: Math.round(cropRectPx.y / dpr),
+      originX: Math.round(sourceCrop.x / dpr),
+      originY: Math.round(sourceCrop.y / dpr),
       originalCropWidth: baseWidth,
       originalCropHeight: baseHeight,
       ...(fullResolutionDataUrl ? { fullResolutionDataUrl } : {}),
@@ -330,10 +561,19 @@ export async function captureFullPageScreenshot(
     totalWidth: number;
     totalHeight: number;
     truncated: boolean;
-    truncationReason?: 'max_parts' | 'max_height' | 'viewport_width_only';
-    truncationReasons: Array<'max_parts' | 'max_height' | 'viewport_width_only'>;
+    truncationReason?: 'max_parts' | 'max_height' | 'viewport_width_only' | 'scroll_blocked';
+    truncationReasons: Array<'max_parts' | 'max_height' | 'viewport_width_only' | 'scroll_blocked'>;
   };
 }> {
+  if (options.maxHeight !== undefined) {
+    const configuredMaxHeight = Number(options.maxHeight);
+    if (!Number.isFinite(configuredMaxHeight) || configuredMaxHeight <= 0) {
+      throw new Error(
+        `maxHeight must be a finite positive number of pixels; received ${String(options.maxHeight)}`,
+      );
+    }
+  }
+
   // 1. Warmup page: quick down-and-up scroll to trigger lazy loading, IntersectionObserver & skeleton screens
   try {
     transport.logInfo('Warming up page for lazy loading and skeleton rendering...');
@@ -355,7 +595,7 @@ export async function captureFullPageScreenshot(
   let totalHeightCss = initialPageDetails.totalHeight;
 
   // Apply maximum height limit for infinite scroll pages
-  const maxHeightPx = options.maxHeight || SCREENSHOT_CONSTANTS.MAX_CAPTURE_HEIGHT_PX;
+  const maxHeightPx = options.maxHeight ?? SCREENSHOT_CONSTANTS.MAX_CAPTURE_HEIGHT_PX;
   let limitedHeightCss = Math.min(totalHeightCss, maxHeightPx / dpr);
 
   const totalWidthPx = totalWidthCss * dpr;
@@ -389,6 +629,8 @@ export async function captureFullPageScreenshot(
   let currentScrollYCss = 0;
   let capturedHeightPx = 0;
   let partIndex = 0;
+  let previousPartYOffsetPx: number | undefined;
+  let scrollBlocked = false;
 
   while (capturedHeightPx < totalHeightPx && partIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
     const isLastStep =
@@ -429,6 +671,19 @@ export async function captureFullPageScreenshot(
       }
     }
 
+    const yOffsetPx = currentScrollYCss * dpr;
+    if (
+      capturedParts.length > 0 &&
+      previousPartYOffsetPx !== undefined &&
+      Math.abs(yOffsetPx - previousPartYOffsetPx) <= SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE
+    ) {
+      scrollBlocked = true;
+      transport.logInfo(
+        `Scroll position did not advance (${currentScrollYCss}px); stopping full-page capture to avoid duplicate slices.`,
+      );
+      break;
+    }
+
     // 3. Prepare slice in DOM: GoFullPage StyleStack fixed header hiding / sticky conversion / bottom banner management
     // Executed AFTER scrolling so elements that become sticky/fixed on scroll are accurately detected and handled
     await transport
@@ -457,8 +712,8 @@ export async function captureFullPageScreenshot(
         : await chrome.tabs.captureVisibleTab({ format: 'png' });
     if (!dataUrl) throw new Error('captureVisibleTab returned empty during full page capture');
 
-    const yOffsetPx = currentScrollYCss * dpr;
     capturedParts.push({ dataUrl, y: yOffsetPx });
+    previousPartYOffsetPx = yOffsetPx;
 
     // 6. Immediately pop slice-specific fixed modifications so DOM returns to natural state before next scroll
     await transport
@@ -506,7 +761,12 @@ export async function captureFullPageScreenshot(
   transport.logInfo('Stitching image with canvas boundary safety...');
   const finalCanvas = await stitchImages(capturedParts, stitchWidthPx, actualCapturedHeightPx);
 
-  const truncationReasons: Array<'max_parts' | 'max_height' | 'viewport_width_only'> = [];
+  const truncationReasons: Array<
+    'max_parts' | 'max_height' | 'viewport_width_only' | 'scroll_blocked'
+  > = [];
+  if (scrollBlocked) {
+    truncationReasons.push('scroll_blocked');
+  }
   if (
     partIndex >= SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS &&
     capturedHeightPx < totalHeightPx - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE

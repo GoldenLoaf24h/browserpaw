@@ -167,41 +167,73 @@ export async function pressBatchKey(tabId: number, item: BatchActionItem, signal
         windowsVirtualKeyCode: vk,
       });
     } else {
+      const pressedModifiers: ModifierDef[] = [];
       let heldMask = 0;
-      for (const mod of modifierDefs) {
-        heldMask |= mod.mask;
+      let mainKeyDownAttempted = false;
+      try {
+        for (const mod of modifierDefs) {
+          pressedModifiers.push(mod);
+          heldMask |= mod.mask;
+          await raceCdpBatch(tabId, 'Input.dispatchKeyEvent', {
+            type: 'rawKeyDown',
+            key: mod.key,
+            code: mod.code,
+            windowsVirtualKeyCode: mod.vk,
+            modifiers: heldMask,
+          });
+        }
+        mainKeyDownAttempted = true;
         await raceCdpBatch(tabId, 'Input.dispatchKeyEvent', {
           type: 'rawKeyDown',
-          key: mod.key,
-          code: mod.code,
-          windowsVirtualKeyCode: mod.vk,
-          modifiers: heldMask,
+          key: keyDef.key,
+          code: keyDef.code,
+          windowsVirtualKeyCode: vk,
+          modifiers: modifiersMask,
         });
-      }
-      await raceCdpBatch(tabId, 'Input.dispatchKeyEvent', {
-        type: 'rawKeyDown',
-        key: keyDef.key,
-        code: keyDef.code,
-        windowsVirtualKeyCode: vk,
-        modifiers: modifiersMask,
-      });
-      await raceCdpBatch(tabId, 'Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key: keyDef.key,
-        code: keyDef.code,
-        windowsVirtualKeyCode: vk,
-        modifiers: modifiersMask,
-      });
-      for (let i = modifierDefs.length - 1; i >= 0; i--) {
-        const mod = modifierDefs[i];
         await raceCdpBatch(tabId, 'Input.dispatchKeyEvent', {
           type: 'keyUp',
-          key: mod.key,
-          code: mod.code,
-          windowsVirtualKeyCode: mod.vk,
-          modifiers: heldMask,
+          key: keyDef.key,
+          code: keyDef.code,
+          windowsVirtualKeyCode: vk,
+          modifiers: modifiersMask,
         });
-        heldMask &= ~mod.mask;
+        mainKeyDownAttempted = false;
+      } finally {
+        if (mainKeyDownAttempted) {
+          try {
+            await raceCdpBatch(tabId, 'Input.dispatchKeyEvent', {
+              type: 'keyUp',
+              key: keyDef.key,
+              code: keyDef.code,
+              windowsVirtualKeyCode: vk,
+              modifiers: modifiersMask,
+            });
+          } catch (keyUpErr) {
+            console.warn(
+              `Failed to release batch key ${keyDef.key} after dispatch failure:`,
+              keyUpErr,
+            );
+          }
+        }
+        for (let i = pressedModifiers.length - 1; i >= 0; i--) {
+          const mod = pressedModifiers[i];
+          try {
+            await raceCdpBatch(tabId, 'Input.dispatchKeyEvent', {
+              type: 'keyUp',
+              key: mod.key,
+              code: mod.code,
+              windowsVirtualKeyCode: mod.vk,
+              modifiers: heldMask,
+            });
+          } catch (releaseErr) {
+            console.warn(
+              `Failed to release batch modifier ${mod.key} after dispatch failure:`,
+              releaseErr,
+            );
+          } finally {
+            heldMask &= ~mod.mask;
+          }
+        }
       }
     }
   });
