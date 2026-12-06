@@ -30,6 +30,7 @@ export function installAccessibilityTreeHelper() {
 
   // Chrome message bridge for ping and tree generation
   chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+    if (!_sender || _sender.id !== chrome.runtime.id) return false;
     if (!request || typeof request !== 'object') return false;
     try {
       if (

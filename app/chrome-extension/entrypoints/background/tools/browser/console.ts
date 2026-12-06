@@ -8,10 +8,63 @@ import {
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
-import { consoleBuffer, BufferedConsoleMessage, BufferedConsoleException } from './console-buffer';
+import { consoleBuffer } from './console-buffer';
 import { isPopupUrl } from '@/utils/popup-guard';
+import { isErrorLevel, matchesPattern } from './console-shared';
+import { isSensitiveKey, sanitizeText, sanitizeValue } from '@/utils/output-sanitizer';
+import { scrubUrl } from '@/utils/url-sanitizer';
 
 const DEFAULT_MAX_MESSAGES = 100;
+const MAX_REDACTION_INPUT_CHARS = 16 * 1024;
+
+function redactConsoleText(text: string | undefined): string | undefined {
+  if (typeof text !== 'string' || !text) return text;
+  // Truncate before sanitization so very large log lines stay bounded; the
+  // regex/Base64 scans are linear but there is no reason to walk the whole tail.
+  const bounded =
+    text.length > MAX_REDACTION_INPUT_CHARS ? text.slice(0, MAX_REDACTION_INPUT_CHARS) : text;
+  return sanitizeText(bounded).text;
+}
+
+function redactConsoleValue(value: unknown): unknown {
+  return sanitizeValue(value).value;
+}
+
+/**
+ * Prepare a CDP RemoteObject console argument for redaction.
+ *
+ * `Runtime.consoleAPICalled` objects carry `objectId` (a live handle we must not
+ * keep) and `preview.properties` shaped as `{ name, value }`. `sanitizeValue`
+ * only looks at object keys, so a preview entry `{ name: 'password', value:
+ * 'hunter2' }` would leak the plaintext. Strip the handle, drop `customPreview`
+ * markup, and redact each previewed property by its declared name.
+ */
+export function sanitizeConsoleApiArg(arg: unknown): unknown {
+  if (!arg || typeof arg !== 'object') return arg;
+  const {
+    objectId: _objectId,
+    customPreview: _customPreview,
+    preview,
+    ...rest
+  } = arg as Record<string, unknown>;
+  if (preview && typeof preview === 'object') {
+    const { properties, ...previewRest } = preview as Record<string, unknown>;
+    if (Array.isArray(properties)) {
+      (previewRest as Record<string, unknown>).properties = properties.map((property) => {
+        if (!property || typeof property !== 'object') return property;
+        const entry = property as Record<string, unknown>;
+        const name = typeof entry.name === 'string' ? entry.name : '';
+        return name && isSensitiveKey(name) ? { ...entry, value: '<redacted>' } : entry;
+      });
+    }
+    return { ...rest, preview: previewRest };
+  }
+  return rest;
+}
+
+export function sanitizeConsoleApiArgs(args: unknown[]): unknown[] {
+  return args.map((arg) => sanitizeConsoleApiArg(arg));
+}
 
 type ConsoleMode = 'snapshot' | 'buffer' | 'stop';
 
@@ -96,16 +149,6 @@ function parseRegexPattern(pattern?: string): RegExp | undefined {
     const msg = e instanceof Error ? e.message : String(e);
     throw new Error(`Invalid regex pattern: ${msg}`);
   }
-}
-
-function matchesPattern(pattern: RegExp, text: string): boolean {
-  pattern.lastIndex = 0;
-  return pattern.test(text);
-}
-
-function isErrorLevel(level?: string): boolean {
-  const normalized = (level || '').toLowerCase();
-  return normalized === 'error' || normalized === 'assert';
 }
 
 function isSelectedLevel(level: string | undefined, levels?: string[]): boolean {
@@ -263,7 +306,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
             ? `Console buffer stopped for tab ${targetTabId}.`
             : `No console buffer was active for tab ${targetTabId}.`,
           tabId: targetTabId,
-          tabUrl: targetTab.url || '',
+          tabUrl: scrubUrl(targetTab.url || ''),
           tabTitle: targetTab.title || '',
           stopped,
           isCapturing: consoleBuffer.isCapturing(targetTabId),
@@ -665,24 +708,27 @@ class ConsoleTool extends BaseBrowserToolExecutor {
           const message: ConsoleMessage = {
             timestamp: entry.timestamp,
             level: entry.level || 'log',
-            text: entry.text || '',
+            text: redactConsoleText(entry.text || '') || '',
             source: entry.source,
-            url: entry.url,
+            url: entry.url ? scrubUrl(entry.url) : entry.url,
             lineNumber: entry.lineNumber,
           };
 
           if (entry.stackTrace) {
-            message.stackTrace = entry.stackTrace;
+            message.stackTrace = redactConsoleValue(entry.stackTrace);
           }
 
           if (entry.args && Array.isArray(entry.args)) {
-            message.args = entry.args;
-            // Attempt deep serialization for better fidelity
+            // Sanitize the CDP RemoteObjects first: strip objectId/customPreview and
+            // redact preview.properties by name, then run the generic redactor.
+            message.args = redactConsoleValue(sanitizeConsoleApiArgs(entry.args)) as any[];
+            // Attempt deep serialization for better fidelity. Use the raw args so
+            // the live objectId handles still resolve; the result is plain values.
             const serialized: any[] = [];
             for (const a of entry.args) {
               serialized.push(await serializeArg(a));
             }
-            message.argsSerialized = serialized;
+            message.argsSerialized = redactConsoleValue(serialized) as any[];
           }
 
           messages.push(message);
@@ -693,16 +739,18 @@ class ConsoleTool extends BaseBrowserToolExecutor {
           const exception: ConsoleException = {
             timestamp: Date.now(),
             text:
-              exceptionDetails.text ||
-              exceptionDetails.exception?.description ||
-              'Unknown exception',
-            url: exceptionDetails.url,
+              redactConsoleText(
+                exceptionDetails.text ||
+                  exceptionDetails.exception?.description ||
+                  'Unknown exception',
+              ) || 'Unknown exception',
+            url: exceptionDetails.url ? scrubUrl(exceptionDetails.url) : exceptionDetails.url,
             lineNumber: exceptionDetails.lineNumber,
             columnNumber: exceptionDetails.columnNumber,
           };
 
           if (exceptionDetails.stackTrace) {
-            exception.stackTrace = exceptionDetails.stackTrace;
+            exception.stackTrace = redactConsoleValue(exceptionDetails.stackTrace);
           }
 
           exceptions.push(exception);
@@ -744,7 +792,7 @@ class ConsoleTool extends BaseBrowserToolExecutor {
         success: true,
         message: `Console capture completed for tab ${tabId}. ${messages.length} messages, ${exceptions.length} exceptions captured.`,
         tabId,
-        tabUrl: tab.url || '',
+        tabUrl: scrubUrl(tab.url || ''),
         tabTitle: tab.title || '',
         captureStartTime: startTime,
         captureEndTime: endTime,

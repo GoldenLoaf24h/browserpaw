@@ -4,7 +4,12 @@ import { INTERNAL_TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { sendFileOperationToNative, cancelFileOperation } from '../../native-host';
 
-type OwnerTag = 'performance';
+// Bounds for a single trace session. A busy page can emit hundreds of
+// thousands of events; without a ceiling the service worker's heap grows until
+// Chrome kills it. These limits are generous enough for normal profiling.
+export const MAX_TRACE_EVENTS = 100_000;
+export const MAX_TRACE_EVENT_BYTES = 50 * 1024 * 1024;
+export const MAX_TRACE_DURATION_MS = 5 * 60 * 1000;
 
 interface StartTraceParams {
   reload?: boolean; // whether to reload the page after starting trace
@@ -53,6 +58,8 @@ export interface TraceStopReceipt {
   traceBytes: number;
   traceBase64Bytes?: number;
   traceTrim?: TraceTrimStats;
+  traceCapped?: boolean;
+  traceCapReason?: string;
   file?: TraceOutputFile;
 }
 
@@ -88,6 +95,9 @@ interface TraceSessionState {
   completed: boolean;
   invalidated?: boolean;
   events: any[];
+  eventBytes: number;
+  capped?: boolean;
+  capReason?: 'event_limit' | 'byte_limit' | 'duration_limit';
   startedAt: number;
   pageUrl?: string;
   sessionId?: string;
@@ -95,11 +105,14 @@ interface TraceSessionState {
   stopResolver?: (value: { completed: boolean }) => void;
   stopPromise?: Promise<{ completed: boolean }>;
   autoStopTimer?: any;
+  safetyStopTimer?: any;
   finalizingPromise?: Promise<{
     saved?: SavedTrace;
     metrics?: Record<string, number>;
     endedAt: number;
     tracingCompleted: boolean;
+    capped?: boolean;
+    capReason?: string;
   }>;
 }
 
@@ -107,6 +120,8 @@ type TraceResult = {
   tabId: number;
   sessionId?: string;
   events: any[];
+  capped?: boolean;
+  capReason?: string;
   startedAt: number;
   endedAt: number;
   tabUrl: string;
@@ -142,17 +157,22 @@ function tracingCategories(): string[] {
 }
 
 async function enablePerformanceMetrics(tabId: number): Promise<Record<string, number>> {
+  let performanceEnabled = false;
   try {
     await cdpSessionManager.sendCommand(tabId, 'Performance.enable');
+    performanceEnabled = true;
     const result = (await cdpSessionManager.sendCommand(tabId, 'Performance.getMetrics')) as {
       metrics: Array<{ name: string; value: number }>;
     };
-    await cdpSessionManager.sendCommand(tabId, 'Performance.disable');
     const map: Record<string, number> = {};
     for (const m of result.metrics || []) map[m.name] = m.value;
     return map;
   } catch (e) {
     return {};
+  } finally {
+    if (performanceEnabled) {
+      await cdpSessionManager.sendCommand(tabId, 'Performance.disable').catch(() => {});
+    }
   }
 }
 
@@ -350,10 +370,6 @@ export function prepareSafeTraceForNativeWithStats(events: any[]): {
   };
 }
 
-export function prepareSafeTraceForNative(events: any[]): string {
-  return prepareSafeTraceForNativeWithStats(events).json;
-}
-
 async function saveTraceToNativeTemp(
   events: any[],
   filenamePrefix = 'performance_trace',
@@ -436,6 +452,8 @@ async function finalizeTraceSession(
   metrics?: Record<string, number>;
   endedAt: number;
   tracingCompleted: boolean;
+  capped?: boolean;
+  capReason?: string;
 }> {
   if (session.finalizingPromise) {
     return session.finalizingPromise;
@@ -446,13 +464,25 @@ async function finalizeTraceSession(
       clearTimeout(session.autoStopTimer);
       session.autoStopTimer = undefined;
     }
+    if (session.safetyStopTimer) {
+      clearTimeout(session.safetyStopTimer);
+      session.safetyStopTimer = undefined;
+    }
     try {
       chrome.debugger.onEvent.removeListener(session.listener);
     } catch {}
-    const metrics = await enablePerformanceMetrics(tabId).catch(() => ({}));
-    try {
-      await cdpSessionManager.detach(tabId, 'performance');
-    } catch {}
+    // Capture identity BEFORE collecting metrics / releasing the CDP lease. A
+    // finalize triggered by tab close/detach, or by a stale timer from a replaced
+    // trace, must not call enablePerformanceMetrics() or detach(), otherwise it
+    // would decrement the owner refcount of the newer trace on the same tab.
+    const isCurrent = !session.invalidated && sessions.get(tabId) === session;
+    let metrics: Record<string, number> = {};
+    if (isCurrent) {
+      metrics = await enablePerformanceMetrics(tabId).catch(() => ({}));
+      try {
+        await cdpSessionManager.detach(tabId, 'performance');
+      } catch {}
+    }
 
     const endedAt = Date.now();
     let saved: SavedTrace | undefined;
@@ -470,6 +500,8 @@ async function finalizeTraceSession(
       sessionId: session.sessionId,
       tracingCompleted: completed,
       events: session.events,
+      capped: session.capped,
+      capReason: session.capReason,
       startedAt: session.startedAt,
       endedAt,
       tabUrl: session.pageUrl || '',
@@ -486,6 +518,8 @@ async function finalizeTraceSession(
         metrics,
         endedAt,
         tracingCompleted: false,
+        capped: session.capped,
+        capReason: session.capReason,
       };
     }
 
@@ -507,6 +541,8 @@ async function finalizeTraceSession(
       metrics,
       endedAt,
       tracingCompleted: completed,
+      capped: session.capped,
+      capReason: session.capReason,
     };
   })();
 
@@ -523,9 +559,21 @@ async function stopAndFinalizeTrace(
   metrics?: Record<string, number>;
   endedAt: number;
   tracingCompleted: boolean;
+  capped?: boolean;
+  capReason?: string;
 }> {
   if (session.finalizingPromise) {
     return session.finalizingPromise;
+  }
+  if (session.invalidated) {
+    // The session was invalidated (tab closed / detach cleanup) before finalize
+    // ran. Skip Tracing.end and metrics entirely; report the state we already have.
+    return {
+      endedAt: Date.now(),
+      tracingCompleted: false,
+      capped: session.capped,
+      capReason: session.capReason,
+    };
   }
 
   let stopResult: { completed: boolean } = { completed: false };
@@ -578,14 +626,47 @@ class PerformanceStartTraceTool extends BaseBrowserToolExecutor {
         recording: true,
         completed: false,
         events: [],
+        eventBytes: 0,
         startedAt: Date.now(),
         pageUrl: targetTab.url || '',
         sessionId,
         listener: (source, method, params) => {
           if (source.tabId !== tabId) return;
           if (method === 'Tracing.dataCollected' && params?.value) {
+            if (state.capped) return;
             try {
-              state.events.push(...(params.value as any[]));
+              const incoming = params.value as any[];
+              // Append events one at a time so a single oversized batch can never
+              // blow the event/byte budget or trip `push(...arr)` argument limits
+              // (RangeError) on very large Tracing.dataCollected payloads.
+              let cappedNow = false;
+              let capReasonNow: 'event_limit' | 'byte_limit' | undefined;
+              for (let i = 0; i < incoming.length; i++) {
+                if (state.events.length >= MAX_TRACE_EVENTS) {
+                  cappedNow = true;
+                  capReasonNow = 'event_limit';
+                  break;
+                }
+                const event = incoming[i];
+                let eventSize = 0;
+                try {
+                  eventSize = JSON.stringify(event).length;
+                } catch {
+                  eventSize = 512;
+                }
+                if (state.eventBytes + eventSize > MAX_TRACE_EVENT_BYTES) {
+                  cappedNow = true;
+                  capReasonNow = 'byte_limit';
+                  break;
+                }
+                state.events.push(event);
+                state.eventBytes += eventSize;
+              }
+              if (cappedNow) {
+                state.capped = true;
+                state.capReason = capReasonNow;
+                void stopAndFinalizeTrace(tabId, state, false, 'performance_trace').catch(() => {});
+              }
             } catch {
               // ignore
             }
@@ -596,10 +677,9 @@ class PerformanceStartTraceTool extends BaseBrowserToolExecutor {
           }
         },
       };
-      chrome.debugger.onEvent.addListener(state.listener);
-      sessions.set(tabId, state);
-
       try {
+        chrome.debugger.onEvent.addListener(state.listener);
+        sessions.set(tabId, state);
         // Start tracing with categories
         const cats = tracingCategories().join(',');
         await cdpSessionManager.sendCommand(tabId, 'Tracing.start', {
@@ -620,7 +700,9 @@ class PerformanceStartTraceTool extends BaseBrowserToolExecutor {
         try {
           chrome.debugger.onEvent.removeListener(state.listener);
         } catch {}
-        sessions.delete(tabId);
+        if (sessions.get(tabId) === state) {
+          sessions.delete(tabId);
+        }
         await cdpSessionManager.detach(tabId, 'performance').catch(() => {});
         throw startErr;
       }
@@ -636,6 +718,19 @@ class PerformanceStartTraceTool extends BaseBrowserToolExecutor {
           },
           Math.max(10, Math.min(durationMs, 60000)),
         );
+      } else {
+        // A manual trace must not run forever in the service worker. Finalize
+        // cleanly after a generous ceiling and report that it was capped.
+        state.safetyStopTimer = setTimeout(async () => {
+          if (state.invalidated || sessions.get(tabId) !== state) return;
+          state.capped = true;
+          state.capReason = 'duration_limit';
+          try {
+            await stopAndFinalizeTrace(tabId, state, false, 'performance_trace');
+          } catch {
+            // ignore
+          }
+        }, MAX_TRACE_DURATION_MS);
       }
 
       return {
@@ -760,6 +855,8 @@ class PerformanceStopTraceTool extends BaseBrowserToolExecutor {
         traceBytes,
         traceBase64Bytes: Math.ceil(traceBytes / 3) * 4,
         traceTrim: trace.saved?.traceTrim,
+        traceCapped: trace.capped === true,
+        traceCapReason: trace.capReason,
         ...(trace.saved?.fullPath && args?.outputPath
           ? {
               file: {
@@ -937,9 +1034,14 @@ export function cleanupTabPerformanceData(tabId: number): void {
   const session = sessions.get(tabId);
   if (session) {
     session.invalidated = true;
+    session.recording = false;
     if (session.autoStopTimer) {
       clearTimeout(session.autoStopTimer);
       session.autoStopTimer = undefined;
+    }
+    if (session.safetyStopTimer) {
+      clearTimeout(session.safetyStopTimer);
+      session.safetyStopTimer = undefined;
     }
     try {
       chrome.debugger.onEvent.removeListener(session.listener);

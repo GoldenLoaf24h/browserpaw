@@ -47,6 +47,9 @@ const SENSITIVE_KEY_MARKERS = [
   'pwd',
   'secret',
   'clientsecret',
+  'clientinfo',
+  'signature',
+  'assertion',
   'apikey',
   'session',
   'sessionid',
@@ -59,6 +62,13 @@ const SENSITIVE_KEY_MARKERS = [
   'accesskey',
   'auth',
   'oauth',
+  // Payment / identity / one-time secrets
+  'otp',
+  'cvv',
+  'csc',
+  'ssn',
+  'passcode',
+  'cardnumber',
 ] as const;
 
 /**
@@ -74,7 +84,11 @@ export function sanitizeAndLimitOutput(
   const maxObjectKeys = normalizePositiveInt(options.maxObjectKeys, DEFAULT_MAX_OBJECT_KEYS);
   const maxStringLength = normalizePositiveInt(options.maxStringLength, DEFAULT_MAX_STRING_LENGTH);
 
-  const { value: sanitizedValue, redacted, capsHit } = sanitizeValue(value, {
+  const {
+    value: sanitizedValue,
+    redacted,
+    capsHit,
+  } = sanitizeValue(value, {
     maxDepth,
     maxArrayLength,
     maxObjectKeys,
@@ -141,22 +155,33 @@ export function sanitizeText(text: string): { text: string; redacted: boolean } 
   // 2. Bearer token
   replace(/\bBearer\s+([A-Za-z0-9._~+/=-]+)\b/gi, 'Bearer <redacted>');
 
-  // 3. JWT (3-part structure)
+  // 3. URL userinfo (scheme://user:password@host). The userinfo run stops at
+  // '/', '?' or '#' so a query value like `?email=user@example.com` is never
+  // mistaken for userinfo and rewritten into `<redacted>@example.com`.
+  replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^/?#\s@]+)@/gi, '$1<redacted>@');
+
+  // 4. JWT (3-part structure)
   replace(/\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '<redacted_jwt>');
 
-  // 4. Sensitive values in URL query parameters
+  // 5. Sensitive values in URL query parameters
   replace(
-    /(^|[?&])(access_token|refresh_token|id_token|token|api_key|apikey|password|passwd|pwd|secret|session|sid|credential|auth|oauth)=([^&#\s]+)/gi,
+    /(^|[?&#])(authorization|client[_-]?secret|client[_-]?info|session[_-]?state|access[_-]?token|refresh[_-]?token|id[_-]?token|token|assertion|signature|api[_-]?key|password|passwd|pwd|secret|session|sid|credential|auth|oauth|csrf|xsrf|code|sig)=([^&#\s]+)/gi,
     (_m, p1, p2) => `${p1}${p2}=<redacted>`,
   );
 
-  // 5. Header-like key-value pairs (supports unquoted, single-quoted, and double-quoted values)
+  // 6. Header-like key-value pairs (supports unquoted, single-quoted, and double-quoted values)
+  // Cookie headers carry multiple ';'-separated pairs, so redact the whole
+  // header line instead of only the first pair.
+  replace(/\b(cookie|set-cookie)\s*[:=]\s*[^\r\n]+/gi, '$1=<redacted>');
+  // Authorization headers carry a scheme plus a whitespace-separated credential
+  // (Basic/Bearer/Digest); redact the whole value rather than only the scheme.
+  replace(/\b(authorization|proxy-authorization)\s*[:=]\s*[^\r\n;,&#]+/gi, '$1=<redacted>');
   replace(
-    /(?:"|'|\b)(authorization|cookie|set-cookie|x-api-key|api_key|apikey|access_key|accesskey|secret_key|secretkey|private_key|privatekey|password|passwd|pwd|secret|token|access_token|refresh_token|id_token|session|sid|credential|auth|oauth|csrf|xsrf)(?:"|'|\b)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    /(?:"|'|\b)(set-cookie|authorization|proxy-authorization|cookie|x-api-key|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|client[_-]?info|session[_-]?state|signature|assertion|password|passwd|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|session|sid|credential|auth|oauth|csrf|xsrf)(?:"|'|\b)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&#]+)/gi,
     (_m, key) => `${key}=<redacted>`,
   );
 
-  // 6. Embedded Base64 data with structural markers (+, /, or ending =).
+  // 7. Embedded Base64 data with structural markers (+, /, or ending =).
   // A bare slash is also a path separator, so slash-only chunks that are not
   // canonical Base64 or that sit in path/URL context are left intact.
   replace(/(?<!\w)[A-Za-z0-9+/]{40,}={0,2}(?!\w)/g, (match: string, offset: number) => {
@@ -225,10 +250,21 @@ function hasCanonicalBase64Tail(text: string): boolean {
  */
 function isPathLikeContext(text: string, offset: number, match: string): boolean {
   const delimiters = /[\s"'`<>()[\]{},;]/;
+  // Bound the token scan so repeated matching on very long text stays O(1) per
+  // match instead of degrading to O(n^2) across the whole string.
+  const MAX_CONTEXT_WINDOW = 256;
   let start = offset;
-  while (start > 0 && !delimiters.test(text[start - 1])) start -= 1;
+  let remaining = MAX_CONTEXT_WINDOW;
+  while (start > 0 && remaining > 0 && !delimiters.test(text[start - 1])) {
+    start -= 1;
+    remaining -= 1;
+  }
   let end = offset + match.length;
-  while (end < text.length && !delimiters.test(text[end])) end += 1;
+  remaining = MAX_CONTEXT_WINDOW;
+  while (end < text.length && remaining > 0 && !delimiters.test(text[end])) {
+    end += 1;
+    remaining -= 1;
+  }
   const token = text.slice(start, end);
   const tokenOffset = offset - start;
 
@@ -389,32 +425,91 @@ export function sanitizeValue(
   return { value: sanitized, redacted, ...(caps.size ? { capsHit: [...caps] } : {}) };
 }
 
-function isSensitiveKey(key: string): boolean {
+export function isSensitiveKey(key: string): boolean {
   const normalized = normalizeKey(key);
   if (!normalized) return false;
   const tokens = tokenizeKey(key);
-  return SENSITIVE_KEY_MARKERS.some((marker) =>
+  const ordered = tokenizeKeyList(key);
+  for (const marker of SENSITIVE_KEY_MARKERS) {
     // Short markers are ambiguous inside longer identifiers ('auth' inside
     // 'author', 'sid' inside 'president'), so they must match a whole token.
-    marker.length <= SHORT_MARKER_MAX_LENGTH ? tokens.has(marker) : normalized.includes(marker),
-  );
+    const found =
+      marker.length <= SHORT_MARKER_MAX_LENGTH ? tokens.has(marker) : normalized.includes(marker);
+    if (!found) continue;
+    if (isBenignMarkerContext(ordered, marker)) continue;
+    return true;
+  }
+  return false;
 }
 
 // Markers up to this length are only accepted as a complete key token.
 const SHORT_MARKER_MAX_LENGTH = 4;
 
+/**
+ * A sensitive-looking marker followed by a descriptive statistic/configuration
+ * token names metadata about a value rather than the secret itself, e.g.
+ * `signatureAlgorithm`, `assertionCount` or `tokenCount`. Those are preserved
+ * so normal diagnostics are not over-redacted.
+ */
+const BENIGN_MARKER_SUFFIXES = new Set([
+  'algorithm',
+  'algo',
+  'count',
+  'length',
+  'len',
+  'size',
+  'total',
+  'bytes',
+  'timestamp',
+  'time',
+  'duration',
+  'ttl',
+  'expiry',
+  'expires',
+  'expiration',
+  'type',
+  'kind',
+  'mode',
+  'policy',
+  'status',
+  'format',
+  'limit',
+  'threshold',
+  'enabled',
+  'disabled',
+  'supported',
+  'required',
+  'version',
+]);
+
+function isBenignMarkerContext(orderedTokens: string[], marker: string): boolean {
+  for (let i = 0; i < orderedTokens.length; i++) {
+    const token = orderedTokens[i];
+    if (token !== marker && !token.includes(marker)) continue;
+    const next = orderedTokens[i + 1];
+    if (next && BENIGN_MARKER_SUFFIXES.has(next)) return true;
+  }
+  return false;
+}
+
 /** Split a key into normalized tokens on separators and camelCase boundaries. */
 function tokenizeKey(key: string): Set<string> {
-  const tokens = new Set<string>();
+  return new Set(tokenizeKeyList(key));
+}
+
+/** Ordered variant of {@link tokenizeKey} used for adjacent-suffix detection. */
+function tokenizeKeyList(key: string): string[] {
+  const tokens: string[] = [];
   for (const part of String(key || '').split(/[^a-zA-Z0-9]+/)) {
     if (!part) continue;
     // Split before a capitalized word, and between an uppercase acronym run
     // and the following capitalized word: 'XSRFHeader' -> 'XSRF', 'Header'.
     for (const word of part.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/)) {
       const normalized = normalizeKey(word);
-      if (normalized) tokens.add(normalized);
+      if (normalized) tokens.push(normalized);
     }
-    tokens.add(normalizeKey(part));
+    const whole = normalizeKey(part);
+    if (whole) tokens.push(whole);
   }
   return tokens;
 }

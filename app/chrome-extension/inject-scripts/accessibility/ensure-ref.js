@@ -4,7 +4,6 @@ import {
   queryXPathWithUniquenessCheck,
 } from './dom-selection.js';
 import { getOrAssignElementRef } from './element-refs.js';
-import { resolveFrameTargetOrigin } from './frame-bridge.js';
 
 export function ensureRefForSelector(request, sendResponse) {
   try {

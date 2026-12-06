@@ -46,6 +46,66 @@ export interface ToolCallParam {
 
 type TaskExecutionGuard = NonNullable<ToolCallContext['taskExecutionGuard']>;
 
+class TaskTabScopeError extends Error {
+  readonly code = 'tab_scope_violation';
+
+  constructor(
+    message = 'The requested tab is outside the task execution scope.',
+    readonly requestedTabId?: unknown,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Subframes that inherit their parent's document or have an opaque origin
+ * (about:blank/srcdoc, blob:, data:) have no host of their own. They are
+ * skipped for domain verification so a legitimate page is not blocked just for
+ * containing such a child frame; the top frame is always verified separately.
+ */
+function isInheritedOrOpaqueFrameUrl(url: string | undefined): boolean {
+  if (!url) return true;
+  const lower = url.trim().toLowerCase();
+  return (
+    lower.startsWith('about:blank') ||
+    lower.startsWith('about:srcdoc') ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('data:')
+  );
+}
+
+async function assertTaskDomainFrames(
+  guard: TaskExecutionGuard,
+  tabId: number,
+  frames: ReadonlySet<number> | 'all',
+): Promise<void> {
+  if (guard.domainPolicy === undefined) return;
+  if (frames === 'all') {
+    if (typeof chrome.webNavigation?.getAllFrames !== 'function') {
+      throw new TaskDomainPolicyError();
+    }
+    const allFrames = await chrome.webNavigation.getAllFrames({ tabId });
+    const mainFrame = allFrames?.find(({ frameId }) => frameId === 0);
+    if (!mainFrame) {
+      throw new TaskDomainPolicyError(
+        'The frames of this tab could not be verified against the task domain policy.',
+      );
+    }
+    // The top frame must always resolve to an in-policy http(s) URL.
+    assertTaskDomainUrl(guard.domainPolicy, mainFrame.url);
+    for (const frame of allFrames!) {
+      if (frame.frameId === 0) continue;
+      if (isInheritedOrOpaqueFrameUrl(frame.url)) continue;
+      assertTaskDomainUrl(guard.domainPolicy, frame.url);
+    }
+    return;
+  }
+  for (const frameId of frames) {
+    const frame = await chrome.webNavigation.getFrame({ tabId, frameId });
+    assertTaskDomainUrl(guard.domainPolicy, frame?.url);
+  }
+}
+
 /**
  * Fail closed before a tool runs when a task-scoped call was verified against a
  * different browser instance, tab, or main-frame document. Navigation is
@@ -55,6 +115,8 @@ type TaskExecutionGuard = NonNullable<ToolCallContext['taskExecutionGuard']>;
 export async function assertTaskExecutionGuard(
   guard: TaskExecutionGuard,
   frameId?: number,
+  frames?: ReadonlySet<number> | 'all',
+  contextId?: unknown,
 ): Promise<void> {
   if (
     !Number.isInteger(guard.tabId) ||
@@ -82,6 +144,14 @@ export async function assertTaskExecutionGuard(
     return;
   }
 
+  // A raw CDP execution context cannot be tied back to a verified frame, so a
+  // task domain policy must fail closed rather than let contextId bypass it.
+  if (guard.domainPolicy !== undefined && contextId !== undefined) {
+    throw new TaskDomainPolicyError(
+      'The selected execution context cannot be verified against the task domain policy.',
+    );
+  }
+
   const getFrame = chrome.webNavigation?.getFrame;
   if (typeof getFrame === 'function') {
     let frame: chrome.webNavigation.GetFrameResultDetails | null = null;
@@ -105,6 +175,9 @@ export async function assertTaskExecutionGuard(
       if (frameId !== undefined && frameId !== 0) {
         const target = await chrome.webNavigation.getFrame({ tabId: guard.tabId, frameId });
         assertTaskDomainUrl(guard.domainPolicy, target?.url);
+      }
+      if (frames !== undefined) {
+        await assertTaskDomainFrames(guard, guard.tabId, frames);
       }
     }
     return;
@@ -165,6 +238,93 @@ const profileTools = new Set<string>([
   browserToolsByName.DOWNLOADS,
   browserToolsByName.TAB_GROUP_LIST,
 ]);
+
+/**
+ * Tools that do not operate on a single guarded page. Task-scoped calls may
+ * legitimately target other tabs, windows, groups, or browser-wide state, so
+ * their tabId must not be forced onto the guarded tab.
+ */
+const taskGuardTabExemptTools = new Set<string>([
+  browserToolsByName.NAVIGATE,
+  browserToolsByName.GET_WINDOWS_AND_TABS,
+  browserToolsByName.DOCTOR,
+  browserToolsByName.HISTORY,
+  browserToolsByName.BOOKMARKS,
+  browserToolsByName.DOWNLOADS,
+  browserToolsByName.COOKIES,
+  browserToolsByName.CLOSE_TABS,
+  browserToolsByName.SWITCH_TAB,
+  browserToolsByName.PAGE,
+  browserToolsByName.NETWORK_CAPTURE,
+  browserToolsByName.TAB_GROUP_CREATE,
+  browserToolsByName.TAB_GROUP_UPDATE,
+  browserToolsByName.TAB_GROUP_UNGROUP,
+  browserToolsByName.TAB_GROUP_CLOSE,
+  browserToolsByName.TAB_GROUP_LIST,
+]);
+
+/**
+ * Bind a page-scoped task call to the guarded tab. An explicit tabId outside
+ * the guard is a scope violation; an omitted tabId must not silently fall back
+ * to whichever tab happens to be active.
+ */
+function bindTaskGuardTab(
+  name: string,
+  args: Record<string, any>,
+  guard: TaskExecutionGuard,
+): void {
+  if (taskGuardTabExemptTools.has(name)) return;
+  if (name === browserToolsByName.HANDLE_DOWNLOAD) {
+    // directUrl/downloadId are browser-wide flows; only tab-scoped download
+    // intents (tabId/guid/index/frameId) belong to the guarded page.
+    const scoped =
+      args.tabId !== undefined ||
+      args.guid !== undefined ||
+      args.clickTargetIndex !== undefined ||
+      args.index !== undefined ||
+      args.frameId !== undefined;
+    if (!scoped) return;
+  }
+  if (name === browserToolsByName.CDP_EXECUTE) {
+    // A task-scoped CDP call may only drive the bound tab. A raw targetId or
+    // sessionId addresses an arbitrary tab/frame/worker, so it is refused even
+    // when no domain policy is configured.
+    if (args.target?.targetId !== undefined || args.target?.sessionId !== undefined) {
+      const offending = args.target?.targetId ?? args.target?.sessionId;
+      throw new TaskTabScopeError(
+        'A task-scoped call cannot address a CDP targetId or sessionId; only the bound tab is permitted.',
+        offending,
+      );
+    }
+    if (args.target?.tabId !== undefined) {
+      // CDP's explicit target.tabId takes precedence over args.tabId.
+      if (args.target.tabId !== guard.tabId) {
+        throw new TaskTabScopeError(
+          `Tab ${String(args.target.tabId)} is outside the task-scoped tab ${guard.tabId}.`,
+          args.target.tabId,
+        );
+      }
+      if (args.tabId !== undefined && args.tabId !== guard.tabId) {
+        throw new TaskTabScopeError(
+          `Tab ${String(args.tabId)} is outside the task-scoped tab ${guard.tabId}.`,
+          args.tabId,
+        );
+      }
+      args.tabId = guard.tabId;
+      return;
+    }
+  }
+  if (args.tabId !== undefined) {
+    if (args.tabId !== guard.tabId) {
+      throw new TaskTabScopeError(
+        `Tab ${String(args.tabId)} is outside the task-scoped tab ${guard.tabId}.`,
+        args.tabId,
+      );
+    }
+    return;
+  }
+  args.tabId = guard.tabId;
+}
 
 const wideFrameTools = new Set<string>([
   browserToolsByName.READ_DOM,
@@ -371,20 +531,32 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
 
     if (context?.taskExecutionGuard && param.name !== TOOL_NAMES.BROWSER.NAVIGATE) {
       try {
-        await assertTaskExecutionGuard(context.taskExecutionGuard, args.frameId);
+        bindTaskGuardTab(param.name, args, context.taskExecutionGuard);
+        await assertTaskExecutionGuard(
+          context.taskExecutionGuard,
+          args.frameId,
+          sitePolicyFrames(param.name, args),
+          args.contextId,
+        );
       } catch (guardError) {
+        const code =
+          guardError instanceof TaskDomainPolicyError || guardError instanceof TaskTabScopeError
+            ? guardError.code
+            : 'document_changed';
         return createErrorResponse(
           JSON.stringify({
             success: false,
-            code:
-              guardError instanceof TaskDomainPolicyError ? guardError.code : 'document_changed',
-            ...(guardError instanceof TaskDomainPolicyError
+            code,
+            ...(code !== 'document_changed'
               ? { status: 'blocked', dispatched: false, retry: false }
               : {}),
             reason: `Refusing to execute ${param.name}: ${
               guardError instanceof Error ? guardError.message : String(guardError)
             }`,
             tabId: context.taskExecutionGuard.tabId,
+            ...(guardError instanceof TaskTabScopeError && guardError.requestedTabId !== undefined
+              ? { requestedTabId: guardError.requestedTabId }
+              : {}),
           }),
         );
       }

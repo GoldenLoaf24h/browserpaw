@@ -4,6 +4,12 @@ import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { interactIndexTool } from './interact-index';
 import { isCloudMetadataUrl } from '@/utils/restricted-url';
 import {
+  AgentSitePolicyError,
+  agentSitePolicyResult,
+  assertAgentSiteUrl,
+  type AgentSitePolicy,
+} from '@/common/agent-policy';
+import {
   ScopedDownloadError,
   waitForDownload,
   waitForScopedDownload,
@@ -44,6 +50,21 @@ function isScoped(args: HandleDownloadParams): boolean {
     clickTargetIndex !== undefined ||
     args?.frameId !== undefined
   );
+}
+
+function downloadAllowed(policy: AgentSitePolicy, item: chrome.downloads.DownloadItem): boolean {
+  const urls = [item.url, item.finalUrl, item.referrer].filter(
+    (url): url is string => typeof url === 'string' && url.length > 0,
+  );
+  if (!urls.length) return false;
+  return urls.every((url) => {
+    try {
+      assertAgentSiteUrl(policy, url);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function scopedFailure(
@@ -168,6 +189,14 @@ class HandleDownloadTool extends BaseBrowserToolExecutor {
         status: 'blocked',
         dispatched: false,
       });
+    }
+    if (context?.agentSitePolicy) {
+      const [item] = await chrome.downloads
+        .search({ id: args.downloadId })
+        .catch(() => [] as chrome.downloads.DownloadItem[]);
+      if (!item || !downloadAllowed(context.agentSitePolicy, item)) {
+        return agentSitePolicyResult(new AgentSitePolicyError());
+      }
     }
     const filenameContains = String(args?.filenameContains || '').trim();
     const waitForComplete = args?.waitForComplete !== false;

@@ -363,6 +363,7 @@ if (window.__KEYBOARD_HELPER_INITIALIZED__) {
 
   // Listener for messages from the extension
   chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+    if (!_sender || _sender.id !== chrome.runtime.id) return false;
     if (!request || typeof request !== 'object') return false;
     if (request.action === 'simulateKeyboard') {
       let targetEl = null;

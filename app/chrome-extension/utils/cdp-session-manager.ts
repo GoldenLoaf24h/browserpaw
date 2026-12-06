@@ -1,4 +1,3 @@
-import { TOOL_NAMES } from 'chrome-mcp-shared';
 import {
   CdpFrameSessions,
   type CdpFrameSessionInfo as FrameSessionInfo,
@@ -60,6 +59,7 @@ class CDPSessionManager {
   private domainEnablesInFlight = new Map<string, Promise<void>>();
   private activeCommands = new Map<number, number>();
   private tabEpochs = new Map<number, number>();
+  private tabEpochCounter = 0;
   private sessionStore = new CdpSessionStore();
   private frames = new CdpFrameSessions({
     getTabEpoch: (tabId) => this.getTabEpoch(tabId),
@@ -70,8 +70,16 @@ class CDPSessionManager {
       this.sendFrameCommandRaw(tabId, sessionId, method, params, timeoutMs),
   });
 
-  private getTabEpoch(tabId: number): number {
-    return this.tabEpochs.get(tabId) || 0;
+  getTabEpoch(tabId: number): number {
+    let epoch = this.tabEpochs.get(tabId);
+    if (epoch === undefined) {
+      // Allocate a globally unique epoch for a tab the first time it is
+      // observed. Because epochs are never reused, deleting the entry for a
+      // closed tab can never make a stale operation's captured epoch match.
+      epoch = ++this.tabEpochCounter;
+      this.tabEpochs.set(tabId, epoch);
+    }
+    return epoch;
   }
 
   private getActiveDomainList(tabId: number): string[] {
@@ -199,7 +207,7 @@ class CDPSessionManager {
   }
 
   private bumpTabEpoch(tabId: number): void {
-    this.tabEpochs.set(tabId, (this.tabEpochs.get(tabId) || 0) + 1);
+    this.tabEpochs.set(tabId, ++this.tabEpochCounter);
   }
 
   private clearFlightEnables(tabId: number): void {
@@ -356,7 +364,10 @@ class CDPSessionManager {
   }
 
   private handleDetachOrRemoved(tabId: number, reason: string) {
-    this.bumpTabEpoch(tabId);
+    // Drop the per-tab epoch entry so closed tabs cannot grow this map without
+    // bound. The next access allocates a fresh globally unique epoch, so any
+    // operation that captured the old value still fails its epoch check.
+    this.tabEpochs.delete(tabId);
     this.clearFlightEnables(tabId);
     this.frames.clear(tabId);
     if (this.idleTimers.has(tabId)) {
@@ -368,7 +379,8 @@ class CDPSessionManager {
     this.pageEvents.clearInFlightRequests(tabId);
     this.domainRefCounts.delete(tabId);
     this.activeCommands.delete(tabId);
-    this.tabQueues.delete(tabId);
+    // Never drop the serialization queue here: queued/running operations still
+    // depend on it. serializeTabOp() removes the entry once its tail settles.
     if (this.sessions.has(tabId)) {
       console.warn(
         `[CDPSessionManager] Tab ${tabId} disconnected/closed via ${reason}. Cleaning up session.`,
@@ -498,6 +510,7 @@ class CDPSessionManager {
       attachedByUs: true,
     });
 
+    let persistedAttachedByUs = false;
     try {
       await Promise.resolve(
         chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', {
@@ -506,6 +519,10 @@ class CDPSessionManager {
       ).catch(() => {});
 
       const persisted = await this.sessionStore.readPersistedTabSession(tabId);
+      // A persisted record with attachedByUs proves the physical debugger session
+      // belongs to this manager. Without it the probe may have answered for a tab
+      // attached by another client, so we must not steal/detach it below.
+      persistedAttachedByUs = Boolean(persisted?.attachedByUs);
       if (persisted && Array.isArray(persisted.domains) && persisted.domains.length > 0) {
         let tabDomains = this.domainRefCounts.get(tabId);
         if (!tabDomains) {
@@ -523,8 +540,17 @@ class CDPSessionManager {
       this.persistTabSession(tabId);
       return true;
     } catch (restoreErr) {
-      // Clean up adopted manager state on restore failure without detaching the underlying physical session
+      // Restoring domains failed. If the (persisted) record proves the physical
+      // debugger session is ours, leaving it attached while dropping our ledger
+      // would orphan it (nobody can release it), so best-effort detach first.
+      if (persistedAttachedByUs) {
+        try {
+          await chrome.debugger.detach({ tabId }).catch(() => {});
+        } catch {}
+      }
       this.sessions.delete(tabId);
+      this.domainRefCounts.delete(tabId);
+      this.sessionStore.removePersistedTabSession(tabId);
       throw restoreErr;
     }
   }
@@ -613,7 +639,17 @@ class CDPSessionManager {
    * in-flight request tracking, waitForPageSettle) and are NEVER physically disabled
    * while the CDP session is attached.
    */
-  async disableDomain(tabId: number, domain: string, force = false): Promise<void> {
+  async disableDomain(
+    tabId: number,
+    domain: string,
+    force = false,
+    expectedEpoch?: number,
+  ): Promise<void> {
+    // A stale release (captured before a detach/reconnect) must not touch the
+    // ledger or the wire for a newer attachment on the same tab.
+    if (expectedEpoch !== undefined && this.getTabEpoch(tabId) !== expectedEpoch) {
+      return;
+    }
     const tabDomains = this.domainRefCounts.get(tabId);
     if (!tabDomains) return;
     const current = tabDomains.get(domain) || 0;
@@ -627,6 +663,13 @@ class CDPSessionManager {
     // Core domains required by the manager (Page, Network) must remain physically enabled
     // while the CDP session is alive, preventing waitForPageSettle from breaking.
     if ((domain === 'Page' || domain === 'Network') && !force) {
+      return;
+    }
+
+    // No matching reference was ever acquired through this manager (current === 0),
+    // so a physical <domain>.disable would risk turning off a domain another caller
+    // or a raw <domain>.enable owns. Only explicit force may bypass this.
+    if (!force && current === 0) {
       return;
     }
 
@@ -759,7 +802,7 @@ class CDPSessionManager {
             this.sessionStore.clearIdleDetachAlarm(tabId);
             try {
               await chrome.debugger.detach({ tabId });
-            } catch (e) {
+            } catch {
               // Best-effort detach; ignore
             } finally {
               this.bumpTabEpoch(tabId);

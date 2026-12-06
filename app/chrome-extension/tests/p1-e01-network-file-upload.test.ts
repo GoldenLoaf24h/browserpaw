@@ -303,7 +303,7 @@ describe('S-01: Injected network-helper FormData boundary tests', () => {
             ],
           },
         },
-        {},
+        { id: chrome.runtime.id },
         resolve,
       );
       expect(handled).toBe(true);
@@ -358,7 +358,7 @@ describe('S-01: Injected network-helper FormData boundary tests', () => {
             ['file16', 'base64:MDEyMzQ1Njc4OWFiY2RlZg==', 'sixteen.bin'],
           ],
         },
-        {},
+        { id: chrome.runtime.id },
         resolve,
       );
     });

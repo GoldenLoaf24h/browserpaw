@@ -3,7 +3,6 @@ import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager, type CdpEventObserver } from '../../../../utils/cdp-session-manager';
 import { DIAGNOSTIC_REFRESH_GUIDANCE } from './dom-indexer/inpage-diagnostics';
-import { executeInPage } from './in-page-engine';
 import { sendFileOperationToNative, cancelFileOperation } from '../../native-host';
 import { interactIndexTool } from './interact-index';
 import { resolveTargetLocation } from './unified-locator';
@@ -398,234 +397,248 @@ export class FileUploadTool extends BaseBrowserToolExecutor {
       // Mode 2: Standard file input element (CDP DOM query + DOM.setFileInputFiles)
       let uploadMode = 'cdp_set_file_input_files';
       let fileInputSet = false;
+      const withUploadDomains = async (fn: () => Promise<void>): Promise<void> => {
+        let domDomainRefHeld = false;
+        let runtimeDomainRefHeld = false;
+        let domainEpoch: number | undefined;
+        try {
+          // Capture the tab epoch before acquiring refs so the paired release can be
+          // epoch-guarded: if the tab detaches/reconnects mid-upload, a stale release
+          // must not decrement a newer session's refcounts.
+          domainEpoch = cdpSessionManager.getTabEpoch(tabId);
+          // Acquire ref-counted CDP domains so concurrent tool owners on the
+          // same tab cannot have their DOM/Runtime domains disabled by us.
+          await cdpSessionManager.enableDomain(tabId, 'DOM');
+          domDomainRefHeld = true;
+          await cdpSessionManager.enableDomain(tabId, 'Runtime');
+          runtimeDomainRefHeld = true;
+          await fn();
+        } finally {
+          // Release temporary domain references while the CDP session is still
+          // attached, even when upload fails, times out, or falls back.
+          if (runtimeDomainRefHeld) {
+            await cdpSessionManager
+              .disableDomain(tabId, 'Runtime', false, domainEpoch)
+              .catch(() => {});
+          }
+          if (domDomainRefHeld) {
+            await cdpSessionManager.disableDomain(tabId, 'DOM', false, domainEpoch).catch(() => {});
+          }
+        }
+      };
 
       try {
         // Use shared CDP session manager to attach/do work/detach safely
-        await cdpSessionManager.withSession(tabId, 'file-upload', async () => {
-          // Enable necessary CDP domains
-          await cdpSessionManager.sendCommand(tabId, 'DOM.enable', {});
-          await cdpSessionManager.sendCommand(tabId, 'Runtime.enable', {});
+        await cdpSessionManager.withSession(tabId, 'file-upload', () =>
+          withUploadDomains(async () => {
+            // Get the document
+            const { root } = (await cdpSessionManager.sendCommand(tabId, 'DOM.getDocument', {
+              depth: -1,
+              pierce: true,
+            })) as { root: { nodeId: number } };
 
-          // Get the document
-          const { root } = (await cdpSessionManager.sendCommand(tabId, 'DOM.getDocument', {
-            depth: -1,
-            pierce: true,
-          })) as { root: { nodeId: number } };
-
-          // Find the file input element:
-          // If index is provided, resolve directly via Isolated World memory map with ephemeral attribute bridge to CDP
-          let targetNodeId = 0;
-          let targetSessionId: string | undefined;
-          const sendToTarget = (method: string, params: object): Promise<any> =>
-            targetSessionId === undefined
-              ? cdpSessionManager.sendCommand(tabId, method, params)
-              : cdpSessionManager.sendFrameCommand(tabId, targetSessionId, method, params);
-          if (effectiveIndex !== undefined || hasSemanticTarget) {
-            const markerAttr = 'data-cdp-upload-' + Math.random().toString(36).slice(2, 10);
-            let markResult: any;
-            let markFrameId = effectiveFrameId;
-            try {
-              const markScript = (
-                targetIdx: number,
-                marker: string,
-                targetSel: string | null,
-                semantic: {
-                  role?: string;
-                  targetText?: string;
-                  label?: string;
-                  exact?: boolean;
-                } | null,
-              ) => {
-                const isFileInput = (node: Element | null): node is HTMLInputElement =>
-                  Boolean(
-                    node &&
-                    node.tagName === 'INPUT' &&
-                    (node.getAttribute('type') || '').toLowerCase() === 'file',
-                  );
-                const findFileInputInSubtree = (root: ParentNode): Element | null => {
-                  const direct = root.querySelector('input[type="file"]');
-                  if (direct) return direct;
-                  for (const child of root.querySelectorAll('*')) {
-                    const shadow = (child as Element).shadowRoot;
-                    if (!shadow) continue;
-                    const nested = findFileInputInSubtree(shadow);
-                    if (nested) return nested;
-                  }
-                  return null;
-                };
-                const findTarget = (): Element | null => {
-                  if (semantic) {
-                    const normalize = (value: string | null | undefined) =>
-                      (value || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    const isVisible = (node: Element) => {
-                      const style = node.ownerDocument.defaultView?.getComputedStyle(node);
-                      if (!style || style.visibility === 'hidden' || style.display === 'none')
-                        return false;
-                      const rect = node.getBoundingClientRect();
-                      return rect.width > 0 && rect.height > 0;
-                    };
-                    const allElements: Element[] = [];
-                    const collect = (root: ParentNode) => {
-                      root.querySelectorAll('*').forEach((node) => {
-                        allElements.push(node);
-                        if (node.shadowRoot) collect(node.shadowRoot);
-                      });
-                    };
-                    collect(document);
-                    const textMatches = (
-                      node: Element,
-                      needle?: string | null,
-                      exact?: boolean,
-                    ) => {
-                      const target = normalize(needle);
-                      if (!target) return true;
-                      const values = [
-                        (node as HTMLElement).innerText,
-                        node.textContent,
-                        node.getAttribute('aria-label'),
-                        node.getAttribute('title'),
-                        node.getAttribute('placeholder'),
-                      ];
-                      return values.some((value) => {
-                        const haystack = normalize(value);
-                        return exact ? haystack === target : haystack.includes(target);
-                      });
-                    };
-                    const roleMatches = (node: Element, role: string) => {
-                      const wanted = normalize(role);
-                      const explicit = normalize(node.getAttribute('role'));
-                      if (explicit === wanted) return true;
-                      const tag = node.tagName.toLowerCase();
-                      if (tag === 'input') {
-                        const type = normalize((node as HTMLInputElement).type);
-                        if (wanted === 'button' && (type === 'button' || type === 'submit'))
-                          return true;
-                        if (wanted === 'textbox' && type !== 'hidden' && type !== 'file')
-                          return true;
-                        if (wanted === 'button' && type === 'file') return true;
-                      }
-                      const implicit: Record<string, string> = {
-                        button: 'button',
-                        a: 'link',
-                        select: 'combobox',
-                        textarea: 'textbox',
-                        summary: 'button',
-                        option: 'option',
-                      };
-                      return implicit[tag] === wanted;
-                    };
-                    const visible = allElements.filter(isVisible);
-                    if (semantic.label) {
-                      for (const node of visible) {
-                        if (node.tagName !== 'LABEL') continue;
-                        if (!textMatches(node, semantic.label, semantic.exact)) continue;
-                        const forId = node.getAttribute('for');
-                        const control =
-                          (node as HTMLLabelElement).control ||
-                          (forId ? node.ownerDocument.getElementById(forId) : null);
-                        return control || node;
-                      }
-                      for (const node of visible) {
-                        if (!textMatches(node, semantic.label, semantic.exact)) continue;
-                        if (node.matches('input, button, [role]')) return node;
-                      }
-                      return null;
-                    }
-                    const wantedRole = semantic.role ? normalize(semantic.role) : '';
-                    const wantedText = semantic.targetText || '';
-                    for (const node of visible) {
-                      if (!node.matches('button, a, input, textarea, select, label, [role]'))
-                        continue;
-                      if (wantedRole && !roleMatches(node, wantedRole)) continue;
-                      if (!textMatches(node, wantedText, semantic.exact)) continue;
-                      return node;
+            // Find the file input element:
+            // If index is provided, resolve directly via Isolated World memory map with ephemeral attribute bridge to CDP
+            let targetNodeId = 0;
+            let targetSessionId: string | undefined;
+            const sendToTarget = (method: string, params: object): Promise<any> =>
+              targetSessionId === undefined
+                ? cdpSessionManager.sendCommand(tabId, method, params)
+                : cdpSessionManager.sendFrameCommand(tabId, targetSessionId, method, params);
+            if (effectiveIndex !== undefined || hasSemanticTarget) {
+              const markerAttr = 'data-cdp-upload-' + Math.random().toString(36).slice(2, 10);
+              let markResult: any;
+              let markFrameId = effectiveFrameId;
+              try {
+                const markScript = (
+                  targetIdx: number,
+                  marker: string,
+                  targetSel: string | null,
+                  semantic: {
+                    role?: string;
+                    targetText?: string;
+                    label?: string;
+                    exact?: boolean;
+                  } | null,
+                ) => {
+                  const isFileInput = (node: Element | null): node is HTMLInputElement =>
+                    Boolean(
+                      node &&
+                      node.tagName === 'INPUT' &&
+                      (node.getAttribute('type') || '').toLowerCase() === 'file',
+                    );
+                  const findFileInputInSubtree = (root: ParentNode): Element | null => {
+                    const direct = root.querySelector('input[type="file"]');
+                    if (direct) return direct;
+                    for (const child of root.querySelectorAll('*')) {
+                      const shadow = (child as Element).shadowRoot;
+                      if (!shadow) continue;
+                      const nested = findFileInputInSubtree(shadow);
+                      if (nested) return nested;
                     }
                     return null;
-                  }
-                  if (targetSel) {
-                    const visit = (root: ParentNode): Element | null => {
-                      const direct = root.querySelector(targetSel);
-                      if (direct) return direct;
-                      for (const child of root.querySelectorAll('*')) {
-                        const shadow = (child as Element).shadowRoot;
-                        if (!shadow) continue;
-                        const nested = visit(shadow);
-                        if (nested) return nested;
+                  };
+                  const findTarget = (): Element | null => {
+                    if (semantic) {
+                      const normalize = (value: string | null | undefined) =>
+                        (value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                      const isVisible = (node: Element) => {
+                        const style = node.ownerDocument.defaultView?.getComputedStyle(node);
+                        if (!style || style.visibility === 'hidden' || style.display === 'none')
+                          return false;
+                        const rect = node.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                      };
+                      const allElements: Element[] = [];
+                      const collect = (root: ParentNode) => {
+                        root.querySelectorAll('*').forEach((node) => {
+                          allElements.push(node);
+                          if (node.shadowRoot) collect(node.shadowRoot);
+                        });
+                      };
+                      collect(document);
+                      const textMatches = (
+                        node: Element,
+                        needle?: string | null,
+                        exact?: boolean,
+                      ) => {
+                        const target = normalize(needle);
+                        if (!target) return true;
+                        const values = [
+                          (node as HTMLElement).innerText,
+                          node.textContent,
+                          node.getAttribute('aria-label'),
+                          node.getAttribute('title'),
+                          node.getAttribute('placeholder'),
+                        ];
+                        return values.some((value) => {
+                          const haystack = normalize(value);
+                          return exact ? haystack === target : haystack.includes(target);
+                        });
+                      };
+                      const roleMatches = (node: Element, role: string) => {
+                        const wanted = normalize(role);
+                        const explicit = normalize(node.getAttribute('role'));
+                        if (explicit === wanted) return true;
+                        const tag = node.tagName.toLowerCase();
+                        if (tag === 'input') {
+                          const type = normalize((node as HTMLInputElement).type);
+                          if (wanted === 'button' && (type === 'button' || type === 'submit'))
+                            return true;
+                          if (wanted === 'textbox' && type !== 'hidden' && type !== 'file')
+                            return true;
+                          if (wanted === 'button' && type === 'file') return true;
+                        }
+                        const implicit: Record<string, string> = {
+                          button: 'button',
+                          a: 'link',
+                          select: 'combobox',
+                          textarea: 'textbox',
+                          summary: 'button',
+                          option: 'option',
+                        };
+                        return implicit[tag] === wanted;
+                      };
+                      const visible = allElements.filter(isVisible);
+                      if (semantic.label) {
+                        for (const node of visible) {
+                          if (node.tagName !== 'LABEL') continue;
+                          if (!textMatches(node, semantic.label, semantic.exact)) continue;
+                          const forId = node.getAttribute('for');
+                          const control =
+                            (node as HTMLLabelElement).control ||
+                            (forId ? node.ownerDocument.getElementById(forId) : null);
+                          return control || node;
+                        }
+                        for (const node of visible) {
+                          if (!textMatches(node, semantic.label, semantic.exact)) continue;
+                          if (node.matches('input, button, [role]')) return node;
+                        }
+                        return null;
+                      }
+                      const wantedRole = semantic.role ? normalize(semantic.role) : '';
+                      const wantedText = semantic.targetText || '';
+                      for (const node of visible) {
+                        if (!node.matches('button, a, input, textarea, select, label, [role]'))
+                          continue;
+                        if (wantedRole && !roleMatches(node, wantedRole)) continue;
+                        if (!textMatches(node, wantedText, semantic.exact)) continue;
+                        return node;
                       }
                       return null;
-                    };
-                    return visit(document);
-                  }
-                  const map = (globalThis as any)[Symbol.for('__browser_use_isolated_index_map__')];
-                  const wrapped = map?.get(targetIdx);
-                  return wrapped && typeof wrapped.deref === 'function' ? wrapped.deref() : wrapped;
-                };
-                const describe = (node: Element) => ({
-                  tagName: node.tagName.toLowerCase(),
-                  role: node.getAttribute('role') || undefined,
-                  text:
-                    (node as HTMLElement).innerText?.replace(/\s+/g, ' ').trim().slice(0, 120) ||
-                    node.getAttribute('aria-label') ||
-                    undefined,
-                  id: node.id || undefined,
-                  name: node.getAttribute('name') || undefined,
-                  type: node.getAttribute('type') || undefined,
-                  accept: node.getAttribute('accept') || undefined,
-                  multiple: node.hasAttribute('multiple') || undefined,
-                  ariaControls: node.getAttribute('aria-controls') || undefined,
-                  testId: node.getAttribute('data-testid') || undefined,
-                });
-                const el = findTarget();
-                if (!el || !el.isConnected || el.ownerDocument !== document) {
-                  return { status: 'not_found_or_detached' as const };
-                }
-                let input: Element | null = null;
-                if (isFileInput(el)) {
-                  input = el;
-                } else {
-                  input =
-                    findFileInputInSubtree(el) ||
-                    (el.shadowRoot ? findFileInputInSubtree(el.shadowRoot) : null);
-                  if (!input && el.tagName === 'LABEL') {
-                    const forId = el.getAttribute('for');
-                    const labelled =
-                      (el as HTMLLabelElement).control ||
-                      (forId ? el.ownerDocument.getElementById(forId) : null);
-                    if (isFileInput(labelled)) input = labelled;
-                  }
-                }
-                const marked = input || el;
-                marked.setAttribute(marker, '1');
-                return input
-                  ? {
-                      status: 'found_input' as const,
-                      target: describe(el),
-                      input: describe(input),
                     }
-                  : { status: 'found_trigger' as const, target: describe(el) };
-              };
+                    if (targetSel) {
+                      const visit = (root: ParentNode): Element | null => {
+                        const direct = root.querySelector(targetSel);
+                        if (direct) return direct;
+                        for (const child of root.querySelectorAll('*')) {
+                          const shadow = (child as Element).shadowRoot;
+                          if (!shadow) continue;
+                          const nested = visit(shadow);
+                          if (nested) return nested;
+                        }
+                        return null;
+                      };
+                      return visit(document);
+                    }
+                    const map = (globalThis as any)[
+                      Symbol.for('__browser_use_isolated_index_map__')
+                    ];
+                    const wrapped = map?.get(targetIdx);
+                    return wrapped && typeof wrapped.deref === 'function'
+                      ? wrapped.deref()
+                      : wrapped;
+                  };
+                  const describe = (node: Element) => ({
+                    tagName: node.tagName.toLowerCase(),
+                    role: node.getAttribute('role') || undefined,
+                    text:
+                      (node as HTMLElement).innerText?.replace(/\s+/g, ' ').trim().slice(0, 120) ||
+                      node.getAttribute('aria-label') ||
+                      undefined,
+                    id: node.id || undefined,
+                    name: node.getAttribute('name') || undefined,
+                    type: node.getAttribute('type') || undefined,
+                    accept: node.getAttribute('accept') || undefined,
+                    multiple: node.hasAttribute('multiple') || undefined,
+                    ariaControls: node.getAttribute('aria-controls') || undefined,
+                    testId: node.getAttribute('data-testid') || undefined,
+                  });
+                  const el = findTarget();
+                  if (!el || !el.isConnected || el.ownerDocument !== document) {
+                    return { status: 'not_found_or_detached' as const };
+                  }
+                  let input: Element | null = null;
+                  if (isFileInput(el)) {
+                    input = el;
+                  } else {
+                    input =
+                      findFileInputInSubtree(el) ||
+                      (el.shadowRoot ? findFileInputInSubtree(el.shadowRoot) : null);
+                    if (!input && el.tagName === 'LABEL') {
+                      const forId = el.getAttribute('for');
+                      const labelled =
+                        (el as HTMLLabelElement).control ||
+                        (forId ? el.ownerDocument.getElementById(forId) : null);
+                      if (isFileInput(labelled)) input = labelled;
+                    }
+                  }
+                  const marked = input || el;
+                  marked.setAttribute(marker, '1');
+                  return input
+                    ? {
+                        status: 'found_input' as const,
+                        target: describe(el),
+                        input: describe(input),
+                      }
+                    : { status: 'found_trigger' as const, target: describe(el) };
+                };
 
-              const markRes = await this.safeExecuteScript(tabId, {
-                target:
-                  effectiveFrameId !== undefined
-                    ? { tabId, frameIds: [effectiveFrameId] }
-                    : { tabId },
-                func: markScript,
-                args: [
-                  effectiveIndex ?? 0,
-                  markerAttr,
-                  targetSelector ?? null,
-                  semanticMarkArgs ?? null,
-                ],
-              });
-
-              markResult = markRes?.[0]?.result;
-              let marked = Boolean(
-                markResult && markResult.status && markResult.status !== 'not_found_or_detached',
-              );
-              if (!marked && effectiveFrameId === undefined) {
-                const frameMarkRes = await this.safeExecuteScript(tabId, {
-                  target: { tabId, allFrames: true },
+                const markRes = await this.safeExecuteScript(tabId, {
+                  target:
+                    effectiveFrameId !== undefined
+                      ? { tabId, frameIds: [effectiveFrameId] }
+                      : { tabId },
                   func: markScript,
                   args: [
                     effectiveIndex ?? 0,
@@ -634,242 +647,263 @@ export class FileUploadTool extends BaseBrowserToolExecutor {
                     semanticMarkArgs ?? null,
                   ],
                 });
-                const hit = (frameMarkRes || []).find(
-                  (entry) => entry?.result && entry.result.status !== 'not_found_or_detached',
+
+                markResult = markRes?.[0]?.result;
+                let marked = Boolean(
+                  markResult && markResult.status && markResult.status !== 'not_found_or_detached',
                 );
-                if (hit) {
-                  markResult = hit.result;
-                  markFrameId = hit.frameId;
-                  marked = true;
+                if (!marked && effectiveFrameId === undefined) {
+                  const frameMarkRes = await this.safeExecuteScript(tabId, {
+                    target: { tabId, allFrames: true },
+                    func: markScript,
+                    args: [
+                      effectiveIndex ?? 0,
+                      markerAttr,
+                      targetSelector ?? null,
+                      semanticMarkArgs ?? null,
+                    ],
+                  });
+                  const hit = (frameMarkRes || []).find(
+                    (entry) => entry?.result && entry.result.status !== 'not_found_or_detached',
+                  );
+                  if (hit) {
+                    markResult = hit.result;
+                    markFrameId = hit.frameId;
+                    marked = true;
+                  }
                 }
+
+                if (marked) {
+                  const direct = (await cdpSessionManager.sendCommand(tabId, 'DOM.querySelector', {
+                    nodeId: root.nodeId,
+                    selector: `[${markerAttr}="1"]`,
+                  })) as { nodeId: number };
+                  if (direct?.nodeId && direct.nodeId > 0) {
+                    targetNodeId = direct.nodeId;
+                  }
+                  if (!targetNodeId) {
+                    const children = await cdpSessionManager.ensureFrameSessions(tabId);
+                    for (const sid of [undefined, ...children.map((child) => child.sessionId)]) {
+                      await cdpSessionManager.sendFrameCommand(tabId, sid, 'DOM.getDocument', {
+                        depth: 0,
+                        pierce: true,
+                      });
+                      const search = await cdpSessionManager.sendFrameCommand<{
+                        searchId: string;
+                        resultCount: number;
+                      }>(tabId, sid, 'DOM.performSearch', {
+                        query: `[${markerAttr}="1"]`,
+                        includeUserAgentShadowDOM: true,
+                      });
+                      try {
+                        if (!search.resultCount) continue;
+                        if (search.resultCount !== 1 || targetNodeId) {
+                          throw new Error('Ambiguous indexed upload target');
+                        }
+                        const found = await cdpSessionManager.sendFrameCommand<{
+                          nodeIds: number[];
+                        }>(tabId, sid, 'DOM.getSearchResults', {
+                          searchId: search.searchId,
+                          fromIndex: 0,
+                          toIndex: 1,
+                        });
+                        if (!found.nodeIds?.[0])
+                          throw new Error('Upload target is no longer attached');
+                        targetNodeId = found.nodeIds[0];
+                        targetSessionId = sid;
+                      } finally {
+                        await cdpSessionManager.sendFrameCommand(
+                          tabId,
+                          sid,
+                          'DOM.discardSearchResults',
+                          {
+                            searchId: search.searchId,
+                          },
+                        );
+                      }
+                    }
+                  }
+                }
+              } finally {
+                // Clean up ephemeral marker immediately so DOM is not polluted
+                await this.safeExecuteScript(tabId, {
+                  target:
+                    effectiveFrameId !== undefined
+                      ? { tabId, frameIds: [effectiveFrameId] }
+                      : { tabId, allFrames: true },
+                  func: (marker: string) => {
+                    const clear = (root: ParentNode) => {
+                      root
+                        .querySelectorAll(`[${marker}]`)
+                        .forEach((node) => node.removeAttribute(marker));
+                      root.querySelectorAll('*').forEach((node) => {
+                        if (node.shadowRoot) clear(node.shadowRoot);
+                      });
+                    };
+                    clear(document);
+                  },
+                  args: [markerAttr],
+                }).catch(() => {});
               }
 
-              if (marked) {
+              if (!targetSummary && markResult?.target) {
+                targetSummary = markResult.target;
+              }
+
+              if (!targetNodeId || targetNodeId === 0) {
+                const staleRef =
+                  effectiveIndex === undefined
+                    ? undefined
+                    : this.describeStaleRef(tabId, effectiveIndex, markFrameId ?? args.frameId);
+                const targetLabel =
+                  effectiveIndex !== undefined
+                    ? `index [${effectiveIndex}]`
+                    : `selector "${targetSelector}"`;
+                throw Object.assign(
+                  new Error(
+                    `Element with ${targetLabel} not found or expired. The element may have been detached, replaced, or never observed in the current document. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
+                  ),
+                  {
+                    code: 'upload_target_not_found',
+                    staleRef,
+                    targetResolutionPath,
+                  },
+                );
+              }
+
+              if (markResult?.status === 'found_trigger') {
+                const desc = (await sendToTarget('DOM.describeNode', {
+                  nodeId: targetNodeId,
+                })) as { node?: { backendNodeId?: number } };
+                throw new UploadTriggerTargetError(
+                  {
+                    index: effectiveIndex,
+                    frameId: markFrameId ?? effectiveFrameId,
+                    backendNodeId: desc?.node?.backendNodeId,
+                    sessionId: targetSessionId,
+                  },
+                  markResult.target || {},
+                );
+              }
+            } else if (targetSelector) {
+              try {
                 const direct = (await cdpSessionManager.sendCommand(tabId, 'DOM.querySelector', {
                   nodeId: root.nodeId,
-                  selector: `[${markerAttr}="1"]`,
+                  selector: targetSelector,
                 })) as { nodeId: number };
                 if (direct?.nodeId && direct.nodeId > 0) {
                   targetNodeId = direct.nodeId;
                 }
-                if (!targetNodeId) {
-                  const children = await cdpSessionManager.ensureFrameSessions(tabId);
-                  for (const sid of [undefined, ...children.map((child) => child.sessionId)]) {
-                    await cdpSessionManager.sendFrameCommand(tabId, sid, 'DOM.getDocument', {
-                      depth: 0,
-                      pierce: true,
-                    });
-                    const search = await cdpSessionManager.sendFrameCommand<{
-                      searchId: string;
-                      resultCount: number;
-                    }>(tabId, sid, 'DOM.performSearch', {
-                      query: `[${markerAttr}="1"]`,
-                      includeUserAgentShadowDOM: true,
-                    });
-                    try {
-                      if (!search.resultCount) continue;
-                      if (search.resultCount !== 1 || targetNodeId) {
-                        throw new Error('Ambiguous indexed upload target');
-                      }
-                      const found = await cdpSessionManager.sendFrameCommand<{
-                        nodeIds: number[];
-                      }>(tabId, sid, 'DOM.getSearchResults', {
-                        searchId: search.searchId,
-                        fromIndex: 0,
-                        toIndex: 1,
-                      });
-                      if (!found.nodeIds?.[0])
-                        throw new Error('Upload target is no longer attached');
-                      targetNodeId = found.nodeIds[0];
-                      targetSessionId = sid;
-                    } finally {
-                      await cdpSessionManager.sendFrameCommand(
-                        tabId,
-                        sid,
-                        'DOM.discardSearchResults',
-                        {
-                          searchId: search.searchId,
-                        },
-                      );
-                    }
-                  }
-                }
-              }
-            } finally {
-              // Clean up ephemeral marker immediately so DOM is not polluted
-              await this.safeExecuteScript(tabId, {
-                target:
-                  effectiveFrameId !== undefined
-                    ? { tabId, frameIds: [effectiveFrameId] }
-                    : { tabId, allFrames: true },
-                func: (marker: string) => {
-                  const clear = (root: ParentNode) => {
-                    root
-                      .querySelectorAll(`[${marker}]`)
-                      .forEach((node) => node.removeAttribute(marker));
-                    root.querySelectorAll('*').forEach((node) => {
-                      if (node.shadowRoot) clear(node.shadowRoot);
-                    });
-                  };
-                  clear(document);
-                },
-                args: [markerAttr],
-              }).catch(() => {});
-            }
-
-            if (!targetSummary && markResult?.target) {
-              targetSummary = markResult.target;
-            }
-
-            if (!targetNodeId || targetNodeId === 0) {
-              const staleRef =
-                effectiveIndex === undefined
-                  ? undefined
-                  : this.describeStaleRef(tabId, effectiveIndex, markFrameId ?? args.frameId);
-              const targetLabel =
-                effectiveIndex !== undefined
-                  ? `index [${effectiveIndex}]`
-                  : `selector "${targetSelector}"`;
-              throw Object.assign(
-                new Error(
-                  `Element with ${targetLabel} not found or expired. The element may have been detached, replaced, or never observed in the current document. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-                ),
-                {
-                  code: 'upload_target_not_found',
-                  staleRef,
-                  targetResolutionPath,
-                },
-              );
-            }
-
-            if (markResult?.status === 'found_trigger') {
-              const desc = (await sendToTarget('DOM.describeNode', {
-                nodeId: targetNodeId,
-              })) as { node?: { backendNodeId?: number } };
-              throw new UploadTriggerTargetError(
-                {
-                  index: effectiveIndex,
-                  frameId: markFrameId ?? effectiveFrameId,
-                  backendNodeId: desc?.node?.backendNodeId,
-                  sessionId: targetSessionId,
-                },
-                markResult.target || {},
-              );
-            }
-          } else if (targetSelector) {
-            try {
-              const direct = (await cdpSessionManager.sendCommand(tabId, 'DOM.querySelector', {
-                nodeId: root.nodeId,
-                selector: targetSelector,
-              })) as { nodeId: number };
-              if (direct?.nodeId && direct.nodeId > 0) {
-                targetNodeId = direct.nodeId;
-              }
-            } catch {}
-
-            if (!targetNodeId) {
-              // Fallback: search for input[type="file"] inside selector
-              try {
-                const fallback = (await cdpSessionManager.sendCommand(tabId, 'DOM.querySelector', {
-                  nodeId: root.nodeId,
-                  selector: `${targetSelector} input[type="file"]`,
-                })) as { nodeId: number };
-                if (fallback?.nodeId && fallback.nodeId > 0) {
-                  targetNodeId = fallback.nodeId;
-                }
               } catch {}
-            }
 
-            if (!targetNodeId || targetNodeId === 0) {
-              throw new Error(
-                `Element with selector "${targetSelector}" not found. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-              );
-            }
-          } else {
-            // Default file input discovery when no target was specified
-            try {
-              const defaultInput = (await cdpSessionManager.sendCommand(
-                tabId,
-                'DOM.querySelector',
-                {
-                  nodeId: root.nodeId,
-                  selector: 'input[type="file"]',
-                },
-              )) as { nodeId: number };
-              if (defaultInput?.nodeId && defaultInput.nodeId > 0) {
-                targetNodeId = defaultInput.nodeId;
+              if (!targetNodeId) {
+                // Fallback: search for input[type="file"] inside selector
+                try {
+                  const fallback = (await cdpSessionManager.sendCommand(
+                    tabId,
+                    'DOM.querySelector',
+                    {
+                      nodeId: root.nodeId,
+                      selector: `${targetSelector} input[type="file"]`,
+                    },
+                  )) as { nodeId: number };
+                  if (fallback?.nodeId && fallback.nodeId > 0) {
+                    targetNodeId = fallback.nodeId;
+                  }
+                } catch {}
               }
-            } catch {}
 
-            if (!targetNodeId || targetNodeId === 0) {
-              throw new Error(`No file input found on page. ${DIAGNOSTIC_REFRESH_GUIDANCE}`);
-            }
-          }
-
-          // Verify it's an input element, or find child file input if it is a wrapper
-          let { node } = (await sendToTarget('DOM.describeNode', {
-            nodeId: targetNodeId,
-          })) as {
-            node: { nodeName: string; attributes?: string[]; backendNodeId?: number };
-          };
-
-          if (node.nodeName === 'INPUT') {
-            if (!isFileInputNode(node)) {
-              throw new Error(`Target element <${node.nodeName}> is not an input[type="file"]`);
-            }
-          } else {
-            try {
-              const childInput = (await sendToTarget('DOM.querySelector', {
-                nodeId: targetNodeId,
-                selector: 'input[type="file"]',
-              })) as { nodeId: number };
-              if (childInput?.nodeId && childInput.nodeId > 0) {
-                targetNodeId = childInput.nodeId;
-                const desc = (await sendToTarget('DOM.describeNode', {
-                  nodeId: targetNodeId,
-                })) as { node: { nodeName: string; attributes?: string[] } };
-                if (desc?.node) node = desc.node;
-              }
-            } catch {}
-
-            if (!isFileInputNode(node)) {
-              if (node.nodeName === 'INPUT') {
-                throw new Error(`Target element <${node.nodeName}> is not an input[type="file"]`);
-              }
-              if (node.backendNodeId) {
-                const attributes: Record<string, string> = {};
-                for (let index = 0; index < (node.attributes || []).length; index += 2) {
-                  attributes[(node.attributes || [])[index].toLowerCase()] = (node.attributes ||
-                    [])[index + 1];
-                }
-                throw new UploadTriggerTargetError(
-                  {
-                    frameId: effectiveFrameId,
-                    backendNodeId: node.backendNodeId,
-                    sessionId: targetSessionId,
-                  },
-                  {
-                    tagName: node.nodeName.toLowerCase(),
-                    role: attributes.role,
-                    text: attributes['aria-label'] || attributes.title,
-                    id: attributes.id,
-                    name: attributes.name,
-                    type: attributes.type,
-                  },
+              if (!targetNodeId || targetNodeId === 0) {
+                throw new Error(
+                  `Element with selector "${targetSelector}" not found. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
                 );
               }
-              throw new Error(`Target element <${node.nodeName}> is not an input[type="file"]`);
-            }
-          }
+            } else {
+              // Default file input discovery when no target was specified
+              try {
+                const defaultInput = (await cdpSessionManager.sendCommand(
+                  tabId,
+                  'DOM.querySelector',
+                  {
+                    nodeId: root.nodeId,
+                    selector: 'input[type="file"]',
+                  },
+                )) as { nodeId: number };
+                if (defaultInput?.nodeId && defaultInput.nodeId > 0) {
+                  targetNodeId = defaultInput.nodeId;
+                }
+              } catch {}
 
-          // Set the files on the input element using CDP DOM.setFileInputFiles
-          preparedFileMayBeSelected = true;
-          await sendToTarget('DOM.setFileInputFiles', {
-            nodeId: targetNodeId,
-            files,
-          });
-          fileInputSet = true;
-        });
+              if (!targetNodeId || targetNodeId === 0) {
+                throw new Error(`No file input found on page. ${DIAGNOSTIC_REFRESH_GUIDANCE}`);
+              }
+            }
+
+            // Verify it's an input element, or find child file input if it is a wrapper
+            let { node } = (await sendToTarget('DOM.describeNode', {
+              nodeId: targetNodeId,
+            })) as {
+              node: { nodeName: string; attributes?: string[]; backendNodeId?: number };
+            };
+
+            if (node.nodeName === 'INPUT') {
+              if (!isFileInputNode(node)) {
+                throw new Error(`Target element <${node.nodeName}> is not an input[type="file"]`);
+              }
+            } else {
+              try {
+                const childInput = (await sendToTarget('DOM.querySelector', {
+                  nodeId: targetNodeId,
+                  selector: 'input[type="file"]',
+                })) as { nodeId: number };
+                if (childInput?.nodeId && childInput.nodeId > 0) {
+                  targetNodeId = childInput.nodeId;
+                  const desc = (await sendToTarget('DOM.describeNode', {
+                    nodeId: targetNodeId,
+                  })) as { node: { nodeName: string; attributes?: string[] } };
+                  if (desc?.node) node = desc.node;
+                }
+              } catch {}
+
+              if (!isFileInputNode(node)) {
+                if (node.nodeName === 'INPUT') {
+                  throw new Error(`Target element <${node.nodeName}> is not an input[type="file"]`);
+                }
+                if (node.backendNodeId) {
+                  const attributes: Record<string, string> = {};
+                  for (let index = 0; index < (node.attributes || []).length; index += 2) {
+                    attributes[(node.attributes || [])[index].toLowerCase()] = (node.attributes ||
+                      [])[index + 1];
+                  }
+                  throw new UploadTriggerTargetError(
+                    {
+                      frameId: effectiveFrameId,
+                      backendNodeId: node.backendNodeId,
+                      sessionId: targetSessionId,
+                    },
+                    {
+                      tagName: node.nodeName.toLowerCase(),
+                      role: attributes.role,
+                      text: attributes['aria-label'] || attributes.title,
+                      id: attributes.id,
+                      name: attributes.name,
+                      type: attributes.type,
+                    },
+                  );
+                }
+                throw new Error(`Target element <${node.nodeName}> is not an input[type="file"]`);
+              }
+            }
+
+            // Set the files on the input element using CDP DOM.setFileInputFiles
+            preparedFileMayBeSelected = true;
+            await sendToTarget('DOM.setFileInputFiles', {
+              nodeId: targetNodeId,
+              files,
+            });
+            fileInputSet = true;
+          }),
+        );
       } catch (cdpErr) {
         if (fileInputSet) {
           // File was already set via CDP; post-upload event or session teardown glitch must not replay upload
@@ -1134,6 +1168,12 @@ export class FileUploadTool extends BaseBrowserToolExecutor {
         const intercepted: Array<string | undefined> = [];
         let chooserTimeout: ReturnType<typeof setTimeout> | undefined;
         let chooserListener: CdpEventObserver | undefined;
+        // Root-frame backendNodeId click path acquires DOM/Runtime refs via
+        // sendFrameCommand -> sendCommand -> enableDomain(). Track them (and the
+        // epoch that owns them) so they can be released in finally.
+        let rootDomRefEpoch: number | undefined;
+        let rootDomRefHeld = false;
+        let rootRuntimeRefHeld = false;
         try {
           for (const sessionId of sessions) {
             await cdpSessionManager.sendFrameCommand(tabId, sessionId, 'Page.enable', {});
@@ -1190,8 +1230,19 @@ export class FileUploadTool extends BaseBrowserToolExecutor {
             }
           } else if (clickTarget.backendNodeId !== undefined) {
             const sessionId = clickTarget.sessionId;
-            await cdpSessionManager.sendFrameCommand(tabId, sessionId, 'DOM.enable', {});
-            await cdpSessionManager.sendFrameCommand(tabId, sessionId, 'Runtime.enable', {});
+            if (sessionId === undefined) {
+              // Root frame: sendFrameCommand -> sendCommand -> enableDomain() bumps
+              // the manager refcounts. Capture the epoch and hold DOM/Runtime refs so
+              // the finally block can release them in a paired, epoch-guarded way.
+              rootDomRefEpoch = cdpSessionManager.getTabEpoch(tabId);
+              await cdpSessionManager.sendFrameCommand(tabId, sessionId, 'DOM.enable', {});
+              rootDomRefHeld = true;
+              await cdpSessionManager.sendFrameCommand(tabId, sessionId, 'Runtime.enable', {});
+              rootRuntimeRefHeld = true;
+            } else {
+              await cdpSessionManager.sendFrameCommand(tabId, sessionId, 'DOM.enable', {});
+              await cdpSessionManager.sendFrameCommand(tabId, sessionId, 'Runtime.enable', {});
+            }
             const resolved = (await cdpSessionManager.sendFrameCommand<{
               object?: { objectId?: string };
             }>(tabId, sessionId, 'DOM.resolveNode', {
@@ -1237,6 +1288,18 @@ export class FileUploadTool extends BaseBrowserToolExecutor {
               .sendFrameCommand(tabId, sessionId, 'Page.setInterceptFileChooserDialog', {
                 enabled: false,
               })
+              .catch(() => {});
+          }
+          // Release the root-frame DOM/Runtime refs acquired above, guarding on the
+          // captured epoch so a detach/reconnect cannot touch a newer session.
+          if (rootRuntimeRefHeld) {
+            await cdpSessionManager
+              .disableDomain(tabId, 'Runtime', false, rootDomRefEpoch)
+              .catch(() => {});
+          }
+          if (rootDomRefHeld) {
+            await cdpSessionManager
+              .disableDomain(tabId, 'DOM', false, rootDomRefEpoch)
               .catch(() => {});
           }
         }
@@ -1339,11 +1402,13 @@ export class FileUploadTool extends BaseBrowserToolExecutor {
 
       if (!ok) {
         clearTimeout(timeout);
-        // safePostMessage returns false when the 1MB Native Messaging ceiling
-        // rejects the payload; report the real cause instead of a dead-host error.
+        // safePostMessage returns false when chunking/transfer limits are exceeded
+        // (per-chunk-group byte cap or the total reassembly cap enforced by the
+        // native host), not because the host is dead. Report the accurate cause
+        // instead of a misleading dead-host or fixed-1MB framing.
         resolve({
           error:
-            'Native message rejected: payload exceeded the 1MB Native Messaging ceiling. Upload smaller files or pass a file path / server media URL instead of base64Data.',
+            'Native message rejected: payload exceeded the chunked Native Messaging transfer limits (per-group or reassembly-total bytes). Upload a smaller file or pass a file path / server media URL instead of inlined base64Data.',
         });
       }
     });

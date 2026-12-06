@@ -4,6 +4,9 @@ import {
   truncateDiagnosticText,
   utf8Bytes,
 } from '@/utils/diagnostic-budget';
+import { isErrorLevel, matchesPattern } from './console-shared';
+import { sanitizeText, sanitizeValue } from '@/utils/output-sanitizer';
+import { scrubUrl } from '@/utils/url-sanitizer';
 
 /**
  * ConsoleBuffer - Persistent console log buffer manager
@@ -20,6 +23,19 @@ const MAX_CONSOLE_TEXT_BYTES = 8 * 1024;
 const MAX_STACK_BYTES = 16 * 1024;
 const MAX_PREVIEW_ARGS = 16;
 const MAX_PREVIEW_FIELD_BYTES = 1024;
+const MAX_REDACTION_INPUT_CHARS = 16 * 1024;
+
+function redactConsoleText(text: string): string {
+  // Bound the input before running the sanitizer; entries are already clipped to
+  // MAX_CONSOLE_TEXT_BYTES, but streamed events may arrive longer.
+  const bounded =
+    text.length > MAX_REDACTION_INPUT_CHARS ? text.slice(0, MAX_REDACTION_INPUT_CHARS) : text;
+  return sanitizeText(bounded).text;
+}
+
+function redactConsoleValue(value: unknown): unknown {
+  return sanitizeValue(value).value;
+}
 
 export interface BufferedConsoleMessage {
   timestamp: number;
@@ -46,6 +62,9 @@ export interface BufferedConsoleException {
 interface TabConsoleBufferState {
   tabId: number;
   tabUrl: string;
+  // Raw (un-scrubbed) URL of the last observed navigation. Only used to detect
+  // real URL changes for opaque origins; never emitted.
+  lastUrl: string;
   tabTitle: string;
   origin: string;
   captureStartTime: number;
@@ -132,14 +151,23 @@ function extractOrigin(url?: string): string {
   }
 }
 
-function isErrorLevel(level?: string): boolean {
-  const normalized = (level || '').toLowerCase();
-  return normalized === 'error' || normalized === 'assert';
-}
-
-function matchesPattern(pattern: RegExp, text: string): boolean {
-  pattern.lastIndex = 0;
-  return pattern.test(text);
+/**
+ * Decide whether a tab update means the captured buffer belongs to a different
+ * document. Opaque origins (origin === 'null', e.g. data:/blob: pages) must be
+ * compared by their raw URL, not the scrubbed `tabUrl` output; otherwise a URL
+ * carrying `?token=` is scrubbed for output and appears "new" on every update,
+ * wiping the buffer on each event.
+ */
+export function shouldClearConsoleBufferOnNavigation(args: {
+  nextOrigin: string;
+  nextUrl: string;
+  currentOrigin: string;
+  lastUrl: string;
+}): boolean {
+  return (
+    args.nextOrigin !== args.currentOrigin ||
+    (args.nextOrigin === 'null' && args.nextUrl !== args.lastUrl)
+  );
 }
 
 function formatConsoleArgs(args: unknown[]): string {
@@ -391,7 +419,8 @@ class ConsoleBuffer {
 
     const state: TabConsoleBufferState = {
       tabId,
-      tabUrl: truncateDiagnosticText(url, MAX_CONSOLE_TEXT_BYTES),
+      tabUrl: truncateDiagnosticText(scrubUrl(url), MAX_CONSOLE_TEXT_BYTES),
+      lastUrl: url,
       tabTitle: truncateDiagnosticText(title, MAX_CONSOLE_TEXT_BYTES),
       origin: extractOrigin(url),
       captureStartTime: Date.now(),
@@ -448,12 +477,20 @@ class ConsoleBuffer {
 
     if (typeof nextUrl === 'string') {
       const nextOrigin = extractOrigin(nextUrl);
-      // Clear buffer when origin changes
-      if (nextOrigin !== state.origin || (nextOrigin === 'null' && nextUrl !== state.tabUrl)) {
+      // Clear buffer when the origin (or, for opaque origins, the raw URL) changes.
+      if (
+        shouldClearConsoleBufferOnNavigation({
+          nextOrigin,
+          nextUrl,
+          currentOrigin: state.origin,
+          lastUrl: state.lastUrl,
+        })
+      ) {
         this.clear(tabId, 'origin_changed');
         state.origin = nextOrigin;
       }
-      state.tabUrl = truncateDiagnosticText(nextUrl, MAX_CONSOLE_TEXT_BYTES);
+      state.lastUrl = nextUrl;
+      state.tabUrl = truncateDiagnosticText(scrubUrl(nextUrl), MAX_CONSOLE_TEXT_BYTES);
     }
 
     if (typeof nextTitle === 'string') {
@@ -493,11 +530,11 @@ class ConsoleBuffer {
         boundEntry({
           timestamp: safeTimestamp(entry.timestamp),
           level: safeString(entry.level) || 'log',
-          text: safeString(entry.text),
+          text: redactConsoleText(safeString(entry.text)),
           source: safeString(entry.source),
-          url: safeString(entry.url),
+          url: scrubUrl(safeString(entry.url)),
           lineNumber: safeNumber(entry.lineNumber),
-          stackTrace: entry.stackTrace,
+          stackTrace: redactConsoleValue(entry.stackTrace),
         }),
       );
       return;
@@ -512,13 +549,13 @@ class ConsoleBuffer {
         boundEntry({
           timestamp: safeTimestamp(p.timestamp),
           level: safeString(p.type) || 'log',
-          text: formatConsoleArgs(args),
+          text: redactConsoleText(formatConsoleArgs(args)),
           source: 'console-api',
-          url: safeString(callFrame?.url),
+          url: scrubUrl(safeString(callFrame?.url)),
           lineNumber: safeNumber(callFrame?.lineNumber),
-          stackTrace: stackTrace,
+          stackTrace: redactConsoleValue(stackTrace),
           // Store only safe preview data to prevent memory leaks
-          args,
+          args: redactConsoleValue(args) as Record<string, unknown>[],
           ...(truncated ? { truncated: true as const } : {}),
         }),
       );
@@ -531,14 +568,15 @@ class ConsoleBuffer {
       state.exceptions.push(
         boundEntry({
           timestamp: Date.now(),
-          text:
+          text: redactConsoleText(
             safeString(exceptionDetails.text) ||
-            safeString(exception?.description) ||
-            'Unknown exception',
-          url: safeString(exceptionDetails.url),
+              safeString(exception?.description) ||
+              'Unknown exception',
+          ),
+          url: scrubUrl(safeString(exceptionDetails.url)),
           lineNumber: safeNumber(exceptionDetails.lineNumber),
           columnNumber: safeNumber(exceptionDetails.columnNumber),
-          stackTrace: exceptionDetails.stackTrace,
+          stackTrace: redactConsoleValue(exceptionDetails.stackTrace),
         }),
       );
     }

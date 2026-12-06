@@ -78,18 +78,23 @@ describe('MV3 Extension Standards Compliance', () => {
       const mod = await import('../entrypoints/agent-cursor.content');
       mod.default.main();
       expect(typeof cursorListener).toBe('function');
+      const trustedSender = { id: chrome.runtime.id };
 
       // Case A: HUMAN_INTERVENTION_CANCEL settles the pending request response once
       const firstResponse = vi.fn();
       const firstRet = cursorListener!(
         { type: 'HUMAN_INTERVENTION_REQUEST', reason: 'Verify login' },
-        {},
+        trustedSender,
         firstResponse,
       );
       expect(firstRet).toBe(true);
 
       const cancelResponse = vi.fn();
-      const cancelRet = cursorListener!({ type: 'HUMAN_INTERVENTION_CANCEL' }, {}, cancelResponse);
+      const cancelRet = cursorListener!(
+        { type: 'HUMAN_INTERVENTION_CANCEL' },
+        trustedSender,
+        cancelResponse,
+      );
       expect(cancelRet).toBe(false);
       expect(cancelResponse).toHaveBeenCalledTimes(1);
       expect(cancelResponse).toHaveBeenCalledWith({ ok: true });
@@ -109,7 +114,7 @@ describe('MV3 Extension Standards Compliance', () => {
       expect(
         cursorListener!(
           { type: 'HUMAN_INTERVENTION_REQUEST', reason: 'First prompt' },
-          {},
+          trustedSender,
           secondResponse,
         ),
       ).toBe(true);
@@ -118,7 +123,7 @@ describe('MV3 Extension Standards Compliance', () => {
       expect(
         cursorListener!(
           { type: 'HUMAN_INTERVENTION_REQUEST', reason: 'Second prompt' },
-          {},
+          trustedSender,
           thirdResponse,
         ),
       ).toBe(true);
@@ -137,7 +142,7 @@ describe('MV3 Extension Standards Compliance', () => {
       expect(thirdResponse).toHaveBeenCalledWith({ ok: true, action: 'completed_by_user' });
 
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
-      cursorListener!({ type: 'HUMAN_INTERVENTION_CANCEL' }, {}, vi.fn());
+      cursorListener!({ type: 'HUMAN_INTERVENTION_CANCEL' }, trustedSender, vi.fn());
       expect(thirdResponse).toHaveBeenCalledTimes(1);
       expect(secondResponse).toHaveBeenCalledTimes(1);
     });

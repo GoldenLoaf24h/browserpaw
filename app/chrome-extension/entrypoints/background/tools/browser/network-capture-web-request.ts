@@ -1,8 +1,10 @@
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { LIMITS, NETWORK_FILTERS } from '@/common/constants';
+import { LIMITS } from '@/common/constants';
 import { isPopupUrl } from '@/utils/popup-guard';
 import { scrubUrl } from '@/utils/url-sanitizer';
+import { assertAgentSiteUrl, readAgentControl } from '@/common/agent-policy';
+import { matchesExcludedNetworkUrl, matchesRequestUrlPattern } from './network-url-matcher';
 
 // Static resource file extensions
 const STATIC_RESOURCE_EXTENSIONS = [
@@ -43,61 +45,8 @@ const STATIC_RESOURCE_EXTENSIONS = [
   '.pptx', // Documents
 ];
 
-// Ad and analytics domain list
-const AD_ANALYTICS_DOMAINS = NETWORK_FILTERS.EXCLUDED_DOMAINS;
 const TERMINAL_RESULT_TTL_MS = 5 * 60 * 1000;
 const MAX_TERMINAL_RESULTS = 10;
-const MAX_REQUEST_URL_PATTERN_CHARS = 200;
-
-function matchesRequestUrlPattern(url: string, pattern?: string): boolean {
-  const trimmed = pattern?.trim();
-  if (!trimmed) return true;
-
-  const regexMatch = trimmed.match(/^\/(.+)\/([gimsuy]*)$/);
-  if (regexMatch) {
-    const source = regexMatch[1];
-    const nestedQuantifier = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)(?:[+*]|\{\d*,?\d*\})/;
-    if (source.length <= MAX_REQUEST_URL_PATTERN_CHARS && !nestedQuantifier.test(source)) {
-      try {
-        const regex = new RegExp(source, regexMatch[2]);
-        regex.lastIndex = 0;
-        return regex.test(String(url || '').slice(0, 8192));
-      } catch {}
-    }
-  }
-
-  return String(url || '')
-    .toLowerCase()
-    .includes(trimmed.toLowerCase());
-}
-
-/**
- * Match the default ad/analytics list against the parsed URL, never the raw
- * string. A query value such as `?provider=google-analytics.com` must not make
- * an otherwise valid API request look like an analytics beacon.
- */
-function matchesExcludedNetworkUrl(rawUrl: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return false;
-  }
-  const hostname = parsed.hostname.toLowerCase();
-  const pathname = parsed.pathname.toLowerCase();
-  for (const pattern of AD_ANALYTICS_DOMAINS) {
-    const normalizedPattern = pattern.toLowerCase();
-    const slash = normalizedPattern.indexOf('/');
-    const domain = slash === -1 ? normalizedPattern : normalizedPattern.slice(0, slash);
-    const pathPattern = slash === -1 ? undefined : normalizedPattern.slice(slash);
-    if (hostname !== domain && !hostname.endsWith(`.${domain}`)) continue;
-    if (pathPattern) {
-      if (pathname !== pathPattern && !pathname.startsWith(`${pathPattern}/`)) continue;
-    }
-    return true;
-  }
-  return false;
-}
 
 interface NetworkCaptureStartToolParams {
   url?: string; // URL to navigate to or focus. If not provided, uses active tab.
@@ -265,6 +214,38 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
   }
 
   /**
+   * Auto-capture extends the opener's capture to a newly created child tab.
+   * Respect the current BrowserPaw site policy so a blocked popup is never
+   * attached to the webRequest listeners. Empty/about:blank creation URLs are
+   * allowed to proceed because there is nothing to classify yet.
+   */
+  private async isChildTabAllowedBySitePolicy(tab: chrome.tabs.Tab): Promise<boolean> {
+    let sitePolicy;
+    try {
+      sitePolicy = (await readAgentControl()).sitePolicy;
+    } catch {
+      console.warn(
+        `NetworkCaptureV2: Site policy could not be verified; skipping auto-capture for tab ${tab.id}.`,
+      );
+      return false;
+    }
+    if (!sitePolicy) return true;
+
+    const urls = [tab.pendingUrl, tab.url].filter(
+      (url): url is string => typeof url === 'string' && url.length > 0 && url !== 'about:blank',
+    );
+    try {
+      for (const url of urls) assertAgentSiteUrl(sitePolicy, url);
+      return true;
+    } catch {
+      console.log(
+        `NetworkCaptureV2: Tab ${tab.id} is blocked by the BrowserPaw site policy; skipping auto-capture.`,
+      );
+      return false;
+    }
+  }
+
+  /**
    * Handle tab creation events
    * If a new tab is opened from a tab being captured, automatically start capturing the new tab's requests
    */
@@ -295,12 +276,20 @@ class NetworkCaptureStartTool extends BaseBrowserToolExecutor {
       // Wait a short time to ensure the tab is ready
       await new Promise((resolve) => setTimeout(resolve, 500));
 
+      // The opener may have stopped or been removed during the wait. Re-read its
+      // capture info so we never start an orphan child capture that outlives it.
+      const latestOpenerInfo = this.captureData.get(openerTabId);
+      if (!latestOpenerInfo) return;
+
+      const childTab = await chrome.tabs.get(newTabId).catch(() => tab);
+      if (!(await this.isChildTabAllowedBySitePolicy(childTab ?? tab))) return;
+
       // Start capturing requests for the new tab
       await this.startCaptureForTab(newTabId, {
-        maxCaptureTime: openerCaptureInfo.maxCaptureTime,
-        inactivityTimeout: openerCaptureInfo.inactivityTimeout,
-        includeStatic: openerCaptureInfo.includeStatic,
-        requestUrlPattern: openerCaptureInfo.requestUrlPattern,
+        maxCaptureTime: latestOpenerInfo.maxCaptureTime,
+        inactivityTimeout: latestOpenerInfo.inactivityTimeout,
+        includeStatic: latestOpenerInfo.includeStatic,
+        requestUrlPattern: latestOpenerInfo.requestUrlPattern,
       });
 
       console.log(`NetworkCaptureV2: Successfully extended capture to new tab ${newTabId}`);

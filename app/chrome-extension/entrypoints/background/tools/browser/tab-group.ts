@@ -1,7 +1,19 @@
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { tabGroupManager } from './tab-group-manager';
+import { assertAgentSiteTab, type AgentSitePolicy } from '@/common/agent-policy';
+import { scrubUrl } from '@/utils/url-sanitizer';
+
+function isTabAllowed(policy: AgentSitePolicy | undefined, tab: chrome.tabs.Tab): boolean {
+  if (!policy) return true;
+  try {
+    assertAgentSiteTab(policy, tab);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface TabGroupCreateParams {
   tabIds: number[];
@@ -143,8 +155,9 @@ export class TabGroupUpdateTool extends BaseBrowserToolExecutor {
 export class TabGroupListTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.TAB_GROUP_LIST;
 
-  async execute(args: TabGroupListParams = {}): Promise<ToolResult> {
+  async execute(args: TabGroupListParams = {}, context?: ToolCallContext): Promise<ToolResult> {
     try {
+      const sitePolicy = context?.agentSitePolicy;
       const query: chrome.tabGroups.QueryInfo = {};
       if (typeof args.windowId === 'number' && args.windowId > 0) {
         query.windowId = args.windowId;
@@ -157,12 +170,15 @@ export class TabGroupListTool extends BaseBrowserToolExecutor {
       const enrichedGroups = await Promise.all(
         groups.map(async (group) => {
           const tabs = await chrome.tabs.query({ groupId: group.id });
-          const tabIds = tabs.map((t) => t.id).filter((id): id is number => typeof id === 'number');
-          const tabDetails = tabs.map((t) => ({
+          const visibleTabs = tabs.filter((tab) => isTabAllowed(sitePolicy, tab));
+          const tabIds = visibleTabs
+            .map((t) => t.id)
+            .filter((id): id is number => typeof id === 'number');
+          const tabDetails = visibleTabs.map((t) => ({
             id: t.id,
             index: t.index,
             title: t.title,
-            url: t.url,
+            url: t.url ? scrubUrl(t.url) : t.url,
             active: t.active,
             pinned: t.pinned,
             favIconUrl: t.favIconUrl,
@@ -174,6 +190,9 @@ export class TabGroupListTool extends BaseBrowserToolExecutor {
           };
         }),
       );
+      const visibleGroups = sitePolicy
+        ? enrichedGroups.filter((group) => group.tabs.length > 0)
+        : enrichedGroups;
 
       return {
         content: [
@@ -182,8 +201,8 @@ export class TabGroupListTool extends BaseBrowserToolExecutor {
             text: JSON.stringify(
               {
                 success: true,
-                count: enrichedGroups.length,
-                groups: enrichedGroups,
+                count: visibleGroups.length,
+                groups: visibleGroups,
               },
               null,
               2,

@@ -163,6 +163,10 @@ export function startActionNetworkCapture(
     }
     matchedRequests.clear();
     requestMethods.clear();
+    // Balance the Network.enable refcount acquired during setup below. Network
+    // is a core domain so the manager never physically disables it, but the
+    // reference must still be released to keep the refcount ledger accurate.
+    void cdpSessionManager.disableDomain(tabId, 'Network').catch(() => {});
     if (resolvePromise) {
       const r = resolvePromise;
       resolvePromise = null;
@@ -315,7 +319,10 @@ export function startActionNetworkCapture(
     try {
       if (typeof chrome !== 'undefined' && chrome.debugger?.onEvent?.addListener) {
         chrome.debugger.onEvent.addListener(listener);
-        // Ensure Network is enabled
+        // Ensure Network is enabled. sendCommand('Network.enable') routes through
+        // enableDomain() and therefore DOES acquire a manager reference (the old
+        // comment claiming "must NOT touch ref counts" was wrong). That reference
+        // is released in cleanup() so the refcount stays balanced.
         void cdpSessionManager.sendCommand(tabId, 'Network.enable').catch(() => {});
       }
     } catch {

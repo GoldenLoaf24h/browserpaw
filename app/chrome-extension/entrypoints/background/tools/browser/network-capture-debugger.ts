@@ -5,6 +5,8 @@ import { NETWORK_FILTERS } from '@/common/constants';
 import { isPopupUrl } from '@/utils/popup-guard';
 import { scrubUrl } from '@/utils/url-sanitizer';
 import { truncateDiagnosticText, utf8Bytes } from '@/utils/diagnostic-budget';
+import { assertAgentSiteUrl, readAgentControl } from '@/common/agent-policy';
+import { matchesExcludedNetworkUrl, matchesRequestUrlPattern } from './network-url-matcher';
 import {
   captureHeaders,
   MAX_NETWORK_TEXT_BYTES,
@@ -49,12 +51,10 @@ interface NetworkRequestInfo {
   [key: string]: any; // Allow other properties from debugger events
 }
 
-const DEBUGGER_PROTOCOL_VERSION = '1.3';
 const MAX_RESPONSE_BODY_SIZE_BYTES = 1 * 1024 * 1024; // 1MB
 const MAX_AGGREGATE_RESPONSE_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_CAPTURE_TIME_MS = 3 * 60 * 1000; // 3 minutes
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 60 * 1000; // 1 minute
-const MAX_REQUEST_URL_PATTERN_CHARS = 200;
 
 // WebSocket capture: frames are high-volume (a busy page can emit thousands),
 // so cap per connection and per frame. Text frames are kept verbatim up to
@@ -65,56 +65,6 @@ const MAX_WS_FRAME_BYTES = 4000;
 const MAX_WS_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_WS_CONNECTIONS = 100;
 const MAX_TOTAL_WS_FRAMES = 2000;
-
-function matchesRequestUrlPattern(url: string, pattern?: string): boolean {
-  const trimmed = pattern?.trim();
-  if (!trimmed) return true;
-
-  const regexMatch = trimmed.match(/^\/(.+)\/([gimsuy]*)$/);
-  if (regexMatch) {
-    const source = regexMatch[1];
-    const nestedQuantifier = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)(?:[+*]|\{\d*,?\d*\})/;
-    if (source.length <= MAX_REQUEST_URL_PATTERN_CHARS && !nestedQuantifier.test(source)) {
-      try {
-        const regex = new RegExp(source, regexMatch[2]);
-        regex.lastIndex = 0;
-        return regex.test(String(url || '').slice(0, 8192));
-      } catch {}
-    }
-  }
-
-  return String(url || '')
-    .toLowerCase()
-    .includes(trimmed.toLowerCase());
-}
-
-/**
- * Match the default ad/analytics list against the parsed hostname/path.
- * Query strings must not participate: `?provider=google-analytics.com` is data,
- * not an analytics domain.
- */
-function matchesExcludedNetworkUrl(rawUrl: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return false;
-  }
-  const hostname = parsed.hostname.toLowerCase();
-  const pathname = parsed.pathname.toLowerCase();
-  for (const pattern of NETWORK_FILTERS.EXCLUDED_DOMAINS) {
-    const normalizedPattern = pattern.toLowerCase();
-    const slash = normalizedPattern.indexOf('/');
-    const domain = slash === -1 ? normalizedPattern : normalizedPattern.slice(0, slash);
-    const pathPattern = slash === -1 ? undefined : normalizedPattern.slice(slash);
-    if (hostname !== domain && !hostname.endsWith(`.${domain}`)) continue;
-    if (pathPattern) {
-      if (pathname !== pathPattern && !pathname.startsWith(`${pathPattern}/`)) continue;
-    }
-    return true;
-  }
-  return false;
-}
 
 function decodeTextBody(body: string, base64Encoded: boolean): string | undefined {
   if (!base64Encoded) return body;
@@ -231,6 +181,38 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
   }
 
   /**
+   * Auto-capture extends the opener's capture to a newly created child tab.
+   * Respect the current BrowserPaw site policy so a blocked popup is never
+   * attached to the debugger. Empty/about:blank creation URLs are allowed to
+   * proceed because there is nothing to classify yet.
+   */
+  private async isChildTabAllowedBySitePolicy(tab: chrome.tabs.Tab): Promise<boolean> {
+    let sitePolicy;
+    try {
+      sitePolicy = (await readAgentControl()).sitePolicy;
+    } catch {
+      console.warn(
+        `NetworkDebuggerStartTool: Site policy could not be verified; skipping auto-capture for tab ${tab.id}.`,
+      );
+      return false;
+    }
+    if (!sitePolicy) return true;
+
+    const urls = [tab.pendingUrl, tab.url].filter(
+      (url): url is string => typeof url === 'string' && url.length > 0 && url !== 'about:blank',
+    );
+    try {
+      for (const url of urls) assertAgentSiteUrl(sitePolicy, url);
+      return true;
+    } catch {
+      console.log(
+        `NetworkDebuggerStartTool: Tab ${tab.id} is blocked by the BrowserPaw site policy; skipping auto-capture.`,
+      );
+      return false;
+    }
+  }
+
+  /**
    * Handle tab creation events
    * If a new tab is opened from a tab that is currently capturing, automatically start capturing the new tab's requests
    */
@@ -261,12 +243,20 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       // Wait a short time to ensure the tab is ready
       await new Promise((resolve) => setTimeout(resolve, 500));
 
+      // The opener may have stopped or been removed during the wait. Re-read its
+      // capture info so we never start an orphan child capture that outlives it.
+      const latestOpenerInfo = this.captureData.get(openerTabId);
+      if (!latestOpenerInfo) return;
+
+      const childTab = await chrome.tabs.get(newTabId).catch(() => tab);
+      if (!(await this.isChildTabAllowedBySitePolicy(childTab ?? tab))) return;
+
       // Start capturing requests for the new tab
       await this.startCaptureForTab(newTabId, {
-        maxCaptureTime: openerCaptureInfo.maxCaptureTime,
-        inactivityTimeout: openerCaptureInfo.inactivityTimeout,
-        includeStatic: openerCaptureInfo.includeStatic,
-        requestUrlPattern: openerCaptureInfo.requestUrlPattern,
+        maxCaptureTime: latestOpenerInfo.maxCaptureTime,
+        inactivityTimeout: latestOpenerInfo.inactivityTimeout,
+        includeStatic: latestOpenerInfo.includeStatic,
+        requestUrlPattern: latestOpenerInfo.requestUrlPattern,
       });
 
       console.log(`NetworkDebuggerStartTool: Successfully extended capture to new tab ${newTabId}`);
@@ -498,13 +488,21 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
   }
 
   private handleDebuggerDetach(source: chrome.debugger.Debuggee, reason: string) {
-    if (source.tabId && this.captureData.has(source.tabId)) {
-      console.log(
-        `NetworkDebuggerStartTool: Debugger detached from tab ${source.tabId}, reason: ${reason}. Cleaning up.`,
-      );
-      // Potentially inform the user or log the result if the detachment was unexpected
-      this.cleanupCapture(source.tabId); // Ensure cleanup happens
-    }
+    if (typeof source.tabId !== 'number') return;
+    const captureInfo = this.captureData.get(source.tabId);
+    if (!captureInfo) return;
+    console.log(
+      `NetworkDebuggerStartTool: Debugger detached from tab ${source.tabId}, reason: ${reason}. Retaining captured data.`,
+    );
+    // Chrome can detach the debugger (navigation, DevTools, target crash)
+    // while a capture is active. Finalize the data already collected exactly
+    // like an auto-stop so a later stop/list call can still inspect it.
+    const resultData = this.buildCaptureResult(captureInfo, true, 'debugger_detached');
+    const retainedForInspection = this.terminalResults.set(source.tabId, resultData);
+    console.log(
+      `NetworkDebuggerStartTool: Retained ${resultData.requestCount} requests after detach (retained=${retainedForInspection}).`,
+    );
+    this.cleanupCapture(source.tabId);
   }
 
   private updateLastActivityTime(tabId: number) {
@@ -865,7 +863,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
   async stopCapture(
     tabId: number,
     isAutoStop: boolean = false,
-    autoStopReason?: 'max_capture_time' | 'inactivity_timeout',
+    autoStopReason?: 'max_capture_time' | 'inactivity_timeout' | 'debugger_detached',
   ): Promise<any> {
     const captureInfo = this.captureData.get(tabId);
     if (!captureInfo) {
@@ -904,6 +902,22 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
     }
 
     // Process data even if detach/disable failed, as some data might have been captured.
+    const resultData = this.buildCaptureResult(captureInfo, isAutoStop, autoStopReason);
+    const retainedForInspection = this.terminalResults.set(tabId, resultData);
+    this.cleanupCapture(tabId); // Final cleanup of all internal states for this tab
+
+    return {
+      success: true,
+      message: `Capture stopped. ${resultData.requestCount} requests.`,
+      data: { ...resultData, retainedForInspection },
+    };
+  }
+
+  private buildCaptureResult(
+    captureInfo: any,
+    isAutoStop: boolean,
+    autoStopReason?: 'max_capture_time' | 'inactivity_timeout' | 'debugger_detached',
+  ): any {
     const allRequests = Object.values(captureInfo.requests) as NetworkRequestInfo[];
     const commonRequestHeaders = this.analyzeCommonHeaders(allRequests, 'requestHeaders');
     const commonResponseHeaders = this.analyzeCommonHeaders(allRequests, 'responseHeaders');
@@ -975,18 +989,7 @@ class NetworkDebuggerStartTool extends BaseBrowserToolExecutor {
       tabTitle: captureInfo.tabTitle,
     };
 
-    console.log(
-      `NetworkDebuggerStartTool: Capture stopped for tab ${tabId}. ${resultData.requestCount} requests processed. Limit reached: ${resultData.requestLimitReached}. Stopped by: ${resultData.stoppedBy}`,
-    );
-
-    const retainedForInspection = this.terminalResults.set(tabId, resultData);
-    this.cleanupCapture(tabId); // Final cleanup of all internal states for this tab
-
-    return {
-      success: true,
-      message: `Capture stopped. ${resultData.requestCount} requests.`,
-      data: { ...resultData, retainedForInspection },
-    };
+    return resultData;
   }
 
   private analyzeCommonHeaders(
@@ -1274,9 +1277,6 @@ class NetworkDebuggerStopTool extends BaseBrowserToolExecutor {
     }
 
     const resultData = stopResult.data || {};
-
-    // Get all tabs still capturing (there might be other tabs still capturing after stopping)
-    const remainingCaptures = Array.from(startTool['captureData'].keys());
 
     // Sort requests by time
     if (resultData.requests && Array.isArray(resultData.requests)) {

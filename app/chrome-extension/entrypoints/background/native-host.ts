@@ -41,6 +41,22 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
 let manualDisconnect = false;
 let handshakeTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+// True while a verified SERVER_STARTED is being persisted. During this window
+// the port is healthy but `handshakeTimeoutTimer` is already cleared and
+// `currentServerStatus.isRunning` is not set yet, so the wedged-port check in
+// ensureNativeConnected() must treat it as connected.
+let handshakePublishing = false;
+// A host that is missing/forbidden or has exhausted its fast reconnect budget
+// cannot be reached without user or environment intervention. Holding the MV3
+// keepalive in that state prevents the service worker from ever sleeping.
+let hostUnavailable = false;
+// A permanently broken host (missing/forbidden/identity mismatch) must not be
+// retried automatically at all. Only an explicit user/command-triggered connect
+// or re-enabling auto-connect clears this latch.
+let permanentHostFailure = false;
+// Monotonic token that invalidates every in-flight connect/handshake when the
+// user explicitly disconnects. Stale continuations must never restore state.
+let connectionGeneration = 0;
 
 function clearHandshakeTimer(): void {
   if (handshakeTimeoutTimer) {
@@ -256,14 +272,35 @@ function resetReconnectState(): void {
   clearReconnectTimer();
 }
 
+function isPermanentHostIssue(issue: NativeConnectionIssue): boolean {
+  return (
+    issue === 'host_missing' ||
+    issue === 'host_forbidden' ||
+    issue === 'host_start_failed' ||
+    issue === 'native_messaging_unavailable' ||
+    issue === 'handshake_identity_mismatch'
+  );
+}
+
+/**
+ * Reconnect timers are the only automatic callers of ensureNativeConnected().
+ * Startup/install hooks run on a fresh module instance, so they never observe a
+ * latched permanent failure. Everything else is an explicit user or command
+ * request and is allowed to clear the latch.
+ */
+function isAutomaticConnectTrigger(trigger: string): boolean {
+  return trigger.startsWith('reconnect:');
+}
+
 // ==================== Keepalive Management ====================
 
 /**
- * Sync keepalive hold based on autoConnectEnabled state.
- * When auto-connect is enabled, we hold a keepalive reference to keep SW alive.
+ * Sync keepalive hold based on autoConnectEnabled and host availability.
+ * We only hold a reference while a connection is being attempted or is alive;
+ * a permanently unavailable host must not keep the service worker awake.
  */
 function syncKeepaliveHold(): void {
-  if (autoConnectEnabled) {
+  if (autoConnectEnabled && !hostUnavailable) {
     if (!keepaliveRelease) {
       keepaliveRelease = acquireKeepalive('native-host');
       console.debug(`${LOG_PREFIX} Acquired keepalive`);
@@ -279,6 +316,15 @@ function syncKeepaliveHold(): void {
     }
     keepaliveRelease = null;
   }
+}
+
+function setHostUnavailable(unavailable: boolean): void {
+  if (hostUnavailable === unavailable) return;
+  hostUnavailable = unavailable;
+  console.debug(
+    `${LOG_PREFIX} Host ${unavailable ? 'unavailable; releasing keepalive' : 'recovery attempt; holding keepalive'}`,
+  );
+  syncKeepaliveHold();
 }
 
 // ==================== Auto-connect Settings ====================
@@ -306,6 +352,11 @@ async function loadNativeAutoConnectEnabled(): Promise<boolean> {
 async function setNativeAutoConnectEnabled(enabled: boolean): Promise<void> {
   autoConnectEnabled = enabled;
   autoConnectLoaded = true;
+  if (enabled) {
+    // An explicit enable is an intentional recovery attempt.
+    hostUnavailable = false;
+    permanentHostFailure = false;
+  }
   try {
     await chrome.storage.local.set({ [STORAGE_KEYS.NATIVE_AUTO_CONNECT_ENABLED]: enabled });
     console.debug(`${LOG_PREFIX} Set nativeAutoConnectEnabled=${enabled}`);
@@ -356,8 +407,14 @@ function scheduleReconnect(reason: string): void {
   if (nativePort) return;
   if (manualDisconnect) return;
   if (!autoConnectEnabled) return;
+  if (permanentHostFailure) return;
   if (reconnectTimer) return;
 
+  if (reconnectAttempts >= RECONNECT_MAX_FAST_ATTEMPTS) {
+    // The fast reconnect budget is exhausted; only a slow cooldown retry
+    // remains, so stop pinning the service worker awake between attempts.
+    setHostUnavailable(true);
+  }
   const delay = getReconnectDelayMs(reconnectAttempts);
   console.debug(
     `${LOG_PREFIX} Reconnect scheduled in ${delay}ms (attempt=${reconnectAttempts}, reason=${reason})`,
@@ -379,6 +436,13 @@ function scheduleReconnect(reason: string): void {
  * Mark server as stopped and broadcast the change.
  */
 async function markServerStopped(issue: NativeConnectionIssue): Promise<void> {
+  if (isPermanentHostIssue(issue)) {
+    // A missing/forbidden host or a broken handshake identity cannot heal on
+    // its own. Cancel any queued retry and stop holding the service worker.
+    permanentHostFailure = true;
+    clearReconnectTimer();
+    setHostUnavailable(true);
+  }
   currentServerStatus = {
     isRunning: false,
     port: currentServerStatus.port,
@@ -408,15 +472,35 @@ export async function ensureNativeConnected(
   trigger: string,
   portOverride?: unknown,
 ): Promise<boolean> {
+  // Only an explicit user/command-triggered connect may retry a host that was
+  // diagnosed as permanently broken. Reconnect timers never reach this path.
+  if (!isAutomaticConnectTrigger(trigger)) {
+    permanentHostFailure = false;
+  }
   // Concurrency protection: only one ensure flow at a time
   if (ensurePromise) return ensurePromise;
 
-  ensurePromise = (async () => {
+  const generation = connectionGeneration;
+  const task = (async () => {
     // Load auto-connect setting if not yet loaded
     if (!autoConnectLoaded) {
-      autoConnectEnabled = await loadNativeAutoConnectEnabled();
+      const loadedAutoConnect = await loadNativeAutoConnectEnabled();
+      // A manual disconnect that lands during the storage read must win. Do not
+      // clobber the disabled preference or re-acquire the keepalive, otherwise
+      // a stale read would pin the service worker awake after a user disconnect.
+      if (generation !== connectionGeneration) {
+        console.debug(`${LOG_PREFIX} Ensure cancelled by manual disconnect (trigger=${trigger})`);
+        return false;
+      }
+      autoConnectEnabled = loadedAutoConnect;
       autoConnectLoaded = true;
       syncKeepaliveHold();
+    }
+
+    // A manual disconnect during the storage read must win over this attempt.
+    if (generation !== connectionGeneration) {
+      console.debug(`${LOG_PREFIX} Ensure cancelled by manual disconnect (trigger=${trigger})`);
+      return false;
     }
 
     // If auto-connect is disabled, do nothing
@@ -425,17 +509,20 @@ export async function ensureNativeConnected(
       return false;
     }
 
-    // Sync keepalive hold
+    // This is an intentional connection attempt: clear the unavailable
+    // suppression and hold the keepalive for the duration of the attempt.
+    hostUnavailable = false;
     syncKeepaliveHold();
 
     if (nativePort) {
-      if (currentServerStatus.isRunning || handshakeTimeoutTimer) {
+      if (currentServerStatus.isRunning || handshakeTimeoutTimer || handshakePublishing) {
         console.debug(`${LOG_PREFIX} Already connected (trigger=${trigger})`);
         return true;
       }
 
       // A port without SERVER_STARTED and without a live watchdog is wedged.
       const wedgedPort = nativePort;
+      teardownNativePort('Native host port was replaced after a wedged handshake');
       nativePort = null;
       try {
         wedgedPort.disconnect();
@@ -445,10 +532,14 @@ export async function ensureNativeConnected(
 
     // Get the port to use
     const port = await getPreferredPort(portOverride);
+    if (generation !== connectionGeneration || !autoConnectEnabled || manualDisconnect) {
+      console.debug(`${LOG_PREFIX} Ensure cancelled before connect (trigger=${trigger})`);
+      return false;
+    }
     console.debug(`${LOG_PREFIX} Attempting connection on port ${port} (trigger=${trigger})`);
 
     // Attempt connection
-    const ok = connectNativeHost(port);
+    const ok = connectNativeHost(port, generation);
     if (!ok) {
       console.warn(`${LOG_PREFIX} Connection failed (trigger=${trigger})`);
       scheduleReconnect(`connect_failed:${trigger}`);
@@ -459,11 +550,14 @@ export async function ensureNativeConnected(
     // Note: Don't reset reconnect state here. Wait for SERVER_STARTED confirmation.
     // Chrome may return a Port but disconnect immediately if native host is missing.
     return true;
-  })().finally(() => {
-    ensurePromise = null;
-  });
+  })();
+  ensurePromise = task;
 
-  return ensurePromise;
+  return task.finally(() => {
+    if (ensurePromise === task) {
+      ensurePromise = null;
+    }
+  });
 }
 
 export { safePostMessage, MAX_NATIVE_MESSAGE_BYTES, ChunkReassembler };
@@ -478,6 +572,38 @@ function rejectManagementCallbacks(response: Record<string, unknown>): void {
     } catch {}
   }
   managementCallbacks.clear();
+}
+
+/**
+ * Reject/abort everything that was waiting on the native port before that port
+ * is replaced or disconnected. The old port's onDisconnect listener is gated by
+ * isCurrentPort(), so replacement paths must clean pending work themselves or
+ * callers hang until the transport timeout.
+ */
+function teardownNativePort(reason: string): void {
+  for (const controller of activeToolCalls.values()) {
+    try {
+      controller.abort();
+    } catch {}
+  }
+  activeToolCalls.clear();
+
+  for (const [requestId, callback] of fileOperationCallbacks.entries()) {
+    try {
+      callback({
+        type: 'file_operation_response',
+        responseToRequestId: requestId,
+        payload: { success: false, error: reason },
+      });
+    } catch {}
+  }
+  fileOperationCallbacks.clear();
+
+  rejectManagementCallbacks({
+    ok: false,
+    code: 'native_disconnected',
+    error: reason,
+  });
 }
 
 export function sendFileOperationToNative(
@@ -503,9 +629,15 @@ export function cancelFileOperation(requestId: string): void {
  * Connect to the native messaging host
  * @returns Whether the connection was initiated successfully
  */
-export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): boolean {
+export function connectNativeHost(
+  port: number = NATIVE_HOST.DEFAULT_PORT,
+  expectedGeneration: number = connectionGeneration,
+): boolean {
   if (nativePort) {
     return true;
+  }
+  if (expectedGeneration !== connectionGeneration) {
+    return false;
   }
 
   if (typeof chrome === 'undefined' || typeof chrome.runtime?.connectNative !== 'function') {
@@ -513,9 +645,21 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
     return false;
   }
 
+  let createdPort: chrome.runtime.Port | null = null;
   try {
-    nativePort = chrome.runtime.connectNative(HOST_NAME);
-    const connectedPort = nativePort;
+    // An intentional connect is a recovery attempt; hold keepalive until the
+    // port either handshakes or reports a permanent failure.
+    hostUnavailable = false;
+    syncKeepaliveHold();
+    const connectedPort = chrome.runtime.connectNative(HOST_NAME);
+    createdPort = connectedPort;
+    if (expectedGeneration !== connectionGeneration) {
+      try {
+        connectedPort.disconnect();
+      } catch {}
+      return false;
+    }
+    nativePort = connectedPort;
     const chunkReassembler = new ChunkReassembler();
     let handshakeConfirmed = false;
     let handshakeProbeInFlight = false;
@@ -541,6 +685,7 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
     };
 
     const publishVerifiedServerStatus = async (targetPort: number, token?: string) => {
+      if (!isCurrentPort()) return;
       const nextStatus = {
         isRunning: true,
         port: targetPort,
@@ -548,10 +693,18 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
         lastUpdated: Date.now(),
       };
       await saveServerStatus(nextStatus);
-      if (!isCurrentPort()) return;
+      if (!isCurrentPort()) {
+        // A manual disconnect or port replacement happened while persisting.
+        // Never let a stale "running" snapshot survive in storage.
+        if (!currentServerStatus.isRunning) {
+          void saveServerStatus(currentServerStatus);
+        }
+        return;
+      }
       currentServerStatus = nextStatus;
       void broadcastServerStatusChange();
       resetReconnectState();
+      permanentHostFailure = false;
     };
 
     const confirmHandshake = async (
@@ -565,7 +718,15 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
       handshakeInfoRequestId = null;
       clearHandshakeTimer();
       verifiedServerInstanceIds.set(targetPort, instanceId);
-      await publishVerifiedServerStatus(targetPort, token);
+      // Persisting status awaits chrome.storage. During that window the timer is
+      // already cleared and isRunning is not set yet, so a concurrent
+      // ensureNativeConnected() would otherwise replace a healthy port.
+      handshakePublishing = true;
+      try {
+        await publishVerifiedServerStatus(targetPort, token);
+      } finally {
+        handshakePublishing = false;
+      }
       if (!isCurrentPort()) return;
       void import('./tools/browser/file-upload')
         .then(({ fileBackingLeaseManager }) => fileBackingLeaseManager.reconcile())
@@ -599,6 +760,7 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
 
       const failure = permanent ? 'handshake_identity_mismatch' : 'handshake_timeout';
       console.error(`${LOG_PREFIX} Handshake rejected (${reason}); replacing native port`);
+      teardownNativePort('Native host handshake was rejected');
       nativePort = null;
       try {
         connectedPort.disconnect();
@@ -950,31 +1112,7 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
       const issue = nativeConnectionIssue(chrome.runtime.lastError?.message);
       console.warn(ERROR_MESSAGES.NATIVE_DISCONNECTED, issue);
       nativePort = null;
-
-      // Fail and clean up all pending file operations immediately
-      for (const [reqId, cb] of fileOperationCallbacks.entries()) {
-        try {
-          cb({
-            type: 'file_operation_response',
-            responseToRequestId: reqId,
-            payload: { success: false, error: 'Native host disconnected' },
-          });
-        } catch {}
-      }
-      fileOperationCallbacks.clear();
-
-      rejectManagementCallbacks({
-        ok: false,
-        code: 'native_disconnected',
-        error: 'Native host disconnected',
-      });
-
-      for (const controller of activeToolCalls.values()) {
-        try {
-          controller.abort();
-        } catch {}
-      }
-      activeToolCalls.clear();
+      teardownNativePort('Native host disconnected');
 
       // Mark server as stopped since native host disconnection means server is down
       void markServerStopped(issue);
@@ -1002,7 +1140,16 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
     const detectedIssue = nativeConnectionIssue(error);
     const issue = detectedIssue === 'native_disconnected' ? 'host_start_failed' : detectedIssue;
     console.warn(ERROR_MESSAGES.NATIVE_CONNECTION_FAILED, issue);
-    nativePort = null;
+    if (createdPort) {
+      if (nativePort === createdPort) {
+        nativePort = null;
+      }
+      try {
+        createdPort.disconnect();
+      } catch {}
+    } else {
+      nativePort = null;
+    }
     void markServerStopped(issue);
     return false;
   }
@@ -1176,6 +1323,10 @@ export const initNativeHostListener = () => {
     // DISCONNECT_NATIVE: Explicit user disconnect, disables auto-connect
     if (msgType === NativeMessageType.DISCONNECT_NATIVE) {
       (async () => {
+        // Invalidate any in-flight ensure/handshake before awaiting storage so a
+        // stale connect can never restore the port after this point.
+        connectionGeneration += 1;
+        ensurePromise = null;
         // Explicit user disconnect: disable auto-connect and stop reconnect loop
         await setNativeAutoConnectEnabled(false);
         clearReconnectTimer();
@@ -1185,29 +1336,9 @@ export const initNativeHostListener = () => {
 
         if (nativePort) {
           const portToClose = nativePort;
+          teardownNativePort('Native host disconnected');
           nativePort = null;
           manualDisconnect = false;
-          for (const [reqId, cb] of fileOperationCallbacks.entries()) {
-            try {
-              cb({
-                type: 'file_operation_response',
-                responseToRequestId: reqId,
-                payload: { success: false, error: 'Native host disconnected' },
-              });
-            } catch {}
-          }
-          fileOperationCallbacks.clear();
-          rejectManagementCallbacks({
-            ok: false,
-            code: 'native_disconnected',
-            error: 'Native host disconnected',
-          });
-          for (const controller of activeToolCalls.values()) {
-            try {
-              controller.abort();
-            } catch {}
-          }
-          activeToolCalls.clear();
           try {
             portToClose.disconnect();
           } catch {

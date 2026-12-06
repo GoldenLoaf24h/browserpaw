@@ -1008,6 +1008,22 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         return createErrorResponse('observeEffects must be navigation or snapshot');
       }
 
+      // A raw CDP execution context is not tied to a verifiable frame. When a
+      // domain policy is active, allowing contextId would bypass the URL checks
+      // performed for the main frame and frameId targets.
+      if (args.contextId !== undefined) {
+        if (context?.taskExecutionGuard?.domainPolicy !== undefined) {
+          return createErrorResponse(
+            'The selected execution context cannot be verified against the task domain policy.',
+          );
+        }
+        if (context?.agentSitePolicy !== undefined) {
+          return createErrorResponse(
+            'The selected execution context cannot be verified against the BrowserPaw site policy.',
+          );
+        }
+      }
+
       const timeoutMs = normalizePositiveInt(args.timeoutMs, DEFAULT_TIMEOUT_MS);
       const deadline = startTime + timeoutMs;
       const remainingMs = () => timeRemaining(deadline);
@@ -1073,6 +1089,15 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         ),
         signal,
         beforeDispatch: async () => {
+          if (
+            args.contextId !== undefined &&
+            (context?.taskExecutionGuard?.domainPolicy !== undefined ||
+              context?.agentSitePolicy !== undefined)
+          ) {
+            throw new Error(
+              'The selected execution context cannot be verified against the active site policy.',
+            );
+          }
           const guard = context?.taskExecutionGuard;
           if (guard) {
             const main = await readEvaluationFrame(tabId, 0);

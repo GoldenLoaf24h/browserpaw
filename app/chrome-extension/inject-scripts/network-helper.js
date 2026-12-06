@@ -347,6 +347,7 @@ if (window.__NETWORK_CAPTURE_HELPER_INITIALIZED__) {
 
   // Listen for messages from the extension
   chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+    if (!_sender || _sender.id !== chrome.runtime.id) return false;
     if (!request || typeof request !== 'object') return false;
     // Respond to ping message
     if (

@@ -63,9 +63,6 @@ const GLOW_FILTER = `drop-shadow(0 2px 6px rgba(0, 0, 0, 0.32)) drop-shadow(0 0 
 
 const DT_STEP = 1 / 240;
 const FRAME_DURATION = 1 / 60;
-const DISTANCE_THRESHOLD_SCOOT = 196;
-const VELOCITY_THRESHOLD_ARRIVED = 12;
-const POSITION_THRESHOLD_ARRIVED = 0.85;
 
 const SPRING_POS: SpringConfig = { dampingFraction: 0.92, response: 0.11 };
 const SPRING_ROT: SpringConfig = { dampingFraction: 0.9, response: 0.08 };
@@ -1116,7 +1113,7 @@ function initAgentCursor() {
 
   // Message listener for Background commands
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (_sender.id && _sender.id !== chrome.runtime.id) return false;
+    if (!_sender || _sender.id !== chrome.runtime.id) return false;
     if (!message || typeof message !== 'object') return false;
 
     if (message.type === 'HUMAN_INTERVENTION_REQUEST') {

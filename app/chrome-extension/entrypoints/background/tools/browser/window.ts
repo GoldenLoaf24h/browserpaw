@@ -1,14 +1,25 @@
-import { createErrorResponse, ToolResult } from '@/common/tool-handler';
+import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { scrubUrl } from '@/utils/url-sanitizer';
 import { tabGroupManager } from './tab-group-manager';
 import { getBrowserInstanceId } from '@/utils/browser-identity';
 import { downloadsWatchdog } from '../../watchdogs/downloads-watchdog';
+import { assertAgentSiteTab, type AgentSitePolicy } from '@/common/agent-policy';
+
+function isTabAllowed(policy: AgentSitePolicy | undefined, tab: chrome.tabs.Tab): boolean {
+  if (!policy) return true;
+  try {
+    assertAgentSiteTab(policy, tab);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 class WindowTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.GET_WINDOWS_AND_TABS;
-  async execute(): Promise<ToolResult> {
+  async execute(_args?: unknown, context?: ToolCallContext): Promise<ToolResult> {
     try {
       await tabGroupManager.ensureStorageLoaded();
       let sourceDownloads = false;
@@ -20,9 +31,14 @@ class WindowTool extends BaseBrowserToolExecutor {
       }
       const windows = await chrome.windows.getAll({ populate: true });
       const browserInstanceId = await getBrowserInstanceId();
+      const sitePolicy = context?.agentSitePolicy;
+      const visibleWindows = windows.map((window) => ({
+        ...window,
+        tabs: (window.tabs || []).filter((tab) => isTabAllowed(sitePolicy, tab)),
+      }));
       const documentIds = new Map<number, string>();
       await Promise.all(
-        windows.flatMap((window) =>
+        visibleWindows.flatMap((window) =>
           (window.tabs || []).map(async (tab) => {
             if (typeof tab.id !== 'number') return;
             try {
@@ -36,7 +52,7 @@ class WindowTool extends BaseBrowserToolExecutor {
       );
       let tabCount = 0;
 
-      const structuredWindows = windows.map((window) => {
+      const structuredWindows = visibleWindows.map((window) => {
         const tabs =
           window.tabs?.map((tab) => {
             tabCount++;

@@ -49,16 +49,41 @@ export function resolveFrameTargetOrigin(frame, contentWindow) {
       return origin;
     }
   } catch {}
+  let sandboxValue = null;
+  try {
+    sandboxValue = typeof frame?.getAttribute === 'function' ? frame.getAttribute('sandbox') : null;
+  } catch {}
+  // A sandbox without allow-same-origin gives the frame an opaque origin, so no
+  // origin string can address it even when the src URL itself is http(s).
+  if (sandboxValue !== null && !/(^|\s)allow-same-origin(?:\s|$)/i.test(String(sandboxValue))) {
+    return '*';
+  }
+  let inheritsEmbedderOrigin = true;
   try {
     const src =
       (typeof frame?.getAttribute === 'function' && frame.getAttribute('src')) || frame?.src;
     if (src) {
       const parsed = new URL(src, location.href);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        return parsed.origin;
-      }
+      if (/^https?:\/\//i.test(parsed.origin)) return parsed.origin;
+      // Only about:blank/about:srcdoc inherit the embedder origin. Explicit
+      // data:/file: frames are opaque even without a sandbox attribute, so an
+      // origin-targeted postMessage would be silently dropped.
+      inheritsEmbedderOrigin = parsed.protocol === 'about:';
     }
-  } catch {}
+  } catch {
+    inheritsEmbedderOrigin = false;
+  }
+  // about:blank/srcdoc frames inherit the embedder origin unless a sandbox
+  // attribute makes them opaque. Addressing that inherited origin is stricter
+  // than broadcasting to every origin.
+  if (inheritsEmbedderOrigin) {
+    try {
+      if (location.origin && location.origin !== 'null') return location.origin;
+    } catch {}
+  }
+  // Opaque origins (data:, file:, sandboxed frames) cannot be addressed by an
+  // origin string. The wildcard is unavoidable here, but the parent still
+  // targets the exact frame WindowProxy rather than an arbitrary window.
   return '*';
 }
 
@@ -67,11 +92,13 @@ function forwardHoverRefToChildren(ref) {
     const frames = Array.from(document.querySelectorAll('iframe, frame'));
     const targetEntries = [];
     const targetWindows = new Set();
+    const targetOrigins = new Map();
     for (const frame of frames) {
       try {
         const contentWindow = frame && frame.contentWindow;
         if (contentWindow && !targetWindows.has(contentWindow)) {
           targetWindows.add(contentWindow);
+          targetOrigins.set(contentWindow, resolveFrameTargetOrigin(frame, contentWindow));
           targetEntries.push({ frame, contentWindow });
         }
       } catch {}
@@ -100,9 +127,20 @@ function forwardHoverRefToChildren(ref) {
     const listener = (ev) => {
       if (settled) return;
       const data = ev?.data;
-      if (!data || data.type !== 'rr-bridge-hover-ref-result' || data.reqId !== reqId) return;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        Array.isArray(data) ||
+        data.type !== 'rr-bridge-hover-ref-result' ||
+        data.reqId !== reqId
+      )
+        return;
       // Verify response comes from one of the targeted child frames
       if (!targetWindows.has(ev.source)) return;
+      const expectedOrigin = targetOrigins.get(ev.source);
+      if (expectedOrigin && expectedOrigin !== '*' && ev.origin && ev.origin !== expectedOrigin)
+        return;
+      if (!data.result || typeof data.result !== 'object' || Array.isArray(data.result)) return;
       if (data.result?.success) {
         settle(data.result);
         return;
@@ -124,7 +162,7 @@ function forwardHoverRefToChildren(ref) {
     }, 1500);
     for (const { frame, contentWindow } of targetEntries) {
       try {
-        const targetOrigin = resolveFrameTargetOrigin(frame, contentWindow);
+        const targetOrigin = targetOrigins.get(contentWindow) || '*';
         contentWindow.postMessage({ type: 'rr-bridge-hover-ref', reqId, ref }, targetOrigin);
       } catch {
         respondedWindows.add(contentWindow);
@@ -148,8 +186,13 @@ export function installFrameBridge() {
           const data = ev && ev.data;
           if (
             !data ||
+            typeof data !== 'object' ||
+            Array.isArray(data) ||
             (data.type !== 'rr-bridge-hover-ref' && data.type !== 'rr-bridge-ensure-ref')
           ) {
+            return;
+          }
+          if (typeof data.reqId !== 'string' || !data.reqId || data.reqId.length > 128) {
             return;
           }
           // Security guard: child-frame bridge must only process requests from parent frame
@@ -160,9 +203,23 @@ export function installFrameBridge() {
           if (ev.source !== window.parent) {
             return;
           }
+          // Same-origin parents are verifiable. Cross-origin parents cannot be
+          // read here, so the WindowProxy identity check above is the boundary.
+          let parentOrigin = '';
+          try {
+            parentOrigin = window.parent.location.origin;
+          } catch {}
+          if (parentOrigin && parentOrigin !== 'null' && ev.origin !== parentOrigin) {
+            return;
+          }
+          // Opaque parent origins (file:, data:, sandboxed) cannot be addressed
+          // by an origin string; the reply still targets the verified source.
           const targetOrigin = ev.origin && ev.origin !== 'null' ? ev.origin : '*';
           // Handle hover-ref bridge requests from parent frame
           if (data && data.type === 'rr-bridge-hover-ref') {
+            if (typeof data.ref !== 'string' || !data.ref || data.ref.length > 512) {
+              return;
+            }
             handleHoverForRef(data.ref)
               .then((result) => {
                 ev.source?.postMessage(
@@ -194,6 +251,18 @@ export function installFrameBridge() {
               }
             } catch {}
           };
+          const selectorText = typeof selector === 'string' ? selector.trim() : '';
+          if (!selectorText) {
+            respond({ success: false, error: 'selector is required' });
+            return;
+          }
+          if (selectorText.length > 2048) {
+            respond({ success: false, error: 'selector is too long' });
+            return;
+          }
+          if (tagName !== undefined && (typeof tagName !== 'string' || tagName.length > 64)) {
+            return;
+          }
           try {
             const sel = String(selector || '').trim();
             const limitTag = String(tagName || '')
