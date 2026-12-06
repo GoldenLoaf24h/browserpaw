@@ -179,6 +179,7 @@ export class BrowserTaskManager {
     readBrowserInventory(this.call.bind(this), sessionId, signal);
   private readonly taskQueues = new Map<string, Promise<unknown>>();
   private readonly activeTaskCalls = new Map<string, Set<AbortController>>();
+  private readonly pendingPopupOpeners = new Map<string, Map<number, number | undefined>>();
   private readonly reserveTab: CommandTabReserver;
 
   constructor(options: BrowserTaskManagerOptions) {
@@ -376,6 +377,8 @@ export class BrowserTaskManager {
       outcome = 'cancelled';
     } else if (status === 'unknown') {
       outcome = 'unknown';
+    } else if (status === 'blocked') {
+      outcome = 'blocked';
     }
 
     const truncate = (value: unknown, max = 200) =>
@@ -865,6 +868,16 @@ export class BrowserTaskManager {
             isError: false,
           };
         }
+        if (taskNavigation && !result.isError && !identity.sameDocument) {
+          return {
+            ...withStructuredPayload(result, {
+              ...(tryParseCallResult(result) || {}),
+              pendingDocumentId: identity.documentId,
+              nextStep: `browserpaw task resume --task ${taskId} --adopt`,
+            }),
+            isError: false,
+          };
+        }
         return result;
       } catch (error) {
         if (cancellationReason()) {
@@ -1047,6 +1060,7 @@ export class BrowserTaskManager {
             if (!dryRun) {
               if (hasTask(this.ledgerStore.current, task.id))
                 delete this.ledgerStore.current.tasks[task.id];
+              this.pendingPopupOpeners.delete(task.id);
               changed = true;
             }
           }
@@ -2448,6 +2462,7 @@ export class BrowserTaskManager {
         if (current.status === 'active') {
           current.status = 'finished';
           current.finishedAt = current.updatedAt;
+          this.pendingPopupOpeners.delete(taskId);
         }
         await this.ledgerStore.persist();
         return {
@@ -2689,13 +2704,40 @@ export class BrowserTaskManager {
   }> {
     return this.ledgerStore.withLock(async () => {
       const task = this.requireTask(taskId);
+      let persistedOpeners = this.pendingPopupOpeners.get(taskId);
+      if (receiptOpeners.size > 0) {
+        if (!persistedOpeners) {
+          persistedOpeners = new Map<number, number | undefined>();
+          this.pendingPopupOpeners.set(taskId, persistedOpeners);
+        }
+        for (const [popupTabId, openerTabId] of receiptOpeners) {
+          if (!persistedOpeners.has(popupTabId) || openerTabId !== undefined) {
+            persistedOpeners.set(popupTabId, openerTabId);
+          }
+        }
+      }
+      const effectiveOpeners =
+        persistedOpeners && persistedOpeners.size > 0
+          ? new Map<number, number | undefined>([...persistedOpeners, ...receiptOpeners])
+          : receiptOpeners;
       const { added, busyTabIds } = adoptOwnedPopups(
         this.ledgerStore.current,
         task,
         inventory,
-        receiptOpeners,
+        effectiveOpeners,
         (tabId) => this.reserveTab(tabId),
       );
+      if (persistedOpeners) {
+        const trackedIds = new Set(task.pages.map((page) => page.tabId));
+        for (const popupTabId of [...persistedOpeners.keys()]) {
+          if (trackedIds.has(popupTabId)) {
+            persistedOpeners.delete(popupTabId);
+          }
+        }
+        if (persistedOpeners.size === 0) {
+          this.pendingPopupOpeners.delete(taskId);
+        }
+      }
       if (added > 0) await this.ledgerStore.persist();
       return { added, busyTabIds, budgetExceeded: this.budgetDiagnostic(task) };
     });

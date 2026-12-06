@@ -26,6 +26,7 @@ import {
   makeInteractionOutcome,
 } from '@/utils/interaction-outcome';
 import { runBrowserAction, sampleActionSignature, settleBrowserAction } from './action-pipeline';
+import { scrubUrl } from '@/utils/url-sanitizer';
 
 export interface FillIndexParams {
   expectedGuard?: unknown[];
@@ -240,8 +241,8 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
           outcome.submitResult?.status === 'unknown' || outcome.status === 'unknown';
 
         (outcome as any).urlChanged = urlChanged;
-        (outcome as any).previousUrl = previousUrl;
-        (outcome as any).currentUrl = currentUrl;
+        (outcome as any).previousUrl = scrubUrl(previousUrl);
+        (outcome as any).currentUrl = scrubUrl(currentUrl);
 
         const postSignature = await sampleActionSignature(targetTabId);
         const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);

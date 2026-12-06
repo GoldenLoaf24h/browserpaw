@@ -642,7 +642,6 @@ export async function captureFullPageScreenshot(
   const runCaptureLoop = async () => {
     let capturedWithBeyondViewport = false;
     if (
-      warmupResp?.hasBottomOrFloatingFixed === false &&
       warmupResp?.canScroll !== false &&
       typeof transport.captureBeyondViewportPng === 'function'
     ) {
@@ -717,6 +716,10 @@ export async function captureFullPageScreenshot(
       })
       .catch(() => {});
 
+    const stitchTargetTab = await resolveTargetTab(tabId).catch(() => undefined);
+    const stitchDelayMs =
+      stitchTargetTab?.active === false ? 0 : SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS;
+
     while (capturedHeightPx < totalHeightPx && partIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS) {
       const isLastStep =
         currentScrollYCss + viewportHeightCss >=
@@ -782,9 +785,9 @@ export async function captureFullPageScreenshot(
         });
 
       // 4. Ensure rendering after DOM updates
-      await new Promise((resolve) =>
-        setTimeout(resolve, SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS),
-      );
+      if (stitchDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, stitchDelayMs));
+      }
 
       // 5. Capture with quota retry
       const dataUrl = await captureTargetTabPng(transport, tabId);

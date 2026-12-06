@@ -1,6 +1,11 @@
 import { throwIfAborted, waitWithAbort } from '@/utils/action-abort';
 import { cdpSessionManager, type CdpEventObserver } from '@/utils/cdp-session-manager';
-import { createMousePressGuard, isCdpOutcomeUncertainError, raceCdp } from '@/utils/race-cdp';
+import {
+  createMousePressGuard,
+  isCdpOutcomeUncertainError,
+  raceCdp,
+  DialogOpenedError,
+} from '@/utils/race-cdp';
 import { animateAgentCursor } from './agent-cursor';
 import { executeInPage } from './in-page-engine';
 import type { InteractIndexParams } from './interact-index';
@@ -40,6 +45,10 @@ export async function dispatchIndexedDrag({
 }: IndexedDragOptions): Promise<IndexedDragOutcome> {
   const dragOutcome: IndexedDragOutcome = { dragIntercepted: false, dndDispatched: false };
   const endPoint = dragPoints[dragPoints.length - 1];
+  const existingDialog = cdpSessionManager.getPendingDialog(tabId);
+  if (existingDialog) {
+    throw new DialogOpenedError(existingDialog, 'before');
+  }
   await cdpSessionManager.withSession(tabId, 'interact-index-drag', async () => {
     await assertCaptureBinding();
     const enableDnd = args.dnd !== false;

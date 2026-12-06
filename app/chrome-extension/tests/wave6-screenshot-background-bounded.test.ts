@@ -241,7 +241,69 @@ describe('Chunked CDP captureBeyondViewport fast path and single-session wake-up
     expect(sendMsg).not.toHaveBeenCalled();
   });
 
-  it('falls back to scroll-stitching inside one background wake-up session when fixed bottom elements exist', async () => {
+  it('keeps the captureBeyondViewport fast path for a 15,000px page even when fixed bottom elements exist', async () => {
+    (chrome.tabs as any).get = vi.fn().mockResolvedValue(backgroundTab());
+    const sendDebuggerCommand = vi
+      .spyOn(cdpSessionManager, 'sendDebuggerCommand')
+      .mockImplementation(async (_tabId: number, method: string) => {
+        if (method === 'Page.startScreencast' || method === 'Page.stopScreencast') return {} as any;
+        if (method === 'Page.captureScreenshot') {
+          return { data: PNG_BASE64, mimeType: 'image/png' } as any;
+        }
+        throw new Error(`Unexpected CDP call: ${method}`);
+      });
+    const sendHelper = vi.spyOn(screenshotTool as any, 'sendToHelperWithRetry').mockResolvedValue({
+      success: true,
+      totalWidth: 1200,
+      totalHeight: 15000,
+      hasBottomOrFloatingFixed: true,
+      canScroll: true,
+    });
+    const sendMsg = vi.spyOn(screenshotTool as any, 'sendMessageToTab').mockResolvedValue({
+      success: true,
+    });
+
+    const capture = await (screenshotTool as any)._captureFullPage(
+      4242,
+      { fullPage: true },
+      {
+        totalWidth: 1200,
+        totalHeight: 15000,
+        viewportWidth: 1200,
+        viewportHeight: 800,
+        devicePixelRatio: 1.5,
+        currentScrollX: 0,
+        currentScrollY: 0,
+      },
+    );
+
+    expect(capture.coverage.totalHeight).toBe(15000);
+    const shots = captureCalls(sendDebuggerCommand);
+    // Fixed bottom elements must NOT block the fast path: 15000 CSS px at DPR 1.5
+    // -> 22500 physical px -> 2 chunks of 8000 and 7000 CSS px via captureBeyondViewport.
+    expect(shots).toHaveLength(2);
+    expect(shots[0][2]).toMatchObject({
+      captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: 1200, height: 8000, scale: 1 },
+    });
+    expect(shots[1][2]).toMatchObject({
+      captureBeyondViewport: true,
+      clip: { x: 0, y: 8000, width: 1200, height: 7000, scale: 1 },
+    });
+    expect(shots.map((call) => call[3])).toEqual([8000, 8000]);
+    expect(cdpSessionManager.withSession).toHaveBeenCalledTimes(1);
+    expect(
+      sendDebuggerCommand.mock.calls.filter((call) => call[1] === 'Page.startScreencast'),
+    ).toHaveLength(1);
+    expect(
+      sendDebuggerCommand.mock.calls.filter((call) => call[1] === 'Page.stopScreencast'),
+    ).toHaveLength(1);
+    // Fast path never scrolls slice-by-slice or mutates fixed headers per slice.
+    expect(sendHelper).toHaveBeenCalledTimes(1);
+    expect(sendMsg).not.toHaveBeenCalled();
+  });
+
+  it('falls back to scroll-stitching inside one background wake-up session when the page cannot scroll (canScroll: false)', async () => {
     (chrome.tabs as any).get = vi.fn().mockResolvedValue(backgroundTab());
     vi.mocked(imageUtils.createImageBitmapFromUrl).mockResolvedValue({
       width: 800,
@@ -267,7 +329,7 @@ describe('Chunked CDP captureBeyondViewport fast path and single-session wake-up
             totalWidth: 800,
             totalHeight: 1200,
             hasBottomOrFloatingFixed: true,
-            canScroll: true,
+            canScroll: false,
           };
         }
         return { success: true };

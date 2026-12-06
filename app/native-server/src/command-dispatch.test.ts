@@ -148,6 +148,71 @@ describe('BrowserPaw CLI dispatch regressions', () => {
     expect(mockedBrowserCall).not.toHaveBeenCalled();
   });
 
+  it('adds a task resume --adopt hint when task nav leaves a document unverified', async () => {
+    const id = '01234567-89ab-4cde-8f01-23456789abcd';
+    mockedBrowserCall.mockResolvedValueOnce(
+      result({
+        success: false,
+        status: 'unverified',
+        error: 'Tab 5 browser/document identity is unverified after navigation.',
+      }),
+    );
+    const response = await dispatchCommand(
+      parseCommand(['nav', 'https://second.example/', '--task', id]),
+      new AbortController().signal,
+    );
+    expect(mockedBrowserCall).toHaveBeenCalledWith(
+      'chrome_navigate',
+      { taskId: id, url: 'https://second.example/' },
+      `browserpaw-cli:${id}`,
+      expect.any(AbortSignal),
+    );
+    expect(response.structuredContent).toMatchObject({
+      nextStep: `browserpaw task resume --task ${id} --adopt`,
+      error: expect.stringContaining(
+        `Run browserpaw task resume --task ${id} --adopt to verify and adopt the navigated page.`,
+      ),
+    });
+  });
+
+  it('adds the adopt hint for a pending document id and never duplicates it', async () => {
+    const id = '01234567-89ab-4cde-8f01-23456789abcd';
+    const pending = {
+      success: false,
+      status: 'unverified',
+      pendingDocumentId: 'doc-next',
+      error: 'Tab 7 document identity is unverified after navigation.',
+    };
+    mockedBrowserCall.mockResolvedValueOnce(result(pending));
+    const first = await dispatchCommand(
+      parseCommand(['nav', 'https://next.example/', '--task', id]),
+      new AbortController().signal,
+    );
+    expect(String(first.structuredContent?.error ?? '').match(/task resume/g)).toHaveLength(1);
+    expect(first.structuredContent).toMatchObject({
+      pendingDocumentId: 'doc-next',
+      nextStep: `browserpaw task resume --task ${id} --adopt`,
+    });
+
+    const alreadyHinted = {
+      ...pending,
+      error: `Adopt with browserpaw task resume --task ${id} --adopt before mutating.`,
+    };
+    mockedBrowserCall.mockResolvedValueOnce({
+      content: [{ type: 'text', text: JSON.stringify(alreadyHinted) }],
+      structuredContent: alreadyHinted,
+      isError: false,
+    });
+    const second = await dispatchCommand(
+      parseCommand(['nav', 'https://next.example/', '--task', id]),
+      new AbortController().signal,
+    );
+    const secondError = String(second.structuredContent?.error ?? '');
+    expect(secondError.match(/task resume/g)).toHaveLength(1);
+    expect(secondError).not.toContain('to verify and adopt the navigated page.');
+    expect(second.structuredContent?.nextStep).toBeUndefined();
+  });
+
   it('passes network filters as requestUrlPattern without replacing the page URL', async () => {
     mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
 

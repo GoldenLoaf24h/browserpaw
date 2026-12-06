@@ -7,6 +7,7 @@ import {
   tabGroupManager,
   isNewTabUrl,
 } from '../entrypoints/background/tools/browser/tab-group-manager';
+import { scrubUrl } from '@/utils/url-sanitizer';
 
 const STORAGE_KEY = 'session_tab_affinity_map';
 const STORAGE_LINEAGE_KEY = 'session_tab_affinity_lineage';
@@ -645,7 +646,7 @@ export class SessionTabAffinityManager {
           handover: true,
           previousTabId: parentTabId,
           newTabId: childId,
-          url: finalUrl,
+          url: finalUrl ? scrubUrl(finalUrl) : finalUrl,
           title: finalTitle,
         };
       }

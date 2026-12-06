@@ -27,18 +27,22 @@ describe('keyboard action receipts', () => {
   });
 
   it('returns an action receipt on keyboard success', async () => {
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({} as any);
-    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue({
-      type: 'alert',
-      message: 'Saved',
-      defaultPrompt: '',
-    } as any);
+    // No dialog is pending before dispatch; a Page.javascriptDialogOpening event
+    // arrives just after the CDP dispatch resolves, feeding the action receipt.
+    const observers: Array<(...a: any[]) => void> = [];
+    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(undefined);
     vi.spyOn(cdpSessionManager, 'addCdpEventObserver').mockImplementation((observer) => {
-      observer(10, 'Page.javascriptDialogOpening', {
+      observers.push(observer as (...a: any[]) => void);
+    });
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(async () => {
+      // Fire only the receipt observer (registered first by withActionReceipt),
+      // never raceCdp's dispatch observer, so the fast path is not interrupted.
+      observers[0]?.(10, 'Page.javascriptDialogOpening', {
         type: 'alert',
         message: 'Saved',
         defaultPrompt: '',
       });
+      return {} as any;
     });
 
     const result = await keyboardTool.execute({ tabId: 10, keys: 'Ctrl+A' });
@@ -54,10 +58,25 @@ describe('keyboard action receipts', () => {
 
   it('returns a dialog interrupt with a receipt when CDP raises DialogOpenedError', async () => {
     const dialog = { type: 'confirm', message: 'Continue?', defaultPrompt: '' };
-    vi.spyOn(cdpSessionManager, 'sendCommand').mockRejectedValue(
-      new race.DialogOpenedError(dialog),
+    const observers: Array<(...a: any[]) => void> = [];
+    let dialogOpen = false;
+    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockImplementation(() =>
+      dialogOpen ? (dialog as any) : undefined,
     );
-    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(dialog as any);
+    vi.spyOn(cdpSessionManager, 'addCdpEventObserver').mockImplementation((observer) => {
+      observers.push(observer as (...a: any[]) => void);
+    });
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(async () => {
+      // Dialog opens as the dispatch is in flight: feed the receipt observer and
+      // then reject exactly like a real blocked renderer.
+      dialogOpen = true;
+      observers[0]?.(10, 'Page.javascriptDialogOpening', {
+        type: 'confirm',
+        message: 'Continue?',
+        defaultPrompt: '',
+      });
+      throw new race.DialogOpenedError(dialog);
+    });
 
     const result = await keyboardTool.execute({ tabId: 10, keys: 'Ctrl+A' });
     const payload = JSON.parse((result.content[0] as any).text);

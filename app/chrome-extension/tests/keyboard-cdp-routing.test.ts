@@ -255,8 +255,16 @@ describe('keyboard CDP routing', () => {
 
   it('fails closed on a dialog without synthetic replay', async () => {
     const dialog = { type: 'alert', message: 'Paused', defaultPrompt: '' };
-    vi.mocked(cdpSessionManager.sendCommand).mockRejectedValueOnce(new DialogOpenedError(dialog));
-    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(dialog as any);
+    let dialogOpen = false;
+    // The dialog is not present before dispatch; it opens while the CDP call is in
+    // flight (the renderer is blocked), which is what the guard must detect.
+    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockImplementation(() =>
+      dialogOpen ? (dialog as any) : undefined,
+    );
+    vi.mocked(cdpSessionManager.sendCommand).mockImplementationOnce(async () => {
+      dialogOpen = true;
+      throw new DialogOpenedError(dialog);
+    });
 
     const result = await keyboardTool.execute({ tabId: 10, keys: 'Enter' });
     const payload = JSON.parse((result.content[0] as any).text);

@@ -47,6 +47,7 @@ import {
   createInteractionErrorResponse,
   makeInteractionOutcome,
 } from '../../../../utils/interaction-outcome';
+import { scrubUrl } from '@/utils/url-sanitizer';
 
 import { dispatchIndexedDrag, type IndexedDragOutcome } from './interact-drag';
 import { computeModifierMask, dispatchMouseMovement, recordMousePosition } from './interact-mouse';
@@ -1368,12 +1369,16 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       }
                     : {}),
                   urlChanged,
-                  previousUrl,
-                  currentUrl,
+                  previousUrl: scrubUrl(previousUrl),
+                  currentUrl: scrubUrl(currentUrl),
                   ...(navigationPending
                     ? { navigation: { status: 'pending' } }
                     : navigation?.status === 'committed'
-                      ? { navigation }
+                      ? {
+                          navigation: navigation.url
+                            ? { ...navigation, url: scrubUrl(navigation.url) }
+                            : navigation,
+                        }
                       : {}),
                   index: args.index ?? null,
                   action,

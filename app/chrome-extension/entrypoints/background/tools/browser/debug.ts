@@ -1,6 +1,8 @@
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { DialogOpenedError, createDialogInterruptResponse } from '@/utils/race-cdp';
+import { scrubUrl } from '@/utils/url-sanitizer';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import {
   performanceAnalyzeInsightTool,
@@ -114,6 +116,10 @@ class DebugTool extends BaseBrowserToolExecutor {
     const tab = await this.resolveAffinityTab({ tabId: args?.tabId, sessionId }).catch(() => null);
     if (!tab?.id) return createErrorResponse('No target tab.');
     const tabId = tab.id;
+    const existingDialog = cdpSessionManager.getPendingDialog(tabId);
+    if (existingDialog) {
+      return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+    }
 
     if (args.action === 'pdf') {
       const paper = PAPERS[String(args.paper || 'a4').toLowerCase()];
@@ -148,7 +154,7 @@ class DebugTool extends BaseBrowserToolExecutor {
         const response: PdfReceipt = {
           success: true,
           tabId,
-          url: tab.url || '',
+          url: scrubUrl(tab.url || ''),
           filePath: saved.filePath,
           fileName: saved.fileName || 'page.pdf',
           bytes: saved.size,
@@ -186,7 +192,7 @@ class DebugTool extends BaseBrowserToolExecutor {
                 text: JSON.stringify({
                   success: true,
                   tabId,
-                  url: tab.url,
+                  url: scrubUrl(tab.url || ''),
                   metrics: Object.fromEntries(
                     (result.metrics || []).map((metric) => [metric.name, metric.value]),
                   ),

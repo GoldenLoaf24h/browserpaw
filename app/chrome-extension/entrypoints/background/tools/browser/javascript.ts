@@ -27,6 +27,12 @@ import {
   logUnexpectedToolError,
 } from '@/utils/restricted-url';
 import { DEFAULT_MAX_OUTPUT_BYTES, sanitizeText } from '@/utils/output-sanitizer';
+import {
+  DialogOpenedError,
+  createDialogInterruptResponse,
+  isCdpDispatchTimeoutError,
+  raceCdp,
+} from '@/utils/race-cdp';
 import { detectSingleExpression, prepareUserCodeBody } from './js-code-analyzer';
 import {
   captureEvaluationBaseline,
@@ -148,8 +154,10 @@ function assertEvaluationReady(deadline: number, signal?: AbortSignal): void {
   if (timeRemaining(deadline) === 0) throw new TimeoutError(0);
 }
 
-function isTimeoutError(error: unknown): error is TimeoutError {
-  return error instanceof Error && error.name === 'TimeoutError';
+function isTimeoutError(error: unknown): error is Error {
+  return (
+    (error instanceof Error && error.name === 'TimeoutError') || isCdpDispatchTimeoutError(error)
+  );
 }
 
 function isDebuggerConflictError(error: unknown): boolean {
@@ -340,6 +348,10 @@ async function executeInFrameMainWorld(
       throw new Error('Frame navigated before JavaScript execution');
     assertEvaluationReady(deadline, options.signal);
     // ResolveNode's default realm belongs to this document, preserving page globals in MAIN.
+    const existingFrameDialog = cdpSessionManager.getPendingDialog(tabId);
+    if (existingFrameDialog) {
+      throw new DialogOpenedError(existingFrameDialog, 'before');
+    }
     execution.dispatched = true;
     const response = await cdpSessionManager.sendFrameCommand<CDPEvaluateResult>(
       tabId,
@@ -409,10 +421,11 @@ async function executeViaCdp(
           evalParams.contextId = contextId;
         }
         execution.dispatched = true;
-        return (await cdpSessionManager.sendCommand(
+        return (await raceCdp(
           tabId,
           'Runtime.evaluate',
           evalParams,
+          timeRemaining(deadline) + 500,
         )) as CDPEvaluateResult;
       }),
       timeRemaining(deadline),
@@ -443,6 +456,9 @@ async function executeViaCdp(
       remoteMeta,
     );
   } catch (error) {
+    if (error instanceof DialogOpenedError) {
+      throw error;
+    }
     if (isTimeoutError(error) || error instanceof TaskCancelledError) {
       const failure: ExecutionFailure = {
         ok: false,
@@ -1042,6 +1058,10 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         return createErrorResponse('Tab has no ID');
       }
       const tabId = tab.id;
+      const existingDialog = cdpSessionManager.getPendingDialog(tabId);
+      if (existingDialog) {
+        return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+      }
       const targetFrameId =
         typeof args.frameId === 'number' && args.frameId > 0 ? args.frameId : undefined;
       const frameId = targetFrameId ?? 0;
@@ -1200,6 +1220,9 @@ class JavaScriptTool extends BaseBrowserToolExecutor {
         await clearRefBridge();
       }
     } catch (error) {
+      if (error instanceof DialogOpenedError) {
+        return createDialogInterruptResponse(error);
+      }
       logUnexpectedToolError('JavaScriptTool.execute error:', error);
       return createErrorResponse(
         `JavaScript tool error: ${error instanceof Error ? error.message : String(error)}`,

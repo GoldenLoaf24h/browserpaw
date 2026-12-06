@@ -1298,14 +1298,19 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     const rawErrorText =
       typeof data?.error === 'string' && data.error.trim()
         ? data.error
-        : typeof data?.interruptedReason === 'string' && data.interruptedReason.trim()
-          ? data.interruptedReason
-          : typeof data?.message === 'string' && data.message.trim()
-            ? data.message
-            : String(
-                displayResult.content?.find((block) => block.type === 'text')?.text ??
-                  'Browser operation failed.',
-              );
+        : data?.error &&
+            typeof data.error === 'object' &&
+            typeof (data.error as Fields).message === 'string' &&
+            ((data.error as Fields).message as string).trim()
+          ? ((data.error as Fields).message as string)
+          : typeof data?.interruptedReason === 'string' && data.interruptedReason.trim()
+            ? data.interruptedReason
+            : typeof data?.message === 'string' && data.message.trim()
+              ? data.message
+              : String(
+                  displayResult.content?.find((block) => block.type === 'text')?.text ??
+                    'Browser operation failed.',
+                );
     const errorText = redactDiagnosticText(rawErrorText);
     let view: Fields;
     try {

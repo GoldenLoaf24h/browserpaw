@@ -16,6 +16,7 @@ import {
 import { projectFramePoint } from '@/utils/frame-coordinates';
 import type { ActionReceipt } from '@/utils/action-receipt';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
+import { isTabActiveForMotion } from './interact-mouse';
 import { resolveTargetLocation } from './unified-locator';
 import { sessionTabAffinity, type TabHandoverInfo } from '@/utils/session-tab-affinity';
 import { formatErrorForAgent } from 'chrome-mcp-shared';
@@ -1047,17 +1048,28 @@ async function runPhysicalFill(
       throwIfAborted(signal, 'before CDP fill mutation');
       assertBudget(deadlineAt, 'before CDP fill mutation');
       await cdpSessionManager.withSession(tabId, 'fill-core', async () => {
-        // Humanized micro-trajectory (bounded tightly within proximity window)
-        const startX = Math.max(0, targetX! - (15 + Math.floor(Math.random() * 15)));
-        const startY = Math.max(0, targetY! - (10 + Math.floor(Math.random() * 12)));
-        const points = computeHumanizedPoints(startX, startY, targetX!, targetY!, 3);
-        for (const pt of points) {
+        // Humanized micro-trajectory (bounded tightly within proximity window).
+        // Background tabs throttle mouseMoved to ~1Hz, so collapse to a single
+        // direct point to avoid multi-second latency.
+        const tabActive = await isTabActiveForMotion(tabId);
+        if (!tabActive) {
           await raceInput(tabId, 'Input.dispatchMouseEvent', {
             type: 'mouseMoved',
-            x: pt.x,
-            y: pt.y,
+            x: Math.round(targetX!),
+            y: Math.round(targetY!),
           });
-          await delayWithinBudget(10, deadlineAt);
+        } else {
+          const startX = Math.max(0, targetX! - (15 + Math.floor(Math.random() * 15)));
+          const startY = Math.max(0, targetY! - (10 + Math.floor(Math.random() * 12)));
+          const points = computeHumanizedPoints(startX, startY, targetX!, targetY!, 3);
+          for (const pt of points) {
+            await raceInput(tabId, 'Input.dispatchMouseEvent', {
+              type: 'mouseMoved',
+              x: pt.x,
+              y: pt.y,
+            });
+            await delayWithinBudget(10, deadlineAt);
+          }
         }
 
         // Mouse click to focus

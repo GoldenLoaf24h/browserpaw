@@ -56,6 +56,8 @@ import {
   makeInteractionOutcome,
 } from '@/utils/interaction-outcome';
 import { pressBatchKey } from './batch-key-actions';
+import { isTabActiveForMotion } from './interact-mouse';
+import { scrubUrl } from '@/utils/url-sanitizer';
 import {
   captureRecordedLocator,
   dispatchActionPress,
@@ -371,12 +373,12 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
             } catch {}
 
             if (!sameOrigin) {
-              interruptedReason = `Page URL changed or tab navigated to different origin during batch execution (from "${initialUrl}" to "${currentTab.url}")`;
+              interruptedReason = `Page URL changed or tab navigated to different origin during batch execution (from "${scrubUrl(initialUrl)}" to "${scrubUrl(currentTab.url)}")`;
               batchNetCapture.dispose();
               break;
             } else {
               // SPA path/hash navigation within the same origin: do not abort
-              spaDriftNotice = `SPA navigation detected within origin (from "${initialUrl}" to "${currentTab.url}")`;
+              spaDriftNotice = `SPA navigation detected within origin (from "${scrubUrl(initialUrl)}" to "${scrubUrl(currentTab.url)}")`;
             }
           }
 
@@ -634,17 +636,28 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                 await cdpSessionManager
                   .withSession(tabId, 'batch-actions-mouse', async () => {
                     await assertBatchDocument();
-                    // Humanized micro-trajectory (bounded tightly within proximity window)
-                    const startX = Math.max(0, targetX - (15 + Math.floor(Math.random() * 15)));
-                    const startY = Math.max(0, targetY - (10 + Math.floor(Math.random() * 12)));
-                    const points = computeHumanizedPoints(startX, startY, targetX, targetY, 3);
-                    for (const pt of points) {
+                    // Humanized micro-trajectory (bounded tightly within proximity window).
+                    // Background tabs throttle mouseMoved to ~1Hz, so collapse to a
+                    // single direct point to avoid multi-second latency.
+                    const tabActive = await isTabActiveForMotion(tabId);
+                    if (!tabActive) {
                       await raceCdpBatch(tabId, 'Input.dispatchMouseEvent', {
                         type: 'mouseMoved',
-                        x: pt.x,
-                        y: pt.y,
+                        x: Math.round(targetX),
+                        y: Math.round(targetY),
                       });
-                      await new Promise((r) => setTimeout(r, 10));
+                    } else {
+                      const startX = Math.max(0, targetX - (15 + Math.floor(Math.random() * 15)));
+                      const startY = Math.max(0, targetY - (10 + Math.floor(Math.random() * 12)));
+                      const points = computeHumanizedPoints(startX, startY, targetX, targetY, 3);
+                      for (const pt of points) {
+                        await raceCdpBatch(tabId, 'Input.dispatchMouseEvent', {
+                          type: 'mouseMoved',
+                          x: pt.x,
+                          y: pt.y,
+                        });
+                        await new Promise((r) => setTimeout(r, 10));
+                      }
                     }
 
                     if (item.type === 'click') {
@@ -1502,8 +1515,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           completedActions: totalCompleted,
           totalActions: actions.length,
           urlChanged,
-          previousUrl: initialUrl,
-          currentUrl,
+          previousUrl: scrubUrl(initialUrl),
+          currentUrl: scrubUrl(currentUrl),
           completedSteps,
           totalSteps: actions.length,
           ...(interruptionCode ? { code: interruptionCode, error: interruptedReason } : {}),
@@ -1519,7 +1532,13 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
             ? { recordedLocator }
             : {}),
           ...(occludedBy ? { occludedBy } : {}),
-          ...(observedNavigation ? { navigation: observedNavigation } : {}),
+          ...(observedNavigation
+            ? {
+                navigation: observedNavigation.url
+                  ? { ...observedNavigation, url: scrubUrl(observedNavigation.url) }
+                  : observedNavigation,
+              }
+            : {}),
           results: actionResults,
           interruptedReason,
           settle: batchSettle,

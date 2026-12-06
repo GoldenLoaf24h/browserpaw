@@ -1114,4 +1114,48 @@ describe('Extension version compatibility and CLI status reporting', () => {
     expect(receipt.error.message).not.toContain('url-secret');
     expect(receipt.error.message).not.toContain('"previousUrl"');
   });
+
+  it('extracts message from object-shaped error payloads instead of leaking raw JSON', async () => {
+    const token = 'e'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const fakeHost = await startHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          result: {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  status: 'unknown',
+                  error: {
+                    kind: 'timeout',
+                    message: 'Evaluation timed out on https://app.example/?token=eval-secret',
+                  },
+                }),
+              },
+            ],
+          },
+        }),
+      );
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const logs: string[] = [];
+    jest
+      .spyOn(console, 'log')
+      .mockImplementation((line?: unknown) => logs.push(String(line ?? '')));
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['eval', '1+1', '--json'])).toBe(4);
+    const receipt = JSON.parse(logs[logs.length - 1]);
+    expect(receipt.error.message).toContain('Evaluation timed out');
+    expect(receipt.error.message).not.toContain('eval-secret');
+    expect(receipt.error.message).not.toContain('"kind"');
+  });
 });

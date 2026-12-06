@@ -49,6 +49,11 @@ export function adoptOwnedPopups(
         .filter((page) => page.ownership === 'owned' && page.state === 'active')
         .map((page) => page.tabId),
     );
+    const borrowedIds = new Set(
+      task.pages
+        .filter((page) => page.ownership === 'borrowed' && page.state === 'active')
+        .map((page) => page.tabId),
+    );
     for (const observed of inventory.tabs) {
       if (task.pages.some((page) => page.tabId === observed.tabId)) continue;
       if (
@@ -62,7 +67,8 @@ export function adoptOwnedPopups(
       if (
         receiptOpener !== undefined &&
         observed.openerTabId !== undefined &&
-        receiptOpener !== observed.openerTabId
+        receiptOpener !== observed.openerTabId &&
+        (!ownedIds.has(receiptOpener) || borrowedIds.has(observed.openerTabId))
       ) {
         continue;
       }

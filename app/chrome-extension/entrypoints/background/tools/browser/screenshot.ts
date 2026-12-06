@@ -21,6 +21,7 @@ import {
 import { executeInPage } from './in-page-engine';
 import { isRestrictedChromeUrl, logUnexpectedToolError } from '@/utils/restricted-url';
 import { scrubUrl } from '@/utils/url-sanitizer';
+import { DialogOpenedError, createDialogInterruptResponse } from '@/utils/race-cdp';
 import { snapshotCacheManager } from '@/utils/snapshot-cache-manager';
 import {
   SCREENSHOT_CONSTANTS,
@@ -217,6 +218,14 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       return createErrorResponse(
         'Cannot capture special browser pages or web store pages due to security restrictions.',
       );
+    }
+
+    if (typeof tab.id === 'number') {
+      const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
+      const existingDialog = cdpSessionManager.getPendingDialog(tab.id);
+      if (existingDialog) {
+        return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+      }
     }
 
     let finalImageDataUrl: string | undefined;

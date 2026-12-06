@@ -28,6 +28,22 @@ export function recordMousePosition(tabId: number, position: { x: number; y: num
 }
 
 /**
+ * Determine whether a tab is the foreground/active tab.
+ * Chromium throttles Input.dispatchMouseEvent(mouseMoved) to ~1Hz on background
+ * tabs, so callers can collapse multi-point trajectories into a single dispatch.
+ * Defaults to true when tab state cannot be resolved (keeps foreground behavior).
+ */
+export async function isTabActiveForMotion(tabId: number): Promise<boolean> {
+  try {
+    const tab = await chrome.tabs?.get?.(tabId);
+    if (tab && typeof tab.active === 'boolean') {
+      return tab.active;
+    }
+  } catch {}
+  return true;
+}
+
+/**
  * Dispatch mouse movement to target coordinates.
  * When humanize is true, interpolates 3-5 steps along a cubic ease-out curve with micro-jitter.
  */
@@ -38,6 +54,24 @@ export async function dispatchMouseMovement(
   modifierMask: number,
   humanize = false,
 ): Promise<void> {
+  const tabActive = await isTabActiveForMotion(tabId);
+
+  if (!tabActive) {
+    // Background tab: Chromium throttles mouseMoved to ~1Hz, so dispatching a
+    // multi-point trajectory adds seconds of latency. A single direct point at
+    // the target is enough to keep the pointer state coherent.
+    await raceCdp(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: Math.round(targetX),
+      y: Math.round(targetY),
+      modifiers: modifierMask,
+    });
+
+    lastMousePosMap.set(tabId, { x: targetX, y: targetY });
+
+    return;
+  }
+
   if (!humanize) {
     // Dispatch 3 distinct nearby approach steps within 48px radius with light
     // inter-step pacing, racing against native dialogs and bounded timeout.

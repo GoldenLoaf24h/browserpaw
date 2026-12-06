@@ -97,6 +97,13 @@ describe('Wave 6: handover synchronous ownership registration', () => {
 describe('Wave 6: fast compensating release and dialog-aware mouse movement', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    // Default foreground tab so isTabActiveForMotion resolves to active:true and
+    // the existing multi-point (3-point) foreground trajectories still apply.
+    (globalThis as any).chrome = {
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id, active: true })),
+      },
+    };
   });
 
   it('uses optional compensateDispatch when mouse press times out instead of primary dispatch', async () => {
@@ -172,6 +179,35 @@ describe('Wave 6: fast compensating release and dialog-aware mouse movement', ()
       expect(Math.hypot(Number(p.x) - 200, Number(p.y) - 300)).toBeLessThanOrEqual(48);
     }
     expect(sent.at(-1)).toMatchObject({ type: 'mouseMoved', x: 200, y: 300 });
+  });
+
+  it('dispatches a single mouseMoved at the target for background tabs (humanize off and on)', async () => {
+    (globalThis as any).chrome = {
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id, active: false })),
+      },
+    };
+    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(undefined);
+
+    const sent: Array<Record<string, unknown>> = [];
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(
+      async (_tabId, _method, params) => {
+        sent.push(params as Record<string, unknown>);
+        return {};
+      },
+    );
+
+    await dispatchMouseMovement(78, 200, 300, 0, false);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'mouseMoved', x: 200, y: 300 });
+
+    // humanize = true must also collapse to a single direct point on background tabs
+    sent.length = 0;
+    await dispatchMouseMovement(78, 200, 300, 0, true);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'mouseMoved', x: 200, y: 300 });
   });
 });
 

@@ -134,10 +134,26 @@
   let originalOverflowStyle =
     typeof window.__mcpOriginalOverflowStyle === 'string' ? window.__mcpOriginalOverflowStyle : '';
 
+  // Elements injected by BrowserPaw/Chrome-MCP itself must never be treated as
+  // page fixed/sticky content (e.g. the agent overlay root would otherwise be
+  // misread as a fixed footer and block the captureBeyondViewport fast path).
+  function isBrowserPawOverlayElement(el) {
+    if (!el) return false;
+    const id = el.id;
+    return (
+      id === 'codex-agent-overlay-root' ||
+      (typeof id === 'string' && (id.startsWith('chrome-mcp-') || id.startsWith('__mcp_'))) ||
+      el.dataset?.browserpawAgentOverlayRoot === 'true'
+    );
+  }
+
   // querySelectorAll('*') does not cross shadow boundaries; walk open shadow roots
   // (nested included) so shadow-DOM fixed/sticky elements are captured too.
   function collectElementsIncludingShadowRoots(root, out = []) {
     for (const el of root.querySelectorAll('*')) {
+      // Skip BrowserPaw's own overlay subtree entirely: do not record it and do
+      // not descend into its shadow root.
+      if (isBrowserPawOverlayElement(el)) continue;
       out.push(el);
       if (el.shadowRoot) collectElementsIncludingShadowRoots(el.shadowRoot, out);
     }
@@ -159,7 +175,7 @@
     collectElementsIncludingShadowRoots(document).forEach((el) => {
       const tag = el.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'LINK') return;
-      if (el.id && (el.id.startsWith('chrome-mcp-') || el.id.startsWith('__mcp_'))) return;
+      if (isBrowserPawOverlayElement(el)) return;
 
       if (el.offsetWidth <= 1 && el.offsetHeight <= 1) return;
 

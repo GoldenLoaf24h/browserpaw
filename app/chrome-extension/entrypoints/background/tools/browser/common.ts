@@ -1,4 +1,5 @@
 import { isCloudMetadataUrl, restrictedUrlErrorMessage } from '@/utils/restricted-url';
+import { scrubUrl } from '@/utils/url-sanitizer';
 import { tabGroupManager } from './tab-group-manager';
 import { tabFaviconManager } from './tab-favicon';
 import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
@@ -30,11 +31,12 @@ export function tabReceipt(
   created: boolean,
   details?: { windowId?: number; url?: string },
 ) {
+  const rawUrl = details?.url ?? tab?.pendingUrl ?? tab?.url;
   return {
     created,
     tabId: tab?.id,
     windowId: details?.windowId ?? tab?.windowId,
-    url: details?.url ?? tab?.pendingUrl ?? tab?.url,
+    url: rawUrl !== undefined ? scrubUrl(rawUrl) : undefined,
     title: tab?.title,
   };
 }

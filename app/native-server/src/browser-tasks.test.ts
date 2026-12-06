@@ -1216,6 +1216,10 @@ describe('BrowserTaskManager', () => {
       url: 'https://second.example/',
     });
     expect(navigated.isError).toBe(false);
+    expect(navigated.structuredContent).toMatchObject({
+      pendingDocumentId: 'doc-second',
+      nextStep: `browserpaw task resume --task ${task!.id} --adopt`,
+    });
     expect(call).toHaveBeenCalledWith(
       'chrome_navigate',
       { tabId: 310, url: 'https://second.example/' },
@@ -5950,5 +5954,142 @@ describe('BrowserTaskManager', () => {
     expect(status.task?.pages).toEqual([
       expect.objectContaining({ tabId: 130, ownership: 'owned' }),
     ]);
+  });
+
+  it('adopts a receipt-proven owned popup even when Chrome reports an unrelated active tab as openerTabId', async () => {
+    const storageDir = testDir('popup-active-tab-opener-mismatch');
+    const closed: number[] = [];
+    let popupOpened = false;
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') return opened(140, String(args.url));
+      if (name === 'get_windows_and_tabs') {
+        const tabs = [tab(140, 'https://owned-bg.example/', true, 'doc-140')];
+        if (popupOpened) {
+          // Chrome sets openerTabId to an unrelated active tab (999) when a background tab opens a popup
+          tabs.push(tab(141, 'https://owned-bg.example/popup', true, 'doc-141', 'browser-1', 999));
+        }
+        return live(tabs);
+      }
+      if (name === 'chrome_batch_actions') {
+        popupOpened = true;
+        return result({
+          success: true,
+          receipt: {
+            hasReceipt: true,
+            popups: [{ tabId: 141, openerTabId: 140, url: 'https://owned-bg.example/popup' }],
+          },
+        });
+      }
+      if (name === 'chrome_close_tabs') {
+        closed.push(...((args.tabIds as number[]) || []));
+        return result({ success: true, closedTabIds: args.tabIds });
+      }
+      if (name === 'browserpaw_set_owned_viewport') return viewport();
+      throw new Error(`unexpected ${name}`);
+    });
+
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'BG popup adoption' });
+    await manager.execute({ action: 'open', taskId: task!.id, url: 'https://owned-bg.example/' });
+    await manager.callTool(task!.id, 'chrome_batch_actions', { actions: [{ type: 'click' }] });
+
+    const status = await manager.execute({ action: 'status', taskId: task!.id });
+    expect(status.task?.pages).toEqual([
+      expect.objectContaining({ tabId: 140, ownership: 'owned' }),
+      expect.objectContaining({ tabId: 141, ownership: 'owned', openerTabId: 140 }),
+    ]);
+    const finished = await manager.execute({ action: 'finish', taskId: task!.id });
+    expect(finished.ok).toBe(true);
+    expect(closed).toEqual([140, 141]);
+  });
+
+  it('remembers pending popup receipt openers across finish when documentId commits late', async () => {
+    const storageDir = testDir('popup-late-commit-finish');
+    const closed: number[] = [];
+    let popupDocumentReady = false;
+    let popupOpened = false;
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') return opened(150, String(args.url));
+      if (name === 'get_windows_and_tabs') {
+        const tabs: Array<Record<string, unknown>> = [
+          tab(150, 'https://late-popup.example/', true, 'doc-150'),
+        ];
+        if (popupOpened) {
+          tabs.push({
+            tabId: 151,
+            url: popupDocumentReady ? 'https://late-popup.example/done' : 'about:blank',
+            title: 'Popup',
+            status: popupDocumentReady ? 'complete' : 'loading',
+            isAgentManaged: true,
+            browserInstanceId: 'browser-1',
+            openerTabId: 999,
+            ...(popupDocumentReady ? { documentId: 'doc-151' } : {}),
+          });
+        }
+        return live(tabs);
+      }
+      if (name === 'chrome_batch_actions') {
+        popupOpened = true;
+        return result({
+          success: true,
+          receipt: {
+            hasReceipt: true,
+            popups: [{ tabId: 151, openerTabId: 150, url: 'https://late-popup.example/done' }],
+          },
+        });
+      }
+      if (name === 'chrome_close_tabs') {
+        closed.push(...((args.tabIds as number[]) || []));
+        return result({ success: true, closedTabIds: args.tabIds });
+      }
+      if (name === 'browserpaw_set_owned_viewport') return viewport();
+      throw new Error(`unexpected ${name}`);
+    });
+
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'Late commit popup' });
+    await manager.execute({ action: 'open', taskId: task!.id, url: 'https://late-popup.example/' });
+    await manager.callTool(task!.id, 'chrome_batch_actions', { actions: [{ type: 'click' }] });
+
+    popupDocumentReady = true;
+    const finished = await manager.execute({ action: 'finish', taskId: task!.id });
+    expect(finished.ok).toBe(true);
+    expect(closed).toEqual([150, 151]);
+  });
+
+  it('classifies non-error dialog blocked responses as blocked in task telemetry', async () => {
+    const storageDir = testDir('dialog-blocked-telemetry');
+    const call = jest.fn<BrowserCall>(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'chrome_navigate') return opened(160, String(args.url));
+      if (name === 'get_windows_and_tabs') {
+        return live([tab(160, 'https://dialog-telemetry.example/', true, 'doc-160')]);
+      }
+      if (name === 'chrome_batch_actions') {
+        return result(
+          {
+            success: false,
+            status: 'blocked',
+            requiresDialogAction: true,
+            error: 'Dialog opened (prompt): Enter value:',
+          },
+          false,
+        );
+      }
+      if (name === 'browserpaw_set_owned_viewport') return viewport();
+      throw new Error(`unexpected ${name}`);
+    });
+
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'Dialog telemetry' });
+    await manager.execute({
+      action: 'open',
+      taskId: task!.id,
+      url: 'https://dialog-telemetry.example/',
+    });
+    await manager.callTool(task!.id, 'chrome_batch_actions', { actions: [{ type: 'click' }] });
+
+    const status = await manager.execute({ action: 'status', taskId: task!.id });
+    expect(status.task?.timeline?.[0]?.outcome).toBe('blocked');
+    expect(status.task?.telemetrySummary?.failedCount).toBe(1);
   });
 });

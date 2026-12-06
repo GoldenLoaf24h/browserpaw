@@ -1,5 +1,5 @@
 import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
-import { tryParseCallResult } from './browser-tasks';
+import { tryParseCallResult, withStructuredPayload } from './browser-tasks';
 import type { CommandContext } from './command-context';
 import { commandFailed } from './command-result';
 import { argumentCount, CommandError, integer } from './command-utils';
@@ -60,14 +60,37 @@ async function openPage(command: ParsedCommand, { run, task, taskId, tabId }: Co
   );
 }
 
-async function navigatePage(command: ParsedCommand, { run }: CommandContext) {
+async function navigatePage(command: ParsedCommand, { run, taskId }: CommandContext) {
   const [first] = command.operands;
   argumentCount(command, 1);
   const navigated = await run(
     'chrome_navigate',
     first === 'reload' ? { refresh: true } : { url: first },
   );
-  return attachMatchedRecipes(navigated, first);
+  return attachMatchedRecipes(attachTaskAdoptionHint(navigated, taskId), first);
+}
+
+function attachTaskAdoptionHint(result: CallToolResult, taskId?: string): CallToolResult {
+  if (!taskId || !commandFailed(result)) return result;
+  const data = tryParseCallResult(result);
+  if (!data) return result;
+  const pendingIdentity =
+    data.status === 'unverified' ||
+    Boolean(data.pendingDocumentId) ||
+    /unverified|pendingDocumentId|document identity/i.test(String(data.error || ''));
+  if (!pendingIdentity) return result;
+  const errorText = String(data.error || '');
+  if (/task resume/i.test(errorText)) return result;
+  const nextStep = `browserpaw task resume --task ${taskId} --adopt`;
+  const hint = ` Run ${nextStep} to verify and adopt the navigated page.`;
+  return {
+    ...withStructuredPayload(result, {
+      ...data,
+      error: errorText ? `${errorText}${hint}` : hint.trim(),
+      nextStep,
+    }),
+    isError: result.isError === true,
+  };
 }
 
 function attachMatchedRecipes(result: CallToolResult, url: string): CallToolResult {
