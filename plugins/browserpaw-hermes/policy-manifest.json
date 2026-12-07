@@ -98,6 +98,7 @@
     "exclude",
     "expires",
     "extension-dir",
+    "extension-id",
     "fetch",
     "fetch-chars",
     "file",
@@ -591,6 +592,7 @@
     },
     "setup": {
       "browser": true,
+      "extension-id": true,
       "help": false,
       "json": false,
       "no-skill": false,

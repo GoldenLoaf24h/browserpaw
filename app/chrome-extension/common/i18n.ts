@@ -276,7 +276,7 @@ const en = {
   more: 'More',
   activeDays: '{count} active days',
   savedShort: 'Saved',
-  bridgeBrowser: 'Chrome',
+  bridgeBrowser: 'Browser',
   bridgeHost: 'Native Host',
   toolbarExtensions: 'Extensions',
   starterPluginsBadge: '6 curated plugins',
@@ -308,7 +308,7 @@ const en = {
   learningDisclosure:
     'Records only the site host, a coarse control role (button, link, tab, menuitem, summary), a non-reversible structural fingerprint, and a timestamp. It never stores page text, field values, URLs, paths, queries, keystrokes, or coordinates. Automation inference is best-effort.',
   learningChromeNote:
-    'Scheduled catch-up only runs while Chrome is open; BrowserPaw cannot wake Chrome on its own.',
+    'Scheduled catch-up only runs while the browser is open; BrowserPaw cannot wake the browser on its own.',
   learningCliToggle: 'CLI command capture',
   learningCliToggleDesc:
     'Learn repeated read-only observation and interaction command shapes from your own CLI tasks.',
@@ -632,7 +632,7 @@ const zhCN: Record<TranslationKey, string> = {
   more: '多',
   activeDays: '活跃 {count} 天',
   savedShort: '节省',
-  bridgeBrowser: 'Chrome',
+  bridgeBrowser: '浏览器',
   bridgeHost: 'Native Host',
   toolbarExtensions: '扩展程序',
   starterPluginsBadge: '预装 6 个精选插件',
@@ -663,7 +663,7 @@ const zhCN: Record<TranslationKey, string> = {
     '可选开启的本地操作与站点学习，仅在本机保存主机名与粗粒度控件角色，绝不记录原始输入或完整网址。',
   learningDisclosure:
     '仅记录站点主机名、粗粒度控件角色（按钮/链接/标签/菜单/摘要）、不可逆结构指纹与时间戳；不保存页面文本、输入值、网址、路径、查询串、按键或坐标。自动化识别为尽力而为。',
-  learningChromeNote: '定时补跑仅在 Chrome 打开时进行，BrowserPaw 无法自行唤醒 Chrome。',
+  learningChromeNote: '定时补跑仅在浏览器打开时进行，BrowserPaw 无法自行唤醒浏览器。',
   learningCliToggle: 'CLI 命令学习',
   learningCliToggleDesc: '从你自己的 CLI 任务中学习重复的只读观察与交互命令形态。',
   learningClicksToggle: '人工点击学习',

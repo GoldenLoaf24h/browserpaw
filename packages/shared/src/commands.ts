@@ -41,12 +41,13 @@ function metadata(
 export const COMMANDS = {
   setup: {
     usage:
-      'setup [--browser auto|chrome|chromium|all] [--system] [--skill-scope SCOPE] [--skill-dir DIR] [--no-skill|--replace-skill]',
+      'setup [--browser auto|chrome|chromium|edge|all] [--extension-id STORE_ID] [--system] [--skill-scope SCOPE] [--skill-dir DIR] [--no-skill|--replace-skill]',
     summary: 'Install or refresh the host, base Skill, and managed extension files.',
     ...metadata(
       {},
       {
         browser: 'value',
+        'extension-id': 'value',
         'skill-scope': 'value',
         'skill-dir': 'value',
         'no-skill': 'flag',
@@ -879,6 +880,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
     'setup',
     'setup --skill-scope project',
     'setup --browser chromium --skill-dir ./custom-skills',
+    'setup --browser edge --extension-id abcdefghijklmnopabcdefghijklmnop',
   ],
   open: ['open https://example.com --task TASK_ID', 'open https://example.com --foreground'],
   observe: ['observe --task TASK_ID --json', 'observe --selector main --tab 12'],

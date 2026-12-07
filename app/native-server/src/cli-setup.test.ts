@@ -472,4 +472,74 @@ describe('BrowserPaw setup transaction', () => {
       fs.readdirSync(homeDir).some((name) => name.startsWith('installation.json.corrupt.')),
     ).toBe(true);
   });
+
+  it('registers Microsoft Edge Native Messaging when setup targets --browser edge', async () => {
+    const result = await manageInstallation(
+      parseCommand(['setup', '--browser', 'edge', '--no-skill']),
+      requestHost,
+    );
+    expect(result).toMatchObject({ installed: true });
+    const record = JSON.parse(fs.readFileSync(path.join(homeDir, 'installation.json'), 'utf8'));
+    expect(record.browsers).toEqual([BrowserType.EDGE]);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(homeDir, 'browsers', 'edge.json'), 'utf8'),
+    );
+    expect(manifest.allowed_origins).toEqual([
+      `chrome-extension://${record.extensionId}/`,
+      `chrome-extension://${CHROME_WEB_STORE_EXTENSION_ID}/`,
+    ]);
+    await expect(
+      manageInstallation(parseCommand(['setup', '--browser', 'edge', '--no-skill']), requestHost),
+    ).resolves.toMatchObject({ installed: true });
+    expect(
+      fs.readdirSync(homeDir).some((name) => name.startsWith('installation.json.corrupt.')),
+    ).toBe(false);
+  });
+
+  it('registers Chrome, Chromium, and Microsoft Edge together with --browser all', async () => {
+    await manageInstallation(
+      parseCommand(['setup', '--browser', 'all', '--no-skill']),
+      requestHost,
+    );
+    const record = JSON.parse(fs.readFileSync(path.join(homeDir, 'installation.json'), 'utf8'));
+    expect(record.browsers).toEqual([BrowserType.CHROME, BrowserType.CHROMIUM, BrowserType.EDGE]);
+  });
+
+  it('persists an Edge store extension ID across setup and doctor repairs', async () => {
+    const storeId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const recordPath = path.join(homeDir, 'installation.json');
+    const edgeManifestPath = path.join(homeDir, 'browsers', 'edge.json');
+    await manageInstallation(
+      parseCommand(['setup', '--browser', 'edge', '--extension-id', storeId, '--no-skill']),
+      requestHost,
+    );
+    expect(JSON.parse(fs.readFileSync(recordPath, 'utf8')).extraExtensionIds).toEqual([storeId]);
+    expect(JSON.parse(fs.readFileSync(edgeManifestPath, 'utf8')).allowed_origins).toContain(
+      `chrome-extension://${storeId}/`,
+    );
+
+    await manageInstallation(
+      parseCommand(['setup', '--browser', 'edge', '--no-skill']),
+      requestHost,
+    );
+    expect(JSON.parse(fs.readFileSync(recordPath, 'utf8')).extraExtensionIds).toEqual([storeId]);
+    expect(JSON.parse(fs.readFileSync(edgeManifestPath, 'utf8')).allowed_origins).toContain(
+      `chrome-extension://${storeId}/`,
+    );
+
+    await manageInstallation(parseCommand(['doctor', '--fix']), requestHost);
+    expect(JSON.parse(fs.readFileSync(edgeManifestPath, 'utf8')).allowed_origins).toContain(
+      `chrome-extension://${storeId}/`,
+    );
+  });
+
+  it('rejects a malformed store extension ID before registering it', async () => {
+    await expect(
+      manageInstallation(
+        parseCommand(['setup', '--browser', 'edge', '--extension-id', 'not-a-store-id']),
+        requestHost,
+      ),
+    ).rejects.toThrow('32 letters');
+    expect(fs.existsSync(path.join(homeDir, 'browsers', 'edge.json'))).toBe(false);
+  });
 });

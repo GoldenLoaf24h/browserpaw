@@ -7,6 +7,7 @@ import { HOST_NAME } from './constant';
 export enum BrowserType {
   CHROME = 'chrome',
   CHROMIUM = 'chromium',
+  EDGE = 'edge',
 }
 
 export interface BrowserConfig {
@@ -31,6 +32,8 @@ function getUserManifestPathForBrowser(browser: BrowserType): string {
         return path.join(appData, 'Google', 'Chrome', 'NativeMessagingHosts', `${HOST_NAME}.json`);
       case BrowserType.CHROMIUM:
         return path.join(appData, 'Chromium', 'NativeMessagingHosts', `${HOST_NAME}.json`);
+      case BrowserType.EDGE:
+        return path.join(appData, 'Microsoft', 'Edge', 'NativeMessagingHosts', `${HOST_NAME}.json`);
       default:
         return path.join(appData, 'Google', 'Chrome', 'NativeMessagingHosts', `${HOST_NAME}.json`);
     }
@@ -53,6 +56,15 @@ function getUserManifestPathForBrowser(browser: BrowserType): string {
           'Library',
           'Application Support',
           'Chromium',
+          'NativeMessagingHosts',
+          `${HOST_NAME}.json`,
+        );
+      case BrowserType.EDGE:
+        return path.join(
+          home,
+          'Library',
+          'Application Support',
+          'Microsoft Edge',
           'NativeMessagingHosts',
           `${HOST_NAME}.json`,
         );
@@ -81,6 +93,14 @@ function getUserManifestPathForBrowser(browser: BrowserType): string {
         );
       case BrowserType.CHROMIUM:
         return path.join(home, '.config', 'chromium', 'NativeMessagingHosts', `${HOST_NAME}.json`);
+      case BrowserType.EDGE:
+        return path.join(
+          home,
+          '.config',
+          'microsoft-edge',
+          'NativeMessagingHosts',
+          `${HOST_NAME}.json`,
+        );
       default:
         return path.join(
           home,
@@ -112,6 +132,14 @@ function getSystemManifestPathForBrowser(browser: BrowserType): string {
         );
       case BrowserType.CHROMIUM:
         return path.join(programFiles, 'Chromium', 'NativeMessagingHosts', `${HOST_NAME}.json`);
+      case BrowserType.EDGE:
+        return path.join(
+          programFiles,
+          'Microsoft',
+          'Edge',
+          'NativeMessagingHosts',
+          `${HOST_NAME}.json`,
+        );
       default:
         return path.join(
           programFiles,
@@ -139,6 +167,14 @@ function getSystemManifestPathForBrowser(browser: BrowserType): string {
           'NativeMessagingHosts',
           `${HOST_NAME}.json`,
         );
+      case BrowserType.EDGE:
+        return path.join(
+          '/Library',
+          'Microsoft',
+          'Edge',
+          'NativeMessagingHosts',
+          `${HOST_NAME}.json`,
+        );
       default:
         return path.join(
           '/Library',
@@ -155,6 +191,8 @@ function getSystemManifestPathForBrowser(browser: BrowserType): string {
         return path.join('/etc', 'opt', 'chrome', 'native-messaging-hosts', `${HOST_NAME}.json`);
       case BrowserType.CHROMIUM:
         return path.join('/etc', 'chromium', 'native-messaging-hosts', `${HOST_NAME}.json`);
+      case BrowserType.EDGE:
+        return path.join('/etc', 'opt', 'edge', 'native-messaging-hosts', `${HOST_NAME}.json`);
       default:
         return path.join('/etc', 'opt', 'chrome', 'native-messaging-hosts', `${HOST_NAME}.json`);
     }
@@ -176,6 +214,10 @@ function getRegistryKeys(browser: BrowserType): { user: string; system: string }
       user: `HKCU\\Software\\Chromium\\NativeMessagingHosts\\${HOST_NAME}`,
       system: `HKLM\\Software\\Chromium\\NativeMessagingHosts\\${HOST_NAME}`,
     },
+    [BrowserType.EDGE]: {
+      user: `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}`,
+      system: `HKLM\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}`,
+    },
   };
 
   return browserPaths[browser];
@@ -189,7 +231,10 @@ export function getBrowserConfig(browser: BrowserType): BrowserConfig {
 
   return {
     type: browser,
-    displayName: browser.charAt(0).toUpperCase() + browser.slice(1),
+    displayName:
+      browser === BrowserType.EDGE
+        ? 'Microsoft Edge'
+        : browser.charAt(0).toUpperCase() + browser.slice(1),
     userManifestPath: getUserManifestPathForBrowser(browser),
     systemManifestPath: getSystemManifestPathForBrowser(browser),
     registryKey: registryKeys?.user,
@@ -281,20 +326,31 @@ export function detectInstalledBrowsers(): BrowserType[] {
 
   if (platform === 'win32') {
     // Check Windows registry for installed browsers
-    const browsers: Array<{ type: BrowserType; registryPath: string }> = [
-      { type: BrowserType.CHROME, registryPath: 'HKLM\\SOFTWARE\\Google\\Chrome' },
-      { type: BrowserType.CHROMIUM, registryPath: 'HKLM\\SOFTWARE\\Chromium' },
+    const browsers: Array<{ type: BrowserType; registryPaths: string[] }> = [
+      { type: BrowserType.CHROME, registryPaths: ['HKLM\\SOFTWARE\\Google\\Chrome'] },
+      { type: BrowserType.CHROMIUM, registryPaths: ['HKLM\\SOFTWARE\\Chromium'] },
+      {
+        type: BrowserType.EDGE,
+        registryPaths: [
+          'HKLM\\SOFTWARE\\Microsoft\\Edge',
+          'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Edge',
+          'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\msedge.exe',
+        ],
+      },
     ];
 
     for (const browser of browsers) {
-      try {
-        execFileSync('reg.exe', ['query', browser.registryPath], {
-          stdio: 'pipe',
-          windowsHide: true,
-        });
-        detectedBrowsers.push(browser.type);
-      } catch {
-        // Browser not installed
+      for (const registryPath of browser.registryPaths) {
+        try {
+          execFileSync('reg.exe', ['query', registryPath], {
+            stdio: 'pipe',
+            windowsHide: true,
+          });
+          detectedBrowsers.push(browser.type);
+          break;
+        } catch {
+          // Browser not installed
+        }
       }
     }
   } else if (platform === 'darwin') {
@@ -302,6 +358,7 @@ export function detectInstalledBrowsers(): BrowserType[] {
     const browsers: Array<{ type: BrowserType; appPath: string }> = [
       { type: BrowserType.CHROME, appPath: '/Applications/Google Chrome.app' },
       { type: BrowserType.CHROMIUM, appPath: '/Applications/Chromium.app' },
+      { type: BrowserType.EDGE, appPath: '/Applications/Microsoft Edge.app' },
     ];
 
     for (const browser of browsers) {
@@ -314,6 +371,7 @@ export function detectInstalledBrowsers(): BrowserType[] {
     const browsers: Array<{ type: BrowserType; commands: string[] }> = [
       { type: BrowserType.CHROME, commands: ['google-chrome', 'google-chrome-stable'] },
       { type: BrowserType.CHROMIUM, commands: ['chromium', 'chromium-browser'] },
+      { type: BrowserType.EDGE, commands: ['microsoft-edge', 'microsoft-edge-stable'] },
     ];
 
     for (const browser of browsers) {

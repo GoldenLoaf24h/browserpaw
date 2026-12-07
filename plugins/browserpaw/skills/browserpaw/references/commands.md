@@ -9,7 +9,7 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 
 ## install
 
-- `setup [--browser auto|chrome|chromium|all] [--system] [--skill-scope SCOPE] [--skill-dir DIR] [--no-skill|--replace-skill]` — Install or refresh the host, base Skill, and managed extension files.
+- `setup [--browser auto|chrome|chromium|edge|all] [--extension-id STORE_ID] [--system] [--skill-scope SCOPE] [--skill-dir DIR] [--no-skill|--replace-skill]` — Install or refresh the host, base Skill, and managed extension files.
 - `status [--extension-dir DIR] [--strict-build]` — Show local host and extension connection and build identity. --strict-build exits non-zero when the build fingerprint is unavailable or does not match.
 - `doctor [--fix]` — Diagnose installation and connection. Use --fix to repair registration.
 - `uninstall [--purge]` — Remove the managed installation. Purge also removes its user data.

@@ -5,7 +5,8 @@ DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.0**. One install br
 ## Why This Layout Works Cleanly
 
 - **Read-only base skill in DSH**: `skills/browserpaw/` is bundled in this plugin and registered on `ctx.skills` with `source: 'runtime'` and `resourceBase`. The Agent does not need to edit or overwrite the base skill.
-- **Learned workflows in `~/.browserpaw`**: At profile load, the plugin reads `learned-index.json` and includes up to eight compact workflow hints in the skill context. Run `browserpaw recipe find` for the current index, including workflows added after the profile started.
+- **Local self-learning & workflows in `~/.browserpaw`**: At profile load, the plugin reads `learned-index.json` and includes up to eight compact workflow hints in the skill context. Run `browserpaw recipe find` for the current index, including workflows added after the profile started.
+- **Local-first control across Chrome & Microsoft Edge**: Instant pause, host allowlist/blocklist site policy, dedicated tab/window isolation, and zero cloud relay.
 - **CLI-first (v5)**: No MCP server, no `@deepseek-ai/dsh-mcp-client` dependency, and no separate tool-schema bloat.
 
 ## Installation
@@ -25,12 +26,16 @@ DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.0**. One install br
 2. Initialize the local Native Messaging host and extension directory using the profile's bundled CLI (pass `--no-skill` to keep the base skill exclusively inside DSH):
 
    ```sh
+   # Chrome / Chromium
    dsh plugin --profile web exec browserpaw setup --no-skill
+
+   # Microsoft Edge
+   dsh plugin --profile web exec browserpaw setup --browser edge --no-skill
    ```
 
    Running through `dsh plugin --profile web exec` uses the v5 `browserpaw` binary installed inside the DSH profile instead of any stale global `PATH` binary. The registered skill also prints the exact bundled `node "<path>"` entry point.
 
-3. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your toolbar (for Chromium or offline setups, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`).
+3. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your toolbar. For Chromium, Microsoft Edge, or offline setups, open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension` (for an Edge Add-ons store install, pass `--extension-id <EDGE_EXTENSION_ID>` to `browserpaw setup --browser edge`).
 
 4. Restart the DSH profile so the new bundle activates, then verify with `dsh plugin --profile web exec browserpaw status`.
 

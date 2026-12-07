@@ -28,6 +28,8 @@
     "build:native": "pnpm --filter browserpaw build",
     "build:extension": "pnpm --filter chrome-mcp-server build",
     "pack:native": "node scripts/pack-native.mjs",
+    "pack:cws": "node scripts/pack-cws.mjs",
+    "pack:edge": "node scripts/pack-edge.mjs",
     "build": "pnpm -r run build",
     "dev:shared": "pnpm --filter chrome-mcp-shared dev",
     "dev:native": "pnpm --filter browserpaw dev",

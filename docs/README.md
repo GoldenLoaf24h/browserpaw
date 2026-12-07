@@ -12,6 +12,7 @@
 - [Commands](COMMANDS.md)
 - [Plugin compatibility](development/PLUGIN_COMPATIBILITY.md)
 - [Chrome Web Store listing & review reference](../CHROMEWEBSTORE.md)
+- [Microsoft Edge Add-ons listing & review reference](../EDGEADDONS.md)
 - [Quality gates](QUALITY.md)
 - [Documentation ownership](DOCUMENTATION.md)
 - [Contributing](CONTRIBUTING.md)

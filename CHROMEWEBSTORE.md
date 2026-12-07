@@ -1,9 +1,9 @@
 # Chrome Web Store Listing — BrowserPaw
 
-> Last Updated: 2026-12-05  
-> Target Version: `5.1.0` (Manifest V3)  
-> Store Status: Published (`kdghgnagnmhiajodpddfjelnfcdmdkac`)  
-> Chrome Web Store URL: https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac
+> - Last Updated: 2026-12-08
+> - Target Version: `5.1.0` (Manifest V3)
+> - Store Status: Published (`kdghgnagnmhiajodpddfjelnfcdmdkac`)
+> - Chrome Web Store URL: https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac
 
 ## Store Listing
 
@@ -30,7 +30,8 @@ KEY FEATURES
 • Granular Site Policy — restrict automation with an allowlist or blocklist of up to 64 hostnames while regular browsing stays untouched.
 • Dedicated Tab & Window Modes — keep agent-created pages neatly organized in a color-coded tab group or a separate browser window.
 • Visual Agent Cursor — optionally watch a subtle on-page pointer follow clicks and actions in Auto, Always, or Off mode.
-• Overview & Activity Insights — track local companion days, streaks, 14-day activity trends, an 8-week heatmap, capability breakdown, and achievement badges.
+• Overview & Activity Insights — track local companion days, streaks, interactive 14-day activity charts with metric comparison, an 8-week heatmap, capability breakdown, and achievement badges.
+• Local Self-Learning — opt-in on-device learning of repeated CLI commands and allowlisted-site clicks with configurable nightly scheduling and data retention.
 • Built-in Workflow Marketplace — browse and install curated read-only site workflows with optional mirror acceleration.
 • Local Backup & Diagnostics — export or restore your BrowserPaw configuration, inspect connection health, and clear temporary local outputs in one click.
 
@@ -57,7 +58,7 @@ BrowserPaw is open source under AGPL-3.0-or-later.
 Documentation & source: https://github.com/GoldenLoaf24h/browserpaw
 Bug reports & support: https://github.com/GoldenLoaf24h/browserpaw/issues
 
-Version 5.1.0 — Introduces the redesigned Settings Center with Overview Insights, real-time Popup/Options synchronization, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, curated read-only Marketplace, backup import/export, and local diagnostics.
+Version 5.1.0 — Introduces the redesigned Settings Center with Overview Insights, interactive activity charts, Local Self-Learning workbench, real-time Popup/Options synchronization, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, curated read-only Marketplace, backup import/export, and local diagnostics.
 ```
 
 **Primary Category** [REQUIRED]
@@ -80,15 +81,15 @@ Provides a local-only bridge between Chrome and the user's locally installed Bro
 
 ## Graphics & Assets
 
-All store submission assets are prepared and verified under `.artifacts/chrome-web-store/assets/`.
+All store submission assets are generated and verified under `.artifacts/chrome-web-store/assets/` via `node scripts/generate-store-assets.mjs` (manifest report: `.artifacts/chrome-web-store/ASSETS-REPORT.json`).
 
 | Asset                          | Dimensions                                       | Format                    | Status | Filename                                                             |
 | ------------------------------ | ------------------------------------------------ | ------------------------- | ------ | -------------------------------------------------------------------- |
 | Store Icon [REQUIRED]          | 128x128 px (96x96 art + 16px transparent margin) | 32-bit RGBA PNG           | Ready  | `.artifacts/chrome-web-store/assets/store-icon-128x128.png`          |
 | Screenshot 1 [REQUIRED]        | 1280x800 px                                      | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/screenshot-1-overview.png`       |
 | Screenshot 2 [RECOMMENDED]     | 1280x800 px                                      | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/screenshot-2-control-policy.png` |
-| Screenshot 3 [RECOMMENDED]     | 1280x800 px                                      | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/screenshot-3-marketplace.png`    |
-| Screenshot 4 [RECOMMENDED]     | 1280x800 px                                      | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/screenshot-4-welcome.png`        |
+| Screenshot 3 [RECOMMENDED]     | 1280x800 px                                      | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/screenshot-3-learning.png`       |
+| Screenshot 4 [RECOMMENDED]     | 1280x800 px                                      | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/screenshot-4-marketplace.png`    |
 | Screenshot 5 [RECOMMENDED]     | 1280x800 px                                      | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/screenshot-5-dark-backup.png`    |
 | Small Promo Tile [RECOMMENDED] | 440x280 px                                       | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/promo-small-440x280.png`         |
 | Marquee Promo Tile [OPTIONAL]  | 1400x560 px                                      | 24-bit RGB PNG (no alpha) | Ready  | `.artifacts/chrome-web-store/assets/promo-marquee-1400x560.png`      |
@@ -177,7 +178,7 @@ BrowserPaw is an open-source, local-first bridge connecting Chrome to a locally 
 
 1. Standalone UI Verification (no CLI installation needed):
    - Click the BrowserPaw toolbar icon to open the quick-control popup. Verify the Agent Control switch, Agent Cursor mode selector (Off / Auto / Always), Window Mode selector (Tab / Window), and Settings button.
-   - Click the Settings button (or open the extension Options page) to inspect the Welcome Setup Assistant, Overview dashboard, Control tab (live-synced Agent Control toggle, Persistent Pause toggle, Site Policy allowlist/blocklist editor), Marketplace, Backup, and Diagnostics tabs.
+   - Click the Settings button (or open the extension Options page) to inspect the Welcome Setup Assistant, Overview dashboard, Control tab (live-synced Agent Control toggle, Persistent Pause toggle, Site Policy allowlist/blocklist editor), Learning tab (opt-in local activity learning controls and schedule), Marketplace, Backup, and Diagnostics tabs.
    - Verify that toggling Agent Control, Agent Cursor, or Window Mode in either Popup or Options synchronizes immediately across both views.
    - When the local companion CLI is not installed, the extension degrades gracefully and displays a clear Disconnected status with local setup instructions (`browserpaw setup`).
 
@@ -200,7 +201,7 @@ BrowserPaw is an open-source, local-first bridge connecting Chrome to a locally 
 1. **Manifest `key` removal & Extension ID alignment (BLOCKING if skipped):**
    - Unpacked builds include `"key"` in `manifest.json` so local developer installs share fixed ID `acgijhnbfiojlegncoakpnllhbepgjnf`.
    - Chrome Web Store rejects new items whose uploaded ZIP contains a `"key"` field in `manifest.json`.
-   - `node scripts/pack-cws.mjs` builds `.artifacts/chrome-web-store/browserpaw-chrome-web-store-5.1.0.zip` (735,456 bytes, 33 files, SHA-256 `8374cf156e99d0952c287bfcad481bee58cb88da29997ec14da805087d1b9725`) with `"key"` omitted, internal `browserpaw-build.json` omitted, `"name"` set to `"BrowserPaw"`, and `"description"` set to the 121-character summary above.
+   - `node scripts/pack-cws.mjs` builds `.artifacts/chrome-web-store/browserpaw-chrome-web-store-5.1.0.zip` (794,704 bytes, 34 files, SHA-256 `0ddd6bb99cf623a8283ffd17024256378839025ae509fb9a7d5a32a175471c5b`; live metadata in `.artifacts/chrome-web-store/CWS-AUDIT-REPORT.json`) with `"key"` omitted, internal `browserpaw-build.json` omitted, `"name"` set to `"BrowserPaw"`, and `"description"` set to the 121-character summary above.
    - **Extension ID registered (`COMPLETED`):** Store-assigned 32-character Extension ID `kdghgnagnmhiajodpddfjelnfcdmdkac` (derived from the Chrome Web Store public key) has been added alongside the local unpacked ID in `app/native-server/src/cli-setup.ts` (`allowed_origins`).
 2. **MV3 Remote Code (`Blue Argon`) & Off-Store Update Hardening (CLEARED):**
    - Built via `BROWSERPAW_CWS_BUILD=1` (`node scripts/pack-cws.mjs`): dead-code elimination removes `executeViaScripting` (`new Function` / `Function` = **0 hits**) and removes the popup's GitHub Releases update fetcher (**0 off-store update requests**, relying exclusively on Chrome Web Store automatic updates).

@@ -74,6 +74,7 @@ interface Installation {
   skillScope?: InstalledSkillScope;
   skillPaths?: string[];
   extensionId: string;
+  extraExtensionIds?: string[];
   extensionDigest?: string;
   extensionUnmanaged?: boolean;
   systemRegistration?: boolean;
@@ -183,6 +184,17 @@ function hasLearnedData(root: string): boolean {
   return false;
 }
 
+const EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
+
+function normalizeExtraExtensionId(value: unknown): string {
+  if (typeof value !== 'string')
+    throw new Error('Use --extension-id with a 32-character store extension ID.');
+  const normalized = value.trim().toLowerCase();
+  if (!EXTENSION_ID_PATTERN.test(normalized))
+    throw new Error('Store extension IDs must be exactly 32 letters between a and p.');
+  return normalized;
+}
+
 function writeJson(path: string, value: unknown) {
   atomicWrite(path, JSON.stringify(value, null, 2) + '\n');
 }
@@ -192,9 +204,20 @@ function isValidInstallationRecord(raw: unknown): raw is Installation {
   const record = raw as Record<string, unknown>;
   if (typeof record.version !== 'string' || !record.version) return false;
   if (typeof record.extensionId !== 'string' || !record.extensionId) return false;
+  if (
+    record.extraExtensionIds !== undefined &&
+    (!Array.isArray(record.extraExtensionIds) ||
+      !record.extraExtensionIds.every(
+        (id) => typeof id === 'string' && EXTENSION_ID_PATTERN.test(id),
+      ))
+  )
+    return false;
   if (!Array.isArray(record.browsers)) return false;
   return record.browsers.every(
-    (browser) => browser === BrowserType.CHROME || browser === BrowserType.CHROMIUM,
+    (browser) =>
+      browser === BrowserType.CHROME ||
+      browser === BrowserType.CHROMIUM ||
+      browser === BrowserType.EDGE,
   );
 }
 
@@ -227,19 +250,23 @@ function readInstallationRecord(
   }
 }
 
-function allowedOriginsFor(extensionId: string): string[] {
-  return [...new Set([extensionId, CHROME_WEB_STORE_EXTENSION_ID])].map(
+function allowedOriginsFor(
+  extensionId: string,
+  extraExtensionIds: readonly string[] = [],
+): string[] {
+  const extras = [...new Set(extraExtensionIds)].sort();
+  return [...new Set([extensionId, CHROME_WEB_STORE_EXTENSION_ID, ...extras])].map(
     (id) => `chrome-extension://${id}/`,
   );
 }
 
-function manifestFor(root: string, extensionId: string) {
+function manifestFor(root: string, extensionId: string, extraExtensionIds: readonly string[] = []) {
   return {
     name: HOST_NAME,
     description: 'BrowserPaw Native Messaging host',
     path: join(root, 'host', process.platform === 'win32' ? 'run_host.bat' : 'run_host.sh'),
     type: 'stdio',
-    allowed_origins: allowedOriginsFor(extensionId),
+    allowed_origins: allowedOriginsFor(extensionId, extraExtensionIds),
   };
 }
 
@@ -270,9 +297,10 @@ function assertRegistrationOwner(
   browser: BrowserType,
   extensionId: string,
   system?: boolean,
+  extraExtensionIds: readonly string[] = [],
 ) {
   const location = registrationLocation(browser, system);
-  const manifest = manifestFor(root, extensionId);
+  const manifest = manifestFor(root, extensionId, extraExtensionIds);
   const existing = readJson(location.path);
   const registered = registryPath(location.key);
   if ((existing && existing.path !== manifest.path) || (registered && registered !== location.path))
@@ -280,8 +308,20 @@ function assertRegistrationOwner(
   return { location, manifest };
 }
 
-function register(root: string, browser: BrowserType, extensionId: string, system?: boolean) {
-  const { location, manifest } = assertRegistrationOwner(root, browser, extensionId, system);
+function register(
+  root: string,
+  browser: BrowserType,
+  extensionId: string,
+  system?: boolean,
+  extraExtensionIds: readonly string[] = [],
+) {
+  const { location, manifest } = assertRegistrationOwner(
+    root,
+    browser,
+    extensionId,
+    system,
+    extraExtensionIds,
+  );
   mkdirSync(dirname(location.path), { recursive: true });
   writeJson(location.path, manifest);
   if (location.key)
@@ -294,10 +334,16 @@ function register(root: string, browser: BrowserType, extensionId: string, syste
     );
 }
 
-function unregister(root: string, browser: BrowserType, extensionId: string, system?: boolean) {
+function unregister(
+  root: string,
+  browser: BrowserType,
+  extensionId: string,
+  system?: boolean,
+  extraExtensionIds: readonly string[] = [],
+) {
   const location = registrationLocation(browser, system);
   const manifest = readJson(location.path);
-  if (!manifest || manifest.path !== manifestFor(root, extensionId).path) return;
+  if (!manifest || manifest.path !== manifestFor(root, extensionId, extraExtensionIds).path) return;
   if (location.key && registryPath(location.key) === location.path)
     execFileSync('reg.exe', ['delete', location.key, '/ve', '/f'], { windowsHide: true });
   rmSync(location.path);
@@ -481,7 +527,13 @@ export async function manageInstallation(
       const { record: previous } = readInstallationRecord(recordPath, true);
       if (!previous) return { installed: false };
       for (const browser of previous.browsers)
-        unregister(root, browser, previous.extensionId, previous.systemRegistration);
+        unregister(
+          root,
+          browser,
+          previous.extensionId,
+          previous.systemRegistration,
+          previous.extraExtensionIds ?? [],
+        );
       const managedSkills = new Set<string>([
         ...(Array.isArray(previous.skillPaths) ? previous.skillPaths : []),
         ...(previous.skillPath ? [previous.skillPath] : []),
@@ -541,7 +593,13 @@ export async function manageInstallation(
         if (previous.systemRegistration) checkSystemRuntime(root);
         for (const browser of previous.browsers) {
           try {
-            register(root, browser, previous.extensionId, previous.systemRegistration);
+            register(
+              root,
+              browser,
+              previous.extensionId,
+              previous.systemRegistration,
+              previous.extraExtensionIds ?? [],
+            );
           } catch (error) {
             addIssue('registration_repair_failed', String(error));
           }
@@ -655,7 +713,7 @@ export async function manageInstallation(
     const registeredBrowsers =
       previous?.browsers.map((browser) => {
         const { path, key } = registrationLocation(browser, previous.systemRegistration);
-        const expected = manifestFor(root, previous.extensionId);
+        const expected = manifestFor(root, previous.extensionId, previous.extraExtensionIds ?? []);
         const errors: string[] = [];
         try {
           const manifest = readJson(path);
@@ -739,31 +797,39 @@ export async function manageInstallation(
   const unlock = acquireLock(join(root, '.installation.lock'));
   try {
     const { record: previous } = readInstallationRecord(recordPath, true);
+    const extraExtensionIds = new Set(previous?.extraExtensionIds ?? []);
+    const requestedExtraExtensionId = command.options['extension-id'];
+    if (requestedExtraExtensionId !== undefined)
+      extraExtensionIds.add(normalizeExtraExtensionId(requestedExtraExtensionId));
+    const extraExtensionIdList = [...extraExtensionIds].sort();
     const browser = command.options.browser;
     if (
       browser !== undefined &&
       browser !== 'chrome' &&
       browser !== 'chromium' &&
+      browser !== 'edge' &&
       browser !== 'all' &&
       browser !== 'auto'
     )
-      throw new Error('Use --browser auto, chrome, chromium, or all.');
+      throw new Error('Use --browser auto, chrome, chromium, edge, or all.');
     const browsers =
       browser === 'all'
-        ? [BrowserType.CHROME, BrowserType.CHROMIUM]
+        ? [BrowserType.CHROME, BrowserType.CHROMIUM, BrowserType.EDGE]
         : browser === 'auto'
           ? detectInstalledBrowsers()
           : browser
             ? [browser as BrowserType]
             : (previous?.browsers ?? [BrowserType.CHROME]);
     if (!browsers.length)
-      throw new Error('No supported browser detected. Specify --browser chrome or chromium.');
+      throw new Error(
+        'No supported browser detected. Specify --browser chrome, chromium, or edge.',
+      );
     const systemRegistration = Boolean(command.options.system || previous?.systemRegistration);
     if (previous && previous.extensionId !== extensionId)
       throw new Error('The packaged extension belongs to a different installation ID.');
     if (systemRegistration && !command.options.system) checkSystemRuntime(root);
     for (const browser of browsers)
-      assertRegistrationOwner(root, browser, extensionId, systemRegistration);
+      assertRegistrationOwner(root, browser, extensionId, systemRegistration, extraExtensionIdList);
     const managedArtifactDirectory = (name: 'host' | 'extension') => {
       const directory = join(root, name);
       if (name === 'host') return files.some((file) => existsSync(join(directory, file)));
@@ -859,13 +925,20 @@ export async function manageInstallation(
     const extensionTarget = join(root, 'extension');
     const extension = stageBundledExtension(extensionSource, bundled, extensionTarget, previous);
     const host = installHost(join(root, 'host'), sourceDistDir);
-    for (const browser of browsers) register(root, browser, extensionId, systemRegistration);
+    for (const browser of browsers)
+      register(root, browser, extensionId, systemRegistration, extraExtensionIdList);
     for (const browser of previous?.browsers ?? []) {
       if (
         !browsers.includes(browser) ||
         Boolean(previous?.systemRegistration) !== systemRegistration
       )
-        unregister(root, browser, previous!.extensionId, previous!.systemRegistration);
+        unregister(
+          root,
+          browser,
+          previous!.extensionId,
+          previous!.systemRegistration,
+          extraExtensionIdList,
+        );
     }
     ensureInitialPreferences(root, Boolean(previous) || hasLearnedData(root));
     let learnedCount = 0;
@@ -888,6 +961,7 @@ export async function manageInstallation(
       skillScope,
       skillPaths: [...skillPaths],
       extensionId,
+      extraExtensionIds: extraExtensionIdList.length ? extraExtensionIdList : undefined,
       extensionDigest: extension.digest ?? previous?.extensionDigest,
       extensionUnmanaged: extension.digest
         ? undefined
