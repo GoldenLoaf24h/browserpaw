@@ -641,13 +641,48 @@ export async function captureFullPageScreenshot(
 
   const runCaptureLoop = async () => {
     let capturedWithBeyondViewport = false;
+    // Chunked CDP captureBeyondViewport renders position:fixed elements once at
+    // the initial layout viewport. That matches scroll-stitch for top headers
+    // and mid-viewport floating widgets, but places bottom-fixed footers over
+    // initial-viewport body content instead of the page bottom.
+    // - When warmup is unknown/non-boolean or scrolling is blocked, fall back
+    //   conservatively to scroll-stitch.
+    // - When no bottom-fixed footers exist (including BrowserPaw overlay-only
+    //   pages excluded upstream in screenshot-helper.js), capture purely via
+    //   chunked captureBeyondViewport.
+    // - When real bottom-fixed footers exist on a multi-screen page, use a
+    //   hybrid fast path: hide footers for the body chunks, then scroll once to
+    //   the bottom to overlay a single viewport slice with the footer visible.
+    const hasBottomOrFloatingFixed = warmupResp?.hasBottomOrFloatingFixed;
     if (
       warmupResp?.canScroll !== false &&
+      typeof hasBottomOrFloatingFixed === 'boolean' &&
       typeof transport.captureBeyondViewportPng === 'function'
     ) {
       const fastParts: { dataUrl: string; y: number; bitmap?: ImageBitmap }[] = [];
+      const needsFooterOverlayPass =
+        hasBottomOrFloatingFixed === true &&
+        warmupResp?.hasFixedFooters !== false &&
+        limitedHeightCss > viewportHeightCss + SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE;
+      let preparedFastSlice = false;
       try {
         const targetTab = await resolveTargetTab(tabId);
+        const fastStitchDelayMs =
+          targetTab?.active === false ? 0 : SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS;
+        if (needsFooterOverlayPass) {
+          preparedFastSlice = true;
+          const bodyPrepResp = await transport.sendHelperMessage(tabId, {
+            action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
+            stepIndex: 0,
+            isLastStep: false,
+          });
+          if (!bodyPrepResp || bodyPrepResp.success !== true) {
+            throw new Error('Hybrid body pass could not prepare slice 0');
+          }
+          if (fastStitchDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, fastStitchDelayMs));
+          }
+        }
         const clipWidthCss = Math.max(1, Math.min(totalWidthCss, viewportWidthCss));
         const maxChunkCssHeight = Math.max(
           viewportHeightCss,
@@ -682,13 +717,76 @@ export async function captureFullPageScreenshot(
           fastPartIndex++;
         }
 
+        if (needsFooterOverlayPass && fastParts.length > 0) {
+          const bottomScrollYCss = Math.max(0, limitedHeightCss - viewportHeightCss);
+          const scrollResp = await transport.sendMessage(tabId, {
+            action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
+            x: 0,
+            y: bottomScrollYCss,
+            scrollDelay: SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS,
+          });
+          if (
+            !scrollResp ||
+            scrollResp.success !== true ||
+            typeof scrollResp.newScrollY !== 'number'
+          ) {
+            throw new Error('Hybrid footer pass could not scroll to bottom of page');
+          }
+          if (
+            typeof scrollResp.totalHeight === 'number' &&
+            Math.abs(scrollResp.totalHeight - totalHeightCss) > 5
+          ) {
+            throw new Error(
+              `Page height changed during hybrid footer pass (${totalHeightCss} -> ${scrollResp.totalHeight})`,
+            );
+          }
+          const actualBottomYCss = scrollResp.newScrollY;
+          if (
+            Math.abs(actualBottomYCss - bottomScrollYCss) >
+            Math.max(10, SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE * 2)
+          ) {
+            throw new Error(
+              `Hybrid footer pass scroll landed at ${actualBottomYCss}px instead of ${bottomScrollYCss}px`,
+            );
+          }
+          const footerPrepResp = await transport.sendHelperMessage(tabId, {
+            action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
+            stepIndex: 1,
+            isLastStep: true,
+          });
+          if (!footerPrepResp || footerPrepResp.success !== true) {
+            throw new Error('Hybrid footer pass could not prepare final slice');
+          }
+          if (fastStitchDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, fastStitchDelayMs));
+          }
+          const footerDataUrl = await captureTargetTabPng(transport, tabId);
+          if (!footerDataUrl) {
+            throw new Error('Hybrid footer pass viewport capture returned empty data');
+          }
+          const footerYOffsetPx = Math.round(actualBottomYCss * dpr);
+          const footerBitmap = await createImageBitmapFromUrl(footerDataUrl);
+          const footerEffectiveHeightPx = Math.min(
+            footerBitmap.height,
+            totalHeightPx - footerYOffsetPx,
+          );
+          fastParts.push({ dataUrl: footerDataUrl, y: footerYOffsetPx, bitmap: footerBitmap });
+          fastCapturedHeightPx = Math.max(
+            fastCapturedHeightPx,
+            footerYOffsetPx + footerEffectiveHeightPx,
+          );
+          fastPartIndex++;
+        }
+
         if (fastParts.length > 0) {
           capturedParts.push(...fastParts);
           capturedHeightPx = fastCapturedHeightPx;
           partIndex = fastPartIndex;
           capturedWithBeyondViewport = true;
           transport.logInfo(
-            `Captured full page via chunked CDP captureBeyondViewport (${fastParts.length} chunk(s))`,
+            needsFooterOverlayPass
+              ? `Captured full page via hybrid CDP captureBeyondViewport + bottom footer slice (${fastParts.length} part(s))`
+              : `Captured full page via chunked CDP captureBeyondViewport (${fastParts.length} chunk(s))`,
           );
         }
       } catch (cdpFastErr) {
@@ -701,6 +799,14 @@ export async function captureFullPageScreenshot(
             cdpFastErr instanceof Error ? cdpFastErr.message : String(cdpFastErr)
           }`,
         );
+      } finally {
+        if (preparedFastSlice) {
+          await transport
+            .sendMessage(tabId, {
+              action: TOOL_MESSAGE_TYPES.SCREENSHOT_POP_SLICE_FIXED,
+            })
+            .catch(() => {});
+        }
       }
     }
 

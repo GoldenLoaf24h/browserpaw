@@ -967,7 +967,28 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               await cdpSessionManager.withSession(tabId, 'interact-index', async () => {
                 await assertCaptureBinding();
                 // Always dispatch mouse movement to target coordinates before pressing (ensures authentic pointer path)
-                await dispatchMouseMovement(tabId, x, y, modifierMask, args.humanize === true);
+                try {
+                  await dispatchMouseMovement(
+                    tabId,
+                    x,
+                    y,
+                    modifierMask,
+                    args.humanize === true,
+                    () => {
+                      // Hover's only dispatch is native mouse movement. Mark
+                      // each acked step so partial delivery is never reported
+                      // as not_dispatched.
+                      if (action === 'hover') actionDispatched = true;
+                    },
+                  );
+                } catch (movementErr) {
+                  // An unacknowledged movement may still land. Treat it as
+                  // dispatched so callers never blind-retry it.
+                  if (action === 'hover' && isCdpOutcomeUncertainError(movementErr)) {
+                    actionDispatched = true;
+                  }
+                  throw movementErr;
+                }
 
                 const beforePress = async () => {
                   throwIfAborted(signal, 'before mousePressed');
@@ -1390,6 +1411,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   ...(deliveryWarning ? { deliveryWarning } : {}),
                   ...(networkResult ? { networkResult } : {}),
                   isTrusted: usedNativeCDP,
+                  ...(action === 'hover' ? { requestDispatched: usedNativeCDP } : {}),
                   ...(coordResult?.method
                     ? {
                         actionability: {

@@ -42,7 +42,8 @@ describe('A-14: raceCdp timeout reports an uncertain dispatch', () => {
     expect(payload).toMatchObject({
       success: false,
       status: 'blocked',
-      retry: true,
+      requestDispatched: false,
+      retry: false,
       requiresDialogAction: true,
       dialog,
     });
@@ -76,6 +77,7 @@ describe('A-14: raceCdp timeout reports an uncertain dispatch', () => {
     expect(payload).toMatchObject({
       success: false,
       status: 'unknown',
+      requestDispatched: true,
       retry: false,
       requiresDialogAction: true,
       dialog,

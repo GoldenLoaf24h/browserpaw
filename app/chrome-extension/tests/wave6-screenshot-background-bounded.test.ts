@@ -241,27 +241,139 @@ describe('Chunked CDP captureBeyondViewport fast path and single-session wake-up
     expect(sendMsg).not.toHaveBeenCalled();
   });
 
-  it('keeps the captureBeyondViewport fast path for a 15,000px page even when fixed bottom elements exist', async () => {
+  // Regression: an unknown warmup probe (missing or non-boolean) must NOT take
+  // the chunked captureBeyondViewport fast path; fall back conservatively to
+  // scroll-stitching so fixed/footer handling never regresses on helper hiccups.
+  const unknownWarmupProbes: Array<[string, Record<string, unknown>]> = [
+    ['a missing hasBottomOrFloatingFixed probe', {}],
+    ['a non-boolean hasBottomOrFloatingFixed probe', { hasBottomOrFloatingFixed: 'unknown' }],
+  ];
+  it.each(unknownWarmupProbes)(
+    'falls back to scroll-stitching when warmup reports %s',
+    async (_label, warmupProbe) => {
+      (chrome.tabs as any).get = vi.fn().mockResolvedValue(backgroundTab());
+      vi.mocked(imageUtils.createImageBitmapFromUrl).mockResolvedValue({
+        width: 800,
+        height: 600,
+        close: vi.fn(),
+      } as any);
+      const sendDebuggerCommand = vi
+        .spyOn(cdpSessionManager, 'sendDebuggerCommand')
+        .mockImplementation(async (_tabId: number, method: string) => {
+          if (method === 'Page.startScreencast' || method === 'Page.stopScreencast')
+            return {} as any;
+          if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: VIEWPORT } as any;
+          if (method === 'Page.captureScreenshot') {
+            return { data: PNG_BASE64, mimeType: 'image/png' } as any;
+          }
+          throw new Error(`Unexpected CDP call: ${method}`);
+        });
+      const sendHelper = vi
+        .spyOn(screenshotTool as any, 'sendToHelperWithRetry')
+        .mockImplementation(async (_tabId: number, msg: any) => {
+          if (msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_WARMUP_PAGE) {
+            return {
+              success: true,
+              totalWidth: 800,
+              totalHeight: 1200,
+              canScroll: true,
+              ...warmupProbe,
+            };
+          }
+          return { success: true };
+        });
+      vi.spyOn(screenshotTool as any, 'sendMessageToTab').mockImplementation(
+        async (_tabId: number, msg: any) => {
+          if (msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE) {
+            return { success: true, newScrollY: msg.y, totalHeight: 1200, totalWidth: 800 };
+          }
+          return { success: true };
+        },
+      );
+
+      await (screenshotTool as any)._captureFullPage(
+        4242,
+        { fullPage: true },
+        {
+          totalWidth: 800,
+          totalHeight: 1200,
+          viewportWidth: 800,
+          viewportHeight: 600,
+          devicePixelRatio: 1,
+          currentScrollX: 0,
+          currentScrollY: 0,
+        },
+      );
+
+      const shots = captureCalls(sendDebuggerCommand);
+      // 1200 CSS px at viewport 600 -> two plain viewport slices, never a chunk.
+      expect(shots).toHaveLength(2);
+      expect(shots.every((call) => call[2].captureBeyondViewport === false)).toBe(true);
+      expect(
+        sendHelper.mock.calls.filter(
+          (call) => (call[1] as any)?.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
+        ),
+      ).toHaveLength(2);
+    },
+  );
+
+  it('uses the hybrid fast path (body chunks + single bottom footer slice) when fixed footers exist', async () => {
     (chrome.tabs as any).get = vi.fn().mockResolvedValue(backgroundTab());
+    vi.mocked(imageUtils.createImageBitmapFromUrl)
+      .mockResolvedValueOnce({ width: 1800, height: 12000, close: vi.fn() } as any)
+      .mockResolvedValueOnce({ width: 1800, height: 10500, close: vi.fn() } as any)
+      .mockResolvedValueOnce({ width: 1800, height: 1200, close: vi.fn() } as any);
+    const callOrder: string[] = [];
     const sendDebuggerCommand = vi
       .spyOn(cdpSessionManager, 'sendDebuggerCommand')
-      .mockImplementation(async (_tabId: number, method: string) => {
+      .mockImplementation(async (_tabId: number, method: string, params?: any) => {
         if (method === 'Page.startScreencast' || method === 'Page.stopScreencast') return {} as any;
+        if (method === 'Page.getLayoutMetrics') {
+          return {
+            cssVisualViewport: { pageX: 0, pageY: 14200, clientWidth: 1200, clientHeight: 800 },
+          } as any;
+        }
         if (method === 'Page.captureScreenshot') {
+          callOrder.push(
+            params?.captureBeyondViewport ? `chunk:${params.clip.y}` : 'footer-viewport',
+          );
           return { data: PNG_BASE64, mimeType: 'image/png' } as any;
         }
         throw new Error(`Unexpected CDP call: ${method}`);
       });
-    const sendHelper = vi.spyOn(screenshotTool as any, 'sendToHelperWithRetry').mockResolvedValue({
-      success: true,
-      totalWidth: 1200,
-      totalHeight: 15000,
-      hasBottomOrFloatingFixed: true,
-      canScroll: true,
-    });
-    const sendMsg = vi.spyOn(screenshotTool as any, 'sendMessageToTab').mockResolvedValue({
-      success: true,
-    });
+    const sendHelper = vi
+      .spyOn(screenshotTool as any, 'sendToHelperWithRetry')
+      .mockImplementation(async (_tabId: number, msg: any) => {
+        if (msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_WARMUP_PAGE) {
+          return {
+            success: true,
+            totalWidth: 1200,
+            totalHeight: 15000,
+            hasBottomOrFloatingFixed: true,
+            hasFixedFooters: true,
+            canScroll: true,
+          };
+        }
+        if (msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE) {
+          callOrder.push(`prepareSlice:${msg.stepIndex}:${msg.isLastStep}`);
+          return { success: true };
+        }
+        return { success: true };
+      });
+    const sendMsg = vi
+      .spyOn(screenshotTool as any, 'sendMessageToTab')
+      .mockImplementation(async (_tabId: number, msg: any) => {
+        if (msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE) {
+          callOrder.push(`scroll:${msg.y}`);
+          return { success: true, newScrollY: msg.y, totalHeight: 15000, totalWidth: 1200 };
+        }
+        if (msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_POP_SLICE_FIXED) {
+          callOrder.push('popSliceFixed');
+          return { success: true };
+        }
+        return { success: true };
+      });
+    const stitchSpy = vi.spyOn(imageUtils, 'stitchImages');
 
     const capture = await (screenshotTool as any)._captureFullPage(
       4242,
@@ -278,29 +390,102 @@ describe('Chunked CDP captureBeyondViewport fast path and single-session wake-up
     );
 
     expect(capture.coverage.totalHeight).toBe(15000);
+    expect(capture.coverage.truncated).toBe(false);
+    expect(callOrder).toEqual([
+      'prepareSlice:0:false',
+      'chunk:0',
+      'chunk:8000',
+      'scroll:14200',
+      'prepareSlice:1:true',
+      'footer-viewport',
+      'popSliceFixed',
+    ]);
     const shots = captureCalls(sendDebuggerCommand);
-    // Fixed bottom elements must NOT block the fast path: 15000 CSS px at DPR 1.5
-    // -> 22500 physical px -> 2 chunks of 8000 and 7000 CSS px via captureBeyondViewport.
-    expect(shots).toHaveLength(2);
-    expect(shots[0][2]).toMatchObject({
-      captureBeyondViewport: true,
-      clip: { x: 0, y: 0, width: 1200, height: 8000, scale: 1 },
-    });
-    expect(shots[1][2]).toMatchObject({
-      captureBeyondViewport: true,
-      clip: { x: 0, y: 8000, width: 1200, height: 7000, scale: 1 },
-    });
-    expect(shots.map((call) => call[3])).toEqual([8000, 8000]);
+    expect(shots.map((call) => call[2].captureBeyondViewport)).toEqual([true, true, false]);
+    expect(stitchSpy).toHaveBeenCalledTimes(1);
+    expect(stitchSpy.mock.calls[0][0].map((part) => part.y)).toEqual([0, 12000, 21300]);
     expect(cdpSessionManager.withSession).toHaveBeenCalledTimes(1);
     expect(
-      sendDebuggerCommand.mock.calls.filter((call) => call[1] === 'Page.startScreencast'),
-    ).toHaveLength(1);
+      sendHelper.mock.calls.filter(
+        (call) => (call[1] as any)?.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
+      ),
+    ).toHaveLength(2);
     expect(
-      sendDebuggerCommand.mock.calls.filter((call) => call[1] === 'Page.stopScreencast'),
+      sendMsg.mock.calls.filter(
+        (call) => (call[1] as any)?.action === TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
+      ),
     ).toHaveLength(1);
-    // Fast path never scrolls slice-by-slice or mutates fixed headers per slice.
-    expect(sendHelper).toHaveBeenCalledTimes(1);
-    expect(sendMsg).not.toHaveBeenCalled();
+  });
+
+  it('falls back cleanly to scroll-stitching and restores DOM styles if the hybrid footer scroll fails', async () => {
+    (chrome.tabs as any).get = vi.fn().mockResolvedValue(backgroundTab());
+    vi.mocked(imageUtils.createImageBitmapFromUrl).mockResolvedValue({
+      width: 800,
+      height: 600,
+      close: vi.fn(),
+    } as any);
+    const sendDebuggerCommand = vi
+      .spyOn(cdpSessionManager, 'sendDebuggerCommand')
+      .mockImplementation(async (_tabId: number, method: string) => {
+        if (method === 'Page.startScreencast' || method === 'Page.stopScreencast') return {} as any;
+        if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: VIEWPORT } as any;
+        if (method === 'Page.captureScreenshot') {
+          return { data: PNG_BASE64, mimeType: 'image/png' } as any;
+        }
+        throw new Error(`Unexpected CDP call: ${method}`);
+      });
+    vi.spyOn(screenshotTool as any, 'sendToHelperWithRetry').mockImplementation(
+      async (_tabId: number, msg: any) => {
+        if (msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_WARMUP_PAGE) {
+          return {
+            success: true,
+            totalWidth: 800,
+            totalHeight: 1200,
+            hasBottomOrFloatingFixed: true,
+            hasFixedFooters: true,
+            canScroll: true,
+          };
+        }
+        return { success: true };
+      },
+    );
+    let scrollAttempt = 0;
+    const sendMsg = vi
+      .spyOn(screenshotTool as any, 'sendMessageToTab')
+      .mockImplementation(async (_tabId: number, msg: any) => {
+        if (msg.action === TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE) {
+          scrollAttempt += 1;
+          // First scroll is the hybrid footer pass: report unexpected height expansion to trigger fallback.
+          if (scrollAttempt === 1) {
+            return { success: true, newScrollY: msg.y, totalHeight: 1600, totalWidth: 800 };
+          }
+          return { success: true, newScrollY: msg.y, totalHeight: 1200, totalWidth: 800 };
+        }
+        return { success: true };
+      });
+
+    await (screenshotTool as any)._captureFullPage(
+      4242,
+      { fullPage: true },
+      {
+        totalWidth: 800,
+        totalHeight: 1200,
+        viewportWidth: 800,
+        viewportHeight: 600,
+        devicePixelRatio: 1,
+        currentScrollX: 0,
+        currentScrollY: 0,
+      },
+    );
+
+    const shots = captureCalls(sendDebuggerCommand);
+    // 1 hybrid body chunk (aborted) + 2 fallback scroll-stitch viewport slices.
+    expect(shots.map((call) => call[2].captureBeyondViewport)).toEqual([true, false, false]);
+    expect(
+      sendMsg.mock.calls.filter(
+        (call) => (call[1] as any)?.action === TOOL_MESSAGE_TYPES.SCREENSHOT_POP_SLICE_FIXED,
+      ).length,
+    ).toBeGreaterThanOrEqual(3);
   });
 
   it('falls back to scroll-stitching inside one background wake-up session when the page cannot scroll (canScroll: false)', async () => {

@@ -53,6 +53,7 @@ export async function dispatchMouseMovement(
   targetY: number,
   modifierMask: number,
   humanize = false,
+  onDispatched?: () => void,
 ): Promise<void> {
   const tabActive = await isTabActiveForMotion(tabId);
 
@@ -66,6 +67,7 @@ export async function dispatchMouseMovement(
       y: Math.round(targetY),
       modifiers: modifierMask,
     });
+    onDispatched?.();
 
     lastMousePosMap.set(tabId, { x: targetX, y: targetY });
 
@@ -89,6 +91,7 @@ export async function dispatchMouseMovement(
         y: Math.round(targetY + d.dy),
         modifiers: modifierMask,
       });
+      onDispatched?.();
 
       if (i < deltas.length - 1) {
         await new Promise((r) => setTimeout(r, 10));
@@ -119,6 +122,7 @@ export async function dispatchMouseMovement(
       y: pt.y,
       modifiers: modifierMask,
     });
+    onDispatched?.();
 
     await new Promise((r) => setTimeout(r, 12 + Math.floor(Math.random() * 15)));
   }
@@ -143,6 +147,7 @@ export async function dispatchMouseMovement(
       y: Math.round(targetY + d.dy),
       modifiers: modifierMask,
     });
+    onDispatched?.();
 
     if (i < localDeltas.length - 1) {
       await new Promise((r) => setTimeout(r, 15));

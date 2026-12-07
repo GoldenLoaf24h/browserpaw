@@ -382,6 +382,10 @@
 
       // Page warmup: rapid scroll down and back up to trigger IntersectionObserver, lazy loading, and skeletons
       else if (request.action === 'warmupPage') {
+        // preparePageForCapture({ fullPage: true }) eagerly applies prepareSlice(0, false),
+        // which hides bottom-fixed footers with visibility:hidden. Pop slice styles first
+        // so warmup measures and categorizes fixed elements in their natural visible state.
+        StyleStack.popAllFixed();
         const dims = getDocumentDimensions();
         const maxScrollY = Math.max(0, dims.totalHeight - window.innerHeight);
 
@@ -403,6 +407,7 @@
                   totalWidth: settledDims.totalWidth,
                   totalHeight: settledDims.totalHeight,
                   hasBottomOrFloatingFixed: footers.length > 0 || otherFixed.length > 0,
+                  hasFixedFooters: footers.length > 0,
                   canScroll,
                 });
               } catch (error) {

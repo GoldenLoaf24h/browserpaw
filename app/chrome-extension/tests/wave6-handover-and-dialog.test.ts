@@ -560,6 +560,11 @@ describe('Wave 7: popup ownership preservation, delayed handover, and instant di
     expect(elapsedMs).toBeLessThan(500);
     expect(payload.requiresDialogAction).toBe(true);
     expect(payload.status).toBe('blocked');
+    expect(payload.requestDispatched).toBe(false);
+    expect(payload.interaction.execution).toMatchObject({
+      status: 'not_dispatched',
+      dispatchedCount: 0,
+    });
     expect(payload.dialog).toMatchObject({ type: 'prompt', message: 'Enter secret:' });
     expect(payload.error).toContain('Enter secret:');
     expect(executeScriptSpy).not.toHaveBeenCalled();

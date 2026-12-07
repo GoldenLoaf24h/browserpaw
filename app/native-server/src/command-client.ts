@@ -940,11 +940,13 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     const requestDispatched =
       typeof receipt?.requestDispatched === 'boolean'
         ? receipt.requestDispatched
-        : !accepted || code === 2 || code === 3 || errorCode === 'busy'
+        : (receipt?.interaction as any)?.execution?.status === 'not_dispatched'
           ? false
-          : knownResult && status !== 'blocked'
-            ? true
-            : null;
+          : !accepted || code === 2 || code === 3 || errorCode === 'busy'
+            ? false
+            : knownResult && status !== 'blocked'
+              ? true
+              : null;
     writeReceipt(
       {
         ok: false,

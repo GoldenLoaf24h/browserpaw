@@ -84,6 +84,11 @@ const MUTATING_BATCH_ACTION_TYPES = new Set([
   'scroll',
 ]);
 
+// Hover is not state-mutating, so it must not participate in replay guards.
+// It still dispatches native mouse movement, which requestDispatched must
+// account for separately.
+const POINTER_MOVE_BATCH_ACTION_TYPES = new Set(['hover']);
+
 class BatchDocumentChangedError extends Error {}
 
 class BatchPointerTargetError extends Error {
@@ -124,14 +129,26 @@ function isMutatingBatchAction(type: unknown): boolean {
   return typeof type === 'string' && MUTATING_BATCH_ACTION_TYPES.has(type);
 }
 
+function isPointerMoveBatchAction(type: unknown): boolean {
+  return typeof type === 'string' && POINTER_MOVE_BATCH_ACTION_TYPES.has(type);
+}
+
 function dispatchedCountForOutput(type: unknown, output: any): number {
-  if (!isMutatingBatchAction(type)) return 0;
+  const mutating = isMutatingBatchAction(type);
+  const pointerMove = isPointerMoveBatchAction(type);
+  if (!mutating && !pointerMove) return 0;
   if (!output || typeof output !== 'object') return 0;
   const interaction = output?.interaction?.execution;
   if (interaction?.status === 'unknown' || interaction?.status === 'dispatched') {
     return Math.max(1, Number(interaction.dispatchedCount) || 1);
   }
   if (interaction?.status === 'not_dispatched') return 0;
+  if (pointerMove) {
+    // A completed hover step is not proof of dispatch by itself. Require
+    // positive pointer evidence: an explicit dispatch flag or trusted movement.
+    if (output?.requestDispatched === true || output?.committed === true) return 1;
+    return output?.isTrusted === true ? 1 : 0;
+  }
   if (type === 'fill_form' && Array.isArray(output?.fields)) {
     const count = output.fields.filter(
       (field: any) =>
@@ -639,6 +656,11 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                     // Humanized micro-trajectory (bounded tightly within proximity window).
                     // Background tabs throttle mouseMoved to ~1Hz, so collapse to a
                     // single direct point to avoid multi-second latency.
+                    const noteHoverMovement = () => {
+                      if (item.type === 'hover') {
+                        stepDispatchedCount = Math.max(stepDispatchedCount, 1);
+                      }
+                    };
                     const tabActive = await isTabActiveForMotion(tabId);
                     if (!tabActive) {
                       await raceCdpBatch(tabId, 'Input.dispatchMouseEvent', {
@@ -646,6 +668,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                         x: Math.round(targetX),
                         y: Math.round(targetY),
                       });
+                      noteHoverMovement();
                     } else {
                       const startX = Math.max(0, targetX - (15 + Math.floor(Math.random() * 15)));
                       const startY = Math.max(0, targetY - (10 + Math.floor(Math.random() * 12)));
@@ -656,6 +679,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                           x: pt.x,
                           y: pt.y,
                         });
+                        noteHoverMovement();
                         await new Promise((r) => setTimeout(r, 10));
                       }
                     }
@@ -731,6 +755,10 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                       usedNativeCDP = true;
                     } else if (item.type === 'hover') {
                       usedNativeCDP = true;
+                      // The hover action's dispatch is the native mouse movement
+                      // above. Record it here so success and later failures both
+                      // retain the dispatched/unknown distinction.
+                      stepDispatchedCount = Math.max(stepDispatchedCount, 1);
                     } else if (item.type === 'right_click') {
                       await animateAgentCursorClick(tabId, targetX, targetY, batchActNote);
                       await finalizePointer();
@@ -1355,12 +1383,19 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                 )
               : stepErr;
             if (effectiveStepErr instanceof DialogOpenedError) {
-              dialogInterrupt = effectiveStepErr;
-              const dialogDispatchUnknown = effectiveStepErr.dispatchStage !== 'before';
-              stepDispatchedCount =
-                isMutatingBatchAction(item.type) && effectiveStepErr.dispatchStage !== 'before'
+              const stepDialogErr =
+                stepDispatchedCount > 0 && effectiveStepErr.dispatchStage === 'before'
+                  ? new DialogOpenedError(effectiveStepErr.dialog, 'after')
+                  : effectiveStepErr;
+              dialogInterrupt = stepDialogErr;
+              const dialogDispatchUnknown = stepDialogErr.dispatchStage !== 'before';
+              stepDispatchedCount = Math.max(
+                stepDispatchedCount,
+                (isMutatingBatchAction(item.type) || isPointerMoveBatchAction(item.type)) &&
+                  stepDialogErr.dispatchStage !== 'before'
                   ? 1
-                  : 0;
+                  : 0,
+              );
               dispatchedActions += stepDispatchedCount;
               if (dialogDispatchUnknown) unknownOutcome = true;
               actionResults.push({
@@ -1392,7 +1427,9 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
             stepDispatchedCount = Math.max(
               stepDispatchedCount,
               dispatchedCountForOutput(item.type, (stepErr as any)?.output),
-              uncertain && isMutatingBatchAction(item.type) ? 1 : 0,
+              uncertain && (isMutatingBatchAction(item.type) || isPointerMoveBatchAction(item.type))
+                ? 1
+                : 0,
               (stepErr as any)?.committed === true ? 1 : 0,
             );
             dispatchedActions += stepDispatchedCount;

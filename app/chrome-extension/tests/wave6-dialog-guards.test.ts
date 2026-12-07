@@ -93,6 +93,7 @@ describe('wave6 native dialog guards block before dispatch', () => {
 
     expect(payload.status).toBe('blocked');
     expect(payload.requiresDialogAction).toBe(true);
+    expect(payload.retry).toBe(false);
     expect(payload.requestDispatched ?? false).toBe(false);
     expect(payload.interaction?.execution?.status).toBe('not_dispatched');
     expect(sendCommand).not.toHaveBeenCalled();
@@ -114,6 +115,7 @@ describe('wave6 native dialog guards block before dispatch', () => {
 
     expect(payload.status).toBe('blocked');
     expect(payload.requiresDialogAction).toBe(true);
+    expect(payload.retry).toBe(false);
     expect(sendCommand).not.toHaveBeenCalled();
     expect(sendDebuggerCommand).not.toHaveBeenCalled();
   });
@@ -130,6 +132,7 @@ describe('wave6 native dialog guards block before dispatch', () => {
 
     expect(payload.status).toBe('blocked');
     expect(payload.requiresDialogAction).toBe(true);
+    expect(payload.retry).toBe(false);
     expect(sendCommand).not.toHaveBeenCalled();
   });
 
@@ -145,6 +148,7 @@ describe('wave6 native dialog guards block before dispatch', () => {
 
     expect(payload.status).toBe('blocked');
     expect(payload.requiresDialogAction).toBe(true);
+    expect(payload.retry).toBe(false);
     expect(sendCommand).not.toHaveBeenCalled();
   });
 
@@ -241,11 +245,11 @@ describe('wave6 screenshot-helper ignores BrowserPaw overlay elements in fixed c
     // jsdom has no layout, so present a fixed bottom element via a synthetic
     // computed style. Only elements with a real offset box reach getComputedStyle.
     vi.spyOn(window, 'getComputedStyle').mockImplementation(
-      () =>
+      (target: Element) =>
         ({
           position: 'fixed',
           display: 'block',
-          visibility: 'visible',
+          visibility: (target as HTMLElement)?.style?.visibility || 'visible',
           opacity: '1',
         }) as any,
     );
@@ -261,6 +265,26 @@ describe('wave6 screenshot-helper ignores BrowserPaw overlay elements in fixed c
     const listener = loadScreenshotHelper();
     const resp = await runWarmup(listener);
     expect(resp.hasBottomOrFloatingFixed).toBe(true);
+    expect(resp.hasFixedFooters).toBe(true);
+  });
+
+  it('still detects a genuine fixed footer after preparePageForCapture(fullPage:true) ran first', async () => {
+    const footer = makeFixedBottomElement({ id: 'page-fixed-footer' });
+    const listener = loadScreenshotHelper();
+    await new Promise<void>((resolve) => {
+      listener(
+        { action: 'preparePageForCapture', options: { fullPage: true } },
+        { id: 'ext-1' },
+        () => resolve(),
+      );
+    });
+    // preparePageForCapture eagerly hides footers for slice 0.
+    expect(footer.style.visibility).toBe('hidden');
+
+    const resp = await runWarmup(listener);
+    expect(resp.hasBottomOrFloatingFixed).toBe(true);
+    expect(resp.hasFixedFooters).toBe(true);
+    expect(footer.style.visibility).not.toBe('hidden');
   });
 
   it('ignores the #codex-agent-overlay-root element', async () => {

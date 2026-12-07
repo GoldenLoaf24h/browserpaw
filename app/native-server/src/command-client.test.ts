@@ -710,6 +710,56 @@ describe('Extension version compatibility and CLI status reporting', () => {
     });
   });
 
+  it('reports a blocked dialog as a no-retry receipt with matching tool and error flags', async () => {
+    writeFileSync(join(homeDir, 'token'), 'a'.repeat(64), { mode: 0o600 });
+    const dialogBlocked = {
+      success: false,
+      status: 'blocked',
+      error: 'Blocked by open alert dialog: Are you sure?',
+      retry: false,
+      requiresDialogAction: true,
+      interaction: {
+        execution: { status: 'not_dispatched', reason: 'dialog_opened' },
+        verification: { status: 'not_requested' },
+      },
+      dialog: { type: 'alert', message: 'Are you sure?', defaultPrompt: '' },
+    };
+    const blocked = {
+      content: [{ type: 'text' as const, text: JSON.stringify(dialogBlocked) }],
+      structuredContent: dialogBlocked,
+      isError: false,
+    };
+    const fakeHost = await startHttpServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ result: blocked }));
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => {
+      stdout.push(args.map(String).join(' '));
+    });
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['click', '4', '--tab', '12', '--json'])).toBe(1);
+    const receipt = JSON.parse(stdout[0]!) as {
+      status: string;
+      requestDispatched: boolean | null;
+      data: { retry?: boolean; requiresDialogAction?: boolean };
+      error: { code: string; retry: boolean };
+    };
+    expect(receipt.status).toBe('blocked');
+    expect(receipt.requestDispatched).toBe(false);
+    expect(receipt.error.code).toBe('blocked');
+    expect(receipt.error.retry).toBe(false);
+    expect(receipt.data.retry).toBe(false);
+    expect(receipt.error.retry).toBe(receipt.data.retry);
+    expect(receipt.data.requiresDialogAction).toBe(true);
+  });
+
   it('rejects an input file above 8 MiB before dispatch', async () => {
     const file = join(homeDir, 'oversize.js');
     writeFileSync(file, '');

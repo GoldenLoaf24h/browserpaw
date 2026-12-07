@@ -165,7 +165,13 @@ export function createDialogInterruptResponse(err: DialogOpenedError | DialogInf
           success: false,
           status: dispatchUnknown ? 'unknown' : 'blocked',
           error: errorMessage,
-          retry: !dispatchUnknown,
+          requestDispatched: dispatchUnknown,
+          // A native dialog blocks the action until the caller resolves it with
+          // `browserpaw dialog accept|dismiss`. Retrying before that just re-blocks,
+          // so the tool-level flag stays false to match the CLI's no-retry receipt
+          // instead of advertising a blind retry. Dispatch state remains visible via
+          // `interaction.execution` and `requestDispatched`.
+          retry: false,
           interaction: {
             execution: {
               status: dispatchUnknown ? 'unknown' : 'not_dispatched',
