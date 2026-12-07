@@ -466,7 +466,7 @@ const workflowMax = computed(() =>
 const domainMax = computed(() => Math.max(1, ...topDomains.value.map((domain) => domain.count)));
 const badges = computed<AchievementBadgeView[]>(() => props.insights?.badges ?? []);
 const unlockedCount = computed(() => badges.value.filter((item) => item.unlocked).length);
-const badgeRingCircumference = 2 * Math.PI * 23;
+const badgeRingCircumference = 2 * Math.PI * 25;
 
 const badgeMeta = computed<
   Record<AchievementBadgeView['id'], { label: string; description: string }>
@@ -1071,12 +1071,12 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
           :title="badgeMeta[badge.id].description"
         >
           <div class="badge-ring-wrap">
-            <svg class="badge-ring" viewBox="0 0 52 52" role="img" :aria-label="t('progress')">
-              <circle cx="26" cy="26" r="23" class="badge-ring-track" />
+            <svg class="badge-ring" viewBox="0 0 56 56" role="img" :aria-label="t('progress')">
+              <circle cx="28" cy="28" r="25" class="badge-ring-track" />
               <circle
-                cx="26"
-                cy="26"
-                r="23"
+                cx="28"
+                cy="28"
+                r="25"
                 class="badge-ring-fill"
                 :stroke-dasharray="badgeRingCircumference"
                 :stroke-dashoffset="badgeRingOffset(badge)"
