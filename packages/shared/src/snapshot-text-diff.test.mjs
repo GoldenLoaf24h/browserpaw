@@ -6,8 +6,10 @@ import {
   SNAPSHOT_DIFF_MAX_EDITS,
   SNAPSHOT_TEXT_MAX_BYTES,
   buildSnapshotTextDiff,
+  countUnicodeChars,
   diffLines,
   formatUnifiedDiff,
+  truncateTextToChars,
   truncateTextToBytes,
   utf8ByteLength,
 } from '../dist/index.mjs';
@@ -92,4 +94,58 @@ test('buildSnapshotTextDiff handles no-baseline, unchanged, edit-budget, and 16K
   assert.ok(truncated.bytes <= 512);
   assert.equal(utf8ByteLength(truncated.text), Buffer.byteLength(truncated.text, 'utf8'));
   assert.ok(!/[\uD800-\uDBFF]$/.test(truncated.text));
+});
+
+test('countUnicodeChars counts code points without splitting surrogate pairs', () => {
+  assert.equal(countUnicodeChars('hello'), 5);
+  assert.equal(countUnicodeChars('中文测试'), 4);
+  assert.equal(countUnicodeChars('a🚀b'), 3);
+  assert.equal(countUnicodeChars('🚀🚀'), 2);
+});
+
+test('truncateTextToChars truncates ASCII by characters and preserves short text', () => {
+  assert.deepEqual(truncateTextToChars('hello', 10), {
+    text: 'hello',
+    truncated: false,
+    chars: 5,
+    bytes: 5,
+  });
+
+  const truncated = truncateTextToChars('abcdefghijklmnopqrstuvwxyz', 12, '...');
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.text, 'abcdefghi...');
+  assert.equal(truncated.chars, 12);
+  assert.equal(truncated.bytes, 12);
+});
+
+test('truncateTextToChars respects CJK character count instead of UTF-8 bytes', () => {
+  const text = '中文测试内容'.repeat(20);
+  const truncated = truncateTextToChars(text, 20);
+  assert.equal(truncated.truncated, true);
+  assert.ok(truncated.chars <= 20);
+  assert.equal(countUnicodeChars(truncated.text), truncated.chars);
+  assert.ok(truncated.bytes > truncated.chars);
+  assert.ok(!/[\uD800-\uDBFF]$/.test(truncated.text));
+});
+
+test('truncateTextToChars counts emoji as one character and handles tiny limits', () => {
+  const emoji = truncateTextToChars('🚀🚀🚀🚀🚀', 3, '...');
+  assert.equal(emoji.text, '...');
+  assert.equal(emoji.chars, 3);
+  assert.equal(emoji.bytes, 3);
+
+  const oneEmoji = truncateTextToChars('🚀🚀', 1, '...');
+  assert.equal(oneEmoji.text, '🚀');
+  assert.equal(oneEmoji.chars, 1);
+  assert.equal(oneEmoji.bytes, 4);
+
+  const zero = truncateTextToChars('🚀', 0, '...');
+  assert.deepEqual(zero, { text: '', truncated: true, chars: 0, bytes: 0 });
+});
+
+test('truncateTextToChars prefers a newline break when it preserves at least half the body', () => {
+  const text = 'alpha\nbeta\ngamma\ndelta\nepsilon';
+  const truncated = truncateTextToChars(text, 16, '\n...');
+  assert.equal(truncated.text, 'alpha\nbeta\n...');
+  assert.ok(truncated.chars <= 16);
 });

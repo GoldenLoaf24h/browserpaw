@@ -10,7 +10,7 @@ function listBundledRecipeFiles(directory) {
         entry.isFile() &&
         !entry.name.startsWith('.') &&
         !RECIPE_META_FILE_NAMES.has(entry.name) &&
-        (entry.name.endsWith('.md') || entry.name.endsWith('.json')),
+        entry.name.endsWith('.json'),
     )
     .map((entry) => entry.name)
     .sort();

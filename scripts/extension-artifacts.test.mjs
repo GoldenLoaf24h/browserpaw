@@ -143,8 +143,8 @@ function createNativeFixture(root) {
   fs.writeFileSync(path.join(dist, 'cli.cjs'), 'original CLI');
   fs.writeFileSync(path.join(dist, 'host.cjs'), 'host');
   fs.writeFileSync(path.join(dist, 'skill', 'browserpaw', 'SKILL.md'), '# Skill');
-  fs.writeFileSync(path.join(recipes, 'fixture.md'), 'recipe');
-  fs.copyFileSync(path.join(recipes, 'fixture.md'), path.join(dist, 'recipes', 'fixture.md'));
+  fs.writeFileSync(path.join(recipes, 'fixture.json'), '{"id":"fixture"}\n');
+  fs.copyFileSync(path.join(recipes, 'fixture.json'), path.join(dist, 'recipes', 'fixture.json'));
   return { native, dist, recipes };
 }
 

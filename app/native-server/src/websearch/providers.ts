@@ -1,5 +1,6 @@
 import { parseRetryAfterMs } from 'chrome-mcp-shared';
 import { detectAntiBotChallenge } from '../webfetch/anti-bot';
+import { decodeResponseBody } from '../webfetch/decode';
 import { fetchWebPage, WebfetchError, type FetchDeps } from '../webfetch/fetch';
 import {
   notifyHostBackoff,
@@ -27,11 +28,48 @@ const API_PROVIDER_PRIORITY: readonly WebsearchProviderName[] = [
   'serper',
 ];
 const KEYLESS_PROVIDER_PRIORITY: readonly WebsearchProviderName[] = ['bing', 'duckduckgo'];
+const YEAR_CAPABLE_KEYLESS_PRIORITY: readonly WebsearchProviderName[] = ['duckduckgo', 'bing'];
 
 export const WEBSEARCH_PROVIDERS: readonly WebsearchProviderName[] = [
   ...API_PROVIDER_PRIORITY,
   ...KEYLESS_PROVIDER_PRIORITY,
 ];
+
+export interface WebsearchProviderCapability {
+  nativeTimeRanges: readonly WebsearchTimeRange[];
+  notes?: Partial<Record<WebsearchTimeRange, string>>;
+}
+
+export const WEBSEARCH_PROVIDER_CAPABILITIES: Record<
+  WebsearchProviderName,
+  WebsearchProviderCapability
+> = {
+  bing: {
+    nativeTimeRanges: ['day', 'week', 'month'],
+    notes: {
+      year: 'Bing native RSS filters support day/week/month only; time=year is not applied.',
+    },
+  },
+  duckduckgo: { nativeTimeRanges: ['day', 'week', 'month', 'year'] },
+  searxng: { nativeTimeRanges: ['day', 'week', 'month', 'year'] },
+  brave: { nativeTimeRanges: ['day', 'week', 'month', 'year'] },
+  tavily: { nativeTimeRanges: ['day', 'week', 'month', 'year'] },
+  exa: { nativeTimeRanges: ['day', 'week', 'month', 'year'] },
+  serper: { nativeTimeRanges: ['day', 'week', 'month', 'year'] },
+};
+
+export function providerTimeSupportNote(
+  provider: WebsearchProviderName,
+  time?: WebsearchTimeRange,
+): string | undefined {
+  if (!time) return undefined;
+  const capability = WEBSEARCH_PROVIDER_CAPABILITIES[provider];
+  if (capability.nativeTimeRanges.includes(time)) return undefined;
+  return (
+    capability.notes?.[time] ??
+    `Provider ${provider} does not natively support time=${time}; results are not time-filtered.`
+  );
+}
 
 export interface ProviderSearchRequest {
   effectiveQuery: string;
@@ -105,13 +143,15 @@ function providerEnvKey(provider: WebsearchProviderName): string | null {
 export function resolveProviderOrder(
   selection: WebsearchProviderSelection,
   env: NodeJS.ProcessEnv,
+  time?: WebsearchTimeRange,
 ): WebsearchProviderName[] {
   if (selection !== 'auto') return [selection];
   const configuredApi = API_PROVIDER_PRIORITY.filter((provider) => {
     const key = providerEnvKey(provider);
     return key !== null && envValue(env, key).length > 0;
   });
-  return [...configuredApi, ...KEYLESS_PROVIDER_PRIORITY];
+  const keyless = time === 'year' ? YEAR_CAPABLE_KEYLESS_PRIORITY : KEYLESS_PROVIDER_PRIORITY;
+  return [...configuredApi, ...keyless];
 }
 
 async function runProviderThrottle<T>(
@@ -155,7 +195,7 @@ async function fetchProviderGet(
     );
     return {
       status: response.status,
-      text: new TextDecoder('utf-8', { fatal: false }).decode(response.body),
+      text: decodeResponseBody(response.body, response.contentType).text,
       contentType: response.contentType,
       headers: response.headers,
     };
@@ -255,14 +295,17 @@ function assertHttpSuccess(
   body: string,
   secrets: readonly string[],
 ): void {
-  if (status === 429) {
-    const retryAfterMs = parseRetryAfterMs(
-      headers['retry-after'] ?? '',
-      Date.now(),
-      MAX_BACKOFF_MS,
-    );
+  const retryAfterHeader = headers['retry-after'] ?? '';
+  const rateLimit503 =
+    status === 503 &&
+    ('retry-after' in headers ||
+      /rate.?limit|too many requests|throttl|quota|try again later|temporarily unavailable/i.test(
+        body,
+      ));
+  if (status === 429 || rateLimit503) {
+    const retryAfterMs = parseRetryAfterMs(retryAfterHeader, Date.now(), MAX_BACKOFF_MS);
     throw new WebsearchProviderError(
-      `Provider ${provider} returned HTTP 429 (rate limited).`,
+      `Provider ${provider} returned HTTP ${status} (rate limited).`,
       'RATE_LIMITED',
       provider,
       retryAfterMs || undefined,

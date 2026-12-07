@@ -15,6 +15,7 @@ import {
   syncLearnedRouting,
   validateSavedRecipe,
   type LearnedWorkflowSummary,
+  type RecipeInputSpec,
 } from './learned-recipes';
 import { handleBrowserCall } from './browser-dispatch';
 import { dispatchCommand } from './command-dispatch';
@@ -126,10 +127,22 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
       path.join(skillsDir, 'broken-index.json'),
       JSON.stringify({ id: 'broken-index', activeVersion: 1, versions: [null, 'bad'] }),
     );
-    expect(findLearnedWorkflows(homeDir, { url: 'https://mobile.x.com/search?q=example' }).matches[0]?.id).toBe('x-search-thread');
-    expect(findLearnedWorkflows(homeDir, { url: 'https://www.npmjs.com/package/react' }).matches[0]?.id).toBe('npm-compare');
-    expect(findLearnedWorkflows(homeDir, { url: 'https://developer.mozilla.org/en-US/search?q=fetch' }).matches[0]?.id).toBe('mdn-search');
-    expect(findLearnedWorkflows(homeDir, { url: 'https://github.com/search?q=typescript&type=issues' }).matches.map(({id}) => id)).not.toContain('github-repo-search');
+    expect(
+      findLearnedWorkflows(homeDir, { url: 'https://mobile.x.com/search?q=example' }).matches[0]
+        ?.id,
+    ).toBe('x-search-thread');
+    expect(
+      findLearnedWorkflows(homeDir, { url: 'https://www.npmjs.com/package/react' }).matches[0]?.id,
+    ).toBe('npm-compare');
+    expect(
+      findLearnedWorkflows(homeDir, { url: 'https://developer.mozilla.org/en-US/search?q=fetch' })
+        .matches[0]?.id,
+    ).toBe('mdn-search');
+    expect(
+      findLearnedWorkflows(homeDir, {
+        url: 'https://github.com/search?q=typescript&type=issues',
+      }).matches.map(({ id }) => id),
+    ).not.toContain('github-repo-search');
   });
 
   it('validates saved recipes, rejects secrets, coerces typed inputs, and URL-encodes URL placeholders', () => {
@@ -559,6 +572,23 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     });
   });
 
+  it('allows patching a zero-argument step and reports a missing recipe on removal', async () => {
+    writeSavedRecipe(homeDir, 'flow-zero', [['open', 'https://x.com/home']]);
+    const patched = await dispatchCommand(
+      parseCommand(['recipe', 'patch', 'flow-zero', '--step', '0', '--', 'observe']),
+      new AbortController().signal,
+    );
+    expect(patched.structuredContent).toMatchObject({ status: 'candidate', stepIndex: 0 });
+    expect(
+      JSON.parse(fs.readFileSync(path.join(homeDir, 'recipes', 'flow-zero.candidate.json'), 'utf8'))
+        .steps,
+    ).toEqual([['observe']]);
+
+    await expect(
+      dispatchCommand(parseCommand(['recipe', 'rm', 'never-saved']), new AbortController().signal),
+    ).rejects.toThrow(/was not found/i);
+  });
+
   it('keeps write-capable candidates manual and returns failed-step context without page text', async () => {
     writeSavedRecipe(homeDir, 'write-candidate', [
       ['open', 'https://example.com'],
@@ -937,6 +967,37 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     );
     expect(coerceWorkflowInputs({}, { lang: { type: 'string', default: 'en' } })).toEqual({
       lang: 'en',
+    });
+  });
+
+  it('validates enum, numeric range, string length, and pattern constraints from input specs', () => {
+    const specs: Record<string, RecipeInputSpec> = {
+      feed: { type: 'string', enum: ['top', 'new', 'best'] },
+      limit: { type: 'integer', minimum: 1, maximum: 20 },
+      query: { type: 'string', minLength: 2, maxLength: 5 },
+      bvid: { type: 'string', pattern: '^BV[0-9A-Za-z]{6,20}$' },
+    };
+    expect(
+      coerceWorkflowInputs({ feed: 'new', limit: '5', query: 'abc', bvid: 'BV1xx411c7mD' }, specs),
+    ).toEqual({ feed: 'new', limit: 5, query: 'abc', bvid: 'BV1xx411c7mD' });
+    expect(() => coerceWorkflowInputs({ feed: 'weekly' }, specs)).toThrow(/one of/i);
+    expect(() => coerceWorkflowInputs({ limit: '0' }, specs)).toThrow(/at least 1/i);
+    expect(() => coerceWorkflowInputs({ limit: '21' }, specs)).toThrow(/at most 20/i);
+    expect(() => coerceWorkflowInputs({ query: 'a' }, specs)).toThrow(/at least 2 character/i);
+    expect(() => coerceWorkflowInputs({ query: 'abcdef' }, specs)).toThrow(/at most 5 character/i);
+    expect(() => coerceWorkflowInputs({ bvid: 'XXbad' }, specs)).toThrow(/pattern/i);
+    expect(() => coerceWorkflowInputs({ x: 'y' }, { x: { type: 'string', pattern: '[' } })).toThrow(
+      /invalid pattern/i,
+    );
+  });
+
+  it('rejects undeclared input keys only when the spec declares inputs', () => {
+    expect(() =>
+      coerceWorkflowInputs({ query: 'ok', extra: 'nope' }, { query: { type: 'string' } }),
+    ).toThrow(/not declared/i);
+    expect(coerceWorkflowInputs({ anything: 'value' }, {})).toEqual({ anything: 'value' });
+    expect(coerceWorkflowInputs({}, { limit: { type: 'integer', default: 8 } })).toEqual({
+      limit: 8,
     });
   });
 

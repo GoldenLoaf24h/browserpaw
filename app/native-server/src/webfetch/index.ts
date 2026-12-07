@@ -1,7 +1,8 @@
-import { SNAPSHOT_TEXT_MAX_BYTES, parseRetryAfterMs } from 'chrome-mcp-shared';
+import { parseRetryAfterMs } from 'chrome-mcp-shared';
 import { browserPawHome } from '../learned-recipes';
 import { buildSiteMemoryEscalation, lookupSiteMemory, recordSiteOutcome } from '../site-memory';
 import { detectAntiBotChallenge, detectJsShellEscalation, type AntiBotCode } from './anti-bot';
+import { decodeResponseBody } from './decode';
 import {
   WEBFETCH_DEFAULT_TIMEOUT_MS,
   WEBFETCH_MAX_BYTES,
@@ -51,6 +52,7 @@ export interface WebfetchResult {
   tier: WebfetchTier;
   content: string;
   bytes: number;
+  chars?: number;
   truncated: boolean;
   redirects: number;
   durationMs: number;
@@ -103,9 +105,11 @@ export async function runWebfetch(
 ): Promise<WebfetchResult> {
   const format = options.format ?? 'markdown';
   const maxChars =
-    typeof options.maxChars === 'number' && options.maxChars > 0
+    typeof options.maxChars === 'number' &&
+    Number.isFinite(options.maxChars) &&
+    options.maxChars > 0
       ? Math.floor(options.maxChars)
-      : SNAPSHOT_TEXT_MAX_BYTES;
+      : undefined;
   const timeoutMs = Math.min(
     WEBFETCH_MAX_TIMEOUT_MS,
     Math.max(1, Math.floor(options.timeoutMs ?? WEBFETCH_DEFAULT_TIMEOUT_MS)),
@@ -142,6 +146,7 @@ export async function runWebfetch(
         tier: 'none',
         content: '',
         bytes: 0,
+        chars: 0,
         truncated: false,
         redirects: 0,
         durationMs: 0,
@@ -166,7 +171,7 @@ export async function runWebfetch(
     { signal, disabled: options.noThrottle === true },
   );
 
-  const html = new TextDecoder('utf-8', { fatal: false }).decode(fetched.body);
+  const { text: html } = decodeResponseBody(fetched.body, fetched.contentType);
   const antiBot = detectAntiBotChallenge({
     status: fetched.status,
     headers: fetched.headers,
@@ -202,6 +207,7 @@ export async function runWebfetch(
       tier: 'none',
       content: '',
       bytes: 0,
+      chars: 0,
       truncated: false,
       redirects: fetched.redirects,
       durationMs: fetched.durationMs,
@@ -230,6 +236,7 @@ export async function runWebfetch(
       tier: 'none',
       content: '',
       bytes: 0,
+      chars: 0,
       truncated: false,
       redirects: fetched.redirects,
       durationMs: fetched.durationMs,
@@ -242,7 +249,7 @@ export async function runWebfetch(
     contentType: fetched.contentType,
     format,
     raw: options.raw === true,
-    maxBytes: maxChars,
+    ...(maxChars !== undefined ? { maxChars } : {}),
   });
 
   const base: WebfetchResult = {
@@ -256,6 +263,7 @@ export async function runWebfetch(
     tier: extraction.tier,
     content: extraction.content,
     bytes: extraction.outputBytes,
+    chars: extraction.outputChars,
     truncated: extraction.truncated,
     redirects: fetched.redirects,
     durationMs: fetched.durationMs,

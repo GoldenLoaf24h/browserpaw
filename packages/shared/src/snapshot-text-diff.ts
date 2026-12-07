@@ -62,6 +62,21 @@ export function utf8ByteLength(text: string): number {
   return bytes;
 }
 
+export function countUnicodeChars(text: string): number {
+  let chars = 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const nextCode = text.charCodeAt(index + 1);
+      if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        index++;
+      }
+    }
+    chars++;
+  }
+  return chars;
+}
+
 export function truncateTextToBytes(
   text: string,
   maxBytes: number = SNAPSHOT_TEXT_MAX_BYTES,
@@ -112,6 +127,56 @@ export function truncateTextToBytes(
   return {
     text: output,
     truncated: true,
+    bytes: utf8ByteLength(output),
+  };
+}
+
+export function truncateTextToChars(
+  text: string,
+  maxChars: number,
+  suffix = '\n... [truncated]',
+): { text: string; truncated: boolean; chars: number; bytes: number } {
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  const totalChars = countUnicodeChars(text);
+  if (totalChars <= limit) {
+    return { text, truncated: false, chars: totalChars, bytes: utf8ByteLength(text) };
+  }
+
+  const suffixChars = countUnicodeChars(suffix);
+  const effectiveSuffix = suffixChars <= limit ? suffix : '';
+  const bodyLimit = limit - countUnicodeChars(effectiveSuffix);
+
+  let usedChars = 0;
+  let cutIndex = 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    let stepChars = 1;
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const nextCode = text.charCodeAt(index + 1);
+      if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        stepChars = 2;
+      }
+    }
+    usedChars++;
+    if (usedChars > bodyLimit) break;
+    cutIndex = index + stepChars;
+    if (stepChars === 2) index++;
+  }
+
+  let sliced = text.slice(0, cutIndex);
+  const lastNewline = sliced.lastIndexOf('\n');
+  if (
+    lastNewline > 0 &&
+    countUnicodeChars(sliced.slice(0, lastNewline)) >= Math.ceil(bodyLimit / 2)
+  ) {
+    sliced = sliced.slice(0, lastNewline);
+  }
+
+  const output = sliced + effectiveSuffix;
+  return {
+    text: output,
+    truncated: true,
+    chars: countUnicodeChars(output),
     bytes: utf8ByteLength(output),
   };
 }

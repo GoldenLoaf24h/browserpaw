@@ -88,7 +88,7 @@ const FULL_HANDOVER_WINDOW_MS = 800;
  * backgrounded tab never freezes. Returns a `PageSettleResult`-shaped object so
  * the response JSON (`settle`) stays byte-compatible with existing callers.
  */
-async function computeReadinessSettle(
+export async function computeReadinessSettle(
   tabId: number,
   options: { timeoutMs?: number; isBackground: boolean },
 ): Promise<PageSettleResult> {
@@ -103,7 +103,7 @@ async function computeReadinessSettle(
       settled: outcome.ready,
       durationMs: outcome.durationMs,
       mutationsObserved: outcome.mutations ?? 0,
-      networkSettled: true,
+      networkCheckSkipped: true,
       ...(outcome.skipped ? { unknown: true } : {}),
     } as PageSettleResult;
   } catch (err) {
@@ -112,6 +112,7 @@ async function computeReadinessSettle(
       settled: false,
       durationMs: 0,
       mutationsObserved: 0,
+      networkCheckSkipped: true,
       unknown: true,
     } as PageSettleResult;
   }

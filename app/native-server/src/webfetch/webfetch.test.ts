@@ -1,16 +1,28 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { Readability } from '@mozilla/readability';
-import { parseCommand } from 'chrome-mcp-shared';
+import { countUnicodeChars, parseCommand, utf8ByteLength } from 'chrome-mcp-shared';
 import { dispatchCommand } from '../command-dispatch';
 import { lookupSiteMemory } from '../site-memory';
 import { detectAntiBotChallenge, detectJsShellEscalation } from './anti-bot';
+import { decodeResponseBody, detectCharset } from './decode';
 import { extractWebContent } from './extract';
-import { WEBFETCH_MAX_BYTES, WEBFETCH_MAX_REDIRECTS, fetchWebPage, type FetchDeps } from './fetch';
+import {
+  WEBFETCH_MAX_BYTES,
+  WEBFETCH_MAX_REDIRECTS,
+  createPinnedLookup,
+  fetchWebPage,
+  pinnedHttpFetch,
+  type FetchDeps,
+} from './fetch';
 import * as webfetchModule from './index';
 import {
+  MAX_TRACKED_HOSTS,
   getThrottleRegistryStats,
   notifyHostBackoff,
   resetThrottleRegistry,
@@ -135,7 +147,7 @@ describe('webfetch security and transport', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it('strips cookies and authorization on cross-origin redirects', async () => {
+  it('uses a strict safe-header allowlist on cross-origin redirects', async () => {
     let calls = 0;
     const fetchImpl = fetchMock(async (_url, init) => {
       calls++;
@@ -149,6 +161,13 @@ describe('webfetch security and transport', () => {
       expect(headers.get('cookie')).toBeNull();
       expect(headers.get('authorization')).toBeNull();
       expect(headers.get('proxy-authorization')).toBeNull();
+      expect(headers.get('x-api-key')).toBeNull();
+      expect(headers.get('x-auth-token')).toBeNull();
+      expect(headers.get('referer')).toBeNull();
+      expect(headers.get('x-custom')).toBeNull();
+      expect(headers.get('accept')).toBe('text/html');
+      expect(headers.get('user-agent')).toBe('BrowserPaw-Test');
+      expect(headers.get('accept-language')).toBe('zh-CN');
       return textResponse('ok');
     });
     await fetchWebPage(
@@ -158,6 +177,13 @@ describe('webfetch security and transport', () => {
           Cookie: 'session=secret',
           Authorization: 'Bearer token',
           'Proxy-Authorization': 'Basic proxy',
+          'X-Api-Key': 'api-key',
+          'X-Auth-Token': 'auth-token',
+          Referer: 'https://public.example/start',
+          'X-Custom': 'custom',
+          Accept: 'text/html',
+          'User-Agent': 'BrowserPaw-Test',
+          'Accept-Language': 'zh-CN',
         },
       },
       { fetchImpl, lookupImpl: publicLookup },
@@ -177,11 +203,20 @@ describe('webfetch security and transport', () => {
       }
       expect(headers.get('cookie')).toBe('session=secret');
       expect(headers.get('authorization')).toBe('Bearer token');
+      expect(headers.get('x-api-key')).toBe('same-origin-key');
+      expect(headers.get('x-custom')).toBe('same-origin-custom');
       return textResponse('ok');
     });
     await fetchWebPage(
       'https://public.example/start',
-      { headers: { Cookie: 'session=secret', Authorization: 'Bearer token' } },
+      {
+        headers: {
+          Cookie: 'session=secret',
+          Authorization: 'Bearer token',
+          'X-Api-Key': 'same-origin-key',
+          'X-Custom': 'same-origin-custom',
+        },
+      },
       { fetchImpl, lookupImpl: publicLookup },
     );
   });
@@ -199,6 +234,161 @@ describe('webfetch security and transport', () => {
       fetchWebPage('https://public.example/start', {}, { fetchImpl, lookupImpl: publicLookup }),
     ).rejects.toMatchObject({ code: 'TOO_MANY_REDIRECTS' });
     expect(redirects).toBe(WEBFETCH_MAX_REDIRECTS + 1);
+  });
+
+  it('createPinnedLookup supports all-address and single-address callback modes', async () => {
+    const addresses = [
+      { address: '93.184.216.34', family: 4 },
+      { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    ];
+    const lookup = createPinnedLookup(addresses);
+
+    const all = await new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+      lookup('public.example', { all: true }, (error, result) => {
+        if (error) reject(error);
+        else resolve(result as Array<{ address: string; family: number }>);
+      });
+    });
+    expect(all).toEqual(addresses);
+
+    const single = await new Promise<{ address: string; family: number | undefined }>(
+      (resolve, reject) => {
+        lookup('public.example', { all: false }, (error, address, family) => {
+          if (error) reject(error);
+          else resolve({ address: address as string, family });
+        });
+      },
+    );
+    expect(single).toEqual({ address: '93.184.216.34', family: 4 });
+
+    const ipv6Only = await new Promise<{ address: string; family: number | undefined }>(
+      (resolve, reject) => {
+        lookup('public.example', { family: 6 }, (error, address, family) => {
+          if (error) reject(error);
+          else resolve({ address: address as string, family });
+        });
+      },
+    );
+    expect(ipv6Only).toEqual({ address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 });
+  });
+
+  it('pinnedHttpFetch uses the pinned lookup, decompresses gzip, and enforces both size limits', async () => {
+    const gzipBody = gzipSync(Buffer.from('pinned gzip payload '.repeat(20)));
+    const largeDecompressed = gzipSync(Buffer.from('x'.repeat(4096)));
+    const server = http.createServer((request, response) => {
+      response.on('error', () => {});
+      if (request.url === '/gzip') {
+        response.writeHead(200, {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-encoding': 'gzip',
+          'content-length': String(gzipBody.byteLength),
+        });
+        response.end(gzipBody);
+        return;
+      }
+      if (request.url === '/large-decompressed') {
+        response.writeHead(200, {
+          'content-type': 'text/plain',
+          'content-encoding': 'gzip',
+        });
+        response.end(largeDecompressed);
+        return;
+      }
+      if (request.url === '/redirect') {
+        response.writeHead(302, { location: '/gzip' });
+        response.end('ignored redirect body');
+        return;
+      }
+      if (request.url === '/empty-gzip') {
+        response.writeHead(429, {
+          'content-type': 'text/plain',
+          'content-encoding': 'gzip',
+          'retry-after': '1',
+        });
+        response.end();
+        return;
+      }
+      if (request.url === '/hang') return;
+      response.writeHead(200, { 'content-type': 'text/plain' });
+      response.write(Buffer.alloc(128, 0x61));
+      response.end(Buffer.alloc(128, 0x62));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const signal = new AbortController().signal;
+      const base = `http://pinned-only.invalid:${port}`;
+      const pinned = [{ address: '127.0.0.1', family: 4 }];
+
+      const gzipResponse = await pinnedHttpFetch(new URL(`${base}/gzip`), pinned, {}, 1024, signal);
+      expect(new TextDecoder().decode(gzipResponse.body)).toBe('pinned gzip payload '.repeat(20));
+
+      const redirectResponse = await pinnedHttpFetch(
+        new URL(`${base}/redirect`),
+        pinned,
+        {},
+        1024,
+        signal,
+      );
+      expect(redirectResponse.status).toBe(302);
+      expect(redirectResponse.body).toHaveLength(0);
+
+      const emptyGzip = await pinnedHttpFetch(
+        new URL(`${base}/empty-gzip`),
+        pinned,
+        {},
+        1024,
+        signal,
+      );
+      expect(emptyGzip.status).toBe(429);
+      expect(emptyGzip.body).toHaveLength(0);
+
+      const nativePage = await fetchWebPage(`http://127.0.0.1:${port}/gzip`, {
+        allowPrivateNetwork: true,
+        maxBytes: 1024,
+      });
+      expect(new TextDecoder().decode(nativePage.body)).toBe('pinned gzip payload '.repeat(20));
+
+      await expect(
+        fetchWebPage(`http://127.0.0.1:${port}/large-wire`, {
+          allowPrivateNetwork: true,
+          maxBytes: 64,
+        }),
+      ).rejects.toMatchObject({ code: 'SIZE_LIMIT' });
+      await expect(
+        fetchWebPage(`http://127.0.0.1:${port}/hang`, {
+          allowPrivateNetwork: true,
+          timeoutMs: 40,
+        }),
+      ).rejects.toMatchObject({ code: 'TIMEOUT' });
+
+      const callerAbort = new AbortController();
+      setTimeout(() => callerAbort.abort(), 20);
+      await expect(
+        fetchWebPage(`http://127.0.0.1:${port}/hang`, {
+          allowPrivateNetwork: true,
+          timeoutMs: 1000,
+          signal: callerAbort.signal,
+        }),
+      ).rejects.toMatchObject({ code: 'FETCH_FAILED' });
+
+      await expect(
+        pinnedHttpFetch(new URL(`${base}/large-decompressed`), pinned, {}, 64, signal),
+      ).rejects.toMatchObject({ code: 'SIZE_LIMIT' });
+      await expect(
+        pinnedHttpFetch(new URL(`${base}/large-wire`), pinned, {}, 64, signal),
+      ).rejects.toMatchObject({ code: 'SIZE_LIMIT' });
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('fails fast when Content-Length exceeds the 5 MiB cap', async () => {
@@ -282,6 +472,52 @@ describe('webfetch security and transport', () => {
     expect(getThrottleRegistryStats().hostCount).toBeLessThanOrEqual(256);
   });
 
+  it('runs host throttling outside global throttling so a backed-off host cannot starve others', async () => {
+    notifyHostBackoff('slow.example', 200);
+    const slowTasks = Array.from({ length: 6 }, () =>
+      runThrottledForHost('slow.example', async () => undefined),
+    );
+    const started = Date.now();
+    const fastTask = runThrottledForHost('fast.example', async () => Date.now() - started);
+    const outcome = await Promise.race([
+      fastTask.then((elapsed) => ({ kind: 'fast' as const, elapsed })),
+      new Promise<{ kind: 'timeout' }>((resolve) =>
+        setTimeout(() => resolve({ kind: 'timeout' }), 50),
+      ),
+    ]);
+
+    expect(outcome.kind).toBe('fast');
+    if (outcome.kind === 'fast') expect(outcome.elapsed).toBeLessThan(50);
+    await Promise.all(slowTasks);
+  });
+
+  it('caps active host throttles at MAX_TRACKED_HOSTS and routes overflow to a shared gate', async () => {
+    const controller = new AbortController();
+    const releases: Array<() => void> = [];
+    const tasks = Array.from({ length: MAX_TRACKED_HOSTS + 44 }, (_, index) =>
+      runThrottledForHost(
+        `active-${index}.example`,
+        () =>
+          new Promise<void>((resolve) => {
+            releases.push(resolve);
+          }),
+        { signal: controller.signal },
+      ),
+    );
+
+    for (let attempt = 0; attempt < 20 && releases.length < 6; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(releases).toHaveLength(6);
+    expect(getThrottleRegistryStats().hostCount).toBe(MAX_TRACKED_HOSTS);
+
+    controller.abort();
+    for (const release of releases) release();
+    const results = await Promise.allSettled(tasks);
+    expect(results.some((result) => result.status === 'fulfilled')).toBe(true);
+    expect(getThrottleRegistryStats().hostCount).toBeLessThanOrEqual(MAX_TRACKED_HOSTS);
+  });
+
   it('returns a structured browser fallback for a Cloudflare challenge response', async () => {
     const deps: FetchDeps = {
       fetchImpl: fetchMock(
@@ -303,6 +539,7 @@ describe('webfetch security and transport', () => {
       deps,
     );
     expect(result.ok).toBe(false);
+    expect(result.chars).toBe(0);
     expect(result.escalation).toMatchObject({
       recommended: true,
       code: 'BROWSER_FALLBACK',
@@ -492,6 +729,37 @@ describe('content extraction', () => {
     expect(extracted.outputBytes).toBeLessThanOrEqual(24);
   });
 
+  it('applies maxChars as a Unicode character cap instead of a UTF-8 byte cap', () => {
+    const source = '中文🚀'.repeat(40);
+    const extracted = extractWebContent({
+      html: source,
+      url: 'https://example.com/unicode.txt',
+      contentType: 'text/plain',
+      format: 'text',
+      maxChars: 20,
+    });
+    expect(extracted.truncated).toBe(true);
+    expect(extracted.outputChars).toBeLessThanOrEqual(20);
+    expect(extracted.outputBytes).toBeGreaterThan(20);
+    expect(countUnicodeChars(extracted.content)).toBe(extracted.outputChars);
+    expect(utf8ByteLength(extracted.content)).toBe(extracted.outputBytes);
+    expect(!/[\uD800-\uDBFF]$/.test(extracted.content)).toBe(true);
+  });
+
+  it('keeps maxBytes as an additional hard cap when maxChars is also provided', () => {
+    const extracted = extractWebContent({
+      html: '中文🚀'.repeat(40),
+      url: 'https://example.com/unicode.txt',
+      contentType: 'text/plain',
+      format: 'text',
+      maxChars: 20,
+      maxBytes: 10,
+    });
+    expect(extracted.truncated).toBe(true);
+    expect(extracted.outputChars).toBeLessThanOrEqual(20);
+    expect(extracted.outputBytes).toBeLessThanOrEqual(10);
+  });
+
   it('returns structured browser fallback for binary content', () => {
     const extracted = extractWebContent({
       html: '%PDF-1.7',
@@ -513,6 +781,63 @@ describe('content extraction', () => {
     });
     expect(extracted.tier).toBe('raw');
     expect(extracted.content).toContain('keepMe()');
+  });
+});
+
+describe('charset decoding', () => {
+  const gbkChinese = Buffer.from([0xd6, 0xd0, 0xce, 0xc4]);
+
+  it('decodes a charset parameter from the Content-Type header', () => {
+    const decoded = decodeResponseBody(gbkChinese, 'text/plain; charset="GBK"');
+    expect(decoded).toEqual({ text: '中文', charset: 'gbk' });
+    expect(detectCharset(gbkChinese, 'text/plain; charset="GBK"')).toBe('gbk');
+  });
+
+  it('sniffs HTML meta charset and http-equiv content declarations', () => {
+    const direct = decodeResponseBody(
+      Buffer.concat([Buffer.from('<meta charset="gb18030"><p>'), gbkChinese, Buffer.from('</p>')]),
+      'text/html',
+    );
+    expect(direct.charset).toBe('gb18030');
+    expect(direct.text).toContain('中文');
+
+    const httpEquiv = decodeResponseBody(
+      Buffer.concat([
+        Buffer.from('<meta http-equiv="Content-Type" content="text/html; charset=gbk">'),
+        gbkChinese,
+      ]),
+      'text/html',
+    );
+    expect(httpEquiv.charset).toBe('gbk');
+    expect(httpEquiv.text).toContain('中文');
+  });
+
+  it('sniffs XML declarations and falls back to UTF-8 for invalid labels', () => {
+    const xml = decodeResponseBody(
+      Buffer.concat([
+        Buffer.from('<?xml version="1.0" encoding="GBK"?><root>'),
+        gbkChinese,
+        Buffer.from('</root>'),
+      ]),
+      'application/xml',
+    );
+    expect(xml.charset).toBe('gbk');
+    expect(xml.text).toContain('中文');
+
+    const invalid = decodeResponseBody(
+      Buffer.from('中文', 'utf8'),
+      'text/html; charset=definitely-not-a-real-charset',
+    );
+    expect(invalid).toEqual({ text: '中文', charset: 'utf-8' });
+  });
+
+  it('lets a UTF-8 BOM override an incompatible header charset', () => {
+    const body = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('中文', 'utf8')]);
+    expect(detectCharset(body, 'text/plain; charset=gbk')).toBe('utf-8');
+    expect(decodeResponseBody(body, 'text/plain; charset=gbk')).toEqual({
+      text: '中文',
+      charset: 'utf-8',
+    });
   });
 });
 
@@ -609,6 +934,53 @@ describe('webfetch dispatch integration', () => {
         { fetchImpl, lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }] },
       ),
     ).rejects.toMatchObject({ code: 'TIMEOUT' });
+  });
+
+  it('runWebfetch honors maxChars in Unicode code points and reports chars plus bytes', async () => {
+    const source = '中文🚀'.repeat(40);
+    const deps: FetchDeps = {
+      fetchImpl: fetchMock(
+        async () =>
+          new Response(source, {
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8' },
+          }),
+      ),
+      lookupImpl: publicLookup,
+    };
+    const result = await webfetchModule.runWebfetch(
+      { url: 'https://public.example/unicode.txt', format: 'text', maxChars: 20 },
+      new AbortController().signal,
+      deps,
+    );
+    expect(result.ok).toBe(true);
+    expect(result.chars).toBeLessThanOrEqual(20);
+    expect(result.chars).toBe(countUnicodeChars(result.content));
+    expect(result.bytes).toBe(utf8ByteLength(result.content));
+    expect(result.bytes).toBeGreaterThan(20);
+    expect(!/[\uD800-\uDBFF]$/.test(result.content)).toBe(true);
+  });
+
+  it('runWebfetch decodes non-UTF-8 bodies using the response charset', async () => {
+    const deps: FetchDeps = {
+      fetchImpl: fetchMock(
+        async () =>
+          new Response(Buffer.from([0xd6, 0xd0, 0xce, 0xc4]), {
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=gbk' },
+          }),
+      ),
+      lookupImpl: publicLookup,
+    };
+    const result = await webfetchModule.runWebfetch(
+      { url: 'https://public.example/gbk.txt', format: 'text' },
+      new AbortController().signal,
+      deps,
+    );
+    expect(result.ok).toBe(true);
+    expect(result.content).toBe('中文');
+    expect(result.chars).toBe(2);
+    expect(result.bytes).toBe(6);
   });
 
   it('does not leak stripped nav/footer markup when semantic cleanup leaves empty content', () => {
@@ -848,6 +1220,7 @@ describe('webfetch local site memory integration', () => {
       deps,
     );
     expect(binary.tier).toBe('unsupported');
+    expect(binary.chars).toBe(0);
     expect(lookupSiteMemory('files.example.test', { homeDir })).toBeUndefined();
   });
 });

@@ -3016,7 +3016,7 @@ describe('expanded read-only marketplace recipes', () => {
       'bilibili-video-detail': 'video',
       'youtube-search-videos': 'video',
       'youtube-video-read': 'video',
-      'douban-subject-search': 'video',
+      'douban-subject-search': 'community',
       'reddit-subreddit-posts': 'community',
       'reddit-post-read': 'community',
       'v2ex-node-topics': 'community',

@@ -100,7 +100,7 @@ const POINTER_MOVE_BATCH_ACTION_TYPES = new Set(['hover']);
  * existing `waitForPageSettle`; background tabs settle via the rAF-free
  * readiness tier so a throttled tab cannot stall the whole batch.
  */
-async function computeBackgroundStepSettle(
+export async function computeBackgroundStepSettle(
   tabId: number,
   timeoutMs?: number,
 ): Promise<PageSettleResult | undefined> {
@@ -115,7 +115,7 @@ async function computeBackgroundStepSettle(
       settled: outcome.ready,
       durationMs: outcome.durationMs,
       mutationsObserved: outcome.mutations ?? 0,
-      networkSettled: true,
+      networkCheckSkipped: true,
       ...(outcome.skipped ? { unknown: true } : {}),
     } as PageSettleResult;
   } catch (err) {

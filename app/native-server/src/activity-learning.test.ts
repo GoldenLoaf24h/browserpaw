@@ -127,6 +127,102 @@ describe('activity learning store', () => {
     }
   });
 
+  it('does not mine suggestions from broken traces that retain a repeated prefix', () => {
+    configureLearning(
+      (current: LearningSettings) => ({
+        ...current,
+        cliEnabled: true,
+        hosts: ['example.com'],
+        retention: 'week',
+      }),
+      home,
+      1_000,
+    );
+    for (const index of [1, 2, 3]) {
+      const task = `broken-failed-${index}`;
+      appendLearningStep(task, 'example.com', openStep, {
+        homeDir: home,
+        now: 2_000,
+        startedAt: 1_900,
+      });
+      appendLearningStep(task, 'example.com', fillStep, {
+        homeDir: home,
+        now: 2_100,
+        startedAt: 1_900,
+      });
+      appendLearningStep(task, 'example.com', undefined, {
+        homeDir: home,
+        now: 2_200,
+        startedAt: 1_900,
+      });
+    }
+    for (const index of [4, 5, 6]) {
+      const task = `broken-host-${index}`;
+      appendLearningStep(task, 'example.com', openStep, {
+        homeDir: home,
+        now: 3_000,
+        startedAt: 2_900,
+      });
+      appendLearningStep(task, 'example.com', fillStep, {
+        homeDir: home,
+        now: 3_100,
+        startedAt: 2_900,
+      });
+      appendLearningStep(task, 'other.com', textStep, {
+        homeDir: home,
+        now: 3_200,
+        startedAt: 2_900,
+      });
+    }
+
+    const result = runLearning({ homeDir: home, now: 5_000 });
+    expect(result).toMatchObject({ ran: true, traces: 6, suggestions: 0 });
+    expect(listLearningSuggestions(home, 5_000)).toEqual([]);
+  });
+
+  it('anchors suggestion freshness to matching activity instead of rerun time', () => {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const activityAt = 2_100;
+    configureLearning(
+      (current: LearningSettings) => ({
+        ...current,
+        cliEnabled: true,
+        hosts: ['example.com'],
+        retention: 'day',
+      }),
+      home,
+      1_000,
+    );
+    for (const index of [1, 2, 3]) {
+      const task = `retention-${index}`;
+      appendLearningStep(task, 'example.com', openStep, {
+        homeDir: home,
+        now: 2_000,
+        startedAt: 1_900,
+      });
+      appendLearningStep(task, 'example.com', fillStep, {
+        homeDir: home,
+        now: activityAt,
+        startedAt: 1_900,
+      });
+    }
+
+    expect(runLearning({ homeDir: home, now: 5_000 })).toMatchObject({ suggestions: 1 });
+    const storedSuggestions = () =>
+      (
+        JSON.parse(fs.readFileSync(storeFile(), 'utf8')) as {
+          suggestions: Array<{ createdAtMs: number }>;
+        }
+      ).suggestions;
+    expect(storedSuggestions()[0]?.createdAtMs).toBe(activityAt);
+
+    expect(runLearning({ homeDir: home, now: activityAt + dayMs - 1_000 })).toMatchObject({
+      suggestions: 1,
+    });
+    expect(storedSuggestions()[0]?.createdAtMs).toBe(activityAt);
+    expect(listLearningSuggestions(home, activityAt + dayMs + 1)).toEqual([]);
+  });
+
   it('drops whole cohorts that began before consent was granted or data was cleared', () => {
     configureLearning(
       (current: LearningSettings) => ({ ...current, cliEnabled: true, hosts: ['example.com'] }),

@@ -70,14 +70,24 @@ export function resolveSemanticRole(el: Element): string {
   }
 }
 
-/** Collapse whitespace, trim, and cap at `maxLen` characters. */
+/**
+ * Normalize compatibility Unicode (full-width spaces, punctuation, ASCII
+ * variants), collapse whitespace, trim, and cap at `maxLen` characters.
+ * Display casing is preserved; only the signature key lowercases names.
+ */
 export function normalizeSemanticName(raw: string, maxLen = DEFAULT_MAX_SEMANTIC_NAME_LEN): string {
   const collapsed = String(raw ?? '')
+    .normalize('NFKC')
     .replace(/\s+/g, ' ')
     .trim();
   const limit =
     Number.isFinite(maxLen) && maxLen > 0 ? Math.floor(maxLen) : DEFAULT_MAX_SEMANTIC_NAME_LEN;
   return collapsed.length > limit ? collapsed.slice(0, limit) : collapsed;
+}
+
+/** Canonical comparison form used only for matching/index keys. */
+export function normalizeSemanticKeyPart(raw: string): string {
+  return normalizeSemanticName(raw).toLowerCase();
 }
 
 /** A signature is only trustable for recovery when role + name are meaningful. */
@@ -135,8 +145,11 @@ export function computeSemanticSignatures(elements: readonly Element[]): Map<Ele
   for (const el of elements) {
     const key = buildSemanticSignatureKey(el);
     if (!key) continue;
-    const nth = counts.get(key.baseKey) ?? 0;
-    counts.set(key.baseKey, nth + 1);
+    // Ordinals are assigned on the case/width-insensitive canonical form, while
+    // the emitted signature keeps the original display casing for readability.
+    const canonicalKey = `${key.role}::${normalizeSemanticKeyPart(key.name)}`;
+    const nth = counts.get(canonicalKey) ?? 0;
+    counts.set(canonicalKey, nth + 1);
     signatures.set(el, `${key.baseKey}::${nth}`);
   }
   return signatures;
@@ -255,7 +268,7 @@ export function inPageResolveSemanticRef(
       const role = resolveSemanticRole(current);
       if (role === parsed.role) {
         const name = resolveSemanticName(current);
-        if (name === parsed.name) {
+        if (normalizeSemanticKeyPart(name) === normalizeSemanticKeyPart(parsed.name)) {
           if (matched === parsed.nth) {
             return current.isConnected && current.ownerDocument === document ? current : null;
           }

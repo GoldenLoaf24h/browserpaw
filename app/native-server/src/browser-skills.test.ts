@@ -1,7 +1,12 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { BrowserSkillStore, type SkillBrowser, type SkillDefinition } from './browser-skills';
+import {
+  BrowserSkillStore,
+  matchesDeclaredDomain,
+  type SkillBrowser,
+  type SkillDefinition,
+} from './browser-skills';
 import { DOM_EXTRACTION_OUTPUT_SCHEMA, createDomExtractionStep } from './skill-read-program';
 
 const result = (value: unknown, isError = false) => ({
@@ -108,6 +113,32 @@ describe('verified browser skills', () => {
     expect(browser.finish).toHaveBeenCalledTimes(2);
     expect((await store.find('https://example.com/', 'documentation'))[0].version).toBe(1);
     expect(await store.find('https://example.com.attacker.test/', 'documentation')).toEqual([]);
+  });
+
+  it('matches declared domains consistently and never accepts pseudo-suffixes', async () => {
+    expect(matchesDeclaredDomain('www.example.com', ['example.com'])).toBe(true);
+    expect(matchesDeclaredDomain('example.com', ['example.com'])).toBe(true);
+    expect(matchesDeclaredDomain('Example.COM.', ['example.com'])).toBe(true);
+    expect(matchesDeclaredDomain('evil-example.com', ['example.com'])).toBe(false);
+    expect(matchesDeclaredDomain('example.com.attacker.test', ['example.com'])).toBe(false);
+    expect(matchesDeclaredDomain('sub.example.com', ['sub.example.com'])).toBe(true);
+    expect(matchesDeclaredDomain('example.com', ['sub.example.com'])).toBe(false);
+    expect(matchesDeclaredDomain('other.example.com', ['sub.example.com'])).toBe(false);
+
+    await store.propose(definition());
+    await store.validate('example-search');
+    expect(await store.find('https://www.example.com/', 'documentation')).toHaveLength(1);
+    expect(await store.find('https://evil-example.com/', 'documentation')).toEqual([]);
+  });
+
+  it('runs a skill whose start URL is a subdomain of its declared apex domain', async () => {
+    const subdomain = definition();
+    subdomain.startUrl = 'https://www.example.com/search?q={{query}}';
+    await store.propose(subdomain);
+    const verified = await store.validate('example-search');
+    expect(verified.status).toBe('active');
+    const run = await store.run('example-search', { query: 'alpha' });
+    expect(run.output).toMatchObject({ success: true, fields: { title: 'alpha' } });
   });
 
   it('keeps valid skills discoverable when neighboring records are damaged', async () => {

@@ -20,6 +20,7 @@ interface HostEntry {
 }
 
 let globalThrottle = createThrottle(GLOBAL_THROTTLE);
+let overflowThrottle = createThrottle(HOST_THROTTLE);
 const hostThrottles = new Map<string, HostEntry>();
 let clock = 0;
 
@@ -49,6 +50,7 @@ function hostThrottle(host: string): DualGateThrottle {
     return existing.throttle;
   }
   if (hostThrottles.size >= MAX_TRACKED_HOSTS) evictIdleHost();
+  if (hostThrottles.size >= MAX_TRACKED_HOSTS) return overflowThrottle;
   const throttle = createThrottle(HOST_THROTTLE);
   hostThrottles.set(normalized, { throttle, lastUsed: ++clock });
   return throttle;
@@ -61,7 +63,7 @@ export async function runThrottledForHost<T>(
 ): Promise<T> {
   if (options.disabled) return fn();
   const throttle = hostThrottle(host);
-  return globalThrottle.run(() => throttle.run(fn, options.signal), options.signal);
+  return throttle.run(() => globalThrottle.run(fn, options.signal), options.signal);
 }
 
 export function notifyHostBackoff(host: string, retryAfterMs: number): void {
@@ -81,6 +83,7 @@ export function getThrottleRegistryStats(): {
 
 export function resetThrottleRegistry(): void {
   globalThrottle = createThrottle(GLOBAL_THROTTLE);
+  overflowThrottle = createThrottle(HOST_THROTTLE);
   hostThrottles.clear();
   clock = 0;
 }

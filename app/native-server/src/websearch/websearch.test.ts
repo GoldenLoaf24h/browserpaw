@@ -13,6 +13,7 @@ import {
   decodeHtmlEntities,
   parseBingRssXml,
   parseDuckDuckGoHtml,
+  providerTimeSupportNote,
   resolveProviderOrder,
   sanitizeSecretMessage,
   unwrapDuckDuckGoUrl,
@@ -159,6 +160,84 @@ describe('websearch URL ranking, canonicalization, and diversity', () => {
     });
   });
 
+  it('strips extended tracking params, sorts kept query params, and prefers https on dedupe', () => {
+    expect(
+      canonicalizeSearchUrl(
+        'https://www.example.com/watch?si=share-token&ved=abc&feature=share&v=dQw4w9WgXcQ&t=42&gbraid=x&wbraid=y&s_cid=z&ck_subscriber_id=1&fb_action_ids=2&gs_lcrp=3&oq=4&ei=5&sa=6&usg=7',
+      ),
+    ).toEqual({
+      url: 'https://www.example.com/watch?t=42&v=dQw4w9WgXcQ',
+      domain: 'example.com',
+    });
+    expect(
+      canonicalizeSearchUrl('https://example.com/search?b=2&a=1&lang=en&page=3&sort=new&tab=all'),
+    ).toEqual({
+      url: 'https://example.com/search?a=1&b=2&lang=en&page=3&sort=new&tab=all',
+      domain: 'example.com',
+    });
+
+    const deduped = normalizeAndDedupeHits(
+      [
+        {
+          title: 'HTTP Copy',
+          url: 'http://www.example.com/article/',
+          snippet: '',
+          provider: 'bing',
+        },
+        {
+          title: 'HTTPS Copy',
+          url: 'https://example.com/article',
+          snippet: 'Richer snippet with details',
+          publishedAt: '2026-12-05',
+          provider: 'bing',
+        },
+      ],
+      5,
+    );
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0]).toMatchObject({
+      url: 'https://example.com/article',
+      domain: 'example.com',
+      snippet: 'Richer snippet with details',
+      publishedAt: '2026-12-05',
+    });
+  });
+
+  it('reranks precise query matches above unrelated or empty-snippet junk', () => {
+    const hits: RawSearchHit[] = [
+      {
+        title: 'Unrelated cooking blog',
+        url: 'https://cooking.example/post',
+        snippet: '',
+        provider: 'bing',
+      },
+      {
+        title: 'TypeScript handbook',
+        url: 'https://typescriptlang.org/docs',
+        snippet: 'Official TypeScript handbook and tooling reference.',
+        provider: 'bing',
+      },
+      {
+        title: 'Something else',
+        url: 'https://other.example/post',
+        snippet: 'TypeScript mention only in a passing sentence.',
+        provider: 'bing',
+      },
+    ];
+    const reranked = normalizeAndDedupeHits(hits, 3, 'typescript handbook');
+    expect(reranked.map((item) => item.title)).toEqual([
+      'TypeScript handbook',
+      'Something else',
+      'Unrelated cooking blog',
+    ]);
+    expect(reranked.map((item) => item.rank)).toEqual([1, 2, 3]);
+    expect(normalizeAndDedupeHits(hits, 3).map((item) => item.title)).toEqual([
+      'Unrelated cooking blog',
+      'TypeScript handbook',
+      'Something else',
+    ]);
+  });
+
   it('selects diverse domains round-robin first and backfills remaining slots', () => {
     const items: WebsearchResultItem[] = [
       {
@@ -262,6 +341,8 @@ describe('websearch parsers and provider orchestration', () => {
 
   it('orders configured API providers before keyless fallbacks in auto mode', () => {
     expect(resolveProviderOrder('auto', {})).toEqual(['bing', 'duckduckgo']);
+    expect(resolveProviderOrder('auto', {}, 'year')).toEqual(['duckduckgo', 'bing']);
+    expect(resolveProviderOrder('auto', {}, 'month')).toEqual(['bing', 'duckduckgo']);
     expect(
       resolveProviderOrder('auto', {
         EXA_API_KEY: 'exa-key',
@@ -272,6 +353,12 @@ describe('websearch parsers and provider orchestration', () => {
     expect(resolveProviderOrder('duckduckgo', { BRAVE_SEARCH_API_KEY: 'brave-key' })).toEqual([
       'duckduckgo',
     ]);
+  });
+
+  it('documents provider time-range capabilities without pretending Bing supports year', () => {
+    expect(providerTimeSupportNote('bing', 'month')).toBeUndefined();
+    expect(providerTimeSupportNote('bing', 'year')).toContain('day/week/month');
+    expect(providerTimeSupportNote('duckduckgo', 'year')).toBeUndefined();
   });
 
   it('applies site, time, and lang filters to Bing RSS and deduplicates results', async () => {
@@ -548,6 +635,225 @@ describe('websearch parsers and provider orchestration', () => {
     expect(result.ok).toBe(false);
     expect(result.code).toBe('RATE_LIMITED');
   });
+
+  it('treats HTTP 503 with Retry-After as RATE_LIMITED and forwards retryAfterMs', async () => {
+    const fetchImpl = fetchMock(async () =>
+      makeResponse('Service unavailable, retry shortly', 503, { 'retry-after': '7' }),
+    );
+    const result = await websearchModule.runWebsearch(
+      { query: 'temporarily throttled', provider: 'exa', noThrottle: true },
+      new AbortController().signal,
+      { fetchImpl, lookupImpl: publicLookup, env: { EXA_API_KEY: 'exa-key-1234' } },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('RATE_LIMITED');
+    expect(result.attemptedProviders[0]).toMatchObject({
+      provider: 'exa',
+      code: 'RATE_LIMITED',
+      retryAfterMs: 7_000,
+    });
+  });
+
+  it('keeps a plain HTTP 503 without rate-limit semantics as HTTP_ERROR', async () => {
+    const fetchImpl = fetchMock(async () => makeResponse('upstream broke', 503));
+    const result = await websearchModule.runWebsearch(
+      { query: 'broken upstream', provider: 'exa', noThrottle: true },
+      new AbortController().signal,
+      { fetchImpl, lookupImpl: publicLookup, env: { EXA_API_KEY: 'exa-key-1234' } },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('HTTP_ERROR');
+    expect(result.attemptedProviders[0].retryAfterMs).toBeUndefined();
+  });
+
+  it('serves repeated pure searches from the positive cache and honors TTL expiry', async () => {
+    websearchModule.resetWebsearchStateForTests();
+    let clock = 1_000_000;
+    let calls = 0;
+    const fetchImpl = fetchMock(async () => {
+      calls++;
+      return makeResponse(bingRssSample(), 200, { 'content-type': 'application/rss+xml' });
+    });
+    const deps = {
+      fetchImpl,
+      lookupImpl: publicLookup,
+      env: {},
+      now: () => clock,
+      enableRuntimeCache: true,
+    };
+
+    const first = await websearchModule.runWebsearch(
+      { query: 'typescript handbook', provider: 'bing', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    const second = await websearchModule.runWebsearch(
+      { query: 'typescript handbook', provider: 'bing', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(calls).toBe(1);
+    expect(first.cached).toBeUndefined();
+    expect(second.cached).toBe(true);
+
+    clock += 120_001;
+    const third = await websearchModule.runWebsearch(
+      { query: 'typescript handbook', provider: 'bing', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(calls).toBe(2);
+    expect(third.cached).toBeUndefined();
+  });
+
+  it('caches all-provider failures negatively for 20 seconds only', async () => {
+    websearchModule.resetWebsearchStateForTests();
+    let clock = 2_000_000;
+    let calls = 0;
+    const fetchImpl = fetchMock(async () => {
+      calls++;
+      return makeResponse('upstream broke', 500);
+    });
+    const deps = {
+      fetchImpl,
+      lookupImpl: publicLookup,
+      env: {},
+      now: () => clock,
+      enableRuntimeCache: true,
+    };
+    const first = await websearchModule.runWebsearch(
+      { query: 'nothing works', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(first.ok).toBe(false);
+    expect(calls).toBe(2);
+
+    const second = await websearchModule.runWebsearch(
+      { query: 'nothing works', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(calls).toBe(2);
+    expect(second.cached).toBe(true);
+
+    clock += 20_001;
+    await websearchModule.runWebsearch(
+      { query: 'nothing works', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(calls).toBe(4);
+  });
+
+  it('bounds the cache at 64 entries and evicts the least recently used key', async () => {
+    websearchModule.resetWebsearchStateForTests();
+    let calls = 0;
+    const fetchImpl = fetchMock(async () => {
+      calls++;
+      return makeResponse(bingRssSample(), 200, { 'content-type': 'application/rss+xml' });
+    });
+    const deps = {
+      fetchImpl,
+      lookupImpl: publicLookup,
+      env: {},
+      enableRuntimeCache: true,
+    };
+    for (let index = 0; index < 65; index++) {
+      await websearchModule.runWebsearch(
+        { query: `cache key ${index}`, provider: 'bing', noThrottle: true },
+        new AbortController().signal,
+        deps,
+      );
+    }
+    expect(calls).toBe(65);
+
+    const beforeHit = calls;
+    await websearchModule.runWebsearch(
+      { query: 'cache key 64', provider: 'bing', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(calls).toBe(beforeHit);
+
+    await websearchModule.runWebsearch(
+      { query: 'cache key 0', provider: 'bing', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(calls).toBe(beforeHit + 1);
+  });
+
+  it('opens a provider circuit after three failures, skips it, then half-opens and resets', async () => {
+    websearchModule.resetWebsearchStateForTests();
+    let clock = 3_000_000;
+    let exaCalls = 0;
+    let exaHealthy = false;
+    const fetchImpl = fetchMock(async (url) => {
+      if (String(url).includes('api.exa.ai')) {
+        exaCalls++;
+        if (exaHealthy) {
+          return makeResponse(
+            JSON.stringify({
+              results: [{ title: 'Exa recovered', url: 'https://exa.example/doc', text: 'ok' }],
+            }),
+            200,
+            { 'content-type': 'application/json' },
+          );
+        }
+        return makeResponse('rate limited', 429, { 'retry-after': '60' });
+      }
+      return makeResponse(ddgHtmlSample(), 200, { 'content-type': 'text/html' });
+    });
+    const deps = {
+      fetchImpl,
+      lookupImpl: publicLookup,
+      env: { EXA_API_KEY: 'exa-key-1234' },
+      now: () => clock,
+      enableCircuitBreaker: true,
+    };
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const failed = await websearchModule.runWebsearch(
+        { query: `circuit query ${attempt}`, provider: 'exa', noThrottle: true },
+        new AbortController().signal,
+        deps,
+      );
+      expect(failed.code).toBe('RATE_LIMITED');
+    }
+    expect(exaCalls).toBe(3);
+
+    const skipped = await websearchModule.runWebsearch(
+      { query: 'circuit auto skip', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(skipped.provider).toBe('duckduckgo');
+    expect(skipped.attemptedProviders[0]).toMatchObject({
+      provider: 'exa',
+      code: 'CIRCUIT_OPEN',
+    });
+    expect(exaCalls).toBe(3);
+
+    clock += 60_001;
+    exaHealthy = true;
+    const probe = await websearchModule.runWebsearch(
+      { query: 'circuit auto probe', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(probe.provider).toBe('exa');
+    expect(exaCalls).toBe(4);
+
+    const afterReset = await websearchModule.runWebsearch(
+      { query: 'circuit closed again', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(afterReset.provider).toBe('exa');
+    expect(afterReset.attemptedProviders[0]).toMatchObject({ provider: 'exa', ok: true });
+    expect(exaCalls).toBe(5);
+  });
 });
 
 describe('websearch parallel --fetch integration', () => {
@@ -666,6 +972,111 @@ describe('websearch parallel --fetch integration', () => {
       },
     ]);
     expect(result.citations.map((entry) => entry.fetched)).toEqual([true, false, false, false]);
+  });
+
+  it('marks partial fetches with fetchFailures while keeping ok=true for usable results', async () => {
+    const rss = `<?xml version="1.0"?><rss><channel>
+      <item><title>Good</title><link>https://good.example/doc</link><description>Good</description></item>
+      <item><title>Bad</title><link>https://bad.example/doc</link><description>Bad</description></item>
+      <item><title>Fine</title><link>https://fine.example/doc</link><description>Fine</description></item>
+    </channel></rss>`;
+    const fetchImpl = fetchMock(async () =>
+      makeResponse(rss, 200, { 'content-type': 'application/rss+xml' }),
+    );
+    const runWebfetch = jest.fn(async (opts: { url: string }) => {
+      if (opts.url.includes('bad.example')) throw new Error('socket hang up');
+      return {
+        ok: true,
+        url: opts.url,
+        finalUrl: opts.url,
+        status: 200,
+        contentType: 'text/html',
+        title: 'Fetched',
+        format: 'markdown' as const,
+        tier: 'readability' as const,
+        content: 'Body',
+        bytes: 4,
+        truncated: false,
+        redirects: 0,
+        durationMs: 3,
+      };
+    });
+
+    const result = await websearchModule.runWebsearch(
+      { query: 'partial fetch', provider: 'bing', fetchCount: 3, noThrottle: true },
+      new AbortController().signal,
+      { fetchImpl, lookupImpl: publicLookup, runWebfetch, env: {} },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.fetchedCount).toBe(2);
+    expect(result.fetchFailures).toBe(1);
+    expect(result.partial).toBe(true);
+    expect(result.aborted).toBeUndefined();
+    expect(result.results[1].fetched).toMatchObject({
+      status: 'error',
+      code: 'fetch_failed',
+    });
+  });
+
+  it('stops fetching after the total deadline and reports the skipped items', async () => {
+    const rss = `<?xml version="1.0"?><rss><channel>
+      <item><title>A</title><link>https://a.example/1</link><description>A</description></item>
+      <item><title>B</title><link>https://b.example/2</link><description>B</description></item>
+      <item><title>C</title><link>https://c.example/3</link><description>C</description></item>
+      <item><title>D</title><link>https://d.example/4</link><description>D</description></item>
+      <item><title>E</title><link>https://e.example/5</link><description>E</description></item>
+      <item><title>F</title><link>https://f.example/6</link><description>F</description></item>
+    </channel></rss>`;
+    const fetchImpl = fetchMock(async () =>
+      makeResponse(rss, 200, { 'content-type': 'application/rss+xml' }),
+    );
+    const runWebfetch = jest.fn(async (opts: { url: string }) => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return {
+        ok: true,
+        url: opts.url,
+        finalUrl: opts.url,
+        status: 200,
+        contentType: 'text/html',
+        title: 'Fetched',
+        format: 'markdown' as const,
+        tier: 'readability' as const,
+        content: 'Body',
+        bytes: 4,
+        truncated: false,
+        redirects: 0,
+        durationMs: 30,
+      };
+    });
+
+    const startedAt = Date.now();
+    const result = await websearchModule.runWebsearch(
+      {
+        query: 'deadline fetch',
+        provider: 'bing',
+        fetchCount: 6,
+        timeoutMs: 1_000,
+        noThrottle: true,
+      },
+      new AbortController().signal,
+      {
+        fetchImpl,
+        lookupImpl: publicLookup,
+        runWebfetch,
+        env: {},
+        totalFetchBudgetMs: 10,
+      },
+    );
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result.ok).toBe(true);
+    expect(result.partial).toBe(true);
+    expect(result.fetchFailures).toBeGreaterThan(0);
+    expect(runWebfetch.mock.calls.length).toBeLessThan(6);
+    expect(elapsedMs).toBeLessThan(500);
+    const skipped = result.results.filter((item) => item.fetched?.code === 'fetch_deadline');
+    expect(skipped.length).toBeGreaterThan(0);
   });
 });
 

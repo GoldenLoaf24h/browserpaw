@@ -22,6 +22,10 @@ export interface RecipeInputSpec {
   description?: string;
   minimum?: number;
   maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  enum?: unknown[];
 }
 
 export interface SavedRecipe {
@@ -511,6 +515,20 @@ export function validateSavedRecipe(input: unknown): SavedRecipe {
       if (spec.required !== undefined) out.required = Boolean(spec.required);
       if (spec.default !== undefined) out.default = spec.default;
       if (typeof spec.description === 'string') out.description = spec.description.trim();
+      if (typeof spec.minimum === 'number' && Number.isFinite(spec.minimum)) {
+        out.minimum = spec.minimum;
+      }
+      if (typeof spec.maximum === 'number' && Number.isFinite(spec.maximum)) {
+        out.maximum = spec.maximum;
+      }
+      if (typeof spec.minLength === 'number' && Number.isFinite(spec.minLength)) {
+        out.minLength = spec.minLength;
+      }
+      if (typeof spec.maxLength === 'number' && Number.isFinite(spec.maxLength)) {
+        out.maxLength = spec.maxLength;
+      }
+      if (typeof spec.pattern === 'string') out.pattern = spec.pattern;
+      if (Array.isArray(spec.enum) && spec.enum.length > 0) out.enum = [...spec.enum];
       validatedInputs[key] = out;
     }
     recipe.inputs = validatedInputs;
@@ -547,6 +565,14 @@ export function schemaToInputSpecs(schema: unknown): Record<string, RecipeInputS
       ...(typeof prop.maximum === 'number' && Number.isFinite(prop.maximum)
         ? { maximum: prop.maximum }
         : {}),
+      ...(typeof prop.minLength === 'number' && Number.isFinite(prop.minLength)
+        ? { minLength: prop.minLength }
+        : {}),
+      ...(typeof prop.maxLength === 'number' && Number.isFinite(prop.maxLength)
+        ? { maxLength: prop.maxLength }
+        : {}),
+      ...(typeof prop.pattern === 'string' ? { pattern: prop.pattern } : {}),
+      ...(Array.isArray(prop.enum) && prop.enum.length > 0 ? { enum: [...prop.enum] } : {}),
     };
   }
   return specs;
@@ -1151,13 +1177,22 @@ export function coerceWorkflowInputs(
   specs: Record<string, RecipeInputSpec> = {},
 ): Record<string, unknown> {
   const result: Record<string, unknown> = Object.create(null);
+  const rejectsUndeclared = Object.keys(specs).length > 0;
   for (const [key, spec] of Object.entries(specs)) {
     if (!Object.prototype.hasOwnProperty.call(raw, key) && spec.default !== undefined) {
       result[key] = spec.default;
     }
   }
   for (const [key, value] of Object.entries(raw)) {
-    const type = specs[key]?.type;
+    const spec = specs[key];
+    if (!spec) {
+      if (rejectsUndeclared) {
+        throw new Error(`Recipe input ${key} is not declared by this recipe.`);
+      }
+      result[key] = value;
+      continue;
+    }
+    const type = spec.type;
     if (type === 'integer') {
       if (!/^-?\d+$/.test(value)) throw new Error(`Recipe input ${key} must be an integer.`);
       const parsed = Number(value);
@@ -1189,6 +1224,43 @@ export function coerceWorkflowInputs(
       result[key] = parsed;
     } else {
       result[key] = value;
+    }
+  }
+  for (const [key, spec] of Object.entries(specs)) {
+    if (!Object.prototype.hasOwnProperty.call(result, key) || result[key] === undefined) continue;
+    const coerced = result[key];
+    if (Array.isArray(spec.enum) && spec.enum.length > 0) {
+      if (!spec.enum.some((option) => option === coerced)) {
+        const options = spec.enum.map((option) => JSON.stringify(option)).join(', ');
+        throw new Error(`Recipe input ${key} must be one of: ${options}.`);
+      }
+    }
+    if ((spec.type === 'number' || spec.type === 'integer') && typeof coerced === 'number') {
+      if (typeof spec.minimum === 'number' && coerced < spec.minimum) {
+        throw new Error(`Recipe input ${key} must be at least ${spec.minimum}.`);
+      }
+      if (typeof spec.maximum === 'number' && coerced > spec.maximum) {
+        throw new Error(`Recipe input ${key} must be at most ${spec.maximum}.`);
+      }
+    }
+    if ((spec.type === 'string' || spec.type === undefined) && typeof coerced === 'string') {
+      if (typeof spec.minLength === 'number' && coerced.length < spec.minLength) {
+        throw new Error(`Recipe input ${key} must be at least ${spec.minLength} character(s).`);
+      }
+      if (typeof spec.maxLength === 'number' && coerced.length > spec.maxLength) {
+        throw new Error(`Recipe input ${key} must be at most ${spec.maxLength} character(s).`);
+      }
+      if (typeof spec.pattern === 'string' && spec.pattern.length > 0) {
+        let pattern: RegExp;
+        try {
+          pattern = new RegExp(spec.pattern);
+        } catch {
+          throw new Error(`Recipe input ${key} has an invalid pattern and cannot be validated.`);
+        }
+        if (!pattern.test(coerced)) {
+          throw new Error(`Recipe input ${key} does not match the required pattern.`);
+        }
+      }
     }
   }
   for (const [key, spec] of Object.entries(specs)) {

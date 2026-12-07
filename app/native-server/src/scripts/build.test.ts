@@ -11,6 +11,30 @@ import {
   copyCliClientFiles,
 } from './build';
 
+const EXPECTED_BUNDLED_RECIPES = [
+  'arxiv-paper-search.json',
+  'bilibili-popular-videos.json',
+  'bilibili-video-detail.json',
+  'douban-subject-search.json',
+  'github-issue-thread.json',
+  'github-releases.json',
+  'github-repo-readme.json',
+  'github-repo-search.json',
+  'hackernews-top-stories.json',
+  'mdn-search.json',
+  'npm-compare.json',
+  'reddit-post-read.json',
+  'reddit-subreddit-posts.json',
+  'v2ex-node-topics.json',
+  'v2ex-topic-read.json',
+  'x-profile-posts.json',
+  'x-search-thread.json',
+  'x-visible-thread.json',
+  'youtube-search-videos.json',
+  'youtube-video-read.json',
+  'zhihu-public-search.json',
+];
+
 describe('QUAL-01: build script fail-fast verification', () => {
   it('copies the shared CLI modules into the Native distribution', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-build-test-'));
@@ -102,8 +126,8 @@ describe('QUAL-01: build script fail-fast verification', () => {
       }
     });
   });
-  describe('copyRecipeDataFiles: copies markdown and executable JSON recipes', () => {
-    it('copies developer.mozilla.org.md and JSON definitions while skipping meta files', () => {
+  describe('copyRecipeDataFiles: copies executable JSON recipes', () => {
+    it('copies JSON definitions while skipping markdown and meta files', () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'recipes-build-test-'));
       const srcDir = path.join(tmpDir, 'canonical');
       const destDir = path.join(tmpDir, 'dist', 'recipes');
@@ -122,15 +146,12 @@ describe('QUAL-01: build script fail-fast verification', () => {
       try {
         copyRecipeDataFiles(srcDir, destDir);
 
-        expect(fs.existsSync(path.join(destDir, 'developer.mozilla.org.md'))).toBe(true);
-        expect(fs.readFileSync(path.join(destDir, 'developer.mozilla.org.md'), 'utf8')).toBe(
-          '# MDN Playbook',
-        );
         expect(JSON.parse(fs.readFileSync(path.join(destDir, 'mdn-search.json'), 'utf8'))).toEqual({
           id: 'mdn-search',
           source: { type: 'builtin' },
         });
 
+        expect(fs.existsSync(path.join(destDir, 'developer.mozilla.org.md'))).toBe(false);
         expect(fs.existsSync(path.join(destDir, 'AGENTS.md'))).toBe(false);
         expect(fs.existsSync(path.join(destDir, 'README.md'))).toBe(false);
         expect(fs.existsSync(path.join(destDir, 'template.md'))).toBe(false);
@@ -151,30 +172,13 @@ describe('QUAL-01: build script fail-fast verification', () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bundle-recipes-test-'));
       const canonicalDir = path.resolve(__dirname, '../../../../skills/browserpaw/assets/recipes');
       const distRecipesDir = path.join(tmpDir, 'dist', 'recipes');
-      const expected = [
-        'bilibili-popular-videos.json',
-        'bilibili-video-detail.json',
-        'github-issue-thread.json',
-        'github-releases.json',
-        'github-repo-readme.json',
-        'github-repo-search.json',
-        'mdn-search.json',
-        'npm-compare.json',
-        'reddit-post-read.json',
-        'reddit-subreddit-posts.json',
-        'v2ex-node-topics.json',
-        'v2ex-topic-read.json',
-        'x-profile-posts.json',
-        'x-search-thread.json',
-        'x-visible-thread.json',
-        'youtube-search-videos.json',
-        'youtube-video-read.json',
-      ];
 
       try {
         copyRecipeDataFiles(canonicalDir, distRecipesDir);
-        expect(fs.existsSync(path.join(distRecipesDir, 'developer.mozilla.org.md'))).toBe(true);
-        for (const filename of expected) {
+        expect(fs.existsSync(path.join(distRecipesDir, 'developer.mozilla.org.md'))).toBe(false);
+        expect(EXPECTED_BUNDLED_RECIPES).toHaveLength(21);
+        expect(fs.readdirSync(distRecipesDir).sort()).toEqual(EXPECTED_BUNDLED_RECIPES);
+        for (const filename of EXPECTED_BUNDLED_RECIPES) {
           const definition = JSON.parse(
             fs.readFileSync(path.join(distRecipesDir, filename), 'utf8'),
           );
@@ -192,29 +196,11 @@ describe('QUAL-01: build script fail-fast verification', () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'required-recipes-test-'));
       try {
         expect(() => assertRequiredRecipeFiles(tmpDir)).toThrow(/required bundled recipe/i);
-        for (const filename of [
-          'developer.mozilla.org.md',
-          'bilibili-popular-videos.json',
-          'bilibili-video-detail.json',
-          'github-issue-thread.json',
-          'github-releases.json',
-          'github-repo-readme.json',
-          'github-repo-search.json',
-          'mdn-search.json',
-          'npm-compare.json',
-          'reddit-post-read.json',
-          'reddit-subreddit-posts.json',
-          'v2ex-node-topics.json',
-          'v2ex-topic-read.json',
-          'x-profile-posts.json',
-          'x-search-thread.json',
-          'x-visible-thread.json',
-          'youtube-search-videos.json',
-          'youtube-video-read.json',
-        ]) {
+        for (const filename of EXPECTED_BUNDLED_RECIPES) {
           fs.writeFileSync(path.join(tmpDir, filename), '{}');
         }
-        expect(() => assertRequiredRecipeFiles(tmpDir)).not.toThrow();
+        expect(assertRequiredRecipeFiles(tmpDir)).toEqual(EXPECTED_BUNDLED_RECIPES);
+        expect(fs.existsSync(path.join(tmpDir, 'developer.mozilla.org.md'))).toBe(false);
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }

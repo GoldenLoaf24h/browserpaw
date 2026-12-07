@@ -26,6 +26,7 @@ import { checkForCliUpdate, maybeDelegateToManagedCli } from './cli-update';
 import { readBridgeToken } from './server/token';
 import { pruneOutput } from './output-retention';
 import { isOfflineRecipeCommand } from './command-utils';
+import { isFailureData } from './command-result';
 import {
   isDiagnosticCommand,
   protectDiagnosticResult,
@@ -64,6 +65,76 @@ const outputRoot = () =>
 
 function isFields(value: unknown): value is Fields {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+const DIALOG_BLOCK_SIGNAL =
+  /dialog_open|interruptedByDialog|pendingDialog|requiresDialogAction|blocked by a browser dialog|native dialog|open\b.*\bdialog/i;
+const STALE_REF_SIGNAL =
+  /stale_ref|target_not_found|element_not_found|not found in the latest snapshot/i;
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+export function buildFailureHint(
+  code: number,
+  errorCode: string,
+  message: string,
+  commandName: string | undefined,
+  data: unknown,
+): string | undefined {
+  const fields = isFields(data) ? data : undefined;
+  const errorFields = isFields(fields?.error) ? fields.error : undefined;
+  const supplied = nonEmptyString(fields?.hint) ?? nonEmptyString(errorFields?.hint);
+  if (supplied) return supplied;
+  if (code === 4) return 'Observe the page or check task status before acting again.';
+  if (code === 3 && commandName !== 'status')
+    return 'Run browserpaw status and check the BrowserPaw extension.';
+  if (code === 2) {
+    if (/Run browserpaw help\b/i.test(message)) return undefined;
+    return commandName && Object.prototype.hasOwnProperty.call(COMMANDS, commandName)
+      ? `Run browserpaw help ${commandName} to check usage and options.`
+      : 'Run browserpaw help to see available commands.';
+  }
+  if (code !== 1) return undefined;
+
+  const escalation = isFields(fields?.escalation) ? fields.escalation : undefined;
+  const suggestedCommand = nonEmptyString(escalation?.suggestedCommand);
+  if (suggestedCommand) return `Try: ${suggestedCommand}`;
+
+  const interaction = isFields(fields?.interaction) ? fields.interaction : undefined;
+  const execution = isFields(interaction?.execution) ? interaction.execution : undefined;
+  const signals = [
+    errorCode,
+    nonEmptyString(fields?.code),
+    nonEmptyString(fields?.interruptedReason),
+    nonEmptyString(fields?.error),
+    nonEmptyString(fields?.message),
+    nonEmptyString(execution?.reason),
+    fields?.requiresDialogAction === true ? 'requiresDialogAction' : undefined,
+    message,
+  ].filter((value): value is string => Boolean(value));
+
+  if (signals.some((signal) => DIALOG_BLOCK_SIGNAL.test(signal)))
+    return 'Handle the blocking browser dialog with browserpaw dialog accept or browserpaw dialog dismiss, then retry.';
+  if (signals.some((signal) => /screenshot_page_unstable/i.test(signal)))
+    return 'Wait for animations or layout changes to settle, or retry without --full.';
+  if (signals.some((signal) => STALE_REF_SIGNAL.test(signal)))
+    return 'Run browserpaw observe to refresh element refs, then retry.';
+  return undefined;
+}
+
+export function extractReceiptTaskId(
+  command: ParsedCommand | undefined,
+  data: unknown,
+): string | undefined {
+  const optionTask = command?.options.task;
+  if (typeof optionTask === 'string' && optionTask.trim()) return optionTask;
+  if (!isFields(data)) return undefined;
+  const dataTaskId = data.taskId;
+  if (typeof dataTaskId === 'string' && dataTaskId.trim()) return dataTaskId;
+  const task = isFields(data.task) ? data.task : undefined;
+  return typeof task?.id === 'string' && task.id.trim() ? task.id : undefined;
 }
 
 function buildId(value: unknown): string | undefined {
@@ -494,12 +565,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
   if (isDiagnosticCommand(command))
     result = protectDiagnosticResult(command, result as CallToolResult, true) as BackendResult;
   const data = resultData(result);
-  const failedReceipt =
-    result.isError === true ||
-    data?.ok === false ||
-    data?.success === false ||
-    ['failed', 'blocked', 'unknown', 'cancelled', 'error'].includes(String(data?.status ?? '')) ||
-    ['failed', 'blocked', 'unknown', 'cancelled'].includes(String(data?.outcome ?? ''));
+  const failedReceipt = result.isError === true || isFailureData(data);
   const directory = receiptDirectory(command, requestId);
   const { ensureDirectory, atomicWrite, assertNoLinks } = require('./cli-files.cjs');
   const rawPath = join(directory, 'result.json');
@@ -981,6 +1047,8 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
             : knownResult && status !== 'blocked'
               ? true
               : null;
+    const taskId = extractReceiptTaskId(command, data);
+    const hint = buildFailureHint(code, errorCode, message, command?.name, data);
     writeReceipt(
       {
         ok: false,
@@ -989,18 +1057,14 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         outcome: code === 4 ? 'unknown' : 'failed',
         status,
         requestDispatched,
-        ...(command?.options.task ? { taskId: command.options.task } : {}),
+        ...(taskId ? { taskId } : {}),
         ...(command?.options.tab ? { tabId: Number(command.options.tab) } : {}),
         ...(data === undefined ? {} : { data }),
         error: {
           code: errorCode,
           message,
           retry: false,
-          ...(code === 4
-            ? { hint: 'Observe the page or check task status before acting again.' }
-            : code === 3 && command?.name !== 'status'
-              ? { hint: 'Run browserpaw status and check the BrowserPaw extension.' }
-              : {}),
+          ...(hint ? { hint } : {}),
         },
       },
       json,
@@ -1335,7 +1399,13 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     };
     if (!response.ok)
       return failure(
-        response.status === 400 ? 2 : response.status >= 500 ? 4 : response.status === 409 ? 1 : 3,
+        response.status === 400
+          ? 2
+          : response.status >= 500
+            ? 4
+            : response.status === 409 || response.status === 499
+              ? 1
+              : 3,
         body.code ?? 'host_error',
         body.message ?? `Host returned HTTP ${response.status}.`,
       );
@@ -1367,7 +1437,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     try {
       view = await saveOutput(result, command, requestId);
     } catch (error) {
-      if (!(result.isError || data?.ok === false || data?.success === false)) throw error;
+      if (!(result.isError === true || isFailureData(data))) throw error;
       view = { ...data, outputError: error instanceof Error ? error.message : String(error) };
     }
     if (
@@ -1376,7 +1446,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       (data?.requestDispatched === true && data?.status === 'cancelled')
     )
       return failure(4, 'outcome_unknown', errorText.slice(0, 500), view);
-    if (result.isError || data?.ok === false || data?.success === false)
+    if (result.isError === true || isFailureData(data))
       return failure(
         typeof data?.code === 'string' && disconnectedCodes.has(data.code) ? 3 : 1,
         String(data?.code ?? data?.status ?? 'command_failed'),
@@ -1387,13 +1457,14 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       writeTabsTable(view);
       return 0;
     }
+    const taskId = extractReceiptTaskId(command, data);
     writeReceipt(
       {
         ok: true,
         command: command.name,
         requestId,
         outcome: 'done',
-        ...(command.options.task ? { taskId: command.options.task } : {}),
+        ...(taskId ? { taskId } : {}),
         ...((data?.tabId ?? command.options.tab)
           ? { tabId: Number(data?.tabId ?? command.options.tab) }
           : {}),

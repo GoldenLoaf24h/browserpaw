@@ -222,8 +222,8 @@
       "nameZh": "豆瓣条目搜索",
       "description": "Read visible public Douban subject search results for movies and books, including rating and cast metadata.",
       "descriptionZh": "读取豆瓣公开条目搜索结果，包含评分与主演/作者等元信息。",
-      "category": "video",
-      "iconKey": "cat-video",
+      "category": "community",
+      "iconKey": "cat-community",
       "domains": [
         "douban.com",
         "www.douban.com",

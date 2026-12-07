@@ -18,7 +18,9 @@ import {
   GITHUB_REPO_URL,
   isCompatibleExtensionVersion,
   parseCommand,
+  type CallToolResult,
 } from 'chrome-mcp-shared';
+import { commandFailed, isFailureData } from './command-result';
 import { dispatchDebug } from './commands-debug';
 
 async function startHttpServer(
@@ -675,7 +677,12 @@ describe('Extension version compatibility and CLI status reporting', () => {
     writeFileSync(join(homeDir, 'token'), 'a'.repeat(64), { mode: 0o600 });
     const failed = {
       content: [{ type: 'text' as const, text: 'Target not found.' }],
-      structuredContent: { ok: false, status: 'failed', code: 'target_not_found' },
+      structuredContent: {
+        ok: false,
+        status: 'failed',
+        code: 'target_not_found',
+        taskId: 'task-failed',
+      },
       isError: true,
     };
     const fakeHost = await startHttpServer((_request, response) => {
@@ -695,10 +702,13 @@ describe('Extension version compatibility and CLI status reporting', () => {
 
     expect(await runCommands(['click', '4', '--tab', '12', '--json'])).toBe(1);
     const receipt = JSON.parse(stdout[0]!) as {
-      error: { code: string };
+      taskId?: string;
+      error: { code: string; hint?: string };
       data: { resultPath?: string; code?: string };
     };
     expect(receipt.error.code).toBe('target_not_found');
+    expect(receipt.taskId).toBe('task-failed');
+    expect(receipt.error.hint).toBe('Run browserpaw observe to refresh element refs, then retry.');
     expect(receipt.data).toMatchObject({
       code: 'target_not_found',
       resultPath: expect.any(String),
@@ -708,6 +718,46 @@ describe('Extension version compatibility and CLI status reporting', () => {
       isError: true,
       structuredContent: { ok: false, status: 'failed', code: 'target_not_found' },
     });
+  });
+
+  it('maps an HTTP 499 cancellation to exit code 1 instead of disconnected', async () => {
+    writeFileSync(join(homeDir, 'token'), 'a'.repeat(64), { mode: 0o600 });
+    const fakeHost = await startHttpServer((_request, response) => {
+      response.writeHead(499, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ code: 'cancelled', message: 'Request cancelled.' }));
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => {
+      stdout.push(args.map(String).join(' '));
+    });
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['click', '4', '--tab', '12', '--json'])).toBe(1);
+    const receipt = JSON.parse(stdout[stdout.length - 1]!) as {
+      error: { code: string; message: string };
+    };
+    expect(receipt.error).toMatchObject({
+      code: 'cancelled',
+      message: 'Request cancelled.',
+    });
+  });
+
+  it.each([
+    ['status error', { status: 'error' }],
+    ['outcome failed', { outcome: 'failed' }],
+    ['outcome blocked', { outcome: 'blocked' }],
+    ['outcome unknown', { outcome: 'unknown' }],
+    ['outcome cancelled', { outcome: 'cancelled' }],
+  ])('keeps commandFailed and isFailureData aligned for %s', (_label, data) => {
+    const result: CallToolResult = { content: [], structuredContent: data };
+
+    expect(isFailureData(data)).toBe(true);
+    expect(commandFailed(result)).toBe(true);
   });
 
   it('reports a blocked dialog as a no-retry receipt with matching tool and error flags', async () => {
@@ -749,7 +799,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
       status: string;
       requestDispatched: boolean | null;
       data: { retry?: boolean; requiresDialogAction?: boolean };
-      error: { code: string; retry: boolean };
+      error: { code: string; retry: boolean; hint?: string };
     };
     expect(receipt.status).toBe('blocked');
     expect(receipt.requestDispatched).toBe(false);
@@ -758,6 +808,36 @@ describe('Extension version compatibility and CLI status reporting', () => {
     expect(receipt.data.retry).toBe(false);
     expect(receipt.error.retry).toBe(receipt.data.retry);
     expect(receipt.data.requiresDialogAction).toBe(true);
+    expect(receipt.error.hint).toBe(
+      'Handle the blocking browser dialog with browserpaw dialog accept or browserpaw dialog dismiss, then retry.',
+    );
+  });
+
+  it.each([
+    ['data.taskId', { taskId: 'task-direct' }, [], 'task-direct'],
+    ['data.task.id', { task: { id: 'task-nested' } }, [], 'task-nested'],
+    ['the --task option', { taskId: 'task-data' }, ['--task', 'task-option'], 'task-option'],
+  ])('keeps %s on a successful receipt', async (_label, structuredContent, extra, expected) => {
+    writeFileSync(join(homeDir, 'token'), 'a'.repeat(64), { mode: 0o600 });
+    const fakeHost = await startHttpServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ result: { content: [], structuredContent } }));
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => {
+      stdout.push(args.map(String).join(' '));
+    });
+    const runCommands = await loadRunCommands();
+
+    expect(await runCommands(['open', 'https://example.test/', ...extra, '--json'])).toBe(0);
+    const receipt = JSON.parse(stdout[0]!) as { ok: boolean; taskId?: string };
+    expect(receipt.ok).toBe(true);
+    expect(receipt.taskId).toBe(expected);
   });
 
   it('rejects an input file above 8 MiB before dispatch', async () => {
@@ -1207,5 +1287,86 @@ describe('Extension version compatibility and CLI status reporting', () => {
     expect(receipt.error.message).toContain('Evaluation timed out');
     expect(receipt.error.message).not.toContain('eval-secret');
     expect(receipt.error.message).not.toContain('"kind"');
+  });
+});
+
+describe('CLI failure recovery guidance', () => {
+  it('keeps the existing exit-code hints and prefers structured hints', async () => {
+    const { buildFailureHint } = await import('./command-client');
+
+    expect(buildFailureHint(4, 'outcome_unknown', 'Outcome unknown.', 'click', undefined)).toBe(
+      'Observe the page or check task status before acting again.',
+    );
+    expect(buildFailureHint(3, 'extension_disconnected', 'Disconnected.', 'click', undefined)).toBe(
+      'Run browserpaw status and check the BrowserPaw extension.',
+    );
+    expect(
+      buildFailureHint(3, 'extension_disconnected', 'Disconnected.', 'status', undefined),
+    ).toBeUndefined();
+    expect(
+      buildFailureHint(1, 'command_failed', 'Anything.', 'click', { hint: 'Use the fix.' }),
+    ).toBe('Use the fix.');
+    expect(
+      buildFailureHint(1, 'command_failed', 'Anything.', 'click', {
+        error: { hint: 'Use the nested fix.' },
+      }),
+    ).toBe('Use the nested fix.');
+    expect(buildFailureHint(1, 'command_failed', 'Anything.', 'click', {})).toBeUndefined();
+  });
+
+  it('routes usage failures to the most specific help topic', async () => {
+    const { buildFailureHint } = await import('./command-client');
+
+    expect(
+      buildFailureHint(2, 'invalid_arguments', 'Incorrect operands.', 'click', undefined),
+    ).toBe('Run browserpaw help click to check usage and options.');
+    expect(
+      buildFailureHint(2, 'invalid_arguments', 'Missing value for --tab.', undefined, undefined),
+    ).toBe('Run browserpaw help to see available commands.');
+    expect(
+      buildFailureHint(
+        2,
+        'invalid_arguments',
+        'Provide keywords. Run browserpaw help search.',
+        'search',
+        undefined,
+      ),
+    ).toBeUndefined();
+  });
+
+  it('maps structured recovery signals to concrete next steps', async () => {
+    const { buildFailureHint } = await import('./command-client');
+
+    expect(
+      buildFailureHint(1, 'fetch_failed', 'Blocked.', 'webfetch', {
+        escalation: { suggestedCommand: 'browserpaw open https://example.test/' },
+      }),
+    ).toBe('Try: browserpaw open https://example.test/');
+    expect(
+      buildFailureHint(1, 'blocked', 'Blocked by open alert dialog: Are you sure?', 'click', {
+        requiresDialogAction: true,
+      }),
+    ).toBe(
+      'Handle the blocking browser dialog with browserpaw dialog accept or browserpaw dialog dismiss, then retry.',
+    );
+    expect(
+      buildFailureHint(1, 'blocked', 'Dialog opened.', 'click', {
+        interaction: { execution: { reason: 'dialog_open' } },
+      }),
+    ).toBe(
+      'Handle the blocking browser dialog with browserpaw dialog accept or browserpaw dialog dismiss, then retry.',
+    );
+    expect(
+      buildFailureHint(1, 'screenshot_page_unstable', 'Page moved.', 'screenshot', undefined),
+    ).toBe('Wait for animations or layout changes to settle, or retry without --full.');
+    expect(
+      buildFailureHint(
+        1,
+        'command_failed',
+        'Element not found in the latest snapshot.',
+        'click',
+        undefined,
+      ),
+    ).toBe('Run browserpaw observe to refresh element refs, then retry.');
   });
 });

@@ -1,5 +1,11 @@
 import { Readability } from '@mozilla/readability';
-import { SNAPSHOT_TEXT_MAX_BYTES, truncateTextToBytes, utf8ByteLength } from 'chrome-mcp-shared';
+import {
+  SNAPSHOT_TEXT_MAX_BYTES,
+  countUnicodeChars,
+  truncateTextToBytes,
+  truncateTextToChars,
+  utf8ByteLength,
+} from 'chrome-mcp-shared';
 import TurndownService from 'turndown';
 
 export type WebfetchFormat = 'markdown' | 'text' | 'html';
@@ -13,6 +19,7 @@ export interface ExtractWebContentInput {
   format?: WebfetchFormat;
   raw?: boolean;
   maxBytes?: number;
+  maxChars?: number;
 }
 
 export interface WebContentExtraction {
@@ -25,6 +32,7 @@ export interface WebContentExtraction {
   tier: WebfetchTier;
   rawBytes: number;
   outputBytes: number;
+  outputChars: number;
   truncated: boolean;
   textLength: number;
   unsupportedReason?: string;
@@ -138,16 +146,38 @@ function finalize(
   const maxBytes =
     typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 0
       ? Math.floor(input.maxBytes)
-      : SNAPSHOT_TEXT_MAX_BYTES;
-  const truncated = truncateTextToBytes(content, maxBytes);
+      : undefined;
+  const maxChars =
+    typeof input.maxChars === 'number' && Number.isFinite(input.maxChars) && input.maxChars > 0
+      ? Math.floor(input.maxChars)
+      : undefined;
+
+  let output = content;
+  let truncated = false;
+  if (maxChars !== undefined) {
+    const charResult = truncateTextToChars(output, maxChars);
+    output = charResult.text;
+    truncated = charResult.truncated;
+  }
+  if (maxBytes !== undefined) {
+    const byteResult = truncateTextToBytes(output, maxBytes);
+    output = byteResult.text;
+    truncated = truncated || byteResult.truncated;
+  } else if (maxChars === undefined) {
+    const defaultResult = truncateTextToBytes(output, SNAPSHOT_TEXT_MAX_BYTES);
+    output = defaultResult.text;
+    truncated = defaultResult.truncated;
+  }
+
   return {
     ...metadata,
-    content: truncated.text,
+    content: output,
     format: input.format ?? 'markdown',
     tier,
     rawBytes,
-    outputBytes: truncated.bytes,
-    truncated: truncated.truncated,
+    outputBytes: utf8ByteLength(output),
+    outputChars: countUnicodeChars(output),
+    truncated,
     textLength,
   };
 }

@@ -2,7 +2,11 @@ import type { ToolResult } from '@/common/tool-handler';
 import type { NavigationState } from '@/utils/action-navigation';
 import type { ChainedSnapshotSummary } from '@/utils/delta-helper';
 import { sanitizeAndLimitOutput } from '@/utils/output-sanitizer';
-import { decodeEvaluationValue, encodeEvaluationValue, type EvaluationResultMeta } from './javascript-value';
+import {
+  decodeEvaluationValue,
+  encodeEvaluationValue,
+  type EvaluationResultMeta,
+} from './javascript-value';
 
 type ExecutionEngine = 'cdp' | 'scripting';
 
@@ -54,7 +58,7 @@ interface JavaScriptToolResult extends Omit<EvaluationEffects, 'observationWarni
   outcome?: 'unknown';
   retry?: false;
   result?: string;
-  resultValue?: Record<string, unknown> | unknown[];
+  resultValue?: Record<string, unknown> | unknown[] | string | number | boolean | null;
   resultMeta?: EvaluationResultMeta;
   truncated?: boolean;
   redacted?: boolean;
@@ -104,11 +108,23 @@ export function formatEvaluationResult(
     !truncated &&
     (meta.valueType === 'object' || meta.valueType === 'array') &&
     (text.startsWith('{') || text.startsWith('['));
+  const resultValue = hasStructuredValue
+    ? JSON.parse(text)
+    : !truncated &&
+        meta.valueType === 'number' &&
+        typeof decoded.value === 'number' &&
+        Number.isFinite(decoded.value)
+      ? decoded.value
+      : !truncated &&
+          (meta.valueType === 'boolean' || meta.valueType === 'null') &&
+          (typeof decoded.value === 'boolean' || decoded.value === null)
+        ? decoded.value
+        : undefined;
   return {
     ok: true,
     engine,
     output: text,
-    resultValue: hasStructuredValue ? JSON.parse(text) : undefined,
+    resultValue,
     resultMeta: {
       ...meta,
       structuralTruncated: meta.structuralTruncated || caps.length > 0,

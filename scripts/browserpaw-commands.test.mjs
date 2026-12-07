@@ -163,6 +163,58 @@ test('every registered command is reachable in COMMAND_TOPICS help groups', () =
   assert.deepEqual(stale, []);
 });
 
+test('help topics separate downloads and context learning from read-only commands', () => {
+  assert.ok(COMMAND_TOPICS.act.includes('download'));
+  assert.ok(COMMAND_TOPICS.data.includes('downloads'));
+  assert.ok(!COMMAND_TOPICS.data.includes('download'));
+  assert.ok(COMMAND_TOPICS.read.includes('context memory'));
+  for (const name of [
+    'context clear',
+    'context learn start',
+    'context learn stop',
+    'context learn status',
+    'context learn run',
+    'context learn suggest',
+    'context learn promote',
+    'context learn clear',
+  ]) {
+    assert.ok(COMMAND_TOPICS.learn.includes(name), name);
+    assert.ok(!COMMAND_TOPICS.read.includes(name), name);
+  }
+  const read = commandHelp('read');
+  assert.match(read, /browserpaw context \[/);
+  assert.match(read, /context memory/);
+  assert.doesNotMatch(read, /context clear|context learn/);
+  const learn = commandHelp('learn');
+  assert.match(learn, /context clear/);
+  assert.match(learn, /context learn start/);
+  assert.match(learn, /context learn clear/);
+  assert.match(commandHelp('act'), /browserpaw download \[/);
+  assert.doesNotMatch(commandHelp('act'), /browserpaw downloads/);
+  assert.match(commandHelp('data'), /browserpaw downloads list/);
+  assert.doesNotMatch(commandHelp('data'), /browserpaw download \[/);
+});
+
+test('help topic aliases resolve singular and plural forms without accepting unknown topics', () => {
+  assert.equal(commandHelp('recipes'), commandHelp('recipe'));
+  assert.equal(commandHelp('tasks'), commandHelp('task'));
+  assert.equal(commandHelp('learning'), commandHelp('learn'));
+  for (const topic of ['chrome_navigate', 'recipez', 'taskss', 'learnings'])
+    assert.throws(() => commandHelp(topic), /Unknown help topic/);
+});
+
+test('help documents task defaults, version flags, and option caveats', () => {
+  assert.match(commandHelp(), /BROWSERPAW_TASK/);
+  assert.match(commandHelp(), /--version or -V/);
+  assert.match(
+    commandHelp('emulate'),
+    /--timezone and --locale are not supported by the extension/,
+  );
+  assert.match(commandHelp('download'), /--out FILE only applies with --url URL/);
+  assert.match(commandHelp('download'), /<ref> download returns its receipt/);
+  assert.match(commandHelp('status'), /--strict-build exits non-zero/);
+});
+
 test('parse errors never echo inline option values that may contain secrets', () => {
   const secret = 'SECRETVALUE';
   const cases = [

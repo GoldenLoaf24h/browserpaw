@@ -1,5 +1,8 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
+import { isIP, type LookupFunction } from 'node:net';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import {
   isCloudMetadataUrl,
   isPrivateOrLoopbackIp,
@@ -16,7 +19,14 @@ export const WEBFETCH_MAX_TIMEOUT_MS = 60_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 60_000;
-const CROSS_ORIGIN_STRIPPED_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization']);
+export const CROSS_ORIGIN_ALLOWED_HEADERS = new Set([
+  'accept',
+  'accept-language',
+  'accept-encoding',
+  'user-agent',
+  'cache-control',
+  'pragma',
+]);
 const LOCAL_HOSTNAME_SUFFIXES = ['.localhost', '.local', '.lan', '.internal', '.home.arpa'];
 
 function isPublicHostnameForFakeIp(hostname: string): boolean {
@@ -90,10 +100,10 @@ function normalizedHost(hostname: string): string {
     .replace(/\.+$/, '');
 }
 
-function withoutSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
+function crossOriginSafeHeaders(headers: Record<string, string>): Record<string, string> {
   const filtered: Record<string, string> = {};
   for (const [key, value] of Object.entries(headers)) {
-    if (!CROSS_ORIGIN_STRIPPED_HEADERS.has(key.toLowerCase())) filtered[key] = value;
+    if (CROSS_ORIGIN_ALLOWED_HEADERS.has(key.toLowerCase())) filtered[key] = value;
   }
   return filtered;
 }
@@ -140,9 +150,9 @@ async function assertSafeUrl(
   url: URL,
   lookupImpl: NonNullable<FetchDeps['lookupImpl']>,
   allowPrivateNetwork: boolean,
-): Promise<void> {
+): Promise<LookupAddress[]> {
   const hostname = assertStaticSafeUrl(url, allowPrivateNetwork);
-  if (allowPrivateNetwork || isIP(hostname) !== 0) return;
+  if (allowPrivateNetwork || isIP(hostname) !== 0) return [];
 
   let addresses: LookupAddress[];
   try {
@@ -168,6 +178,253 @@ async function assertSafeUrl(
       );
     }
   }
+  return addresses;
+}
+
+export function createPinnedLookup(addresses: readonly LookupAddress[]): LookupFunction {
+  const pinned = addresses.map(({ address, family }) => ({ address, family }));
+  return (_hostname, options, callback) => {
+    const requestedFamily =
+      typeof options === 'number'
+        ? options
+        : typeof options?.family === 'number'
+          ? options.family
+          : 0;
+    const matching =
+      requestedFamily === 4 || requestedFamily === 6
+        ? pinned.filter((entry) => entry.family === requestedFamily)
+        : pinned;
+    const wantAll = typeof options === 'object' && options !== null && options.all === true;
+    if (matching.length === 0) {
+      const error = Object.assign(new Error('No validated addresses available.'), {
+        code: 'ENOTFOUND',
+      });
+      if (wantAll) callback(error, []);
+      else callback(error, '', 0);
+      return;
+    }
+    if (wantAll) {
+      callback(
+        null,
+        matching.map(({ address, family }) => ({ address, family })),
+      );
+      return;
+    }
+    callback(null, matching[0].address, matching[0].family);
+  };
+}
+
+export interface NativeFetchResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: Uint8Array;
+}
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const wanted = name.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === wanted);
+}
+
+function nativeResponseHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (value === undefined) continue;
+    result[key] = Array.isArray(value) ? value.join(', ') : value;
+  }
+  return result;
+}
+
+function createAbortError(): Error {
+  const error = new Error('Operation aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function sizeLimitError(maxBytes: number): WebfetchError {
+  return new WebfetchError(`Response body exceeds the ${maxBytes}-byte limit.`, 'SIZE_LIMIT');
+}
+
+type DecompressionStream =
+  | ReturnType<typeof createGunzip>
+  | ReturnType<typeof createInflate>
+  | ReturnType<typeof createBrotliDecompress>;
+
+function decompressionStream(contentEncoding: string): DecompressionStream | undefined {
+  switch (contentEncoding.trim().toLowerCase()) {
+    case 'gzip':
+    case 'x-gzip':
+      return createGunzip();
+    case 'deflate':
+      return createInflate();
+    case 'br':
+      return createBrotliDecompress();
+    default:
+      return undefined;
+  }
+}
+
+export async function pinnedHttpFetch(
+  url: URL | string,
+  validatedAddresses: readonly LookupAddress[],
+  headers: Record<string, string>,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<NativeFetchResponse> {
+  const targetUrl = typeof url === 'string' ? new URL(url) : url;
+  const hostname = normalizedHost(targetUrl.hostname);
+  const requestHeaders = { ...headers };
+  if (!hasHeader(requestHeaders, 'accept-encoding')) {
+    requestHeaders['Accept-Encoding'] = 'gzip, deflate, br';
+  }
+
+  return new Promise<NativeFetchResponse>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(createAbortError());
+      return;
+    }
+
+    let request: http.ClientRequest | undefined;
+    let responseStream: http.IncomingMessage | undefined;
+    let decoder: DecompressionStream | undefined;
+    let settled = false;
+
+    const detachAbort = () => signal.removeEventListener('abort', onAbort);
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      detachAbort();
+      responseStream?.destroy();
+      decoder?.destroy();
+      request?.destroy();
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+    const succeed = (response: NativeFetchResponse) => {
+      if (settled) return;
+      settled = true;
+      detachAbort();
+      resolve(response);
+    };
+    const onAbort = () => fail(createAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const requestOptions: http.RequestOptions & { servername?: string } = {
+      agent: false,
+      protocol: targetUrl.protocol,
+      hostname,
+      port: targetUrl.port || undefined,
+      path: `${targetUrl.pathname}${targetUrl.search}`,
+      method: 'GET',
+      headers: requestHeaders,
+      lookup: validatedAddresses.length > 0 ? createPinnedLookup(validatedAddresses) : undefined,
+      ...(targetUrl.protocol === 'https:' && isIP(hostname) === 0 ? { servername: hostname } : {}),
+    };
+
+    const onResponse = (response: http.IncomingMessage) => {
+      responseStream = response;
+      response.on('error', fail);
+      const status = response.statusCode ?? 0;
+      const responseHeaders = nativeResponseHeaders(response.headers);
+      const location = headerValue(responseHeaders, 'location');
+      if (REDIRECT_STATUSES.has(status) && location) {
+        response.resume();
+        succeed({ status, headers: responseHeaders, body: new Uint8Array() });
+        response.destroy();
+        request?.destroy();
+        return;
+      }
+
+      const contentLength = parseContentLength(responseHeaders);
+      if (contentLength !== undefined && contentLength > maxBytes) {
+        fail(sizeLimitError(maxBytes));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let wireBytes = 0;
+      let outputBytes = 0;
+      const normalizedEncoding = headerValue(responseHeaders, 'content-encoding')
+        .trim()
+        .toLowerCase();
+      const shouldDecompress =
+        normalizedEncoding === 'gzip' ||
+        normalizedEncoding === 'x-gzip' ||
+        normalizedEncoding === 'deflate' ||
+        normalizedEncoding === 'br';
+      response.on('aborted', () => fail(new Error('Response stream was aborted.')));
+      response.on('close', () => {
+        if (!settled && !response.complete) fail(new Error('Response stream closed prematurely.'));
+      });
+
+      const appendOutput = (chunk: Buffer | string) => {
+        if (settled) return;
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        outputBytes += buffer.byteLength;
+        if (outputBytes > maxBytes) {
+          fail(sizeLimitError(maxBytes));
+          return;
+        }
+        chunks.push(buffer);
+      };
+      const complete = () =>
+        succeed({
+          status,
+          headers: responseHeaders,
+          body: Buffer.concat(chunks, outputBytes),
+        });
+
+      if (shouldDecompress) {
+        response.on('data', (chunk: Buffer) => {
+          if (settled || chunk.byteLength === 0) return;
+          wireBytes += chunk.byteLength;
+          if (wireBytes > maxBytes) {
+            fail(sizeLimitError(maxBytes));
+            return;
+          }
+          if (!decoder) {
+            decoder = decompressionStream(normalizedEncoding);
+            if (!decoder) {
+              appendOutput(chunk);
+              return;
+            }
+            decoder.on('data', appendOutput);
+            decoder.on('error', fail);
+            decoder.on('end', complete);
+            decoder.on('drain', () => {
+              if (!settled) response.resume();
+            });
+          }
+          if (!decoder.write(chunk)) response.pause();
+        });
+        response.on('end', () => {
+          if (settled) return;
+          if (decoder) decoder.end();
+          else complete();
+        });
+      } else {
+        response.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          wireBytes += chunk.byteLength;
+          if (wireBytes > maxBytes) {
+            fail(sizeLimitError(maxBytes));
+            return;
+          }
+          appendOutput(chunk);
+        });
+        response.on('end', complete);
+      }
+    };
+
+    try {
+      request =
+        targetUrl.protocol === 'https:'
+          ? https.request(requestOptions, onResponse)
+          : http.request(requestOptions, onResponse);
+      request.on('error', fail);
+      request.end();
+    } catch (error) {
+      fail(error);
+    }
+  });
 }
 
 function parseContentLength(headers: Record<string, string>): number | undefined {
@@ -250,7 +507,7 @@ export async function fetchWebPage(
   options: FetchWebPageOptions = {},
   deps: FetchDeps = {},
 ): Promise<FetchWebPageResult> {
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const fetchImpl = deps.fetchImpl;
   const lookupImpl = deps.lookupImpl ?? dnsLookup;
   const maxBytes = Math.max(
     1,
@@ -276,51 +533,122 @@ export async function fetchWebPage(
 
   try {
     for (;;) {
-      await assertSafeUrl(currentUrl, lookupImpl, allowPrivateNetwork);
-      let response: Response;
-      try {
-        response = await fetchImpl(currentUrl.href, {
-          method: 'GET',
-          redirect: 'manual',
-          headers: requestHeaders,
-          signal: timeout.signal,
-        });
-      } catch (error) {
+      if (timeout.signal.aborted) {
         if (timeout.timedOut() && !options.signal?.aborted) {
           throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
         }
-        if (error instanceof WebfetchError) throw error;
-        throw new WebfetchError(
-          `Fetch failed: ${error instanceof Error ? error.message : String(error)}`,
-          'FETCH_FAILED',
-        );
+        throw new WebfetchError('Fetch failed: Operation aborted', 'FETCH_FAILED');
       }
+      const validatedAddresses = await assertSafeUrl(currentUrl, lookupImpl, allowPrivateNetwork);
+      let status: number;
+      let headers: Record<string, string>;
+      let body: Uint8Array;
 
-      const headers = responseHeaders(response);
-      const location = headerValue(headers, 'location');
-      if (REDIRECT_STATUSES.has(response.status) && location) {
-        await response.body?.cancel().catch(() => {});
-        if (redirects >= WEBFETCH_MAX_REDIRECTS) {
+      if (fetchImpl) {
+        let response: Response;
+        try {
+          response = await fetchImpl(currentUrl.href, {
+            method: 'GET',
+            redirect: 'manual',
+            headers: requestHeaders,
+            signal: timeout.signal,
+          });
+        } catch (error) {
+          if (timeout.timedOut() && !options.signal?.aborted) {
+            throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
+          }
+          if (error instanceof WebfetchError) throw error;
           throw new WebfetchError(
-            `Too many redirects (maximum ${WEBFETCH_MAX_REDIRECTS}).`,
-            'TOO_MANY_REDIRECTS',
+            `Fetch failed: ${error instanceof Error ? error.message : String(error)}`,
+            'FETCH_FAILED',
           );
         }
-        let nextUrl: URL;
+
+        status = response.status;
+        headers = responseHeaders(response);
+        const location = headerValue(headers, 'location');
+        if (REDIRECT_STATUSES.has(status) && location) {
+          await response.body?.cancel().catch(() => {});
+          if (redirects >= WEBFETCH_MAX_REDIRECTS) {
+            throw new WebfetchError(
+              `Too many redirects (maximum ${WEBFETCH_MAX_REDIRECTS}).`,
+              'TOO_MANY_REDIRECTS',
+            );
+          }
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(location, currentUrl);
+          } catch {
+            throw new WebfetchError(`Invalid redirect target: ${location}`, 'INVALID_URL');
+          }
+          if (nextUrl.origin !== currentUrl.origin) {
+            requestHeaders = crossOriginSafeHeaders(requestHeaders);
+          }
+          currentUrl = nextUrl;
+          redirects++;
+          continue;
+        }
+
         try {
-          nextUrl = new URL(location, currentUrl);
-        } catch {
-          throw new WebfetchError(`Invalid redirect target: ${location}`, 'INVALID_URL');
+          body = await readBodyWithLimit(response, headers, maxBytes);
+        } catch (error) {
+          if (timeout.timedOut() && !options.signal?.aborted) {
+            throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
+          }
+          if (error instanceof WebfetchError) throw error;
+          throw new WebfetchError(
+            `Failed reading response body: ${error instanceof Error ? error.message : String(error)}`,
+            'FETCH_FAILED',
+          );
         }
-        if (nextUrl.origin !== currentUrl.origin) {
-          requestHeaders = withoutSensitiveHeaders(requestHeaders);
+      } else {
+        let nativeResponse: NativeFetchResponse;
+        try {
+          nativeResponse = await pinnedHttpFetch(
+            currentUrl,
+            validatedAddresses,
+            requestHeaders,
+            maxBytes,
+            timeout.signal,
+          );
+        } catch (error) {
+          if (timeout.timedOut() && !options.signal?.aborted) {
+            throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
+          }
+          if (error instanceof WebfetchError) throw error;
+          throw new WebfetchError(
+            `Fetch failed: ${error instanceof Error ? error.message : String(error)}`,
+            'FETCH_FAILED',
+          );
         }
-        currentUrl = nextUrl;
-        redirects++;
-        continue;
+
+        status = nativeResponse.status;
+        headers = nativeResponse.headers;
+        const location = headerValue(headers, 'location');
+        if (REDIRECT_STATUSES.has(status) && location) {
+          if (redirects >= WEBFETCH_MAX_REDIRECTS) {
+            throw new WebfetchError(
+              `Too many redirects (maximum ${WEBFETCH_MAX_REDIRECTS}).`,
+              'TOO_MANY_REDIRECTS',
+            );
+          }
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(location, currentUrl);
+          } catch {
+            throw new WebfetchError(`Invalid redirect target: ${location}`, 'INVALID_URL');
+          }
+          if (nextUrl.origin !== currentUrl.origin) {
+            requestHeaders = crossOriginSafeHeaders(requestHeaders);
+          }
+          currentUrl = nextUrl;
+          redirects++;
+          continue;
+        }
+        body = nativeResponse.body;
       }
 
-      if (response.status === 429 || response.status === 503) {
+      if (status === 429 || status === 503) {
         const parsed = parseRetryAfterMs(
           headerValue(headers, 'retry-after'),
           Date.now(),
@@ -332,21 +660,8 @@ export async function fetchWebPage(
         );
       }
 
-      let body: Uint8Array;
-      try {
-        body = await readBodyWithLimit(response, headers, maxBytes);
-      } catch (error) {
-        if (timeout.timedOut() && !options.signal?.aborted) {
-          throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
-        }
-        if (error instanceof WebfetchError) throw error;
-        throw new WebfetchError(
-          `Failed reading response body: ${error instanceof Error ? error.message : String(error)}`,
-          'FETCH_FAILED',
-        );
-      }
       return {
-        status: response.status,
+        status,
         finalUrl: currentUrl.href,
         contentType: headerValue(headers, 'content-type') || 'text/html',
         headers,

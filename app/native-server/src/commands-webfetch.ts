@@ -85,6 +85,6 @@ export async function dispatchWebfetch(
   return {
     content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
     structuredContent: result as unknown as Record<string, unknown>,
-    isError: false,
+    isError: !result.ok,
   };
 }

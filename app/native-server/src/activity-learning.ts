@@ -895,29 +895,50 @@ function mineSuggestions(store: LearningStore, now: number): LearningSuggestion[
   const byHost = new Map<string, LearningTrace[]>();
   for (const trace of Object.values(store.traces)) {
     if (!allowed.has(trace.host)) continue;
+    if (trace.broken) continue;
     if (trace.steps.length < MIN_PATTERN_STEPS) continue;
     const list = byHost.get(trace.host) ?? [];
     list.push(trace);
     byHost.set(trace.host, list);
   }
 
-  type Candidate = { host: string; steps: LearningStep[]; tasks: Set<string>; signature: string };
+  type Candidate = {
+    host: string;
+    steps: LearningStep[];
+    tasks: Set<string>;
+    signature: string;
+    latestUpdatedAtMs: number;
+  };
   const candidates: Candidate[] = [];
   for (const [host, traces] of byHost) {
-    const groups = new Map<string, { steps: LearningStep[]; tasks: Set<string> }>();
+    const groups = new Map<
+      string,
+      { steps: LearningStep[]; tasks: Set<string>; latestUpdatedAtMs: number }
+    >();
     for (const trace of traces) {
       const maxLength = Math.min(MAX_PATTERN_STEPS, trace.steps.length);
       for (let length = MIN_PATTERN_STEPS; length <= maxLength; length += 1) {
         const window = trace.steps.slice(0, length);
         const signature = JSON.stringify(window.map((step) => step.argv));
-        const group = groups.get(signature) ?? { steps: window, tasks: new Set<string>() };
+        const group = groups.get(signature) ?? {
+          steps: window,
+          tasks: new Set<string>(),
+          latestUpdatedAtMs: trace.updatedAtMs,
+        };
         group.tasks.add(trace.task);
+        group.latestUpdatedAtMs = Math.max(group.latestUpdatedAtMs, trace.updatedAtMs);
         groups.set(signature, group);
       }
     }
     for (const [signature, group] of groups) {
       if (group.tasks.size >= DISTINCT_TASK_THRESHOLD) {
-        candidates.push({ host, steps: group.steps, tasks: group.tasks, signature });
+        candidates.push({
+          host,
+          steps: group.steps,
+          tasks: group.tasks,
+          signature,
+          latestUpdatedAtMs: group.latestUpdatedAtMs,
+        });
       }
     }
   }
@@ -944,7 +965,7 @@ function mineSuggestions(store: LearningStore, now: number): LearningSuggestion[
     host: candidate.host,
     count: candidate.tasks.size,
     steps: candidate.steps.map(cloneStep),
-    createdAtMs: now,
+    createdAtMs: Math.min(candidate.latestUpdatedAtMs, now),
   }));
 }
 

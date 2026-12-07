@@ -40,7 +40,7 @@ import type { PageSettleResult } from 'chrome-mcp-shared';
  * tab is re-settled through the rAF-free readiness tier so it never blocks on
  * a throttled requestAnimationFrame loop.
  */
-async function computeBackgroundFillSettle(
+export async function computeBackgroundFillSettle(
   tabId: number,
   timeoutMs?: number,
 ): Promise<PageSettleResult | undefined> {
@@ -55,7 +55,7 @@ async function computeBackgroundFillSettle(
       settled: outcome.ready,
       durationMs: outcome.durationMs,
       mutationsObserved: outcome.mutations ?? 0,
-      networkSettled: true,
+      networkCheckSkipped: true,
       ...(outcome.skipped ? { unknown: true } : {}),
     } as PageSettleResult;
   } catch (err) {

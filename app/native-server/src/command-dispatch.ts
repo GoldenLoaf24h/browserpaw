@@ -22,15 +22,28 @@ export { CommandError, integer, parseTarget } from './command-utils';
 export { batchCommands } from './commands-batch';
 export { matchesUrlExpectation, type UrlExpectationMatch } from './commands-wait';
 
+export function ensureTextContentFallback(result: CallToolResult): CallToolResult {
+  if (
+    !Array.isArray(result.content) ||
+    result.content.length > 0 ||
+    result.structuredContent === undefined
+  )
+    return result;
+  return {
+    ...result,
+    content: [{ type: 'text', text: JSON.stringify(result.structuredContent) }],
+  };
+}
+
 export async function dispatchCommand(
   command: ParsedCommand,
   signal: AbortSignal,
   input?: unknown,
   preparedBatch?: ParsedCommand[],
 ): Promise<CallToolResult> {
-  const result = await dispatch(command, signal, input, preparedBatch);
+  const result = ensureTextContentFallback(await dispatch(command, signal, input, preparedBatch));
   if (!command.options.task || command.name.startsWith('recipe ')) return result;
-  return recordCompletedRecipeStep(command, result);
+  return ensureTextContentFallback(await recordCompletedRecipeStep(command, result));
 }
 
 async function dispatch(

@@ -128,6 +128,41 @@ describe('JavaScript execution outcome classification', () => {
     },
   );
 
+  it.each([
+    { label: 'number', value: 42, expected: 42, resultType: 'number' },
+    { label: 'boolean true', value: true, expected: true, resultType: 'boolean' },
+    { label: 'boolean false', value: false, expected: false, resultType: 'boolean' },
+    { label: 'null', value: null, expected: null, resultType: 'null' },
+  ])('keeps the $label primitive resultValue typed', async ({ value, expected, resultType }) => {
+    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, fn) => fn());
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({ result: { value } });
+
+    const result = await javascriptTool.execute({
+      code: 'return document.title;',
+      tabId: 42,
+    });
+    expect(result.isError).toBe(false);
+    const payload = JSON.parse((result.content[0] as { text: string }).text);
+
+    expect(payload.resultValue).toEqual(expected);
+    expect(payload.resultMeta).toMatchObject({ valueType: resultType });
+  });
+
+  it('does not parse JSON-looking strings into resultValue', async () => {
+    vi.spyOn(cdpSessionManager, 'withSession').mockImplementation(async (_tab, _owner, fn) => fn());
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({
+      result: { value: '{"name":"literal"}' },
+    });
+
+    const result = await javascriptTool.execute({ code: 'return document.title;', tabId: 42 });
+    expect(result.isError).toBe(false);
+    const payload = JSON.parse((result.content[0] as { text: string }).text);
+
+    expect(payload.result).toBe('{"name":"literal"}');
+    expect(payload.resultValue).toBeUndefined();
+    expect(payload.resultMeta).toMatchObject({ valueType: 'string' });
+  });
+
   it('encodes the actual CDP expression result and reports observed URL changes', async () => {
     let currentUrl = tab.url;
     vi.spyOn(chrome.tabs, 'get').mockImplementation(async () => ({ ...tab, url: currentUrl }));
@@ -934,9 +969,9 @@ describe('snapshot index bridge across the execution world (PR6 comment 43103226
   it('charges bridge setup to the tool deadline instead of granting a fresh one', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     try {
-      const cdp = vi.spyOn(cdpSessionManager, 'withSession').mockRejectedValue(
-        new Error('Another debugger is already attached to this target'),
-      );
+      const cdp = vi
+        .spyOn(cdpSessionManager, 'withSession')
+        .mockRejectedValue(new Error('Another debugger is already attached to this target'));
       // The bridge injection never settles, as with an open native dialog; the
       // evaluation itself would answer at once if it ever ran.
       executeScript.mockImplementation((opts: { args?: unknown[] }) =>

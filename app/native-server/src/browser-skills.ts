@@ -135,12 +135,9 @@ const stable = (value: unknown): string =>
   );
 
 export interface SkillFindDiagnostic {
-  strategy: 'exact' | 'semantic' | 'keyword' | 'none';
+  strategy: 'exact' | 'keyword' | 'none';
   status?: 'matched' | 'none' | 'ambiguous' | 'unavailable' | 'cancelled' | 'exact';
   matchedId?: string;
-  confidence?: number;
-  probabilities?: Record<string, number>;
-  model?: string;
   reason?: string;
 }
 
@@ -331,13 +328,29 @@ function expandUrl(template: string, inputs: JsonObject): string {
   });
 }
 
+/**
+ * Single source of truth for declared-domain matching. A hostname matches a declared
+ * domain when it is that exact domain or a true subdomain of it. Pseudo-suffixes such as
+ * `evil-example.com` for a declared `example.com` must never match.
+ */
+export function matchesDeclaredDomain(hostname: string, domains: readonly string[]): boolean {
+  const normalize = (value: string): string => value.trim().toLowerCase().replace(/\.+$/, '');
+  const host = normalize(hostname);
+  if (!host) return false;
+  return domains.some((domain) => {
+    const declared = normalize(domain);
+    if (!declared) return false;
+    return host === declared || host.endsWith(`.${declared}`);
+  });
+}
+
 function assertDomain(url: string, definition: SkillDefinition): void {
   const parsed = new URL(url);
   if (
     !['http:', 'https:'].includes(parsed.protocol) ||
     parsed.username ||
     parsed.password ||
-    !definition.domains.includes(parsed.hostname)
+    !matchesDeclaredDomain(parsed.hostname, definition.domains)
   ) {
     throw new SkillContractError('Skill URL must match an explicitly declared HTTP(S) domain');
   }
@@ -610,14 +623,9 @@ export class BrowserSkillStore {
     }
 
     // Do not catch invalid URL: let new URL throw explicitly
-    const hostname = new URL(url).hostname.toLowerCase();
+    const hostname = new URL(url).hostname;
 
-    const matching = this.list().filter((item) =>
-      item.domains.some((domain) => {
-        const normalized = domain.toLowerCase();
-        return hostname === normalized || hostname.endsWith(`.${normalized}`);
-      }),
-    );
+    const matching = this.list().filter((item) => matchesDeclaredDomain(hostname, item.domains));
     if (matching.length === 0) {
       return [];
     }

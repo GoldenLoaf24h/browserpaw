@@ -57,7 +57,8 @@ export const COMMANDS = {
   },
   status: {
     usage: 'status [--extension-dir DIR] [--strict-build]',
-    summary: 'Show local host and extension connection and build identity.',
+    summary:
+      'Show local host and extension connection and build identity. --strict-build exits non-zero when the build fingerprint is unavailable or does not match.',
     ...metadata({}, { 'extension-dir': 'value', 'strict-build': 'flag' }),
   },
   doctor: {
@@ -350,7 +351,8 @@ export const COMMANDS = {
   },
   download: {
     usage: 'download [TARGET] [--url URL] [--out DIR] [--timeout MS]',
-    summary: 'Trigger and wait for a verified download from this page.',
+    summary:
+      'Trigger and wait for a verified download from this page. --out FILE only applies with --url URL; a <ref> download returns its receipt without a destination path.',
     ...metadata(
       { task: true, tab: true, frame: true },
       { url: 'value', out: 'value', timeout: 'value' },
@@ -963,7 +965,17 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
 export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
   install: ['setup', 'status', 'doctor', 'uninstall'],
   page: ['tabs', 'tab', 'window', 'group', 'open', 'nav'],
-  read: ['observe', 'text', 'context', 'webfetch', 'websearch', 'find', 'screenshot', 'wait'],
+  read: [
+    'observe',
+    'text',
+    'context',
+    'context memory',
+    'webfetch',
+    'websearch',
+    'find',
+    'screenshot',
+    'wait',
+  ],
   act: [
     'click',
     'fill',
@@ -977,13 +989,34 @@ export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
     'dismiss',
     'ask-human',
     'batch',
+    'download',
   ],
-  data: ['history', 'bookmark', 'download', 'downloads', 'storage', 'cookies'],
+  data: ['history', 'bookmark', 'downloads', 'storage', 'cookies'],
   debug: ['console', 'network', 'perf', 'emulate', 'pdf', 'eval', 'fetch', 'cdp'],
   task: ['task'],
   recipe: ['recipe'],
+  learn: [
+    'context clear',
+    'context learn start',
+    'context learn stop',
+    'context learn status',
+    'context learn run',
+    'context learn suggest',
+    'context learn promote',
+    'context learn clear',
+  ],
 };
 const commandTopics = COMMAND_TOPICS;
+const helpTopicAliases: Readonly<Record<string, string>> = {
+  recipes: 'recipe',
+  tasks: 'task',
+  learning: 'learn',
+};
+const explicitlyAssignedCommands = new Set(
+  Object.values(COMMAND_TOPICS)
+    .flat()
+    .filter((entry) => Object.prototype.hasOwnProperty.call(COMMANDS, entry)),
+);
 
 const exitHelp =
   'Exit codes: 0 success, 1 failure, 2 usage error, 3 disconnected, 4 outcome unknown. Observe before acting again after exit 4.';
@@ -1152,10 +1185,9 @@ export function searchCommands(query: string) {
 
 export function commandHelp(topic?: string): string {
   if (topic === 'targets') return TARGET_HELP;
-  if (topic === 'recipes')
-    return 'Learned skills and recipes live under ~/.browserpaw. Use recipe find to match by intent or URL, recipe record start --task ID to opt into recording, and recipe record --task ID --id NAME to save the recording. Use recipe lint to check definitions offline, recipe validate ID key=value to activate a read-only candidate, and recipe run ID key=value to execute it.';
-  if (topic && isCommand(topic)) {
-    const spec = commandSpec(topic);
+  const resolvedTopic = topic ? (helpTopicAliases[topic] ?? topic) : undefined;
+  if (resolvedTopic && isCommand(resolvedTopic)) {
+    const spec = commandSpec(resolvedTopic);
     const common = [
       ...(spec.context.task ? ['--task ID'] : []),
       ...(spec.context.tab ? ['--tab ID'] : []),
@@ -1167,22 +1199,26 @@ export function commandHelp(topic?: string): string {
     return [
       `browserpaw ${spec.usage}`,
       spec.summary,
-      topic === 'search'
+      resolvedTopic === 'search'
         ? 'Returns 8 matches by default. Use --limit 1–50 to change the count, --json for structured results, and -- before an option used as a keyword.'
-        : `Common options: ${common}`,
+        : resolvedTopic === 'emulate'
+          ? '--timezone and --locale are not supported by the extension and are ignored in extension mode.'
+          : `Common options: ${common}`,
       exitHelp,
-      ...(examples[topic] ?? []).map((example) => `Example: browserpaw ${example}`),
+      ...(examples[resolvedTopic] ?? []).map((example) => `Example: browserpaw ${example}`),
     ].join('\n');
   }
-  if (topic) {
-    const members = Object.prototype.hasOwnProperty.call(commandTopics, topic)
-      ? commandTopics[topic]
+  if (resolvedTopic) {
+    const members = Object.prototype.hasOwnProperty.call(commandTopics, resolvedTopic)
+      ? commandTopics[resolvedTopic]
       : undefined;
-    const group = Object.entries(COMMANDS).filter(([name]) =>
-      members
-        ? members.includes(name) || members.includes(name.split(' ')[0])
-        : name.startsWith(topic + ' '),
-    );
+    const group = Object.entries(COMMANDS).filter(([name]) => {
+      if (!members) return name.startsWith(resolvedTopic + ' ');
+      return (
+        members.includes(name) ||
+        (members.includes(name.split(' ')[0]) && !explicitlyAssignedCommands.has(name))
+      );
+    });
     if (group.length)
       return group.map(([, spec]) => `browserpaw ${spec.usage}\n  ${spec.summary}`).join('\n');
     throw new Error(`Unknown help topic ${topic}.`);
@@ -1192,6 +1228,8 @@ export function commandHelp(topic?: string): string {
     'Run browserpaw status to verify the connection, or browserpaw setup to install.',
     'Workflow: task start → open --task ID → observe --task ID → act → verify → task finish --task ID.',
     'Use --tab ID to select an existing tab, or --task ID for a task page. For scripts, use --json and read the command result under data.',
+    'Set BROWSERPAW_TASK=ID to use a task page by default for page commands.',
+    'Run browserpaw --version or -V to print the CLI version.',
     'Long commands print a stage heartbeat to stderr after 5 seconds. Pass --progress to start after 1 second, or --quiet to suppress it.',
     exitHelp,
     'Run browserpaw search KEYWORD to find commands by name, purpose, or option.',

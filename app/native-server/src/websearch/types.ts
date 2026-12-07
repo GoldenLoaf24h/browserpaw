@@ -24,6 +24,7 @@ export type WebsearchErrorCode =
   | 'HTTP_ERROR'
   | 'PARSE_ERROR'
   | 'NO_RESULTS'
+  | 'CIRCUIT_OPEN'
   | 'ALL_PROVIDERS_FAILED';
 
 export class WebsearchProviderError extends Error {
@@ -79,6 +80,8 @@ export interface WebsearchProviderAttempt {
   resultCount?: number;
   code?: WebsearchErrorCode;
   reason?: string;
+  retryAfterMs?: number;
+  note?: string;
   durationMs: number;
 }
 
@@ -126,6 +129,10 @@ export interface WebsearchResult {
   error?: string;
   code?: WebsearchErrorCode;
   escalation?: WebfetchEscalation;
+  partial?: boolean;
+  fetchFailures?: number;
+  aborted?: boolean;
+  cached?: boolean;
 }
 
 export interface WebsearchDeps extends FetchDeps {
@@ -138,4 +145,9 @@ export interface WebsearchDeps extends FetchDeps {
   now?: () => number;
   homeDir?: string;
   siteMemory?: false;
+  disableCache?: boolean;
+  enableRuntimeCache?: boolean;
+  disableCircuitBreaker?: boolean;
+  enableCircuitBreaker?: boolean;
+  totalFetchBudgetMs?: number;
 }

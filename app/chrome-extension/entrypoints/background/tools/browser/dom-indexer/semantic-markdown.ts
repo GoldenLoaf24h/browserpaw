@@ -473,15 +473,24 @@ export function inPageExtractMarkdown(includeLinks = true, fit = false): string 
           (c) => c.tagName.toLowerCase() === 'td' || c.tagName.toLowerCase() === 'th',
         );
         if (cells.length === 0) return '';
-        const rowStr =
-          '| ' +
-          cells.map((c) => (c.textContent || '').trim().replace(/\|/g, '\\|')).join(' | ') +
-          ' |';
+        const expandedCells: string[] = [];
+        for (const cell of cells) {
+          const cellText = (cell.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .replace(/\|/g, '\\|');
+          expandedCells.push(cellText);
+          const colspan = Number(cell.getAttribute('colspan'));
+          if (Number.isInteger(colspan) && colspan >= 2 && colspan <= 20) {
+            for (let extra = 1; extra < colspan; extra++) expandedCells.push('');
+          }
+        }
+        const rowStr = '| ' + expandedCells.join(' | ') + ' |';
         const isHeaderRow =
           cells.every((c) => c.tagName.toLowerCase() === 'th') ||
           el.parentElement?.tagName.toLowerCase() === 'thead';
         if (isHeaderRow) {
-          const sep = '| ' + cells.map(() => '---').join(' | ') + ' |';
+          const sep = '| ' + expandedCells.map(() => '---').join(' | ') + ' |';
           return `\n${rowStr}\n${sep}`;
         }
         return `\n${rowStr}`;
@@ -510,22 +519,74 @@ export function inPageExtractMarkdown(includeLinks = true, fit = false): string 
   const rawSource: Node = fit ? fitRoot : (document.body as Node);
   const raw = rawSource ? serializeNode(rawSource) : '';
 
-  // Apply light SPA JSON blob cleanup mirroring browser-use
-  const processed = raw
-    .replace(/`\{["\w].*?\}`/gs, '')
-    .replace(/\{"\$type":[^}]{100,}\}/g, '')
-    .replace(/\{"[^"]{5,}":\{[^}]{100,}\}/g, '');
+  const hasNaturalLanguageOutsideJson = (line: string): boolean => {
+    const withoutStrings = line.replace(/"(?:\\.|[^"\\])*"/g, ' ');
+    const words = withoutStrings
+      .replace(/[^A-Za-z\u3400-\u9fff]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    return words.join('').length >= 20 && words.length >= 3;
+  };
 
-  const lines = processed.split('\n');
-  const filteredLines: string[] = [];
-  for (const line of lines) {
+  const isSpaNoiseLine = (line: string): boolean => {
     const trimmed = line.trim();
-    if (trimmed.length > 100 && (trimmed.startsWith('{') || trimmed.startsWith('{"'))) {
+    if (trimmed.length <= 100) return false;
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
       try {
-        JSON.parse(trimmed);
-        continue;
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') return true;
       } catch {}
     }
+    const hydrationMarker = /"\$type"\s*:/.test(trimmed) || /"__NEXT_DATA__"\s*:/.test(trimmed);
+    const jsonStateShape = /"\w+"\s*:/.test(trimmed) && /[{}[\]]/.test(trimmed);
+    if (
+      (hydrationMarker || jsonStateShape) &&
+      !hasNaturalLanguageOutsideJson(trimmed) &&
+      (trimmed.startsWith('{') || trimmed.startsWith('['))
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const fencePattern = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+  let fenceChar = '';
+  let fenceLength = 0;
+  let inFence = false;
+  const filteredLines: string[] = [];
+  let previousBlankOutsideFence = false;
+  for (const line of raw.split('\n')) {
+    if (inFence) {
+      filteredLines.push(line);
+      const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (closing && closing[1][0] === fenceChar && closing[1].length >= fenceLength) {
+        inFence = false;
+        fenceChar = '';
+        fenceLength = 0;
+      }
+      continue;
+    }
+
+    const opening = fencePattern.exec(line);
+    if (opening && (opening[1][0] === '~' || !opening[2].includes('`'))) {
+      inFence = true;
+      fenceChar = opening[1][0];
+      fenceLength = opening[1].length;
+      filteredLines.push(line);
+      previousBlankOutsideFence = false;
+      continue;
+    }
+
+    if (isSpaNoiseLine(line)) continue;
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (previousBlankOutsideFence) continue;
+      previousBlankOutsideFence = true;
+      filteredLines.push('');
+      continue;
+    }
+    previousBlankOutsideFence = false;
     filteredLines.push(line.trimEnd());
   }
 
@@ -533,8 +594,9 @@ export function inPageExtractMarkdown(includeLinks = true, fit = false): string 
     delete (window as any).__mcpFitNoise__;
   } catch {}
 
-  return filteredLines
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  let start = 0;
+  let end = filteredLines.length;
+  while (start < end && filteredLines[start].trim() === '') start++;
+  while (end > start && filteredLines[end - 1].trim() === '') end--;
+  return filteredLines.slice(start, end).join('\n');
 }

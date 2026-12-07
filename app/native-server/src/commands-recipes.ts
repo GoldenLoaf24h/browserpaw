@@ -182,7 +182,7 @@ export async function dispatchRecipe(
       }
     }
     case 'recipe patch': {
-      argumentCount(command, 3, Infinity);
+      argumentCount(command, 2, Infinity);
       const stepIndex = options.step;
       const homeDir = browserPawHome();
       if (typeof stepIndex !== 'string' || !/^\d+$/.test(stepIndex)) {
@@ -376,6 +376,9 @@ export async function dispatchRecipe(
         removedKind = 'skill';
       }
       if (hadCandidate && removedKind === 'skill') removeSavedRecipe(first, homeDir, true);
+      if (removedKind === undefined) {
+        throw new CommandError(`Recipe or skill ${first} was not found.`);
+      }
       const routing = syncLearnedRouting(homeDir);
       return {
         content: [],

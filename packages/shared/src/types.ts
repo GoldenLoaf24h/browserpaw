@@ -187,6 +187,8 @@ export interface PageSettleResult {
   mutationsObserved: number;
   /** True when network requests reached quiescence during wait */
   networkSettled?: boolean;
+  /** True when network quiescence checks were intentionally skipped (e.g. background fast path) */
+  networkCheckSkipped?: boolean;
   /** Details of active confirmation trap dialog detected during settle, if any */
   confirmationTrap?: { detected: boolean; title?: string };
 }
