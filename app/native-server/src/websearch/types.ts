@@ -1,5 +1,6 @@
 import type { FetchDeps } from '../webfetch/fetch';
 import type {
+  WebfetchDeps,
   WebfetchEscalation,
   WebfetchResult,
   WebfetchRunOptions,
@@ -108,6 +109,7 @@ export interface WebsearchRunOptions {
   format?: WebsearchFetchFormat;
   timeoutMs?: number;
   noThrottle?: boolean;
+  noMemory?: boolean;
 }
 
 export interface WebsearchResult {
@@ -130,8 +132,10 @@ export interface WebsearchDeps extends FetchDeps {
   runWebfetch?: (
     options: WebfetchRunOptions,
     signal: AbortSignal,
-    deps?: FetchDeps,
+    deps?: WebfetchDeps,
   ) => Promise<WebfetchResult>;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
+  homeDir?: string;
+  siteMemory?: false;
 }

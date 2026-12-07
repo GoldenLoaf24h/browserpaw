@@ -9,6 +9,8 @@
     "bookmark rm",
     "bookmark search",
     "bookmark tree",
+    "context clear",
+    "context memory",
     "cookies list",
     "cookies rm",
     "cookies set",
@@ -146,6 +148,7 @@
     "upload-kbps",
     "url",
     "user-agent",
+    "verdict",
     "viewport",
     "width",
     "window"
@@ -190,7 +193,9 @@
     "media",
     "mobile",
     "no-background",
+    "no-browser",
     "no-exceptions",
+    "no-memory",
     "no-skill",
     "no-throttle",
     "observe",
@@ -275,6 +280,22 @@
       "no-exceptions": false,
       "tab": true,
       "task": true
+    },
+    "context": {
+      "help": false,
+      "json": false,
+      "limit": true,
+      "no-browser": false,
+      "tab": true,
+      "task": true
+    },
+    "context clear": { "domain": true, "help": false, "json": false, "yes": false },
+    "context memory": {
+      "domain": true,
+      "help": false,
+      "json": false,
+      "limit": true,
+      "verdict": true
     },
     "cookies list": {
       "domain": true,
@@ -645,6 +666,7 @@
       "help": false,
       "json": false,
       "max-chars": true,
+      "no-memory": false,
       "no-throttle": false,
       "raw": false,
       "timeout": true
@@ -657,6 +679,7 @@
       "json": false,
       "lang": true,
       "limit": true,
+      "no-memory": false,
       "no-throttle": false,
       "provider": true,
       "site": true,

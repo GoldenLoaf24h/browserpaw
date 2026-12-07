@@ -38,7 +38,14 @@ describe('wave4 site-policy listings', () => {
             focused: true,
             state: 'normal',
             tabs: [
-              { id: 10, url: allowedUrl, title: 'Allowed page', active: true },
+              {
+                id: 10,
+                url: allowedUrl,
+                title: 'Allowed page',
+                active: true,
+                groupId: 42,
+                pinned: true,
+              },
               { id: 11, url: deniedUrl, title: 'Denied page', active: false },
               { id: 12, url: '', title: 'Blank', active: false },
             ],
@@ -58,7 +65,12 @@ describe('wave4 site-policy listings', () => {
     const payload = textPayload(await windowTool.execute({}, { agentSitePolicy: allowlist }));
     expect(payload.tabCount).toBe(1);
     expect(payload.windows[0].tabs).toHaveLength(1);
-    expect(payload.windows[0].tabs[0]).toMatchObject({ tabId: 10, url: allowedUrl });
+    expect(payload.windows[0].tabs[0]).toMatchObject({
+      tabId: 10,
+      url: allowedUrl,
+      groupId: 42,
+      pinned: true,
+    });
     expect(JSON.stringify(payload)).not.toContain('denied.test');
     expect(JSON.stringify(payload)).not.toContain('Denied page');
   });

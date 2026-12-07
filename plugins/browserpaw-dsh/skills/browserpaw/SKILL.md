@@ -17,7 +17,7 @@ Save or repair repeatable workflows as candidates, then validate read-only steps
 
 ## Fast Web Research (No Browser)
 
-For public search or reading without cookies or UI interaction, use `browserpaw websearch QUERY --fetch 3 --json` or `browserpaw webfetch URL --json` before opening tabs; escalate to a browser `task` only for `fallbackUrls`, anti-bot/JS pages, or logged-in interaction. See [web research](references/web-research.md).
+For public search or reading without cookies or UI interaction, use `browserpaw websearch QUERY --fetch 3 --json` or `browserpaw webfetch URL --json` before opening tabs; escalate to a browser `task` only for `fallbackUrls`, anti-bot/JS pages, or logged-in interaction. Use `browserpaw context --json` to inspect active/related tabs, local tasks, frequent domains, matching recipes, and site memory in one call. See [web research](references/web-research.md).
 
 ## Interactive Browser Tasks
 

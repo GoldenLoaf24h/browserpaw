@@ -254,14 +254,29 @@ describe('Native management backend', () => {
         ok: true,
         domain: 'example.com',
       });
+      appendEventLog({
+        type: 'command_completed',
+        command: 'context',
+        ok: true,
+      });
+      appendEventLog({
+        type: 'command_completed',
+        command: 'context memory',
+        ok: true,
+      });
+      appendEventLog({
+        type: 'command_completed',
+        command: 'context clear',
+        ok: true,
+      });
 
       const summary = JSON.parse(
         fs.readFileSync(path.join(homeDir, 'logs', 'telemetry-summary.json'), 'utf8'),
       ) as Record<string, any>;
-      expect(summary.categories).toMatchObject({ observe: 2, interact: 0, recipes: 0, tasks: 0 });
-      expect(summary.totalCommands).toBe(2);
-      expect(summary.successfulCommands).toBe(2);
-      expect(summary.estimatedSecondsSaved).toBe(24);
+      expect(summary.categories).toMatchObject({ observe: 5, interact: 0, recipes: 0, tasks: 0 });
+      expect(summary.totalCommands).toBe(5);
+      expect(summary.successfulCommands).toBe(5);
+      expect(summary.estimatedSecondsSaved).toBe(60);
       expect(summary.domainCounts).toEqual([
         { domain: 'docs.python.org', count: 1 },
         { domain: 'example.com', count: 1 },

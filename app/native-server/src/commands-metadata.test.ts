@@ -97,4 +97,23 @@ describe('structured command metadata', () => {
     expect(searchCommands('截图')[0]?.name).toBe('screenshot');
     expect(searchCommands('screenshot')[0]?.name).toBe('screenshot');
   });
+
+  it('validates context command metadata and bilingual discovery', () => {
+    expect(commandContext('context')).toEqual({ task: true, tab: true });
+    expect(commandContext('context memory')).toEqual({});
+    expect(commandContext('context clear')).toEqual({});
+    expect(() => parseCommand(['context', '--frame', '0'])).toThrow('does not accept --frame');
+    expect(() => parseCommand(['context', 'memory', '--tab', '12'])).toThrow(
+      'does not accept --tab',
+    );
+    expect(() => parseCommand(['context', 'clear', '--task', 'abc'])).toThrow(
+      'does not accept --task',
+    );
+    expect(
+      parseCommand(['webfetch', 'https://example.com', '--no-memory']).options['no-memory'],
+    ).toBe(true);
+    expect(parseCommand(['websearch', 'test', '--no-memory']).options['no-memory']).toBe(true);
+    expect(searchCommands('context awareness')[0]?.name).toBe('context');
+    expect(searchCommands('站点记忆').some((item) => item.name === 'context memory')).toBe(true);
+  });
 });

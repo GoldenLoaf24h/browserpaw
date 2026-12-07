@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { parseCommand } from 'chrome-mcp-shared';
 import { dispatchCommand } from '../command-dispatch';
+import { recordSiteOutcome } from '../site-memory';
 import { WebfetchError } from '../webfetch/fetch';
 import type { WebfetchResult } from '../webfetch';
 import { resetThrottleRegistry } from '../webfetch/throttle-registry';
@@ -726,6 +730,7 @@ describe('websearch dispatch integration and option validation', () => {
         '--timeout',
         '8000',
         '--no-throttle',
+        '--no-memory',
       ]),
       new AbortController().signal,
     );
@@ -743,6 +748,7 @@ describe('websearch dispatch integration and option validation', () => {
         format: 'text',
         timeoutMs: 8000,
         noThrottle: true,
+        noMemory: true,
       },
       expect.any(AbortSignal),
     );
@@ -789,5 +795,83 @@ describe('websearch dispatch integration and option validation', () => {
     await expect(dispatchCommand(parseCommand(argv), new AbortController().signal)).rejects.toThrow(
       expectedError,
     );
+  });
+
+  it('short-circuits remembered browser_required hosts in websearch --fetch unless --no-memory is set', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-websearch-memory-'));
+    try {
+      recordSiteOutcome(
+        {
+          hostOrUrl: 'blocked.example.test',
+          verdict: 'browser_required',
+          code: 'BROWSER_FALLBACK',
+          vendor: 'Cloudflare',
+          httpStatus: 403,
+          reason: 'Cloudflare challenge.',
+        },
+        { homeDir },
+      );
+      const rss = `<?xml version="1.0"?><rss><channel>
+        <item><title>Blocked Page</title><link>https://blocked.example.test/doc</link><description>Protected</description></item>
+        <item><title>Open Page</title><link>https://open.example.test/doc</link><description>Public</description></item>
+      </channel></rss>`;
+      const fetchImpl = fetchMock(async () =>
+        makeResponse(rss, 200, { 'content-type': 'application/xml' }),
+      );
+      const runWebfetch = jest.fn(async (opts: { url: string }) => ({
+        ok: true,
+        url: opts.url,
+        finalUrl: opts.url,
+        status: 200,
+        contentType: 'text/html',
+        title: 'Fetched Title',
+        format: 'markdown' as const,
+        tier: 'readability' as const,
+        content: 'Clean extracted content.',
+        bytes: 24,
+        truncated: false,
+        redirects: 0,
+        durationMs: 12,
+      }));
+
+      const cached = await websearchModule.runWebsearch(
+        { query: 'test memory', provider: 'bing', fetchCount: 2 },
+        new AbortController().signal,
+        { fetchImpl, lookupImpl: publicLookup, runWebfetch, homeDir },
+      );
+      expect(cached.ok).toBe(true);
+      expect(cached.fetchedCount).toBe(1);
+      expect(runWebfetch).toHaveBeenCalledTimes(1);
+      expect(runWebfetch).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'https://open.example.test/doc', noMemory: false }),
+        expect.any(AbortSignal),
+        expect.anything(),
+      );
+      expect(cached.fallbackUrls).toEqual([
+        expect.objectContaining({
+          url: 'https://blocked.example.test/doc',
+          code: 'BROWSER_FALLBACK',
+        }),
+      ]);
+      expect(cached.results[0].fetched?.escalation?.fromMemory).toBe(true);
+      expect(cached.results[0].fetched?.durationMs).toBe(0);
+
+      runWebfetch.mockClear();
+      const bypassed = await websearchModule.runWebsearch(
+        { query: 'test memory', provider: 'bing', fetchCount: 2, noMemory: true },
+        new AbortController().signal,
+        { fetchImpl, lookupImpl: publicLookup, runWebfetch, homeDir },
+      );
+      expect(bypassed.fetchedCount).toBe(2);
+      expect(bypassed.fallbackUrls).toEqual([]);
+      expect(runWebfetch).toHaveBeenCalledTimes(2);
+      expect(runWebfetch).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'https://blocked.example.test/doc', noMemory: true }),
+        expect.any(AbortSignal),
+        expect.anything(),
+      );
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
   });
 });

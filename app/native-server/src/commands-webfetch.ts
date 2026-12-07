@@ -57,6 +57,7 @@ export async function dispatchWebfetch(
         ...(headers === undefined ? {} : { headers }),
         raw: command.options.raw === true,
         noThrottle: command.options['no-throttle'] === true,
+        noMemory: command.options['no-memory'] === true,
       },
       signal,
     );

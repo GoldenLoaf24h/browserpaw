@@ -106,11 +106,7 @@ function responseHeaders(response: Response): Record<string, string> {
   return headers;
 }
 
-async function assertSafeUrl(
-  url: URL,
-  lookupImpl: NonNullable<FetchDeps['lookupImpl']>,
-  allowPrivateNetwork: boolean,
-): Promise<void> {
+export function assertStaticSafeUrl(url: URL, allowPrivateNetwork = false): string {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new WebfetchError(
       `Unsupported URL scheme "${url.protocol}". Only http: and https: are allowed.`,
@@ -120,10 +116,9 @@ async function assertSafeUrl(
   if (isRestrictedChromeUrl(url.href) || isCloudMetadataUrl(url.href)) {
     throw new WebfetchError(`Restricted URL rejected: ${url.href}`, 'RESTRICTED_URL');
   }
-  if (allowPrivateNetwork) return;
-
   const hostname = normalizedHost(url.hostname);
   if (!hostname) throw new WebfetchError('URL has no hostname.', 'INVALID_URL');
+  if (allowPrivateNetwork) return hostname;
   if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
     throw new WebfetchError(
       `Private, loopback, or link-local address rejected: ${hostname}`,
@@ -137,8 +132,17 @@ async function assertSafeUrl(
         'PRIVATE_NETWORK',
       );
     }
-    return;
   }
+  return hostname;
+}
+
+async function assertSafeUrl(
+  url: URL,
+  lookupImpl: NonNullable<FetchDeps['lookupImpl']>,
+  allowPrivateNetwork: boolean,
+): Promise<void> {
+  const hostname = assertStaticSafeUrl(url, allowPrivateNetwork);
+  if (allowPrivateNetwork || isIP(hostname) !== 0) return;
 
   let addresses: LookupAddress[];
   try {

@@ -46,6 +46,9 @@ const withoutPage = new Set([
   'doctor',
   'webfetch',
   'websearch',
+  'context',
+  'context memory',
+  'context clear',
 ]);
 
 export function createCommandContext(command: ParsedCommand, signal: AbortSignal): CommandContext {

@@ -1,10 +1,13 @@
 import { SNAPSHOT_TEXT_MAX_BYTES, parseRetryAfterMs } from 'chrome-mcp-shared';
+import { browserPawHome } from '../learned-recipes';
+import { buildSiteMemoryEscalation, lookupSiteMemory, recordSiteOutcome } from '../site-memory';
 import { detectAntiBotChallenge, detectJsShellEscalation, type AntiBotCode } from './anti-bot';
 import {
   WEBFETCH_DEFAULT_TIMEOUT_MS,
   WEBFETCH_MAX_BYTES,
   WEBFETCH_MAX_TIMEOUT_MS,
   WebfetchError,
+  assertStaticSafeUrl,
   fetchWebPage,
   type FetchDeps,
 } from './fetch';
@@ -20,6 +23,7 @@ export interface WebfetchOptions {
   raw?: boolean;
   headers?: Record<string, string>;
   noThrottle?: boolean;
+  noMemory?: boolean;
 }
 
 export interface WebfetchRunOptions extends WebfetchOptions {
@@ -33,6 +37,7 @@ export interface WebfetchEscalation {
   reason: string;
   suggestedCommand: string;
   retryAfterMs?: number;
+  fromMemory?: boolean;
 }
 
 export interface WebfetchResult {
@@ -55,7 +60,27 @@ export interface WebfetchResult {
   escalation?: WebfetchEscalation;
 }
 
-export type WebfetchDeps = FetchDeps;
+export interface WebfetchDeps extends FetchDeps {
+  homeDir?: string;
+  now?: () => number;
+  siteMemory?: false;
+}
+
+export function resolveSiteMemoryHome(deps: WebfetchDeps): string | undefined {
+  if (deps.siteMemory === false) return undefined;
+  if (deps.homeDir) return deps.homeDir;
+  if (process.env.BROWSERPAW_HOME) return process.env.BROWSERPAW_HOME;
+  if (deps.fetchImpl || deps.lookupImpl) return undefined;
+  return browserPawHome();
+}
+
+function memoryHostFromUrl(finalUrl: string, fallbackHost: string): string {
+  try {
+    return new URL(finalUrl).hostname || fallbackHost;
+  } catch {
+    return fallbackHost;
+  }
+}
 
 function suggestedBrowserCommand(url: string): string {
   return `browserpaw open ${JSON.stringify(url)} --foreground`;
@@ -97,6 +122,33 @@ export async function runWebfetch(
       'UNSUPPORTED_SCHEME',
     );
   }
+  assertStaticSafeUrl(url);
+
+  const memoryHome = resolveSiteMemoryHome(deps);
+  const nowMs = deps.now?.() ?? Date.now();
+  if (memoryHome && options.noMemory !== true) {
+    const remembered = lookupSiteMemory(url.hostname, { homeDir: memoryHome, now: nowMs });
+    const shouldSkip =
+      remembered?.verdict === 'browser_required' &&
+      !(options.raw === true && remembered.code === 'JS_SHELL');
+    if (remembered && shouldSkip) {
+      return {
+        ok: false,
+        url: url.href,
+        finalUrl: url.href,
+        status: remembered.httpStatus ?? 0,
+        contentType: '',
+        format,
+        tier: 'none',
+        content: '',
+        bytes: 0,
+        truncated: false,
+        redirects: 0,
+        durationMs: 0,
+        escalation: buildSiteMemoryEscalation(url.href, remembered),
+      };
+    }
+  }
 
   const fetched = await runThrottledForHost(
     url.hostname,
@@ -126,6 +178,20 @@ export async function runWebfetch(
       antiBot.code === 'RATE_LIMITED'
         ? parseRetryAfterMs(fetched.headers['retry-after'], Date.now(), 60_000) || undefined
         : undefined;
+    if (memoryHome && antiBot.code === 'BROWSER_FALLBACK') {
+      recordSiteOutcome(
+        {
+          hostOrUrl: memoryHostFromUrl(fetched.finalUrl, url.hostname),
+          verdict: 'browser_required',
+          code: 'BROWSER_FALLBACK',
+          vendor: antiBot.vendor,
+          httpStatus: fetched.status,
+          reason:
+            antiBot.reason ?? `HTTP ${fetched.status} response requires browser verification.`,
+        },
+        { homeDir: memoryHome, now: deps.now?.() ?? Date.now() },
+      );
+    }
     return {
       ok: false,
       url: url.href,
@@ -217,6 +283,20 @@ export async function runWebfetch(
       contentType: fetched.contentType,
     });
     if (jsShell.isJsShell) {
+      if (memoryHome) {
+        recordSiteOutcome(
+          {
+            hostOrUrl: memoryHostFromUrl(fetched.finalUrl, url.hostname),
+            verdict: 'browser_required',
+            code: 'JS_SHELL',
+            httpStatus: fetched.status,
+            reason:
+              jsShell.reason ??
+              'The HTTP response appears to be a client-rendered JavaScript shell.',
+          },
+          { homeDir: memoryHome, now: deps.now?.() ?? Date.now() },
+        );
+      }
       return {
         ...base,
         escalation: {
@@ -227,6 +307,19 @@ export async function runWebfetch(
           suggestedCommand: suggestedBrowserCommand(url.href),
         },
       };
+    }
+    if (memoryHome && base.ok) {
+      recordSiteOutcome(
+        {
+          hostOrUrl: memoryHostFromUrl(fetched.finalUrl, url.hostname),
+          verdict: 'http_ok',
+          code: 'HTTP_OK',
+          httpStatus: fetched.status,
+          lastTier: extraction.tier,
+          reason: `HTTP extraction succeeded via ${extraction.tier}.`,
+        },
+        { homeDir: memoryHome, now: deps.now?.() ?? Date.now() },
+      );
     }
   }
 

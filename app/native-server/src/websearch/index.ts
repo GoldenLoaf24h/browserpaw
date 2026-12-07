@@ -1,5 +1,6 @@
-import { runWebfetch, type WebfetchEscalation } from '../webfetch';
+import { resolveSiteMemoryHome, runWebfetch, type WebfetchEscalation } from '../webfetch';
 import { WebfetchError, type WebfetchErrorCode } from '../webfetch/fetch';
+import { buildSiteMemoryEscalation, normalizeSiteHost, readSiteMemory } from '../site-memory';
 import { executeSearchProvider, resolveProviderOrder } from './providers';
 import { normalizeAndDedupeHits, selectItemsForFetch } from './rank';
 import {
@@ -95,6 +96,8 @@ export async function runWebsearch(
     Math.min(60_000, options.timeoutMs ?? WEBSEARCH_DEFAULT_TIMEOUT_MS),
   );
   const noThrottle = options.noThrottle === true;
+  const noMemory = options.noMemory === true;
+  const memoryHome = resolveSiteMemoryHome(deps);
   const env = deps.env ?? process.env;
   const effectiveQuery = buildEffectiveQuery(rawQuery, options.site);
 
@@ -208,9 +211,29 @@ export async function runWebsearch(
     const targets = selectItemsForFetch(results, fetchCount);
     const fetchRunner = deps.runWebfetch ?? runWebfetch;
     const pageTimeoutMs = Math.min(timeoutMs, 15_000);
+    const memorySites =
+      memoryHome && !noMemory ? readSiteMemory(memoryHome, now()).sites : undefined;
 
     await runPool(targets, WEBSEARCH_FETCH_CONCURRENCY, async (item) => {
       if (signal.aborted) return;
+      if (memorySites) {
+        const host = normalizeSiteHost(item.url);
+        const remembered = host ? memorySites[host] : undefined;
+        if (remembered?.verdict === 'browser_required') {
+          item.fetched = {
+            status: 'escalated',
+            finalUrl: item.url,
+            ...(remembered.httpStatus !== undefined ? { httpStatus: remembered.httpStatus } : {}),
+            format,
+            tier: 'none',
+            bytes: 0,
+            truncated: false,
+            durationMs: 0,
+            escalation: buildSiteMemoryEscalation(item.url, remembered),
+          };
+          return;
+        }
+      }
       try {
         const fetched = await fetchRunner(
           {
@@ -219,6 +242,7 @@ export async function runWebsearch(
             maxChars: fetchChars,
             timeoutMs: pageTimeoutMs,
             noThrottle,
+            noMemory,
           },
           signal,
           deps,

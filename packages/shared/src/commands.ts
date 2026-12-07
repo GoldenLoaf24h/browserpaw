@@ -131,7 +131,7 @@ export const COMMANDS = {
   },
   webfetch: {
     usage:
-      'webfetch URL [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--no-throttle]',
+      'webfetch URL [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--no-throttle] [--no-memory]',
     summary:
       'Fetch and extract main page content over HTTP without opening a browser tab, with SSRF checks, anti-bot escalation, and per-host throttling.',
     keywords: [
@@ -151,12 +151,13 @@ export const COMMANDS = {
         raw: 'flag',
         header: 'repeat',
         'no-throttle': 'flag',
+        'no-memory': 'flag',
       },
     ),
   },
   websearch: {
     usage:
-      'websearch QUERY... [--limit N] [--provider NAME] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-throttle]',
+      'websearch QUERY... [--limit N] [--provider NAME] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-throttle] [--no-memory]',
     summary:
       'Search the web without opening a browser tab, with automatic provider failover and optional parallel webfetch extraction.',
     keywords: [
@@ -181,8 +182,54 @@ export const COMMANDS = {
         format: 'value',
         timeout: 'value',
         'no-throttle': 'flag',
+        'no-memory': 'flag',
       },
     ),
+  },
+  context: {
+    usage: 'context [--limit N] [--no-browser]',
+    summary:
+      'Inspect active browser context, related tabs, local tasks, frequent domains, recent actions, matching recipes, and site memory in one call.',
+    keywords: [
+      'context awareness',
+      'active tab',
+      'workspace summary',
+      'recent activity',
+      'site memory',
+      '上下文感知',
+      '当前标签页',
+      '浏览器上下文',
+      '站点记忆',
+    ],
+    ...metadata({ task: true, tab: true }, { limit: 'value', 'no-browser': 'flag' }),
+  },
+  'context memory': {
+    usage: 'context memory [--domain HOST] [--verdict browser_required|http_ok] [--limit N]',
+    summary:
+      'Inspect local site memory used by webfetch and websearch for automatic browser escalation.',
+    keywords: [
+      'site memory',
+      'anti-bot cache',
+      'webfetch memory',
+      'escalation cache',
+      '站点记忆',
+      '反爬记忆',
+      '域名记忆',
+    ],
+    ...metadata({}, { domain: 'value', verdict: 'value', limit: 'value' }),
+  },
+  'context clear': {
+    usage: 'context clear [--domain HOST] [--yes]',
+    summary:
+      'Clear local site memory for one domain or all remembered domains (bulk clear requires --yes).',
+    keywords: [
+      'clear site memory',
+      'reset site memory',
+      'forget domain',
+      '清空站点记忆',
+      '清除反爬记忆',
+    ],
+    ...metadata({}, { domain: 'value', yes: 'flag' }),
   },
   screenshot: {
     usage: 'screenshot [TARGET] [--full] [--out FILE]',
@@ -866,6 +913,12 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
     'websearch typescript handbook --limit 5',
     'websearch "chrome mv3 debugger" --fetch 3 --fetch-chars 4000',
   ],
+  context: ['context --json', 'context --limit 8 --no-browser'],
+  'context memory': [
+    'context memory --json',
+    'context memory --verdict browser_required --limit 20',
+  ],
+  'context clear': ['context clear --domain example.com', 'context clear --yes'],
   cdp: ['cdp Page.getLayoutMetrics "{}" --tab 12'],
   scroll: ['scroll --down --tab 12', 'scroll --until Results --max 10 --tab 12'],
   dismiss: ['dismiss --tab 12'],
@@ -874,7 +927,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
 export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
   install: ['setup', 'status', 'doctor', 'uninstall'],
   page: ['tabs', 'tab', 'window', 'group', 'open', 'nav'],
-  read: ['observe', 'text', 'webfetch', 'websearch', 'find', 'screenshot', 'wait'],
+  read: ['observe', 'text', 'context', 'webfetch', 'websearch', 'find', 'screenshot', 'wait'],
   act: [
     'click',
     'fill',

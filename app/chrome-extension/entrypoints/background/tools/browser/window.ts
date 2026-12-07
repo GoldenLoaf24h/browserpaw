@@ -64,6 +64,10 @@ class WindowTool extends BaseBrowserToolExecutor {
               pendingUrl: tab.pendingUrl ? scrubUrl(tab.pendingUrl) : null,
               title: tab.title || '',
               active: tab.active || false,
+              ...(typeof tab.groupId === 'number' && tab.groupId >= 0
+                ? { groupId: tab.groupId }
+                : {}),
+              ...(tab.pinned ? { pinned: true } : {}),
               // 'unloaded'/'loading'/'complete' distinguishes blank placeholders
               // from real pages when debugging why input silently misses a tab.
               status: tab.status || 'unknown',

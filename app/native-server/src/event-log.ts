@@ -52,6 +52,9 @@ const OBSERVE_COMMANDS = new Set([
   'doctor',
   'webfetch',
   'websearch',
+  'context',
+  'context memory',
+  'context clear',
 ]);
 
 const INTERACT_COMMANDS = new Set([

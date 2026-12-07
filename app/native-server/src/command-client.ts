@@ -1093,6 +1093,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         'task start',
         'task list',
         'tab close',
+        'context',
         'status',
         'doctor',
         'setup',

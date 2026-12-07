@@ -1,7 +1,11 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { Readability } from '@mozilla/readability';
 import { parseCommand } from 'chrome-mcp-shared';
 import { dispatchCommand } from '../command-dispatch';
+import { lookupSiteMemory } from '../site-memory';
 import { detectAntiBotChallenge, detectJsShellEscalation } from './anti-bot';
 import { extractWebContent } from './extract';
 import { WEBFETCH_MAX_BYTES, WEBFETCH_MAX_REDIRECTS, fetchWebPage, type FetchDeps } from './fetch';
@@ -547,6 +551,7 @@ describe('webfetch dispatch integration', () => {
         '--header',
         'X-Test: a:b',
         '--no-throttle',
+        '--no-memory',
       ]),
       new AbortController().signal,
     );
@@ -559,6 +564,7 @@ describe('webfetch dispatch integration', () => {
         timeoutMs: 3000,
         headers: { 'X-Test': 'a:b' },
         noThrottle: true,
+        noMemory: true,
       }),
       expect.any(AbortSignal),
     );
@@ -646,5 +652,202 @@ describe('webfetch dispatch integration', () => {
       code: 'private_network',
       url: 'http://127.0.0.1/',
     });
+  });
+});
+
+describe('webfetch local site memory integration', () => {
+  let homeDir: string;
+
+  beforeEach(() => {
+    homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-webfetch-memory-'));
+    resetThrottleRegistry();
+  });
+
+  afterEach(() => {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  it('learns anti-bot blocks, short-circuits subsequent fetches in 0ms, and self-corrects via --no-memory', async () => {
+    const fetchImpl = jest
+      .fn<(url: string, init?: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(
+        new Response(
+          '<html><head><title>Just a moment...</title></head><body><div id="challenge-error-text"></div></body></html>',
+          {
+            status: 403,
+            headers: {
+              'content-type': 'text/html',
+              server: 'cloudflare',
+              'cf-mitigated': 'challenge',
+            },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          `<html><head><title>Recovered Article</title></head><body><article><h1>Recovered</h1><p>${'Readable content paragraph. '.repeat(20)}</p></article></body></html>`,
+          {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          `<html><head><title>Recovered Again</title></head><body><article><h1>Still OK</h1><p>${'More clean content. '.repeat(20)}</p></article></body></html>`,
+          {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          },
+        ),
+      );
+
+    const deps: webfetchModule.WebfetchDeps = {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      lookupImpl: publicLookup,
+      homeDir,
+    };
+
+    const first = await webfetchModule.runWebfetch(
+      { url: 'https://cf-mem.example.test/page-1' },
+      new AbortController().signal,
+      deps,
+    );
+    expect(first.ok).toBe(false);
+    expect(first.escalation).toMatchObject({
+      recommended: true,
+      code: 'BROWSER_FALLBACK',
+      vendor: 'Cloudflare',
+    });
+    expect(lookupSiteMemory('cf-mem.example.test', { homeDir })?.verdict).toBe('browser_required');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    const second = await webfetchModule.runWebfetch(
+      { url: 'https://cf-mem.example.test/page-2' },
+      new AbortController().signal,
+      deps,
+    );
+    expect(second.ok).toBe(false);
+    expect(second.durationMs).toBe(0);
+    expect(second.escalation).toMatchObject({
+      recommended: true,
+      code: 'BROWSER_FALLBACK',
+      vendor: 'Cloudflare',
+      fromMemory: true,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    const bypassed = await webfetchModule.runWebfetch(
+      { url: 'https://cf-mem.example.test/page-3', noMemory: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(bypassed.ok).toBe(true);
+    expect(bypassed.escalation).toBeUndefined();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(lookupSiteMemory('cf-mem.example.test', { homeDir })?.verdict).toBe('http_ok');
+
+    const third = await webfetchModule.runWebfetch(
+      { url: 'https://cf-mem.example.test/page-4' },
+      new AbortController().signal,
+      deps,
+    );
+    expect(third.ok).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it('records JS-shell on finalUrl host without poisoning redirector and allows --raw bypass', async () => {
+    const shellHtml = [
+      '<html><head><title>SPA</title></head><body>',
+      '<div id="root"></div><noscript>Enable JavaScript</noscript>',
+      `<script>${'window.__x=1;'.repeat(50)}</script></body></html>`,
+    ].join('');
+    const fetchImpl = jest
+      .fn<(url: string, init?: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://spa-target.example.test/app' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(shellHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(shellHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+      );
+
+    const deps: webfetchModule.WebfetchDeps = {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      lookupImpl: publicLookup,
+      homeDir,
+    };
+
+    const first = await webfetchModule.runWebfetch(
+      { url: 'https://short.example.test/go' },
+      new AbortController().signal,
+      deps,
+    );
+    expect(first.escalation?.code).toBe('BROWSER_FALLBACK');
+    expect(lookupSiteMemory('short.example.test', { homeDir })).toBeUndefined();
+    expect(lookupSiteMemory('spa-target.example.test', { homeDir })).toMatchObject({
+      verdict: 'browser_required',
+      code: 'JS_SHELL',
+    });
+
+    const rawResult = await webfetchModule.runWebfetch(
+      { url: 'https://spa-target.example.test/app', raw: true, format: 'html' },
+      new AbortController().signal,
+      deps,
+    );
+    expect(rawResult.ok).toBe(true);
+    expect(rawResult.content).toContain('<div id="root"></div>');
+    expect(lookupSiteMemory('spa-target.example.test', { homeDir })?.verdict).toBe(
+      'browser_required',
+    );
+  });
+
+  it('does not poison site memory on transient HTTP 429 or binary MIME responses', async () => {
+    const fetchImpl = jest
+      .fn<(url: string, init?: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(
+        new Response('slow down', {
+          status: 429,
+          headers: { 'content-type': 'text/plain', 'retry-after': '1' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('%PDF-1.7', {
+          status: 200,
+          headers: { 'content-type': 'application/pdf' },
+        }),
+      );
+    const deps: webfetchModule.WebfetchDeps = {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      lookupImpl: publicLookup,
+      homeDir,
+    };
+
+    const rateLimited = await webfetchModule.runWebfetch(
+      { url: 'https://rate.example.test/a', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(rateLimited.escalation?.code).toBe('RATE_LIMITED');
+    expect(lookupSiteMemory('rate.example.test', { homeDir })).toBeUndefined();
+
+    const binary = await webfetchModule.runWebfetch(
+      { url: 'https://files.example.test/doc.pdf', noThrottle: true },
+      new AbortController().signal,
+      deps,
+    );
+    expect(binary.tier).toBe('unsupported');
+    expect(lookupSiteMemory('files.example.test', { homeDir })).toBeUndefined();
   });
 });

@@ -98,6 +98,7 @@ export async function dispatchWebsearch(
       ? WEBSEARCH_DEFAULT_TIMEOUT_MS
       : integer(command.options.timeout, 'Timeout', 1_000, 60_000);
   const noThrottle = command.options['no-throttle'] === true;
+  const noMemory = command.options['no-memory'] === true;
 
   const result = await runWebsearch(
     {
@@ -112,6 +113,7 @@ export async function dispatchWebsearch(
       format,
       timeoutMs,
       noThrottle,
+      noMemory,
     },
     signal,
   );
