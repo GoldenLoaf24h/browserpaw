@@ -38,9 +38,12 @@ export function pageInventory(page: TaskPage): BrowserTaskPageInventory {
   };
 }
 
-export function taskInventory(task: BrowserTask): BrowserTaskInventory {
+export function taskInventory(
+  task: BrowserTask,
+  onlineBrowserInstanceId?: string,
+): BrowserTaskInventory {
   const timeline = task.timeline || [];
-  const status = taskStaleness(task);
+  const status = taskStaleness(task, Date.now(), onlineBrowserInstanceId);
   return {
     id: task.id,
     name: task.name,
@@ -91,8 +94,37 @@ export function summarizeTaskTimeline(events: TaskActionEvent[]): TaskTelemetryS
   };
 }
 
-export function taskSummary(task: BrowserTask): BrowserTaskSummary {
-  const status = taskStaleness(task);
+export function latestLedgerBrowserInstanceId(tasks: readonly BrowserTask[]): string | undefined {
+  let latestId: string | undefined;
+  let latestTimestamp = -1;
+  for (const task of tasks) {
+    for (const page of task.pages) {
+      if (!page.browserInstanceId) continue;
+      const ts = Math.max(page.lastVerifiedAt ?? 0, page.openedAt ?? 0);
+      if (ts > latestTimestamp) {
+        latestTimestamp = ts;
+        latestId = page.browserInstanceId;
+      }
+    }
+    if (task.browserInstanceId) {
+      const ts =
+        task.status === 'cancelled'
+          ? task.createdAt
+          : (task.finishedAt ?? task.updatedAt ?? task.createdAt);
+      if (ts > latestTimestamp) {
+        latestTimestamp = ts;
+        latestId = task.browserInstanceId;
+      }
+    }
+  }
+  return latestId;
+}
+
+export function taskSummary(
+  task: BrowserTask,
+  onlineBrowserInstanceId?: string,
+): BrowserTaskSummary {
+  const status = taskStaleness(task, Date.now(), onlineBrowserInstanceId);
   return {
     id: task.id,
     name: task.name,
@@ -116,6 +148,7 @@ export function taskSummary(task: BrowserTask): BrowserTaskSummary {
 export function taskStaleness(
   task: BrowserTask,
   now = Date.now(),
+  onlineBrowserInstanceId?: string,
 ): { ageMs: number; stale: boolean; reason?: string } {
   const anchor =
     task.status === 'finished'
@@ -125,12 +158,36 @@ export function taskStaleness(
         : (task.updatedAt ?? task.createdAt);
   const ageMs = Math.max(0, now - anchor);
   if (task.status === 'active') {
-    return ageMs > 24 * 60 * 60 * 1000
-      ? { ageMs, stale: true, reason: 'active_without_recent_activity' }
-      : { ageMs, stale: false };
+    if (
+      onlineBrowserInstanceId &&
+      task.browserInstanceId &&
+      task.browserInstanceId !== onlineBrowserInstanceId
+    ) {
+      return { ageMs, stale: true, reason: 'active_on_inactive_browser_instance' };
+    }
+    if (ageMs > 24 * 60 * 60 * 1000) {
+      return { ageMs, stale: true, reason: 'active_without_recent_activity' };
+    }
+    if (
+      !task.browserInstanceId &&
+      task.pages.length === 0 &&
+      ageMs > 60 * 60 * 1000 &&
+      (task.pendingCreations.length > 0 || Boolean(onlineBrowserInstanceId))
+    ) {
+      return { ageMs, stale: true, reason: 'active_without_browser_instance' };
+    }
+    return { ageMs, stale: false };
   }
   if (ageMs > 7 * 24 * 60 * 60 * 1000) {
     return { ageMs, stale: true, reason: 'terminal_older_than_7d' };
+  }
+  if (
+    onlineBrowserInstanceId &&
+    task.browserInstanceId &&
+    task.browserInstanceId !== onlineBrowserInstanceId &&
+    ageMs >= 60 * 60 * 1000
+  ) {
+    return { ageMs, stale: true, reason: 'terminal_on_inactive_browser_instance' };
   }
   if (!task.browserInstanceId && ageMs > 24 * 60 * 60 * 1000) {
     return { ageMs, stale: true, reason: 'missing_browser_instance' };

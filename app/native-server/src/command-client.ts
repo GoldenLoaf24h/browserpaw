@@ -453,6 +453,37 @@ function receiptDirectory(command: ParsedCommand, requestId: string) {
   );
 }
 
+function extractHostname(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  try {
+    const parsed = new URL(value.trim());
+    return parsed.hostname ? parsed.hostname.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function telemetryMetadata(command: ParsedCommand, data: Fields | undefined): Fields {
+  if (command.name === 'webfetch') {
+    const domain =
+      extractHostname(data?.finalUrl) ??
+      extractHostname(data?.url) ??
+      extractHostname(command.operands[0]);
+    return domain ? { domain } : {};
+  }
+  if (command.name === 'websearch') {
+    const metadata: Fields = {};
+    if (typeof command.options.site === 'string' && command.options.site.trim()) {
+      metadata.domain = command.options.site.trim().toLowerCase();
+    }
+    if (typeof data?.provider === 'string' && data.provider.trim()) {
+      metadata.provider = data.provider.trim().toLowerCase();
+    }
+    return metadata;
+  }
+  return {};
+}
+
 async function saveOutput(result: BackendResult, command: ParsedCommand, requestId: string) {
   const revealed =
     command.options.reveal === true && isDiagnosticCommand(command)
@@ -678,6 +709,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     requestId,
     command: command.name,
     ok: !failedReceipt,
+    ...telemetryMetadata(command, data),
     ...(typeof data?.status === 'string' ? { status: data.status } : {}),
     ...(typeof data?.code === 'string' ? { code: data.code } : {}),
     ...(resultPath ? { resultPath } : {}),

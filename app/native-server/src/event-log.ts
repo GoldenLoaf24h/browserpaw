@@ -50,6 +50,8 @@ const OBSERVE_COMMANDS = new Set([
   'page',
   'status',
   'doctor',
+  'webfetch',
+  'websearch',
 ]);
 
 const INTERACT_COMMANDS = new Set([

@@ -147,12 +147,13 @@ describe('dispatchIndexedDrag HTML5 dragIntercepted fast exit', () => {
   });
 
   it('preserves non-HTML5 pointer drag fallback when Input.dragIntercepted never fires', async () => {
-    const dispatchedTypes: string[] = [];
+    const dispatchedEvents: Array<{ type: string; x: number; y: number; buttons?: number }> = [];
     vi.spyOn(raceCdpModule, 'raceCdp').mockImplementation(async (_tab, method, params: any) => {
-      if (method === 'Input.dispatchMouseEvent') dispatchedTypes.push(params?.type);
+      if (method === 'Input.dispatchMouseEvent') dispatchedEvents.push(params);
       return {} as any;
     });
 
+    const startedAt = Date.now();
     const outcome = await dispatchIndexedDrag({
       tabId: 904,
       start: { x: 20, y: 20 },
@@ -166,14 +167,20 @@ describe('dispatchIndexedDrag HTML5 dragIntercepted fast exit', () => {
       modifierMask: 0,
       actNote: 'pointer drag',
     });
+    const elapsedMs = Date.now() - startedAt;
 
     expect(outcome.dragIntercepted).toBe(false);
     expect(outcome.dndDispatched).toBe(false);
+    expect(outcome.dragSteps).toBe(1);
+    expect(elapsedMs).toBeLessThan(80);
+    expect(interactMouse.dispatchMouseMovement).not.toHaveBeenCalled();
+    const moveEvents = dispatchedEvents.filter((event) => event.type === 'mouseMoved');
+    expect(moveEvents).toEqual([expect.objectContaining({ x: 140, y: 40, buttons: 1 })]);
     expect(inPageEngine.executeInPage).toHaveBeenCalledWith(
       { tabId: 904 },
       'inPagePointerDragMove',
       [20, 20, 140, 40],
     );
-    expect(dispatchedTypes[dispatchedTypes.length - 1]).toBe('mouseReleased');
+    expect(dispatchedEvents[dispatchedEvents.length - 1]?.type).toBe('mouseReleased');
   });
 });

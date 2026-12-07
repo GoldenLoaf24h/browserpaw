@@ -47,6 +47,7 @@ import {
   isUnknownPending,
   knownPendingTabId,
   lastActiveTabId,
+  latestLedgerBrowserInstanceId,
   taskSummary,
   type PageLeaseConflict,
 } from './browser-task-ownership';
@@ -175,8 +176,12 @@ function optionalPositiveInt(value: unknown): number | undefined {
 export class BrowserTaskManager {
   private readonly call: BrowserCall;
   private readonly ledgerStore: BrowserTaskLedger;
-  private readonly readInventory = (sessionId?: string, signal?: AbortSignal) =>
-    readBrowserInventory(this.call.bind(this), sessionId, signal);
+  private lastKnownBrowserInstanceId?: string;
+  private readonly readInventory = async (sessionId?: string, signal?: AbortSignal) => {
+    const inventory = await readBrowserInventory(this.call.bind(this), sessionId, signal);
+    this.lastKnownBrowserInstanceId = inventory.browserInstanceId;
+    return inventory;
+  };
   private readonly taskQueues = new Map<string, Promise<unknown>>();
   private readonly activeTaskCalls = new Map<string, Set<AbortController>>();
   private readonly pendingPopupOpeners = new Map<string, Map<number, number | undefined>>();
@@ -218,14 +223,31 @@ export class BrowserTaskManager {
         case 'list':
           return await this.ledgerStore.withLock(async () => {
             await this.ledgerStore.ensureLoaded();
+            const allTasks = Object.values(this.ledgerStore.current.tasks);
+            const referenceBrowserInstanceId =
+              this.lastKnownBrowserInstanceId ?? latestLedgerBrowserInstanceId(allTasks);
+            const tasks = allTasks
+              .filter(
+                (task) => !task.ownerSessionId || !sessionId || task.ownerSessionId === sessionId,
+              )
+              .map((task) => taskSummary(task, referenceBrowserInstanceId));
+            const staleTasks = tasks.filter((task) => task.stale === true);
+            const staleActiveTasks = staleTasks.filter((task) => task.status === 'active');
+            const pruneHint =
+              staleActiveTasks.length > 0
+                ? staleActiveTasks.some((task) => task.ageMs < 24 * 60 * 60 * 1000)
+                  ? 'Preview stale task cleanup with: browserpaw task prune --older-than 1 --include-stale-active --dry-run'
+                  : 'Preview stale task cleanup with: browserpaw task prune --include-stale-active --dry-run'
+                : staleTasks.length > 0
+                  ? 'Preview stale task cleanup with: browserpaw task prune --dry-run'
+                  : undefined;
             return {
               ok: true,
               action,
-              tasks: Object.values(this.ledgerStore.current.tasks)
-                .filter(
-                  (task) => !task.ownerSessionId || !sessionId || task.ownerSessionId === sessionId,
-                )
-                .map(taskSummary),
+              tasks,
+              ...(staleTasks.length > 0 ? { staleCount: staleTasks.length } : {}),
+              ...(staleActiveTasks.length > 0 ? { staleActiveCount: staleActiveTasks.length } : {}),
+              ...(pruneHint ? { pruneHint } : {}),
             };
           });
         case 'status':
@@ -970,11 +992,16 @@ export class BrowserTaskManager {
     sessionId?: string,
   ): Promise<BrowserTaskResult> {
     const taskId = requiredString(args.taskId, 'taskId');
-    return this.withLedgerTask(taskId, sessionId, (task) => ({
-      ok: true,
-      action: 'status',
-      task: taskInventory(task),
-    }));
+    return this.withLedgerTask(taskId, sessionId, (task) => {
+      const referenceBrowserInstanceId =
+        this.lastKnownBrowserInstanceId ??
+        latestLedgerBrowserInstanceId(Object.values(this.ledgerStore.current.tasks));
+      return {
+        ok: true,
+        action: 'status',
+        task: taskInventory(task, referenceBrowserInstanceId),
+      };
+    });
   }
 
   private async prune(
@@ -1069,7 +1096,9 @@ export class BrowserTaskManager {
             id: task.id,
             name: task.name,
             ageMs,
-            reason: 'active_on_inactive_browser_instance',
+            reason: task.browserInstanceId
+              ? 'active_on_inactive_browser_instance'
+              : 'active_without_browser_instance',
           });
           if (!dryRun) {
             task.status = 'cancelled';

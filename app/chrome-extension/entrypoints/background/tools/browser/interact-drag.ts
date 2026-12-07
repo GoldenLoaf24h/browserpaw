@@ -55,7 +55,7 @@ export async function dispatchIndexedDrag({
     const enableDnd = args.dnd !== false;
     const dragSteps = tabActive
       ? Math.max(2, Math.min(120, args.steps ?? 48))
-      : Math.max(2, Math.min(4, args.steps ?? 2));
+      : Math.max(1, Math.min(4, args.steps ?? 1));
     const holdMs = Math.max(0, Math.min(1000, args.holdMs ?? (tabActive ? 80 : 0)));
     if (enableDnd) {
       await cdpSessionManager.sendCommand(tabId, 'Input.setInterceptDrags', {
@@ -99,7 +99,9 @@ export async function dispatchIndexedDrag({
       const startX = x;
       const startY = y;
 
-      await dispatchMouseMovement(tabId, startX, startY, modifierMask, false);
+      if (tabActive) {
+        await dispatchMouseMovement(tabId, startX, startY, modifierMask, false);
+      }
       const dragPrePress = Math.max(
         0,
         Math.min(300, args.prePressDelayMs ?? (args.humanize === true ? 80 : 0)),
@@ -197,9 +199,10 @@ export async function dispatchIndexedDrag({
         }
       }
       if (enableDnd && !dragData) {
-        const deadline = Date.now() + (tabActive ? 300 : 100);
+        const deadline = Date.now() + (tabActive ? 300 : 25);
+        const pollMs = tabActive ? 25 : 10;
         while (!dragData && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 25));
+          await new Promise((r) => setTimeout(r, pollMs));
         }
       }
       if (dragData) {

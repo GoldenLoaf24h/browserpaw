@@ -270,7 +270,7 @@ describe('Background scroll, drag, and transient tab-group lock fixes', () => {
   });
 
   describe('dispatchIndexedDrag background collapse and foreground preservation', () => {
-    it('collapses default 48 steps to 2 on background tabs and skips cursor animation', async () => {
+    it('collapses default 48 steps to 1 on background tabs and skips pre-press move and cursor animation', async () => {
       const tabId = 9703;
       (globalThis as any).chrome = {
         tabs: {
@@ -301,7 +301,7 @@ describe('Background scroll, drag, and transient tab-group lock fixes', () => {
         actNote: 'Dragging element',
       });
 
-      expect(outcome.dragSteps).toBe(2);
+      expect(outcome.dragSteps).toBe(1);
       expect(outcome.dragIntercepted).toBe(false);
       expect(cursorSpy).not.toHaveBeenCalled();
       expect(pointerMoveSpy).toHaveBeenCalledWith(
@@ -314,10 +314,8 @@ describe('Background scroll, drag, and transient tab-group lock fixes', () => {
         .filter(([, method]) => method === 'Input.dispatchMouseEvent')
         .map(([, , params]) => params as any);
       const moveEvents = mouseEvents.filter((event) => event.type === 'mouseMoved');
-      expect(moveEvents).toHaveLength(3);
-      expect(moveEvents[0]).toMatchObject({ x: 100, y: 100 });
-      expect(moveEvents[1]).toMatchObject({ x: 200, y: 150, buttons: 1 });
-      expect(moveEvents[2]).toMatchObject({ x: 300, y: 200, buttons: 1 });
+      expect(moveEvents).toHaveLength(1);
+      expect(moveEvents[0]).toMatchObject({ x: 300, y: 200, buttons: 1 });
       expect(mouseEvents.some((event) => event.type === 'mousePressed')).toBe(true);
       expect(mouseEvents.some((event) => event.type === 'mouseReleased')).toBe(true);
     });

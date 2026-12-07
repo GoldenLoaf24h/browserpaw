@@ -25,8 +25,11 @@ export function pageInventory(page: TaskPage): BrowserTaskPageInventory {
   };
 }
 
-export function taskInventory(task: BrowserTask): BrowserTaskInventory {
-  const inventory = baseTaskInventory(task);
+export function taskInventory(
+  task: BrowserTask,
+  onlineBrowserInstanceId?: string,
+): BrowserTaskInventory {
+  const inventory = baseTaskInventory(task, onlineBrowserInstanceId);
   return {
     ...inventory,
     pages: inventory.pages.map((page, index) => {

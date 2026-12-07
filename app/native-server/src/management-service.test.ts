@@ -239,6 +239,34 @@ describe('Native management backend', () => {
         { id: 'curator', unlocked: false, progress: 1, target: 3 },
       ]);
     });
+
+    it('categorizes webfetch and websearch commands under observe and tracks domains', () => {
+      appendEventLog({
+        type: 'command_completed',
+        command: 'websearch',
+        ok: true,
+        provider: 'exa',
+        domain: 'docs.python.org',
+      });
+      appendEventLog({
+        type: 'command_completed',
+        command: 'webfetch',
+        ok: true,
+        domain: 'example.com',
+      });
+
+      const summary = JSON.parse(
+        fs.readFileSync(path.join(homeDir, 'logs', 'telemetry-summary.json'), 'utf8'),
+      ) as Record<string, any>;
+      expect(summary.categories).toMatchObject({ observe: 2, interact: 0, recipes: 0, tasks: 0 });
+      expect(summary.totalCommands).toBe(2);
+      expect(summary.successfulCommands).toBe(2);
+      expect(summary.estimatedSecondsSaved).toBe(24);
+      expect(summary.domainCounts).toEqual([
+        { domain: 'docs.python.org', count: 1 },
+        { domain: 'example.com', count: 1 },
+      ]);
+    });
   });
 
   describe('preferences', () => {

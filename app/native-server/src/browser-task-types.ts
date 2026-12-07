@@ -284,6 +284,9 @@ export interface BrowserTaskResult {
   observation?:
     | { status: 'observed'; tabId: number; documentId: string; data: Record<string, unknown> }
     | { status: 'unavailable'; tabId?: number; error: string };
+  staleCount?: number;
+  staleActiveCount?: number;
+  pruneHint?: string;
   prune?: TaskPruneResult;
 }
 

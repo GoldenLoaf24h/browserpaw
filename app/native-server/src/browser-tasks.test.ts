@@ -6092,4 +6092,128 @@ describe('BrowserTaskManager', () => {
     expect(status.task?.timeline?.[0]?.outcome).toBe('blocked');
     expect(status.task?.telemetrySummary?.failedCount).toBe(1);
   });
+
+  it('flags stale active tasks from inactive browser instances in task list without browser calls', async () => {
+    const storageDir = testDir('task-list-stale-active');
+    const now = Date.now();
+    const twoHoursAgo = now - 2 * 60 * 60 * 1000;
+    const tenMinutesAgo = now - 10 * 60 * 1000;
+    const tasks = {
+      'stale-old-instance': {
+        id: 'stale-old-instance',
+        name: 'Old instance active',
+        status: 'active',
+        maxPages: 8,
+        browserInstanceId: 'browser-old',
+        createdAt: twoHoursAgo,
+        updatedAt: twoHoursAgo,
+        pages: [],
+        pendingCreations: [],
+      },
+      'stale-unbound-pending': {
+        id: 'stale-unbound-pending',
+        name: 'Unbound pending active',
+        status: 'active',
+        maxPages: 8,
+        createdAt: twoHoursAgo,
+        updatedAt: twoHoursAgo,
+        pages: [],
+        pendingCreations: [
+          { requestedUrl: 'https://blocked.example/', createdAt: twoHoursAgo, reason: 'blocked' },
+        ],
+      },
+      'cancelled-ancient-instance': {
+        id: 'cancelled-ancient-instance',
+        name: 'Recently cancelled ancient task',
+        status: 'cancelled',
+        maxPages: 8,
+        browserInstanceId: 'browser-ancient',
+        createdAt: twoHoursAgo - 3600_000,
+        updatedAt: now - 1000,
+        cancelledAt: now - 1000,
+        pages: [],
+        pendingCreations: [],
+      },
+      'recent-finished': {
+        id: 'recent-finished',
+        name: 'Latest instance task',
+        status: 'finished',
+        maxPages: 8,
+        browserInstanceId: 'browser-current',
+        createdAt: tenMinutesAgo,
+        updatedAt: tenMinutesAgo,
+        finishedAt: tenMinutesAgo,
+        pages: [],
+        pendingCreations: [],
+      },
+    };
+    fs.writeFileSync(
+      path.join(storageDir, 'tasks.json'),
+      JSON.stringify({ version: 1, tasks }, null, 2),
+    );
+    const call = jest.fn<BrowserCall>();
+    const manager = new BrowserTaskManager({ call, storageDir });
+
+    const listed = await manager.execute({ action: 'list' });
+    expect(call).not.toHaveBeenCalled();
+    expect(listed.ok).toBe(true);
+    expect(listed.staleActiveCount).toBe(2);
+    expect(listed.pruneHint).toContain(
+      'task prune --older-than 1 --include-stale-active --dry-run',
+    );
+    expect(listed.tasks?.find((item) => item.id === 'stale-old-instance')).toMatchObject({
+      stale: true,
+      staleReason: 'active_on_inactive_browser_instance',
+    });
+    expect(listed.tasks?.find((item) => item.id === 'stale-unbound-pending')).toMatchObject({
+      stale: true,
+      staleReason: 'active_without_browser_instance',
+    });
+    expect(listed.tasks?.find((item) => item.id === 'recent-finished')?.stale).toBeUndefined();
+  });
+
+  it('uses observed online browserInstanceId in task list after inventory reads', async () => {
+    const storageDir = testDir('task-list-observed-instance');
+    const now = Date.now();
+    const twoHoursAgo = now - 2 * 60 * 60 * 1000;
+    const tasks = {
+      'active-old-instance': {
+        id: 'active-old-instance',
+        name: 'Active on old instance',
+        status: 'active',
+        maxPages: 8,
+        browserInstanceId: 'browser-old',
+        createdAt: twoHoursAgo,
+        updatedAt: twoHoursAgo,
+        pages: [],
+        pendingCreations: [],
+      },
+    };
+    fs.writeFileSync(
+      path.join(storageDir, 'tasks.json'),
+      JSON.stringify({ version: 1, tasks }, null, 2),
+    );
+    const call = jest.fn<BrowserCall>(async (name) => {
+      if (name === 'get_windows_and_tabs') return live([], 'browser-new');
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+
+    const dryRun = await manager.execute({
+      action: 'prune',
+      olderThanHours: 1,
+      includeStaleActive: true,
+      dryRun: true,
+    });
+    expect(dryRun.prune?.cancelledTasks.map(({ id }) => id)).toEqual(['active-old-instance']);
+
+    const listed = await manager.execute({ action: 'list' });
+    expect(listed.staleActiveCount).toBe(1);
+    expect(listed.tasks?.[0]).toMatchObject({
+      id: 'active-old-instance',
+      stale: true,
+      staleReason: 'active_on_inactive_browser_instance',
+    });
+    expect(listed.pruneHint).toContain('--include-stale-active --dry-run');
+  });
 });

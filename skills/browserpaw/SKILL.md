@@ -15,6 +15,10 @@ Before browsing manually, use `browserpaw recipe find <query> --url <url>` for l
 
 Save or repair repeatable workflows as candidates, then validate read-only steps before activation. See the [recipe contract](references/recipe-contract.md) for authoring and recovery. Keep credentials, tab IDs, and observed refs out of recipes.
 
+## Fast Web Research (No Browser)
+
+For public search or reading without cookies or UI interaction, use `browserpaw websearch QUERY --fetch 3 --json` or `browserpaw webfetch URL --json` before opening tabs; escalate to a browser `task` only for `fallbackUrls`, anti-bot/JS pages, or logged-in interaction. See [web research](references/web-research.md).
+
 ## Interactive Browser Tasks
 
 ```text
@@ -43,4 +47,5 @@ Check page state before completing the task. Verify the business effect after a 
 If a task records a pending document after navigation, inspect `task status` and `observe --tab ID`. After verifying the page, run `task resume --task TASK_ID --adopt --observe` to adopt it and inspect the task's selected page. For an expected same-origin main-frame navigation initiated by a task script, `eval --allow-navigation` can renew identity when BrowserPaw verifies the commit and task policy permits it.
 
 For a one-off deterministic sequence, `batch FILE` accepts JSON arrays of command arguments and stops on the first failure. For scripts, use `--json` and read `data`. Read `data.resultValue` for structured `eval` results when present. Follow `data.resultPath` or an artifact reference for large output. Use `observe --cursor N` with `data.nextCursor` and the same tab, scope, and page size to continue a full observation while the page is stable.
+Check `task list` for stale tasks and preview cleanup with `task prune --older-than 1 --include-stale-active --dry-run`.
 See [commands](references/commands.md) and [recipes](references/recipe-contract.md).
