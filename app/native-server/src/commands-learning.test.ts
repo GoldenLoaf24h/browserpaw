@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { parseCommand } from 'chrome-mcp-shared';
+import { parseCommand, type CallToolResult } from 'chrome-mcp-shared';
 import { getLearningTaskPage } from './browser-dispatch';
 import { runLearningCommand } from './commands-learning';
 import { captureCliLearning } from './learning-cli-capture';
@@ -25,7 +25,7 @@ describe('local learning CLI and management', () => {
   const taskPage = { tabId: 20, documentId: 'doc-20', url: 'https://example.com/private?key=raw' };
   const run = (...argv: string[]) =>
     runLearningCommand(parseCommand(['context', 'learn', ...argv]));
-  const capture = (argv: string[], taskId: string, result = payload()) =>
+  const capture = (argv: string[], taskId: string, result: CallToolResult = payload()) =>
     captureCliLearning(
       parseCommand([...argv, '--task', taskId]),
       new AbortController().signal,
@@ -57,7 +57,10 @@ describe('local learning CLI and management', () => {
       const task = `11111111-1111-4111-8111-11111111111${index}`;
       await capture(['open', taskPage.url], task);
       await capture(['fill', 'css:#personal-account', 'secret-input'], task);
-      await capture(['text'], task);
+      await capture(['text'], task, {
+        content: [{ type: 'text', text: '# Example Page\nBody content' }],
+        isError: false,
+      });
     }
     run('run');
     const { suggestions } = run('suggest') as { suggestions: Array<{ id: string }> };
@@ -165,5 +168,50 @@ describe('local learning CLI and management', () => {
       inputs: [{ name: 'target' }, { name: 'input' }],
     });
     expect(isLearningRecipeStep(step)).toBe(true);
+  });
+
+  it('accepts plain Markdown text results only for bare text while preserving failure guards', () => {
+    expect(
+      learningRecipeStep(parseCommand(['text']), {
+        content: [{ type: 'text', text: '# Hello\n\nBody' }],
+        isError: false,
+      }),
+    ).toEqual({ argv: ['text'], inputs: [] });
+    expect(
+      learningRecipeStep(parseCommand(['text']), {
+        content: [{ type: 'text', text: 'Cannot extract markdown from error page' }],
+        isError: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      learningRecipeStep(parseCommand(['text']), {
+        content: [],
+        isError: false,
+      }),
+    ).toBeUndefined();
+    expect(
+      learningRecipeStep(parseCommand(['text']), {
+        content: [{ type: 'text', text: '   \n' }],
+        isError: false,
+      }),
+    ).toBeUndefined();
+    expect(
+      learningRecipeStep(
+        parseCommand(['text']),
+        payload({ success: true, navigation: { status: 'pending' } }),
+      ),
+    ).toBeUndefined();
+    expect(
+      learningRecipeStep(parseCommand(['text', 'css:#main']), {
+        content: [{ type: 'text', text: '# Hello' }],
+        isError: false,
+      }),
+    ).toBeUndefined();
+    expect(
+      learningRecipeStep(parseCommand(['observe']), {
+        content: [{ type: 'text', text: '## Browser Navigation / Network Error' }],
+        isError: false,
+      }),
+    ).toBeUndefined();
   });
 });

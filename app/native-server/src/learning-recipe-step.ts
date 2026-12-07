@@ -76,21 +76,31 @@ export function learningRecipeStep(
     }
   }
   const data = tryParseCallResult(result);
+  const plainTextSuccess =
+    name === 'text' &&
+    operands.length === 0 &&
+    !data &&
+    Array.isArray(result.content) &&
+    result.content.some(
+      (item) =>
+        item.type === 'text' && typeof item.text === 'string' && item.text.trim().length > 0,
+    );
   const interaction = isRecord(data?.interaction) ? data.interaction : undefined;
   if (
-    !data ||
+    (!data && !plainTextSuccess) ||
     commandFailed(result) ||
-    ['unknown', 'failed', 'blocked', 'partial', 'cancelled', 'navigation_pending'].includes(
-      String(data.outcome ?? data.status ?? ''),
-    ) ||
-    data.partial === true ||
-    data.status === 'partial' ||
-    data.status === 'navigation_pending' ||
-    data.navigationPending === true ||
-    (isRecord(data.navigation) && data.navigation.status === 'pending') ||
-    (typeof data.frameId === 'number' && data.frameId !== 0) ||
-    (isRecord(interaction?.execution) && interaction.execution.status === 'unknown') ||
-    (isRecord(interaction?.verification) && interaction.verification.status === 'failed')
+    (data &&
+      (['unknown', 'failed', 'blocked', 'partial', 'cancelled', 'navigation_pending'].includes(
+        String(data.outcome ?? data.status ?? ''),
+      ) ||
+        data.partial === true ||
+        data.status === 'partial' ||
+        data.status === 'navigation_pending' ||
+        data.navigationPending === true ||
+        (isRecord(data.navigation) && data.navigation.status === 'pending') ||
+        (typeof data.frameId === 'number' && data.frameId !== 0) ||
+        (isRecord(interaction?.execution) && interaction.execution.status === 'unknown') ||
+        (isRecord(interaction?.verification) && interaction.verification.status === 'failed')))
   ) {
     return undefined;
   }
