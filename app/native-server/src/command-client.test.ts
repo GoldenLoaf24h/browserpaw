@@ -1368,5 +1368,27 @@ describe('CLI failure recovery guidance', () => {
         undefined,
       ),
     ).toBe('Run browserpaw observe to refresh element refs, then retry.');
+    expect(
+      buildFailureHint(
+        1,
+        'blocked',
+        'Element with index [99999] not found in active DOM index map.',
+        'click',
+        undefined,
+      ),
+    ).toBe('Run browserpaw observe to refresh element refs, then retry.');
+  });
+
+  it('infers known command names from argv when parseCommand fails with an unknown option', async () => {
+    const { runCommands } = await import('./command-client');
+    const spy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const code = await runCommands(['click', '--not-a-real-flag', '--json']);
+      expect(code).toBe(2);
+      const receipt = JSON.parse(String(spy.mock.calls[0]?.[0] ?? '{}'));
+      expect(receipt.error?.hint).toBe('Run browserpaw help click to check usage and options.');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

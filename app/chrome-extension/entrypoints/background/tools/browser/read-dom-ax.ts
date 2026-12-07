@@ -1,4 +1,5 @@
 import type { IndexedElement, PrunedDOMTreeResult } from 'chrome-mcp-shared';
+import { isSensitiveFieldDescriptor } from './dom-indexer/input-value-preview';
 
 const AX_UNKNOWN_FRAME = 'unknown';
 
@@ -123,8 +124,24 @@ function applyAxInfoToElement(element: IndexedElement, info: AxNodeInfo): boolea
     }
   }
   if (info.value !== undefined && (tagName === 'input' || tagName === 'textarea')) {
-    element.value = info.value;
-    if (element.attributes) element.attributes.value = info.value;
+    const attrs = element.attributes;
+    const descriptor = [
+      attrs?.name,
+      attrs?.id,
+      attrs?.autocomplete,
+      attrs?.['aria-label'],
+      attrs?.placeholder,
+      attrs?.label,
+      element.text,
+      info.name,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const alreadyMasked = element.value === '••••••••' || attrs?.value === '••••••••';
+    const sensitive = alreadyMasked || isSensitiveFieldDescriptor(descriptor, attrs?.type || '');
+    const safeValue = sensitive ? '••••••••' : info.value;
+    element.value = safeValue;
+    if (element.attributes) element.attributes.value = safeValue;
     changed = true;
   }
   return changed;

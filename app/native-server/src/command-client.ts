@@ -70,10 +70,24 @@ function isFields(value: unknown): value is Fields {
 const DIALOG_BLOCK_SIGNAL =
   /dialog_open|interruptedByDialog|pendingDialog|requiresDialogAction|blocked by a browser dialog|native dialog|open\b.*\bdialog/i;
 const STALE_REF_SIGNAL =
-  /stale_ref|target_not_found|element_not_found|not found in the latest snapshot/i;
+  /stale_ref|target_not_found|element_not_found|not found in the latest snapshot|not found in active DOM index map/i;
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function inferCommandNameFromArgv(argv: readonly string[]): string | undefined {
+  const positional: string[] = [];
+  for (const arg of argv) {
+    if (!arg || arg.startsWith('-')) break;
+    positional.push(arg);
+    if (positional.length === 3) break;
+  }
+  for (let length = positional.length; length >= 1; length--) {
+    const candidate = positional.slice(0, length).join(' ');
+    if (Object.prototype.hasOwnProperty.call(COMMANDS, candidate)) return candidate;
+  }
+  return undefined;
 }
 
 export function buildFailureHint(
@@ -1048,7 +1062,8 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
               ? true
               : null;
     const taskId = extractReceiptTaskId(command, data);
-    const hint = buildFailureHint(code, errorCode, message, command?.name, data);
+    const hintCommand = command?.name ?? inferCommandNameFromArgv(argv);
+    const hint = buildFailureHint(code, errorCode, message, hintCommand, data);
     writeReceipt(
       {
         ok: false,

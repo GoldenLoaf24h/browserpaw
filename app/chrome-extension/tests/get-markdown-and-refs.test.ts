@@ -18,6 +18,8 @@ import {
   inPageDOMPruner,
 } from '../entrypoints/background/tools/browser/dom-indexer';
 import { isSensitiveFieldDescriptor } from '../entrypoints/background/tools/browser/dom-indexer/standard-observation';
+import { normalizeLocatorText } from '../entrypoints/background/tools/browser/dom-indexer/accessible-names';
+import { fuseAccessibilityTreeIntoElements } from '../entrypoints/background/tools/browser/read-dom-ax';
 
 type ExecResult = { frameId?: number; documentId?: string; result?: unknown; error?: string };
 
@@ -332,5 +334,62 @@ describe('standard observation sensitive field masking', () => {
     expect(byId('bank')?.value).toBe('••••••••');
     expect(byId('search')?.value).toBe('query');
     expect(byId('user')?.value).toBe('alice');
+  });
+
+  it('preserves sensitive masking when CDP AXTree fusion updates input values', () => {
+    const mergedData: any = {
+      indexMap: {
+        1: { frameId: 0 },
+        2: { frameId: 0 },
+      },
+      indexedElements: [
+        {
+          index: 1,
+          tagName: 'input',
+          role: 'textbox',
+          text: '身份证号',
+          value: '••••••••',
+          attributes: { 'aria-label': '身份证号', type: 'text' },
+          frameId: 0,
+        },
+        {
+          index: 2,
+          tagName: 'input',
+          role: 'textbox',
+          text: '用户名',
+          value: 'old',
+          attributes: { name: 'username', type: 'text' },
+          frameId: 0,
+        },
+      ],
+    };
+    const axNodes = [
+      {
+        nodeId: '1',
+        role: { value: 'RootWebArea' },
+        frameId: 'main',
+      },
+      {
+        role: { value: 'textbox' },
+        name: { value: '身份证号' },
+        value: { value: '110101199001011234' },
+        frameId: 'main',
+      },
+      {
+        role: { value: 'textbox' },
+        name: { value: '用户名' },
+        value: { value: 'alice_public' },
+        frameId: 'main',
+      },
+    ];
+
+    fuseAccessibilityTreeIntoElements(mergedData, axNodes);
+    expect(mergedData.indexedElements[0].value).toBe('••••••••');
+    expect(mergedData.indexedElements[0].attributes.value).toBe('••••••••');
+    expect(mergedData.indexedElements[1].value).toBe('alice_public');
+  });
+
+  it('normalizes full-width characters and compatibility spaces in locator text via NFKC', () => {
+    expect(normalizeLocatorText('Ｓｅａｒｃｈ　（１）')).toBe('Search (1)');
   });
 });

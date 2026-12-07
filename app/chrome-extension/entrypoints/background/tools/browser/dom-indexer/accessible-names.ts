@@ -5,6 +5,7 @@ import { getSameRootReference } from './element-references';
 
 export function normalizeLocatorText(value: string): string {
   return String(value || '')
+    .normalize('NFKC')
     .replace(/\s+/g, ' ')
     .trim();
 }

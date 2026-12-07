@@ -45,6 +45,16 @@ const SENSITIVE_FIELD_TOKENS = new Set([
 const SENSITIVE_COMPACT_FIELD =
   /^(?:user|new|old|current)?password(?:\d+)?(?:confirm)?$|^(?:api|access|private|secret)key(?:input)?$|^(?:credit)?cardnumber$|^ccnumber$|^ccnum$|^creditcard$|^securitycode$|^(?:one)?timecode$|^verificationcode$|^socialsecuritynumber$/;
 
+const SENSITIVE_CHINESE_PATTERN =
+  /(密码|口令|验证码|动态码|短信码|图形码|身份证|证件号|银行卡|信用卡|卡号|安全码|密钥|私钥|令牌|pin码|支付密码|交易密码)/i;
+
+const SENSITIVE_FIELD_PATTERN =
+  /(password|passcode|secret|cc-|credit[-_]?card|cvv2?|cvc|card[-_]?number|one[-_]?time[-_]?code|otp|token|ssn|api[-_]?key|private[-_]?key|密码|口令|验证码|动态码|短信码|图形码|身份证|证件号|银行卡|信用卡|卡号|安全码|密钥|私钥|令牌|pin码|支付密码|交易密码)/i;
+
+export function isSensitiveFieldDescriptor(descriptor: string, type = ''): boolean {
+  return type.toLowerCase() === 'password' || SENSITIVE_FIELD_PATTERN.test(descriptor);
+}
+
 function isSensitiveField(element: HTMLInputElement | HTMLTextAreaElement): boolean {
   const autocomplete = (element.getAttribute('autocomplete') || '').trim().toLowerCase();
   // autocomplete is a space-separated token list, e.g. "section-login current-password"
@@ -53,7 +63,11 @@ function isSensitiveField(element: HTMLInputElement | HTMLTextAreaElement): bool
     if (token && SENSITIVE_AUTOCOMPLETE.has(token)) return true;
   }
 
-  const raw = `${element.name || ''} ${element.id || ''}`;
+  const ariaLabel = element.getAttribute('aria-label') || '';
+  const placeholder = element.getAttribute('placeholder') || '';
+  const raw = `${element.name || ''} ${element.id || ''} ${ariaLabel} ${placeholder}`;
+  if (SENSITIVE_CHINESE_PATTERN.test(raw)) return true;
+
   const tokens = raw
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .toLowerCase()
@@ -61,7 +75,8 @@ function isSensitiveField(element: HTMLInputElement | HTMLTextAreaElement): bool
     .filter(Boolean);
   if (tokens.some((token) => SENSITIVE_FIELD_TOKENS.has(token))) return true;
 
-  return SENSITIVE_COMPACT_FIELD.test(raw.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const nameAndId = `${element.name || ''} ${element.id || ''}`;
+  return SENSITIVE_COMPACT_FIELD.test(nameAndId.toLowerCase().replace(/[^a-z0-9]/g, ''));
 }
 
 export function getInputValuePreview(element: HTMLElement, limit: number): InputValuePreview {

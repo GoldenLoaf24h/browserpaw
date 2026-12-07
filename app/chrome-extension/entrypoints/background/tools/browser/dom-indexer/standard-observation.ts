@@ -19,6 +19,7 @@ import {
   withinObservationFocusScope,
 } from './form-observation';
 import { inPageRenderHighlights } from './highlights';
+import { isSensitiveFieldDescriptor } from './input-value-preview';
 import {
   adoptReplacedIndex,
   indexElement,
@@ -99,12 +100,7 @@ const PRUNER_ATTRS_TO_KEEP = [
 
 const FORM_CONSTRAINT_ATTRS = ['pattern', 'min', 'max', 'minlength', 'maxlength', 'step'] as const;
 
-const SENSITIVE_FIELD_PATTERN =
-  /(password|passcode|secret|cc-|credit[-_]?card|cvv2?|cvc|card[-_]?number|one[-_]?time[-_]?code|otp|token|ssn|api[-_]?key|private[-_]?key|密码|口令|验证码|动态码|短信码|图形码|身份证|证件号|银行卡|信用卡|卡号|安全码|密钥|私钥|令牌|pin码|支付密码|交易密码)/i;
-
-export function isSensitiveFieldDescriptor(descriptor: string, type = ''): boolean {
-  return type.toLowerCase() === 'password' || SENSITIVE_FIELD_PATTERN.test(descriptor);
-}
+export { isSensitiveFieldDescriptor };
 
 /**
  * DOM In-Page Indexer & Pruner

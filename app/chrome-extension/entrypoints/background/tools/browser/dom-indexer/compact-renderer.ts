@@ -1,5 +1,6 @@
 import type { IndexedElement } from 'chrome-mcp-shared';
 import { parseExplicitRole, resolveRoleFromSnapshot } from './aria-roles';
+import { isSensitiveFieldDescriptor } from './input-value-preview';
 
 /**
  * Format an indexed element into a concise, Accessibility-Tree-inspired line.
@@ -101,12 +102,19 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
   }
   if (tag === 'a' && el.attributes?.href) parts.push(`href="${el.attributes.href}"`);
   if (el.value !== undefined && el.value !== '') {
-    const isSensitive =
-      inputType === 'password' ||
-      el.attributes?.name?.toLowerCase().includes('password') ||
-      el.attributes?.autocomplete?.toLowerCase().includes('password') ||
-      el.attributes?.autocomplete?.toLowerCase().includes('cc-');
-    const valDisplay = isSensitive ? '•••' : el.value;
+    const descriptor = [
+      el.attributes?.name,
+      el.attributes?.id,
+      el.attributes?.autocomplete,
+      el.attributes?.['aria-label'],
+      el.attributes?.placeholder,
+      el.attributes?.label,
+      el.text,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const isSensitive = isSensitiveFieldDescriptor(descriptor, inputType || '');
+    const valDisplay = isSensitive || el.value === '••••••••' ? '•••' : el.value;
     parts.push(`value="${valDisplay}"`);
   }
   const label = compactValue(el.attributes?.label);

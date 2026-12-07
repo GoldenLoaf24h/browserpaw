@@ -15,6 +15,7 @@ import {
   readFormObservationMetadata,
   withinObservationFocusScope,
 } from './dom-indexer/form-observation';
+import { isSensitiveFieldDescriptor } from './dom-indexer/input-value-preview';
 import {
   adoptReplacedIndex,
   findIndexedElement,
@@ -754,12 +755,26 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
             !isReadOnly &&
             (['textbox', 'searchbox', 'spinbutton'].includes(rname) ||
               (rname === 'combobox' && ['INPUT', 'TEXTAREA'].includes(e.tagName)));
-          const value =
+          const rawValue =
             'value' in e
               ? String((e as any).value)
               : (e as HTMLElement).isContentEditable || rname === 'combobox'
                 ? (e as HTMLElement).innerText?.trim() || ''
                 : '';
+          const descriptor = [
+            e.getAttribute('name'),
+            e.id,
+            e.getAttribute('autocomplete'),
+            e.getAttribute('aria-label'),
+            e.getAttribute('placeholder'),
+            accessibleName,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          const value =
+            rawValue && isSensitiveFieldDescriptor(descriptor, e.getAttribute('type') || '')
+              ? '••••••••'
+              : rawValue;
           actions.push({
             ...base,
             kind: editable ? 'fill' : 'click',
