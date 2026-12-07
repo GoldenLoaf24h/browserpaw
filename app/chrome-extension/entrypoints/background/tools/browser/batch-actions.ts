@@ -14,6 +14,12 @@ import { DIAGNOSTIC_REFRESH_GUIDANCE } from './dom-indexer/inpage-diagnostics';
 import { computePerceptiveDelta } from './dom-indexer/perceptive-signature';
 import { executeInPage } from './in-page-engine';
 import { waitForPageSettle, waitForNetworkQuiescence } from '@/utils/action-watchdog';
+import {
+  READINESS_ABSOLUTE_MAX_MS,
+  isTabBackground,
+  waitForReadiness,
+} from '@/utils/action-readiness';
+import type { PageSettleResult } from 'chrome-mcp-shared';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
 import {
@@ -88,6 +94,35 @@ const MUTATING_BATCH_ACTION_TYPES = new Set([
 // It still dispatches native mouse movement, which requestDispatched must
 // account for separately.
 const POINTER_MOVE_BATCH_ACTION_TYPES = new Set(['hover']);
+
+/**
+ * Background-only readiness settle for a batch step. Foreground steps keep the
+ * existing `waitForPageSettle`; background tabs settle via the rAF-free
+ * readiness tier so a throttled tab cannot stall the whole batch.
+ */
+async function computeBackgroundStepSettle(
+  tabId: number,
+  timeoutMs?: number,
+): Promise<PageSettleResult | undefined> {
+  try {
+    const outcome = await waitForReadiness(tabId, {
+      tier: 'stable',
+      timeoutMs: Math.min(timeoutMs ?? 1500, READINESS_ABSOLUTE_MAX_MS),
+      isBackground: true,
+      skipNetworkCheck: true,
+    });
+    return {
+      settled: outcome.ready,
+      durationMs: outcome.durationMs,
+      mutationsObserved: outcome.mutations ?? 0,
+      networkSettled: true,
+      ...(outcome.skipped ? { unknown: true } : {}),
+    } as PageSettleResult;
+  } catch (err) {
+    if (err instanceof DialogOpenedError) throw err;
+    return undefined;
+  }
+}
 
 class BatchDocumentChangedError extends Error {}
 
@@ -1340,9 +1375,16 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
             }
 
             if (item.waitForSettle) {
-              const itemSettle = await waitForPageSettle(tabId, {
-                timeoutMs: item.settleTimeoutMs,
-              });
+              const itemSettle = (await isTabBackground(tabId))
+                ? ((await computeBackgroundStepSettle(tabId, item.settleTimeoutMs)) ?? {
+                    settled: false,
+                    durationMs: 0,
+                    mutationsObserved: 0,
+                    unknown: true,
+                  })
+                : await waitForPageSettle(tabId, {
+                    timeoutMs: item.settleTimeoutMs,
+                  });
               if (typeof stepOutput === 'object' && stepOutput !== null) {
                 stepOutput.settle = itemSettle;
               }

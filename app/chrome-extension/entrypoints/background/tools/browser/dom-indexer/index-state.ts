@@ -3,6 +3,12 @@
  * Prevents polluting global window scope and prevents host page hijacking.
  * Stored as WeakRef to prevent Detached DOM Trees in Blink C++ memory.
  */
+import {
+  inPageResolveSemanticRef,
+  isReliableSemanticSignature,
+  parseSemanticRefSignature,
+} from './semantic-refs';
+
 const ISOLATED_INDEX_MAP_KEY = Symbol.for('__browser_use_isolated_index_map__');
 
 export function derefElement(entry: any): Element | null {
@@ -30,8 +36,19 @@ export function getIsolatedIndexMap(): Map<number, any> {
 
 export const INDEX_NAMESPACE_SIZE = 2 ** 24;
 const INDEX_IDENTITY_KEY = Symbol.for('__browser_use_index_identity__');
+const MAX_REPLACED_CANDIDATES = 500;
 
-function getIndexState() {
+interface IndexState {
+  ids: WeakMap<Element, Map<string, number>>;
+  next: number;
+  base: number;
+  /** Durable semantic signature (`role::name::nth`) per issued numeric index. */
+  indexToSignature: Map<number, string>;
+  /** Recently detached indices keyed by their signature, for remount adoption. */
+  replacedCandidates: Map<string, number>;
+}
+
+function getIndexState(): IndexState {
   const g = globalThis as any;
   const base = g[Symbol.for('__browser_use_index_namespace__')] ?? 0;
   if (!g[INDEX_IDENTITY_KEY]) {
@@ -43,13 +60,19 @@ function getIndexState() {
       if (node) ids.set(node, new Map([['', index]]));
       next = Math.max(next, index + 1);
     }
-    g[INDEX_IDENTITY_KEY] = { ids, next, base };
+    g[INDEX_IDENTITY_KEY] = {
+      ids,
+      next,
+      base,
+      indexToSignature: new Map<number, string>(),
+      replacedCandidates: new Map<string, number>(),
+    };
   }
-  return g[INDEX_IDENTITY_KEY] as {
-    ids: WeakMap<Element, Map<string, number>>;
-    next: number;
-    base: number;
-  };
+  const state = g[INDEX_IDENTITY_KEY] as IndexState;
+  // Defensive lazy-init for state created by an older engine build.
+  if (!state.indexToSignature) state.indexToSignature = new Map<number, string>();
+  if (!state.replacedCandidates) state.replacedCandidates = new Map<string, number>();
+  return state;
 }
 
 export function inPageSetIndexNamespace(base: number): boolean {
@@ -115,12 +138,167 @@ export function findExistingElementIndex(el: Element, key = ''): number | undefi
 }
 
 export function pruneDetachedIndices(): void {
-  for (const [index, entry] of getIsolatedIndexMap()) {
+  const state = getIndexState();
+  const map = getIsolatedIndexMap();
+  for (const [index, entry] of map) {
     const el = derefElement(entry);
     if (!el?.isConnected || el.ownerDocument !== document) {
-      getIsolatedIndexMap().delete(index);
+      map.delete(index);
+      // Remember the detached index under its durable semantic signature so a
+      // newly remounted element with the exact same signature can adopt it.
+      const signature = state.indexToSignature.get(index);
+      if (signature) {
+        if (state.replacedCandidates.has(signature)) {
+          state.replacedCandidates.delete(signature);
+        }
+        state.replacedCandidates.set(signature, index);
+        while (state.replacedCandidates.size > MAX_REPLACED_CANDIDATES) {
+          const oldest = state.replacedCandidates.keys().next().value;
+          if (oldest === undefined) break;
+          state.replacedCandidates.delete(oldest);
+        }
+      }
     }
   }
+}
+
+/** Bind (or clear) the durable semantic signature for an issued numeric index. */
+export function setElementSemanticSignature(
+  index: number,
+  signature: string | null | undefined,
+): void {
+  if (!Number.isSafeInteger(index) || index <= 0) return;
+  const state = getIndexState();
+  if (!signature) {
+    state.indexToSignature.delete(index);
+    return;
+  }
+  state.indexToSignature.set(index, signature);
+}
+
+/** Read the durable semantic signature recorded for an issued numeric index. */
+export function getElementSemanticSignature(index: number): string | null {
+  if (!Number.isSafeInteger(index) || index <= 0) return null;
+  return getIndexState().indexToSignature.get(index) ?? null;
+}
+
+/**
+ * Adopt a previously detached index for a freshly (re)mounted element when the
+ * durable semantic signature matches exactly. `state.next` is never recycled,
+ * so adopted indices stay below any future fresh index.
+ */
+export function adoptReplacedIndex(
+  el: Element,
+  signature: string | null | undefined,
+  key = '',
+): number | undefined {
+  if (!signature || !el || !el.isConnected || el.ownerDocument !== document) return undefined;
+  const state = getIndexState();
+  const map = getIsolatedIndexMap();
+
+  // Already indexed for this key -> reuse that index directly.
+  const ids = state.ids.get(el);
+  if (ids) {
+    const existing = ids.get(key);
+    if (existing !== undefined) {
+      map.set(existing, wrapElement(el));
+      return existing;
+    }
+  }
+
+  const oldIndex = state.replacedCandidates.get(signature);
+  if (oldIndex === undefined) return undefined;
+
+  // Only adopt if the previously bound element is genuinely gone.
+  const oldEl = derefElement(map.get(oldIndex));
+  if (oldEl && oldEl.isConnected && oldEl.ownerDocument === document) {
+    return undefined;
+  }
+
+  state.replacedCandidates.delete(signature);
+  map.set(oldIndex, wrapElement(el));
+  let elIds = state.ids.get(el);
+  if (!elIds) {
+    elIds = new Map<string, number>();
+    state.ids.set(el, elIds);
+  }
+  elIds.set(key, oldIndex);
+  state.indexToSignature.set(oldIndex, signature);
+  return oldIndex;
+}
+
+export interface SemanticRecoveryResult {
+  element: Element | null;
+  index: number | null;
+  recovered: boolean;
+}
+
+/**
+ * Resolve an index, transparently recovering a detached ref whose element was
+ * remounted with the same semantic signature. Critically, this never touches
+ * `findIndexedElement` itself: an explicitly detached ref still resolves to
+ * `null` there (see the dom-indexer-regressions red-line test).
+ */
+export function resolveIndexedElementWithSemanticRecovery(
+  refOrIndex: unknown,
+  expectedSignature?: string,
+): SemanticRecoveryResult {
+  const direct = findIndexedElement(refOrIndex as number | string);
+  if (direct) {
+    const parsedDirect = parseElementIndex(refOrIndex);
+    return {
+      element: direct,
+      index: parsedDirect ? parsedDirect.numericIndex : null,
+      recovered: false,
+    };
+  }
+
+  const parsed = parseElementIndex(refOrIndex);
+  if (!parsed) return { element: null, index: null, recovered: false };
+
+  const signature = expectedSignature || getElementSemanticSignature(parsed.numericIndex);
+  if (!signature) return { element: null, index: parsed.numericIndex, recovered: false };
+
+  const parsedSignature = parseSemanticRefSignature(signature);
+  if (
+    !parsedSignature ||
+    !isReliableSemanticSignature(parsedSignature.role, parsedSignature.name)
+  ) {
+    return { element: null, index: parsed.numericIndex, recovered: false };
+  }
+
+  const resolved = inPageResolveSemanticRef(signature);
+  if (!resolved || !resolved.isConnected || resolved.ownerDocument !== document) {
+    return { element: null, index: parsed.numericIndex, recovered: false };
+  }
+
+  const state = getIndexState();
+  const map = getIsolatedIndexMap();
+
+  // If the resolved element is already bound to a different live index, refuse
+  // recovery: this happens when an earlier sibling was removed and a distinct
+  // live item shifted into its `::nth` position (e.g. row 2 taking Delete::0).
+  const existingIds = state.ids.get(resolved);
+  if (existingIds) {
+    for (const idx of existingIds.values()) {
+      if (idx === parsed.numericIndex) continue;
+      const bound = derefElement(map.get(idx));
+      if (bound === resolved && bound.isConnected && bound.ownerDocument === document) {
+        return { element: null, index: parsed.numericIndex, recovered: false };
+      }
+    }
+  }
+
+  map.set(parsed.numericIndex, wrapElement(resolved));
+  let resolvedIds = state.ids.get(resolved);
+  if (!resolvedIds) {
+    resolvedIds = new Map<string, number>();
+    state.ids.set(resolved, resolvedIds);
+  }
+  resolvedIds.set('', parsed.numericIndex);
+  state.indexToSignature.set(parsed.numericIndex, signature);
+  state.replacedCandidates.delete(signature);
+  return { element: resolved, index: parsed.numericIndex, recovered: true };
 }
 
 /**

@@ -26,6 +26,8 @@ export type BrowserLocatorResult = Omit<UnifiedLocatorResult, 'resolutionPath'> 
   dispatched?: boolean;
   requestDispatched?: boolean;
   status?: string;
+  /** Durable semantic signature carried through for remount recovery metadata. */
+  semanticRef?: string;
 };
 
 export type InPageLocatorExecutor = (
@@ -422,6 +424,7 @@ export async function resolveTargetLocation(
           isSelectOption: Boolean((match as any).isSelectOption || match.tagName === 'option'),
           scopeHash: (match as any).scopeHash,
           warning: warningToReport,
+          ...(match.semanticRef ? { semanticRef: match.semanticRef } : {}),
         };
       }
     } catch (e) {

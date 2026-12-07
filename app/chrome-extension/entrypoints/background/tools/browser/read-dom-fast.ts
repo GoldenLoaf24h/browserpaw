@@ -1,9 +1,14 @@
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { snapshotCacheManager, snapshotObservationKey } from '@/utils/snapshot-cache-manager';
+import {
+  computeTextDiffForTab,
+  resolveSnapshotTextBudgetBytes,
+  snapshotTextCacheKey,
+} from '@/utils/snapshot-text-diff';
 import { scrubUrl } from '@/utils/url-sanitizer';
 import { describeFrameCoverage } from '@/utils/frame-coverage';
 import { observationPriority } from '@/utils/observation-priority';
-import { formatErrorForAgent, type IndexedElement } from 'chrome-mcp-shared';
+import { formatErrorForAgent, truncateTextToBytes, type IndexedElement } from 'chrome-mcp-shared';
 import { executeInPage } from './in-page-engine';
 import type { FastSnapshotOptions, FastSnapshotResult } from './fast-snapshot';
 import { renderCompactElementLine } from './dom-indexer/compact-renderer';
@@ -123,6 +128,7 @@ export async function readFastDOM(
         tagName: a.role || a.kind || 'element',
         isInteractive: true,
         ...(a.withinFocusScope ? { withinFocusScope: true } : {}),
+        ...(a.semanticRef ? { semanticRef: a.semanticRef } : {}),
         frameId: frameId !== 0 ? frameId : undefined,
         attributes: {
           role: a.role,
@@ -300,7 +306,48 @@ export async function readFastDOM(
     }
     treeLines.push(renderCompactElementLine(e, e.frameId));
   }
-  const treeString = treeLines.join('\n');
+  let treeString = treeLines.join('\n');
+  let treeTruncated = false;
+  const wantsTextDiff = Boolean(args.textDiff || args.diffFormat === 'unified');
+  const scrubbedFastUrl = scrubUrl(fastData.url || tab.url || '');
+  const textBudgetBytes = resolveSnapshotTextBudgetBytes(args.maxChars);
+  const textCacheKey = snapshotTextCacheKey({
+    observationKey: fastObservationKey,
+    representation: 'fast',
+    format: args.format ?? 'fast',
+    limit: effectiveLimit,
+    maxTextLength: args.maxTextLength,
+    maxChars: args.maxChars,
+    budgetBytes: textBudgetBytes,
+    url: scrubbedFastUrl,
+  });
+  let textDiffResult: ReturnType<typeof computeTextDiffForTab> | undefined = undefined;
+  if (wantsTextDiff) {
+    textDiffResult = computeTextDiffForTab(tab.id, treeString, {
+      textCacheKey,
+      url: scrubbedFastUrl,
+      completeCoverage: coverage.status === 'complete',
+      maxBytes: textBudgetBytes,
+    });
+    treeString = textDiffResult.text;
+  } else {
+    // Keep the untruncated tree as the text-diff baseline before applying any
+    // maxChars budget so later unified diffs still hit the stored baseline.
+    if (coverage.status === 'complete') {
+      snapshotCacheManager.setTextBaseline(tab.id, {
+        text: treeString,
+        textCacheKey,
+        url: scrubbedFastUrl,
+      });
+    }
+    if (typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) && args.maxChars > 0) {
+      const truncated = truncateTextToBytes(treeString, textBudgetBytes);
+      if (truncated.truncated) {
+        treeString = truncated.text;
+        treeTruncated = true;
+      }
+    }
+  }
 
   const GLOBAL_BODY_TEXT_BUDGET = 6000;
   const combinedTextParts = [fastData.text || ''];
@@ -440,9 +487,18 @@ export async function readFastDOM(
           omitted_actions: totalOmittedActions,
           omitted_elements,
         }),
-    url: scrubUrl(fastData.url || tab.url || ''),
+    url: scrubbedFastUrl,
     snapshotId: snapshot.snapshotId,
     treeString,
+    ...(treeTruncated ? { treeTruncated: true } : {}),
+    ...(textDiffResult
+      ? {
+          diffText: textDiffResult.text,
+          diffMeta: textDiffResult.meta,
+          isTextDiff: textDiffResult.meta.mode === 'diff',
+          ...(textDiffResult.meta.mode === 'unchanged' ? { unchanged: true } : {}),
+        }
+      : {}),
     elementCount: pagedElements.length,
     totalElements,
     ...(textTruncated ? { textTruncated: true, omitted_text: totalOmittedText } : {}),

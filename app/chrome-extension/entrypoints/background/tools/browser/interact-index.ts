@@ -6,7 +6,12 @@ import {
 import { throwIfAborted, waitWithAbort, TaskCancelledError } from '../../../../utils/action-abort';
 import { watchActionNavigation } from '../../../../utils/action-navigation';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES, type CaptureNetworkOptions, type RecordedLocator } from 'chrome-mcp-shared';
+import {
+  TOOL_NAMES,
+  type CaptureNetworkOptions,
+  type PageSettleResult,
+  type RecordedLocator,
+} from 'chrome-mcp-shared';
 import { cdpSessionManager } from '../../../../utils/cdp-session-manager';
 import {
   COMPENSATING_RELEASE_TIMEOUT_MS,
@@ -48,6 +53,11 @@ import {
   makeInteractionOutcome,
 } from '../../../../utils/interaction-outcome';
 import { scrubUrl } from '@/utils/url-sanitizer';
+import {
+  READINESS_ABSOLUTE_MAX_MS,
+  isTabBackground,
+  waitForReadiness,
+} from '@/utils/action-readiness';
 
 import { dispatchIndexedDrag, type IndexedDragOutcome } from './interact-drag';
 import { computeModifierMask, dispatchMouseMovement, recordMousePosition } from './interact-mouse';
@@ -71,6 +81,41 @@ import {
 
 const SHORT_HANDOVER_WINDOW_MS = 120;
 const FULL_HANDOVER_WINDOW_MS = 800;
+
+/**
+ * Background-safe DOM settle for a completed interaction. Replaces the
+ * rAF-dependent `waitForPageSettle` for the post-click settle path so a
+ * backgrounded tab never freezes. Returns a `PageSettleResult`-shaped object so
+ * the response JSON (`settle`) stays byte-compatible with existing callers.
+ */
+async function computeReadinessSettle(
+  tabId: number,
+  options: { timeoutMs?: number; isBackground: boolean },
+): Promise<PageSettleResult> {
+  try {
+    const outcome = await waitForReadiness(tabId, {
+      tier: 'stable',
+      timeoutMs: Math.min(options.timeoutMs ?? 1500, READINESS_ABSOLUTE_MAX_MS),
+      isBackground: options.isBackground,
+      skipNetworkCheck: true,
+    });
+    return {
+      settled: outcome.ready,
+      durationMs: outcome.durationMs,
+      mutationsObserved: outcome.mutations ?? 0,
+      networkSettled: true,
+      ...(outcome.skipped ? { unknown: true } : {}),
+    } as PageSettleResult;
+  } catch (err) {
+    if (err instanceof DialogOpenedError) throw err;
+    return {
+      settled: false,
+      durationMs: 0,
+      mutationsObserved: 0,
+      unknown: true,
+    } as PageSettleResult;
+  }
+}
 
 /**
  * Links, explicit new-window targets, submit controls and inline navigation
@@ -1243,13 +1288,18 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         }
 
         // 3. Action Settle & Auto-Wait Watchdog
-        const { networkSettled, settleResult } = await settleBrowserAction(
-          tabId,
-          netCapture,
-          args.waitForSettle
-            ? { timeoutMs: args.settleTimeoutMs, action: { kind: action, node: args.index } }
-            : undefined,
-        );
+        // Keep the network-idle wait from the shared pipeline, but compute the
+        // DOM settle through the dual-tier readiness machine so background
+        // tabs never block on a throttled requestAnimationFrame loop.
+        const { networkSettled } = await settleBrowserAction(tabId, netCapture, undefined);
+        let settleResult: PageSettleResult | undefined;
+        if (args.waitForSettle) {
+          const actionTabIsBackground = await isTabBackground(tabId);
+          settleResult = await computeReadinessSettle(tabId, {
+            timeoutMs: args.settleTimeoutMs,
+            isBackground: actionTabIsBackground,
+          });
+        }
 
         // D1: read back the delivery probe. Only meaningful when armed and the
         // action used native CDP (synthetic fallback fires the same listeners

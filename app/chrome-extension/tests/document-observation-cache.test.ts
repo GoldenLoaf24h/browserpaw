@@ -3,6 +3,7 @@ import { DocumentObservationCache } from '../utils/document-observation-cache';
 import {
   inPageDOMPruner,
   getShadowRoot,
+  findIndexedElement,
 } from '../entrypoints/background/tools/browser/dom-indexer';
 import { fastSnapshot } from '../entrypoints/background/tools/browser/fast-snapshot';
 
@@ -47,13 +48,17 @@ describe('document observation reuse', () => {
 
   it('invalidates synchronous DOM changes, including a replaced node with identical markup', () => {
     const collect = vi.fn(() => inPageDOMPruner());
+    const originalButton = document.querySelector('button')!;
     const first = cache.read('standard', undefined, collect);
-    document.querySelector('button')!.outerHTML = '<button>Save</button>';
+    originalButton.outerHTML = '<button>Save</button>';
+    const replacementButton = document.querySelector('button')!;
     const next = cache.read('standard', undefined, collect);
     expect(collect).toHaveBeenCalledTimes(2);
     const buttonRef = (result: typeof first) =>
       result.indexedElements?.find((e) => e.tagName === 'button')?.index;
-    expect(buttonRef(next)).not.toBe(buttonRef(first));
+    expect(replacementButton).not.toBe(originalButton);
+    expect(buttonRef(next)).toBe(buttonRef(first));
+    expect(findIndexedElement(buttonRef(next)!)).toBe(replacementButton);
   });
 
   it('notices direct control property updates that do not emit DOM mutations', () => {

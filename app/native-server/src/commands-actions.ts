@@ -103,12 +103,26 @@ export function dispatchActions(
     return run('chrome_batch_actions', { actions: [{ type: action, ...fields }], ...network });
   };
   switch (name) {
-    case 'observe':
+    case 'observe': {
       argumentCount(command, 0);
-      if (options.delta && options.cursor !== undefined)
-        throw new CommandError('--cursor requires a full observation. Omit --delta.');
+      const deltaFormat =
+        options['delta-format'] === undefined
+          ? undefined
+          : String(options['delta-format']).trim().toLowerCase();
+      if (deltaFormat !== undefined && deltaFormat !== 'json' && deltaFormat !== 'unified') {
+        throw new CommandError('--delta-format must be "json" or "unified".');
+      }
+      const wantsTextDiff = Boolean(options['text-diff']) || deltaFormat === 'unified';
+      if ((options.delta || wantsTextDiff) && options.cursor !== undefined)
+        throw new CommandError(
+          '--cursor requires a full observation. Omit --delta and --text-diff.',
+        );
       if (options.main && (options.scope || options.selector))
         throw new CommandError('Use --main or --scope/--selector, not both.');
+      const maxChars =
+        options['max-chars'] === undefined
+          ? undefined
+          : integer(options['max-chars'], 'Character limit');
       return run('chrome_read_dom', {
         ...(options.scope ? { selector: String(options.scope).replace(/^css:/, '') } : {}),
         ...(options.selector
@@ -120,9 +134,13 @@ export function dispatchActions(
         ...(options.viewport ? { viewportOnly: true } : {}),
         ...(options.main ? { mainOnly: true } : {}),
         ...(options.max ? { limit: integer(options.max, 'Limit') } : {}),
+        ...(maxChars === undefined ? {} : { maxChars }),
         ...(options.cursor === undefined ? {} : { cursor: integer(options.cursor, 'Cursor', 0) }),
-        ...(options.delta ? { deltaOnly: true } : {}),
+        ...(options.delta && !wantsTextDiff ? { deltaOnly: true } : {}),
+        ...(wantsTextDiff ? { textDiff: true, diffFormat: 'unified' } : {}),
+        ...(deltaFormat === 'json' && options.delta ? { diffFormat: 'json' } : {}),
       });
+    }
     case 'text': {
       argumentCount(command, 0, 1);
       const maxChars =

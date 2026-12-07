@@ -6,9 +6,11 @@ import { getFrameViewportOffset } from './frame-offset';
 import {
   derefElement,
   findIndexedElement,
+  getElementSemanticSignature,
   getIsolatedIndexMap,
   indexElement,
   parseElementIndex,
+  resolveIndexedElementWithSemanticRecovery,
   safeClickPointWeakMap,
 } from './index-state';
 import { DIAGNOSTIC_REFRESH_GUIDANCE } from './inpage-diagnostics';
@@ -54,6 +56,7 @@ export function inPageGetElementCoordinates(refOrIndex: number | string): {
   scopeHash?: string;
   warning?: string;
   isSelectOption?: boolean;
+  semanticRef?: string;
   error?: string;
 } {
   const parsed = parseElementIndex(refOrIndex);
@@ -65,8 +68,8 @@ export function inPageGetElementCoordinates(refOrIndex: number | string): {
   }
   const index = parsed.numericIndex;
 
-  const el = findIndexedElement(refOrIndex);
-
+  const el =
+    findIndexedElement(refOrIndex) ?? resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
   if (!el || !(el instanceof Element)) {
     return {
       success: false,
@@ -78,6 +81,10 @@ export function inPageGetElementCoordinates(refOrIndex: number | string): {
   const details: any = extractElementLocationDetails(el);
   if (el instanceof HTMLOptionElement || el.tagName.toLowerCase() === 'option') {
     details.isSelectOption = true;
+  }
+  const semanticRef = getElementSemanticSignature(index);
+  if (semanticRef) {
+    details.semanticRef = semanticRef;
   }
   return details;
 }
@@ -196,8 +203,11 @@ export async function inPageWaitForActionable(
   }
   const index = parsed.numericIndex;
   const entry = getIsolatedIndexMap().get(index);
-  const el = entry ? derefElement(entry) : null;
-
+  const rawEl = entry ? derefElement(entry) : null;
+  const el =
+    rawEl && rawEl.isConnected && rawEl.ownerDocument === document
+      ? rawEl
+      : (resolveIndexedElementWithSemanticRecovery(index).element ?? rawEl);
   if (!el || !(el instanceof Element)) {
     return {
       success: false,
@@ -1065,7 +1075,8 @@ export function inPagePrepareAppend(refOrIndex: number | string): {
   const parsed = parseElementIndex(refOrIndex);
   if (!parsed) return { success: false, currentValue: '', error: 'Invalid index or ref format' };
   const index = parsed.numericIndex;
-  const el = findIndexedElement(refOrIndex);
+  const el =
+    findIndexedElement(refOrIndex) ?? resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
   if (!el || !(el instanceof Element)) {
     return { success: false, currentValue: '', error: `Element with index [${index}] not found` };
   }
@@ -1202,7 +1213,8 @@ export function inPageFillIndex(
   }
   const index = parsed.numericIndex;
 
-  const el = findIndexedElement(refOrIndex);
+  const el =
+    findIndexedElement(refOrIndex) ?? resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
   if (!el || !(el instanceof Element)) {
     return {
       success: false,

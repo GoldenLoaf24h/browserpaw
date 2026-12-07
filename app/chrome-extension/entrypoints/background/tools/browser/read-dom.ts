@@ -21,6 +21,9 @@ export interface ReadDOMParams {
   cursor?: number;
   limit?: number;
   deltaOnly?: boolean;
+  textDiff?: boolean;
+  diffFormat?: 'json' | 'unified';
+  maxChars?: number;
   maxTextLength?: number;
   format?: 'compact' | 'html' | 'fast';
   fast?: boolean;

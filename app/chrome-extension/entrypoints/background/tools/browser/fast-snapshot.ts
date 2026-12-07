@@ -16,11 +16,14 @@ import {
   withinObservationFocusScope,
 } from './dom-indexer/form-observation';
 import {
+  adoptReplacedIndex,
   findIndexedElement,
   indexElement,
   pruneDetachedIndices,
   safeClickPointWeakMap,
+  setElementSemanticSignature,
 } from './dom-indexer/index-state';
+import { computeSemanticSignatures } from './dom-indexer/semantic-refs';
 import { buildScopedScrollInfo, computeInteractionScope } from './dom-indexer/modal-scope';
 import {
   deepElementFromPoint,
@@ -86,6 +89,8 @@ export interface FastAction {
   withinFocusScope?: boolean;
   delta?: number;
   containerIndex?: number;
+  /** Durable semantic signature (`role::normalizedName::nth`) for ref recovery. */
+  semanticRef?: string;
 }
 
 export interface FastSnapshotResult {
@@ -120,7 +125,15 @@ export interface PawFastCache {
   snapshot?: (options?: FastSnapshotOptions) => FastSnapshotResult | null;
 }
 
-export function inPageValidateObservedGuard(index: number, expected: unknown[]): boolean {
+export function inPageValidateObservedGuard(
+  index: number,
+  expected: unknown[],
+  // Optional, additive metadata only: a remounted node with the same semantic
+  // signature still fails the strict guard here. Semantic recovery is a separate
+  // explicit path; relaxing this check would let a replacement node slip through.
+  semanticRef?: string,
+): boolean {
+  void semanticRef;
   const cache = getPawFastCache();
   const actual = cache.guard?.(findIndexedElement(index));
   return (
@@ -613,6 +626,9 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     for (const element of querySelectorAllDeep(candidateSelector, root)) pushCandidate(element);
   }
 
+  // Durable semantic signatures for cross-rerender ref recovery (document order).
+  const semanticSignatures = computeSemanticSignatures(rawElements);
+
   let structuralElements: IndexedElement[] = [];
   const rank = new Map<number, number>();
   const remember = (masterId: number, priority: number) => {
@@ -625,7 +641,15 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     if (!inViewport(rect)) continue;
     const inScope = withinObservationFocusScope(e, focusScope);
     let masterId: number | null = null;
-    const ensureId = () => (masterId ??= indexElement(e));
+    const ensureId = (): number => {
+      if (masterId === null) {
+        const signature = semanticSignatures.get(e);
+        masterId =
+          (signature ? adoptReplacedIndex(e, signature, '') : undefined) ?? indexElement(e, '');
+        if (signature) setElementSemanticSignature(masterId, signature);
+      }
+      return masterId as number;
+    };
     const roundedRect = {
       x: Math.round(rect.x),
       y: Math.round(rect.y),
@@ -645,6 +669,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       const blockedGrid = rname === 'gridcell' && !!e.querySelector('button,[role="button"]');
       if (rname && !blockedTable && !blockedGrid) {
         const id = ensureId();
+        const semanticRef = e.id ? undefined : semanticSignatures.get(e);
         const formMeta = readFormObservationMetadata(e);
         const accessibleName = name(e);
         actionNames.set(e, { role: rname, label: accessibleName });
@@ -704,6 +729,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
             ...base,
             kind: 'click',
             current_value: [...selEl.selectedOptions].map((option) => option.label).join(', '),
+            ...(semanticRef ? { semanticRef } : {}),
           });
           let emittedSelectActions = 0;
           for (const o of selEl.options) {
@@ -734,7 +760,12 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
               : (e as HTMLElement).isContentEditable || rname === 'combobox'
                 ? (e as HTMLElement).innerText?.trim() || ''
                 : '';
-          actions.push({ ...base, kind: editable ? 'fill' : 'click', value });
+          actions.push({
+            ...base,
+            kind: editable ? 'fill' : 'click',
+            value,
+            ...(semanticRef ? { semanticRef } : {}),
+          });
           if (editable) {
             actions.push({ ...base, kind: 'click', value, label: 'Open ' + base.label });
           }

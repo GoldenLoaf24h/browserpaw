@@ -69,9 +69,11 @@ export {
   inPageScrollToIndex,
 } from './dom-indexer/highlights';
 export {
+  adoptReplacedIndex,
   derefElement,
   findExistingElementIndex,
   findIndexedElement,
+  getElementSemanticSignature,
   getIsolatedIndexMap,
   INDEX_NAMESPACE_SIZE,
   indexElement,
@@ -79,7 +81,10 @@ export {
   type ParsedIndex,
   parseElementIndex,
   pruneDetachedIndices,
+  resolveIndexedElementWithSemanticRecovery,
   safeClickPointWeakMap,
+  type SemanticRecoveryResult,
+  setElementSemanticSignature,
   wrapElement,
 } from './dom-indexer/index-state';
 export { DIAGNOSTIC_REFRESH_GUIDANCE } from './dom-indexer/inpage-diagnostics';
@@ -103,6 +108,10 @@ export {
   inPageDispatchSyntheticClick,
   inPageGetAssetImage,
   inPageGetLinks,
+  type InPageMutationStabilityResult,
+  inPageProbeReadiness,
+  type InPageReadinessProbe,
+  inPageWaitForMutationStability,
 } from './dom-indexer/inpage-probes';
 export {
   cleanAndNormalizeText,
@@ -165,6 +174,18 @@ export {
   type SemanticMarkdownOptions,
   type SemanticMarkdownResult,
 } from './dom-indexer/semantic-markdown';
+export {
+  buildSemanticSignatureKey,
+  computeSemanticSignatures,
+  inPageResolveSemanticRef,
+  isReliableSemanticSignature,
+  normalizeSemanticName,
+  type ParsedSemanticSignature,
+  parseSemanticRefSignature,
+  type ResolveSemanticRefOptions,
+  resolveSemanticRole,
+  type SemanticSignatureKey,
+} from './dom-indexer/semantic-refs';
 export {
   inPageFindSmartScrollTarget,
   inPagePerformSmartScroll,

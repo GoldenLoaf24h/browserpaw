@@ -19,7 +19,14 @@ import {
   withinObservationFocusScope,
 } from './form-observation';
 import { inPageRenderHighlights } from './highlights';
-import { indexElement, pruneDetachedIndices, safeClickPointWeakMap } from './index-state';
+import {
+  adoptReplacedIndex,
+  indexElement,
+  pruneDetachedIndices,
+  safeClickPointWeakMap,
+  setElementSemanticSignature,
+} from './index-state';
+import { computeSemanticSignatures } from './semantic-refs';
 import {
   buildScopedScrollInfo,
   computeInteractionScope,
@@ -344,6 +351,9 @@ export function inPageDOMPruner(options?: {
   const eligible = candidates.filter(
     (candidate) => !(candidate as any).isCardSecondary && !(candidate as any).isVirtualMarker,
   );
+  // Durable semantic signatures for cross-rerender ref recovery. Computed in
+  // candidate (document) order so duplicate role+name pairs get ::0, ::1, ...
+  const semanticSignatures = computeSemanticSignatures(eligible.map((candidate) => candidate.node));
   const totalCandidates = eligible.length;
   const omittedCandidates = Math.max(0, totalCandidates - maxElements);
   let selectedCandidates: Set<SamplingCandidate> | undefined;
@@ -420,7 +430,11 @@ export function inPageDOMPruner(options?: {
       if (occlusion.isFullyOccluded && !scrollToReveal && !pointerBudget.exhausted) continue;
     }
 
-    const assignedIndex = indexElement(cand.node, '', startingIndex);
+    const semanticSignature = semanticSignatures.get(cand.node) ?? null;
+    const assignedIndex =
+      (semanticSignature ? adoptReplacedIndex(cand.node, semanticSignature, '') : undefined) ??
+      indexElement(cand.node, '', startingIndex);
+    if (semanticSignature) setElementSemanticSignature(assignedIndex, semanticSignature);
 
     // Detect visual geometric shape if styled or transformed (diamond, circle, hex, triangle, square)
     let detectedShape: string | undefined = undefined;
@@ -669,6 +683,7 @@ export function inPageDOMPruner(options?: {
       isClosedShadowHost: cand.isClosedShadowHost || undefined,
       isActionTrigger: (cand as any).isActionTrigger || undefined,
       actionTriggerType: (cand as any).actionTriggerType || undefined,
+      ...(semanticSignature ? { semanticRef: semanticSignature } : {}),
     };
 
     indexedElements.push(indexedElem);

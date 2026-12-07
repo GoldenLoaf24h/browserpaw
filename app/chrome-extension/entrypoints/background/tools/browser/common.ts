@@ -13,6 +13,7 @@ import {
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import { isPopupUrl } from '@/utils/popup-guard';
 import { waitForPageSettle } from '@/utils/action-watchdog';
+import { waitForReadiness } from '@/utils/action-readiness';
 import { executeInPage } from './in-page-engine';
 import { getBrowserInstanceId } from '@/utils/browser-identity';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
@@ -305,7 +306,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
     }
 
     if (target?.domainPolicy === undefined && context?.agentSitePolicy === undefined) {
-      await waitForPageSettle(tabId, { timeoutMs: 1500, quietPeriodMs: 100 }).catch(() => {});
+      await waitForReadiness(tabId, { tier: 'stable', timeoutMs: 1500 }).catch(() => {});
       void tabFaviconManager.markTabActive(tabId);
     }
   }
@@ -340,7 +341,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
       }
 
       if (!scoped) {
-        await waitForPageSettle(tabId, { timeoutMs: 1500, quietPeriodMs: 100 }).catch(() => {});
+        await waitForReadiness(tabId, { tier: 'stable', timeoutMs: 1500 }).catch(() => {});
         void tabFaviconManager.markTabActive(tabId);
       }
     } catch {

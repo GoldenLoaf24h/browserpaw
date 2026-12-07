@@ -5,6 +5,7 @@ export async function assertObservedTarget(
   index: number | undefined,
   frameId: number | undefined,
   expectedGuard: unknown[] | undefined,
+  semanticRef?: string,
 ): Promise<void> {
   if (expectedGuard === undefined) return;
   const results =
@@ -12,6 +13,7 @@ export async function assertObservedTarget(
       ? await executeInPage({ tabId, frameIds: [frameId ?? 0] }, 'inPageValidateObservedGuard', [
           index,
           expectedGuard,
+          ...(semanticRef ? [semanticRef] : []),
         ])
       : [];
   if (results.length !== 1 || results[0]?.result !== true) {

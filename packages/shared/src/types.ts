@@ -89,6 +89,8 @@ export interface IndexedElement {
   /** True when element is an actionable trigger inside a composite card (reply, like, retweet, etc.) */
   isActionTrigger?: boolean;
   actionTriggerType?: string;
+  /** Durable semantic signature (`role::normalizedName::nth`) for cross-rerender ref recovery */
+  semanticRef?: string;
 }
 
 export interface ScrollInfo {

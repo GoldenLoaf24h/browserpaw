@@ -51,6 +51,8 @@ export interface CachedSnapshot {
   observationKey?: string;
   assetRoutes?: Map<number, AssetRoute>;
   coverage?: DomDiffResult['coverage'];
+  previousText?: string;
+  textCacheKey?: string;
 }
 
 export interface DomDiffResult {
@@ -264,6 +266,10 @@ export function compactDeltaElement(el: any): any {
 export class SnapshotCacheManager {
   private cache = new Map<number, CachedSnapshot>();
   private baselines = new Map<number, CachedSnapshot>();
+  private textBaselines = new Map<
+    number,
+    { text: string; textCacheKey: string; url: string; valid: boolean }
+  >();
   private tabRevisions = new Map<number, number>();
 
   constructor(observeNavigation = true) {
@@ -278,6 +284,7 @@ export class SnapshotCacheManager {
         chrome.tabs.onRemoved.addListener((tabId: number) => {
           this.cache.delete(tabId);
           this.baselines.delete(tabId);
+          this.textBaselines.delete(tabId);
           this.tabRevisions.delete(tabId);
         });
       }
@@ -548,6 +555,34 @@ export class SnapshotCacheManager {
         snapshot.invalidationReason = reason;
       }
     }
+    const textBaseline = this.textBaselines.get(tabId);
+    if (textBaseline) {
+      textBaseline.valid = false;
+    }
+  }
+
+  public setTextBaseline(
+    tabId: number,
+    entry: { text: string; textCacheKey: string; url: string },
+  ): void {
+    this.textBaselines.set(tabId, {
+      text: entry.text,
+      textCacheKey: entry.textCacheKey,
+      url: entry.url,
+      valid: true,
+    });
+    const snapshot = this.cache.get(tabId);
+    if (snapshot) {
+      snapshot.previousText = entry.text;
+      snapshot.textCacheKey = entry.textCacheKey;
+    }
+  }
+
+  public getTextBaseline(tabId: number, textCacheKey: string, url: string): string | null {
+    const entry = this.textBaselines.get(tabId);
+    if (!entry || !entry.valid) return null;
+    if (entry.textCacheKey !== textCacheKey || entry.url !== url) return null;
+    return entry.text;
   }
 
   public getInvalidationMessage(tabId: number): string {
@@ -560,10 +595,12 @@ export class SnapshotCacheManager {
     if (typeof tabId === 'number') {
       this.cache.delete(tabId);
       this.baselines.delete(tabId);
+      this.textBaselines.delete(tabId);
       this.tabRevisions.delete(tabId);
     } else {
       this.cache.clear();
       this.baselines.clear();
+      this.textBaselines.clear();
       this.tabRevisions.clear();
     }
   }

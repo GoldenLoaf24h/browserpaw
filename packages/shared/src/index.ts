@@ -8,3 +8,6 @@ export * from './commands';
 export * from './operation-types';
 export * from './task-domain-policy';
 export * from './management';
+export * from './snapshot-text-diff';
+export * from './throttle';
+export * from './restricted-url';

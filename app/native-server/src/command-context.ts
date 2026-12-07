@@ -39,6 +39,7 @@ const withoutPage = new Set([
   'recipe validate',
   'recipe rm',
   'doctor',
+  'webfetch',
 ]);
 
 export function createCommandContext(command: ParsedCommand, signal: AbortSignal): CommandContext {

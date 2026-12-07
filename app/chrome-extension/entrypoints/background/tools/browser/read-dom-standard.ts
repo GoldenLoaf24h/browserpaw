@@ -1,10 +1,15 @@
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { snapshotCacheManager, snapshotObservationKey } from '@/utils/snapshot-cache-manager';
+import {
+  computeTextDiffForTab,
+  resolveSnapshotTextBudgetBytes,
+  snapshotTextCacheKey,
+} from '@/utils/snapshot-text-diff';
 import { scrubUrl } from '@/utils/url-sanitizer';
 import { describeFrameCoverage } from '@/utils/frame-coverage';
 import { observationPriority } from '@/utils/observation-priority';
-import { formatErrorForAgent } from 'chrome-mcp-shared';
+import { formatErrorForAgent, truncateTextToBytes } from 'chrome-mcp-shared';
 import { executeInPage } from './in-page-engine';
 import { renderCompactElementLine } from './dom-indexer/compact-renderer';
 import { STANDARD_OBSERVATION_ELEMENT_LIMIT } from './dom-indexer/standard-observation';
@@ -181,8 +186,10 @@ export async function readStandardDOM(
 
   let deltaRequiresFullBaseline = false;
 
-  // Delta DOM support: return only changed/added/removed diffs
-  if (args.deltaOnly && tab.id && standardCoverage.status === 'complete') {
+  // Delta DOM support: return only changed/added/removed diffs. A unified text
+  // diff request always takes the text-diff path even when deltaOnly is set.
+  const wantsUnifiedTextDiff = Boolean(args.textDiff || args.diffFormat === 'unified');
+  if (args.deltaOnly && !wantsUnifiedTextDiff && tab.id && standardCoverage.status === 'complete') {
     const diff = snapshotCacheManager.diffWithPrevious(tab.id, mergedData.indexedElements || [], {
       representation: 'standard',
       observationKey: standardObservationKey,
@@ -336,6 +343,54 @@ export async function readStandardDOM(
     treeString = `[Partial observation: ${detail}. Narrow the scope or scroll and observe again.]\n${treeString}`;
   }
 
+  const wantsTextDiff = Boolean(args.textDiff || args.diffFormat === 'unified');
+  const scrubbedTabUrl = scrubUrl(tab.url || '');
+  const textBudgetBytes = resolveSnapshotTextBudgetBytes(args.maxChars);
+  const textCacheKey = snapshotTextCacheKey({
+    observationKey: standardObservationKey,
+    representation: 'standard',
+    format: args.format ?? 'compact',
+    limit,
+    maxTextLength: args.maxTextLength,
+    maxChars: args.maxChars,
+    budgetBytes: textBudgetBytes,
+    url: scrubbedTabUrl,
+  });
+  const canRecordTextBaseline =
+    cursor === 0 &&
+    standardCoverage.status === 'complete' &&
+    !omittedCandidates &&
+    !occlusionBudgetExhausted;
+  let textDiffResult: ReturnType<typeof computeTextDiffForTab> | undefined = undefined;
+  let treeTruncated = false;
+  if (wantsTextDiff) {
+    textDiffResult = computeTextDiffForTab(tab.id, treeString, {
+      textCacheKey,
+      url: scrubbedTabUrl,
+      completeCoverage: canRecordTextBaseline,
+      maxBytes: textBudgetBytes,
+    });
+    treeString = textDiffResult.text;
+  } else {
+    // Persist the untruncated tree as the text-diff baseline BEFORE honouring
+    // maxChars, so a later `observe --text-diff --max-chars N` still hits the
+    // stored full-text baseline instead of missing the cache.
+    if (canRecordTextBaseline) {
+      snapshotCacheManager.setTextBaseline(tab.id, {
+        text: treeString,
+        textCacheKey,
+        url: scrubbedTabUrl,
+      });
+    }
+    if (typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) && args.maxChars > 0) {
+      const truncated = truncateTextToBytes(treeString, textBudgetBytes);
+      if (truncated.truncated) {
+        treeString = truncated.text;
+        treeTruncated = true;
+      }
+    }
+  }
+
   const resultPayload: Record<string, any> = {
     ...mergedData,
     ...(args.includeDetails
@@ -365,9 +420,18 @@ export async function readStandardDOM(
         }
       : {}),
     treeString,
+    ...(treeTruncated ? { treeTruncated: true } : {}),
+    ...(textDiffResult
+      ? {
+          diffText: textDiffResult.text,
+          diffMeta: textDiffResult.meta,
+          isTextDiff: textDiffResult.meta.mode === 'diff',
+          ...(textDiffResult.meta.mode === 'unchanged' ? { unchanged: true } : {}),
+        }
+      : {}),
     indexedElements: returnElements,
     snapshotId: snapshot.snapshotId,
-    tabUrl: scrubUrl(tab.url || ''),
+    tabUrl: scrubbedTabUrl,
     tabTitle: tab.title,
     cursor,
     limit,

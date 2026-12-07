@@ -1,0 +1,234 @@
+import { SNAPSHOT_TEXT_MAX_BYTES, parseRetryAfterMs } from 'chrome-mcp-shared';
+import { detectAntiBotChallenge, detectJsShellEscalation, type AntiBotCode } from './anti-bot';
+import {
+  WEBFETCH_DEFAULT_TIMEOUT_MS,
+  WEBFETCH_MAX_BYTES,
+  WEBFETCH_MAX_TIMEOUT_MS,
+  WebfetchError,
+  fetchWebPage,
+  type FetchDeps,
+} from './fetch';
+import { extractWebContent, type WebfetchFormat, type WebfetchTier } from './extract';
+import { runThrottledForHost } from './throttle-registry';
+
+export type { WebfetchFormat, WebfetchTier } from './extract';
+
+export interface WebfetchOptions {
+  format?: WebfetchFormat;
+  maxChars?: number;
+  timeoutMs?: number;
+  raw?: boolean;
+  headers?: Record<string, string>;
+  noThrottle?: boolean;
+}
+
+export interface WebfetchRunOptions extends WebfetchOptions {
+  url: string;
+}
+
+export interface WebfetchEscalation {
+  recommended: true;
+  code: AntiBotCode;
+  vendor?: string;
+  reason: string;
+  suggestedCommand: string;
+  retryAfterMs?: number;
+}
+
+export interface WebfetchResult {
+  ok: boolean;
+  url: string;
+  finalUrl: string;
+  status: number;
+  contentType: string;
+  title?: string;
+  format: WebfetchFormat;
+  tier: WebfetchTier;
+  content: string;
+  bytes: number;
+  truncated: boolean;
+  redirects: number;
+  durationMs: number;
+  byline?: string;
+  excerpt?: string;
+  siteName?: string;
+  escalation?: WebfetchEscalation;
+}
+
+export type WebfetchDeps = FetchDeps;
+
+function suggestedBrowserCommand(url: string): string {
+  return `browserpaw open ${JSON.stringify(url)} --foreground`;
+}
+
+function roughTextLength(html: string): number {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim().length;
+}
+
+export async function runWebfetch(
+  options: WebfetchRunOptions,
+  signal: AbortSignal,
+  deps: WebfetchDeps = {},
+): Promise<WebfetchResult> {
+  const format = options.format ?? 'markdown';
+  const maxChars =
+    typeof options.maxChars === 'number' && options.maxChars > 0
+      ? Math.floor(options.maxChars)
+      : SNAPSHOT_TEXT_MAX_BYTES;
+  const timeoutMs = Math.min(
+    WEBFETCH_MAX_TIMEOUT_MS,
+    Math.max(1, Math.floor(options.timeoutMs ?? WEBFETCH_DEFAULT_TIMEOUT_MS)),
+  );
+  let url: URL;
+  try {
+    url = new URL(options.url);
+  } catch {
+    throw new WebfetchError(`Invalid URL: ${options.url}`, 'INVALID_URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new WebfetchError(
+      `Unsupported URL scheme "${url.protocol}". Only http: and https: are allowed.`,
+      'UNSUPPORTED_SCHEME',
+    );
+  }
+
+  const fetched = await runThrottledForHost(
+    url.hostname,
+    () =>
+      fetchWebPage(
+        url.href,
+        {
+          headers: options.headers,
+          timeoutMs,
+          maxBytes: WEBFETCH_MAX_BYTES,
+          signal,
+        },
+        deps,
+      ),
+    { signal, disabled: options.noThrottle === true },
+  );
+
+  const html = new TextDecoder('utf-8', { fatal: false }).decode(fetched.body);
+  const antiBot = detectAntiBotChallenge({
+    status: fetched.status,
+    headers: fetched.headers,
+    html,
+    textLength: roughTextLength(html),
+  });
+  if (antiBot.blocked && antiBot.code) {
+    const retryAfterMs =
+      antiBot.code === 'RATE_LIMITED'
+        ? parseRetryAfterMs(fetched.headers['retry-after'], Date.now(), 60_000) || undefined
+        : undefined;
+    return {
+      ok: false,
+      url: url.href,
+      finalUrl: fetched.finalUrl,
+      status: fetched.status,
+      contentType: fetched.contentType,
+      format,
+      tier: 'none',
+      content: '',
+      bytes: 0,
+      truncated: false,
+      redirects: fetched.redirects,
+      durationMs: fetched.durationMs,
+      escalation: {
+        recommended: true,
+        code: antiBot.code,
+        ...(antiBot.vendor ? { vendor: antiBot.vendor } : {}),
+        reason: antiBot.reason ?? `HTTP ${fetched.status} response requires escalation.`,
+        suggestedCommand:
+          antiBot.code === 'RATE_LIMITED'
+            ? `browserpaw webfetch ${JSON.stringify(url.href)}`
+            : suggestedBrowserCommand(url.href),
+        ...(retryAfterMs ? { retryAfterMs } : {}),
+      },
+    };
+  }
+
+  if (fetched.status < 200 || fetched.status >= 300) {
+    return {
+      ok: false,
+      url: url.href,
+      finalUrl: fetched.finalUrl,
+      status: fetched.status,
+      contentType: fetched.contentType,
+      format,
+      tier: 'none',
+      content: '',
+      bytes: 0,
+      truncated: false,
+      redirects: fetched.redirects,
+      durationMs: fetched.durationMs,
+    };
+  }
+
+  const extraction = extractWebContent({
+    html,
+    url: fetched.finalUrl,
+    contentType: fetched.contentType,
+    format,
+    raw: options.raw === true,
+    maxBytes: maxChars,
+  });
+
+  const base: WebfetchResult = {
+    ok: extraction.tier !== 'unsupported',
+    url: url.href,
+    finalUrl: fetched.finalUrl,
+    status: fetched.status,
+    contentType: fetched.contentType,
+    ...(extraction.title ? { title: extraction.title } : {}),
+    format: extraction.format,
+    tier: extraction.tier,
+    content: extraction.content,
+    bytes: extraction.outputBytes,
+    truncated: extraction.truncated,
+    redirects: fetched.redirects,
+    durationMs: fetched.durationMs,
+    ...(extraction.byline ? { byline: extraction.byline } : {}),
+    ...(extraction.excerpt ? { excerpt: extraction.excerpt } : {}),
+    ...(extraction.siteName ? { siteName: extraction.siteName } : {}),
+  };
+
+  if (extraction.tier === 'unsupported') {
+    return {
+      ...base,
+      escalation: {
+        recommended: true,
+        code: 'BROWSER_FALLBACK',
+        reason: extraction.unsupportedReason ?? 'Unsupported binary content type.',
+        suggestedCommand: suggestedBrowserCommand(url.href),
+      },
+    };
+  }
+
+  if (!options.raw && fetched.status >= 200 && fetched.status < 300) {
+    const jsShell = detectJsShellEscalation({
+      html,
+      extractedTextLength: extraction.textLength,
+      contentType: fetched.contentType,
+    });
+    if (jsShell.isJsShell) {
+      return {
+        ...base,
+        escalation: {
+          recommended: true,
+          code: 'BROWSER_FALLBACK',
+          reason:
+            jsShell.reason ?? 'The HTTP response appears to be a client-rendered JavaScript shell.',
+          suggestedCommand: suggestedBrowserCommand(url.href),
+        },
+      };
+    }
+  }
+
+  return base;
+}

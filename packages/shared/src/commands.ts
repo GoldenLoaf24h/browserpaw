@@ -103,7 +103,7 @@ export const COMMANDS = {
   },
   observe: {
     usage:
-      'observe [--scope CSS|--selector CSS] [--exclude CSS]... [--viewport] [--main] [--delta] [--max N] [--cursor N]',
+      'observe [--scope CSS|--selector CSS] [--exclude CSS]... [--viewport] [--main] [--delta] [--text-diff] [--delta-format json|unified] [--max N] [--max-chars N] [--cursor N]',
     summary:
       'Read page structure, frame IDs, and actionable refs. Use --main/--viewport/--exclude to cut page chrome noise.',
     keywords: ['DOM snapshot', 'inspect elements', '网页结构', '元素定位'],
@@ -116,7 +116,10 @@ export const COMMANDS = {
         viewport: 'flag',
         main: 'flag',
         delta: 'flag',
+        'text-diff': 'flag',
+        'delta-format': 'value',
         max: 'value',
+        'max-chars': 'value',
         cursor: 'value',
       },
     ),
@@ -125,6 +128,31 @@ export const COMMANDS = {
     usage: 'find PATTERN [--regex] [--scroll]',
     summary: 'Find matching elements in the page.',
     ...metadata({ task: true, tab: true }, { regex: 'flag', scroll: 'flag' }),
+  },
+  webfetch: {
+    usage:
+      'webfetch URL [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--no-throttle]',
+    summary:
+      'Fetch and extract main page content over HTTP without opening a browser tab, with SSRF checks, anti-bot escalation, and per-host throttling.',
+    keywords: [
+      'fetch webpage',
+      'readability',
+      'markdown',
+      'extract article',
+      '抓取网页',
+      '正文抽取',
+    ],
+    ...metadata(
+      {},
+      {
+        format: 'value',
+        'max-chars': 'value',
+        timeout: 'value',
+        raw: 'flag',
+        header: 'repeat',
+        'no-throttle': 'flag',
+      },
+    ),
   },
   screenshot: {
     usage: 'screenshot [TARGET] [--full] [--out FILE]',
@@ -799,6 +827,10 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
   'group ungroup': ['group ungroup 12 13'],
   'group close': ['group close 8'],
   text: ['text --links --tab 12', 'text css:article --tab 12'],
+  webfetch: [
+    'webfetch https://example.com/article',
+    'webfetch https://example.com/article --format text --max-chars 8000',
+  ],
   scroll: ['scroll --down --tab 12', 'scroll --until Results --max 10 --tab 12'],
   dismiss: ['dismiss --tab 12'],
 };
@@ -806,7 +838,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
 export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
   install: ['setup', 'status', 'doctor', 'uninstall'],
   page: ['tabs', 'tab', 'window', 'group', 'open', 'nav'],
-  read: ['observe', 'text', 'find', 'screenshot', 'wait'],
+  read: ['observe', 'text', 'webfetch', 'find', 'screenshot', 'wait'],
   act: [
     'click',
     'fill',

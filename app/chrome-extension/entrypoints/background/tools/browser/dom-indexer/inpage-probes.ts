@@ -291,3 +291,160 @@ export function inPageDispatchSyntheticClick(
 /**
  * Detect active confirmation trap dialogs (e.g. "Discard draft?", "放弃帖子？") on the page.
  */
+
+export interface InPageReadinessProbe {
+  readyState: string;
+  url: string;
+  visibilityState: string;
+  hasBody: boolean;
+  bodyChildCount: number;
+  bodyTextLength: number;
+  interactiveCount: number;
+  hasMeaningfulContent: boolean;
+}
+
+/**
+ * Bounded, synchronous readiness probe. Reads the current document state
+ * without forcing layout; when the document is hidden it avoids `innerText`
+ * (which would force a reflow) and falls back to `textContent` (O(N), no reflow).
+ * MUST stay self-contained in the in-page bundle and never call rAF.
+ */
+export function inPageProbeReadiness(): InPageReadinessProbe {
+  const doc = document;
+  const body = doc.body;
+  const readyState = doc.readyState;
+  const url = typeof location !== 'undefined' ? location.href : '';
+  const visibilityState = doc.visibilityState;
+  const hasBody = Boolean(body);
+  const bodyChildCount = body ? body.children.length : 0;
+
+  let bodyTextLength = 0;
+  if (body) {
+    if (visibilityState === 'hidden') {
+      // Avoid a forced layout: textContent is O(N) but does not trigger reflow.
+      bodyTextLength = (body.textContent ?? '').trim().length;
+    } else {
+      bodyTextLength = (body.innerText ?? body.textContent ?? '').trim().length;
+    }
+  }
+
+  let interactiveCount = 0;
+  try {
+    interactiveCount = doc.querySelectorAll(
+      'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"]',
+    ).length;
+  } catch {
+    interactiveCount = 0;
+  }
+
+  const hasMeaningfulContent = Boolean(
+    body && (bodyChildCount > 0 || bodyTextLength > 0 || interactiveCount > 0),
+  );
+
+  return {
+    readyState,
+    url,
+    visibilityState,
+    hasBody,
+    bodyChildCount,
+    bodyTextLength,
+    interactiveCount,
+    hasMeaningfulContent,
+  };
+}
+
+export interface InPageMutationStabilityResult {
+  settled: boolean;
+  mutations: number;
+  durationMs: number;
+  timedOut: boolean;
+}
+
+/**
+ * Wait for DOM mutations to go quiet using ONLY Date.now() + setTimeout and a
+ * single MutationObserver. Zero `requestAnimationFrame` so Chrome background
+ * tabs (which throttle/drop rAF) can never freeze this wait. Resolves as soon
+ * as a `quietMs` window passes without mutations, or once `maxWaitMs` expires.
+ * The observer and every timer are always torn down in `cleanup()`.
+ */
+export function inPageWaitForMutationStability(options?: {
+  quietMs?: number;
+  maxWaitMs?: number;
+}): Promise<InPageMutationStabilityResult> {
+  const start = Date.now();
+  const requestedQuiet = typeof options?.quietMs === 'number' ? options.quietMs : 150;
+  const requestedMax = typeof options?.maxWaitMs === 'number' ? options.maxWaitMs : 1500;
+  const quietMs = Math.max(20, requestedQuiet);
+  const maxWaitMs = Math.max(quietMs, requestedMax);
+
+  return new Promise<InPageMutationStabilityResult>((resolve) => {
+    let mutations = 0;
+    let done = false;
+    let quietTimer: any = null;
+    let maxTimer: any = null;
+    let observer: MutationObserver | null = null;
+
+    const cleanup = () => {
+      if (quietTimer) {
+        clearTimeout(quietTimer);
+        quietTimer = null;
+      }
+      if (maxTimer) {
+        clearTimeout(maxTimer);
+        maxTimer = null;
+      }
+      if (observer) {
+        try {
+          observer.disconnect();
+        } catch {}
+        observer = null;
+      }
+    };
+
+    const finish = (settled: boolean, timedOut: boolean) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve({ settled, mutations, durationMs: Date.now() - start, timedOut });
+    };
+
+    const armQuiet = () => {
+      if (quietTimer) clearTimeout(quietTimer);
+      quietTimer = setTimeout(() => finish(true, false), quietMs);
+    };
+
+    maxTimer = setTimeout(() => finish(false, true), maxWaitMs);
+
+    try {
+      const root = document.documentElement || document.body;
+      if (!root || typeof MutationObserver === 'undefined') {
+        finish(true, false);
+        return;
+      }
+      observer = new MutationObserver((records) => {
+        if (done) return;
+        mutations += records.length;
+        armQuiet();
+      });
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: [
+          'class',
+          'style',
+          'hidden',
+          'disabled',
+          'aria-busy',
+          'aria-expanded',
+          'aria-hidden',
+          'open',
+        ],
+      });
+      armQuiet();
+    } catch {
+      // MutationObserver unavailable or observe() threw: fail open, still cleanup.
+      finish(true, false);
+    }
+  });
+}

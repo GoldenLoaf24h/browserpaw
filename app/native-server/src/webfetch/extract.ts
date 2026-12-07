@@ -1,0 +1,280 @@
+import { Readability } from '@mozilla/readability';
+import { SNAPSHOT_TEXT_MAX_BYTES, truncateTextToBytes, utf8ByteLength } from 'chrome-mcp-shared';
+import TurndownService from 'turndown';
+
+export type WebfetchFormat = 'markdown' | 'text' | 'html';
+export type WebfetchTier =
+  'readability' | 'semantic-fallback' | 'raw' | 'direct' | 'unsupported' | 'none';
+
+export interface ExtractWebContentInput {
+  html: string;
+  url: string;
+  contentType: string;
+  format?: WebfetchFormat;
+  raw?: boolean;
+  maxBytes?: number;
+}
+
+export interface WebContentExtraction {
+  title?: string;
+  byline?: string;
+  excerpt?: string;
+  siteName?: string;
+  content: string;
+  format: WebfetchFormat;
+  tier: WebfetchTier;
+  rawBytes: number;
+  outputBytes: number;
+  truncated: boolean;
+  textLength: number;
+  unsupportedReason?: string;
+}
+
+const REMOVED_SELECTORS = [
+  'script',
+  'style',
+  'noscript',
+  'svg',
+  'iframe',
+  'template',
+  'nav',
+  'header',
+  'footer',
+  'aside',
+  '[role="navigation"]',
+  '[role="banner"]',
+  '[role="contentinfo"]',
+];
+
+type ParseHTML = typeof import('linkedom').parseHTML;
+let parseHTMLImpl: ParseHTML | undefined;
+
+function parseHTML(html: string): ReturnType<ParseHTML> {
+  parseHTMLImpl ??= (require('linkedom') as typeof import('linkedom')).parseHTML;
+  return parseHTMLImpl(html);
+}
+
+function normalizedContentType(contentType: string): string {
+  return contentType.split(';', 1)[0].trim().toLowerCase();
+}
+
+function normalizeText(text: string): string {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function normalizeMarkdown(text: string): string {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function roughBodyTextLength(html: string): number {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim().length;
+}
+
+function cleanDocument(document: Document): void {
+  for (const selector of REMOVED_SELECTORS) {
+    for (const element of Array.from(document.querySelectorAll(selector))) element.remove();
+  }
+}
+
+function parseDocument(html: string, url: string): Document {
+  const parsed = parseHTML(html);
+  const document = parsed.document as Document & {
+    documentURI?: string;
+    URL?: string;
+  };
+  try {
+    document.documentURI = url;
+    document.URL = url;
+  } catch {
+    // linkedom documents are best-effort; Readability also handles a missing base URI.
+  }
+  return document;
+}
+
+function titleOf(document: Document): string | undefined {
+  const title = document.querySelector('title')?.textContent?.trim();
+  return title || undefined;
+}
+
+function markdownConverter(): TurndownService {
+  const converter = new TurndownService({
+    headingStyle: 'atx',
+    codeBlockStyle: 'fenced',
+    bulletListMarker: '-',
+  });
+  converter.remove(['script', 'style', 'noscript']);
+  return converter;
+}
+
+function trimOptional(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed || undefined;
+}
+
+function finalize(
+  content: string,
+  rawBytes: number,
+  textLength: number,
+  input: ExtractWebContentInput,
+  tier: WebfetchTier,
+  metadata: Partial<WebContentExtraction> = {},
+): WebContentExtraction {
+  const maxBytes =
+    typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 0
+      ? Math.floor(input.maxBytes)
+      : SNAPSHOT_TEXT_MAX_BYTES;
+  const truncated = truncateTextToBytes(content, maxBytes);
+  return {
+    ...metadata,
+    content: truncated.text,
+    format: input.format ?? 'markdown',
+    tier,
+    rawBytes,
+    outputBytes: truncated.bytes,
+    truncated: truncated.truncated,
+    textLength,
+  };
+}
+
+function directContent(
+  content: string,
+  input: ExtractWebContentInput,
+  sourceBytes: number,
+  tier: WebfetchTier = 'direct',
+): WebContentExtraction {
+  return finalize(content, sourceBytes, content.length, input, tier);
+}
+
+function unsupportedContent(
+  contentType: string,
+  input: ExtractWebContentInput,
+  sourceBytes: number,
+): WebContentExtraction {
+  const reason = `Unsupported binary content type "${contentType}". Use browser navigation if the resource must be rendered or downloaded.`;
+  return finalize('', sourceBytes, 0, input, 'unsupported', {
+    unsupportedReason: reason,
+  });
+}
+
+function extractReadability(
+  html: string,
+  url: string,
+  input: ExtractWebContentInput,
+  bodyTextLength: number,
+  sourceBytes: number,
+): WebContentExtraction | undefined {
+  let article: ReturnType<Readability['parse']>;
+  const document = parseDocument(html, url);
+  try {
+    article = new Readability(document).parse();
+  } catch {
+    return undefined;
+  }
+  if (!article?.content) return undefined;
+
+  const articleText = normalizeText(article.textContent ?? '');
+  const meaningful =
+    articleText.length >= 160 ||
+    (bodyTextLength > 0 && articleText.length >= Math.ceil(bodyTextLength * 0.6));
+  if (!meaningful) return undefined;
+
+  const content =
+    input.format === 'text'
+      ? articleText
+      : normalizeMarkdown(markdownConverter().turndown(article.content));
+  if (!content) return undefined;
+
+  return finalize(content, sourceBytes, articleText.length, input, 'readability', {
+    title: trimOptional(article.title) ?? titleOf(document),
+    byline: trimOptional(article.byline),
+    excerpt: trimOptional(article.excerpt),
+    siteName: trimOptional(article.siteName),
+  });
+}
+
+function extractSemantic(
+  html: string,
+  url: string,
+  input: ExtractWebContentInput,
+  sourceBytes: number,
+): WebContentExtraction {
+  const document = parseDocument(html, url);
+  const title = titleOf(document);
+  cleanDocument(document);
+  const candidate =
+    document.querySelector('article, main, [role="main"]') ??
+    document.body ??
+    document.documentElement;
+  const rawText = normalizeText(candidate?.textContent ?? '');
+  const markup = candidate?.innerHTML ?? '';
+  const content =
+    input.format === 'text'
+      ? rawText
+      : markup.trim()
+        ? normalizeMarkdown(markdownConverter().turndown(markup))
+        : '';
+  return finalize(content, sourceBytes, rawText.length, input, 'semantic-fallback', {
+    title,
+  });
+}
+
+export function extractWebContent(input: ExtractWebContentInput): WebContentExtraction {
+  const decoded = input.html;
+  const contentType = normalizedContentType(input.contentType) || 'text/html';
+  const sourceBytes = utf8ByteLength(decoded);
+  const format = input.format ?? 'markdown';
+
+  if (input.raw) {
+    return finalize(decoded, sourceBytes, decoded.length, { ...input, format }, 'raw');
+  }
+
+  if (
+    format === 'html' &&
+    (contentType === 'text/html' || contentType === 'application/xhtml+xml')
+  ) {
+    return finalize(decoded, sourceBytes, decoded.length, input, 'raw');
+  }
+
+  if (contentType === 'application/json' || contentType.endsWith('+json')) {
+    let content = decoded;
+    try {
+      content = JSON.stringify(JSON.parse(decoded), null, 2);
+    } catch {
+      // Invalid JSON still has useful text, so return it unchanged.
+    }
+    return directContent(content, input, sourceBytes);
+  }
+
+  if (
+    contentType === 'text/markdown' ||
+    contentType === 'text/plain' ||
+    (contentType.startsWith('text/') && contentType !== 'text/html')
+  ) {
+    return directContent(decoded, input, sourceBytes);
+  }
+
+  if (contentType !== 'text/html' && contentType !== 'application/xhtml+xml') {
+    return unsupportedContent(contentType, input, sourceBytes);
+  }
+
+  const bodyTextLength = roughBodyTextLength(decoded);
+  const readability = extractReadability(decoded, input.url, input, bodyTextLength, sourceBytes);
+  if (readability) return readability;
+  return extractSemantic(decoded, input.url, input, sourceBytes);
+}

@@ -11,6 +11,7 @@ import { dispatchPage } from './commands-page';
 import { dispatchRecipe } from './commands-recipes';
 import { dispatchTask } from './commands-tasks';
 import { dispatchWait } from './commands-wait';
+import { dispatchWebfetch } from './commands-webfetch';
 import { runOfflineRecipeCommand } from './recipe-offline';
 import { dispatchRecipeRecording, recordCompletedRecipeStep } from './recipe-recording';
 
@@ -45,6 +46,7 @@ async function dispatch(
     };
   }
   const { name, options } = command;
+  if (name === 'webfetch') return dispatchWebfetch(command, signal);
   const context = createCommandContext(command, signal);
   const { run } = context;
   const delegated =

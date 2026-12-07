@@ -27,6 +27,42 @@ import {
 } from '@/utils/interaction-outcome';
 import { runBrowserAction, sampleActionSignature, settleBrowserAction } from './action-pipeline';
 import { scrubUrl } from '@/utils/url-sanitizer';
+import {
+  READINESS_ABSOLUTE_MAX_MS,
+  isTabBackground,
+  waitForReadiness,
+} from '@/utils/action-readiness';
+import type { PageSettleResult } from 'chrome-mcp-shared';
+
+/**
+ * Background-only readiness settle. Foreground fills keep the combobox-aware
+ * `waitForPageSettle` (needed for autocomplete/trap detection); a background
+ * tab is re-settled through the rAF-free readiness tier so it never blocks on
+ * a throttled requestAnimationFrame loop.
+ */
+async function computeBackgroundFillSettle(
+  tabId: number,
+  timeoutMs?: number,
+): Promise<PageSettleResult | undefined> {
+  try {
+    const outcome = await waitForReadiness(tabId, {
+      tier: 'stable',
+      timeoutMs: Math.min(timeoutMs ?? 1500, READINESS_ABSOLUTE_MAX_MS),
+      isBackground: true,
+      skipNetworkCheck: true,
+    });
+    return {
+      settled: outcome.ready,
+      durationMs: outcome.durationMs,
+      mutationsObserved: outcome.mutations ?? 0,
+      networkSettled: true,
+      ...(outcome.skipped ? { unknown: true } : {}),
+    } as PageSettleResult;
+  } catch (err) {
+    if (err instanceof DialogOpenedError) throw err;
+    return undefined;
+  }
+}
 
 export interface FillIndexParams {
   expectedGuard?: unknown[];
@@ -194,10 +230,11 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
           args.waitForSettle ||
           (args.pressEnter === true && args.waitForSettle !== false) ||
           (args.submit === true && args.waitForSettle !== false);
+        const fillTabIsBackground = shouldWaitSettle ? await isTabBackground(targetTabId) : false;
         const { networkSettled, settleResult } = await settleBrowserAction(
           targetTabId,
           network,
-          shouldWaitSettle
+          shouldWaitSettle && !fillTabIsBackground
             ? { timeoutMs: args.settleTimeoutMs, action: { kind: 'fill', node: args.index } }
             : undefined,
           async () => {
@@ -206,7 +243,11 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
           },
         );
         if (networkSettled !== undefined) outcome.networkSettled = networkSettled;
-        if (settleResult) outcome.settle = settleResult;
+        const effectiveSettle =
+          shouldWaitSettle && fillTabIsBackground
+            ? await computeBackgroundFillSettle(targetTabId, args.settleTimeoutMs)
+            : settleResult;
+        if (effectiveSettle) outcome.settle = effectiveSettle;
 
         if (fillIdxAffinityWarning) {
           (outcome as any).affinityWarning = fillIdxAffinityWarning;
