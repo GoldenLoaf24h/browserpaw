@@ -230,13 +230,23 @@ function selectDispatchPoint(
   return null;
 }
 
+function isFormScrollControl(el: Element): boolean {
+  const tagName = el.tagName?.toUpperCase();
+  return tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT';
+}
+
 function scrollableAncestor(
   start: Element | null,
   direction: SmartScrollDirection,
+  skipFormControls = false,
 ): HTMLElement | null {
   let current: Element | null = start;
   while (current && current !== document.body && current !== document.documentElement) {
-    if (elementCanScrollDirection(current, direction)) return current as HTMLElement;
+    if (
+      (!skipFormControls || !isFormScrollControl(current)) &&
+      elementCanScrollDirection(current, direction)
+    )
+      return current as HTMLElement;
     const parent =
       current.parentElement ||
       ((current.getRootNode() as ShadowRoot | null)?.host as Element | null) ||
@@ -506,7 +516,7 @@ export function inPageFindSmartScrollTarget(options?: {
   if (typeof document.elementFromPoint === 'function') {
     try {
       const centerEl = deepElementFromPoint(winW / 2, winH / 2);
-      centerParent = scrollableAncestor(centerEl, direction);
+      centerParent = scrollableAncestor(centerEl, direction, true);
     } catch {}
   }
   if (centerParent) {
@@ -521,6 +531,7 @@ export function inPageFindSmartScrollTarget(options?: {
   const viewportCenterY = winH / 2;
   for (const element of querySelectorAllDeep('*', document)) {
     if (element === document.body || element === document.documentElement) continue;
+    if (isFormScrollControl(element)) continue;
     if (!elementCanScrollDirection(element, direction)) continue;
     if (!elementIsVisible(element) || !inInteractionScope(element)) continue;
     const clipped = visibleViewportRect(element, winW, winH);

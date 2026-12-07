@@ -3,7 +3,7 @@ import { scrubUrl } from '@/utils/url-sanitizer';
 import { tabGroupManager } from './tab-group-manager';
 import { tabFaviconManager } from './tab-favicon';
 import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
-import { BaseBrowserToolExecutor } from '../base-browser';
+import { BaseBrowserToolExecutor, raceInjection } from '../base-browser';
 import {
   assertTaskDomainUrl,
   TaskDomainPolicyError,
@@ -16,6 +16,7 @@ import { waitForPageSettle } from '@/utils/action-watchdog';
 import { executeInPage } from './in-page-engine';
 import { getBrowserInstanceId } from '@/utils/browser-identity';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { DialogOpenedError, createDialogInterruptResponse, raceCdp } from '@/utils/race-cdp';
 import {
   AgentSitePolicyError,
   agentSitePolicyResult,
@@ -43,6 +44,15 @@ export function tabReceipt(
 
 const DEFAULT_WINDOW_WIDTH = 1280;
 const DEFAULT_WINDOW_HEIGHT = 720;
+
+function isHistoryBoundaryError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return lower.includes('cannot go') || lower.includes('cannot find a next page in history');
+}
+
+function historyBoundaryMessage(direction: 'back' | 'forward'): string {
+  return `Cannot navigate ${direction}: tab is already at the ${direction === 'back' ? 'beginning' : 'end'} of browsing history`;
+}
 
 interface NavigateToolParams {
   url?: string;
@@ -79,6 +89,148 @@ export function hasIpOrCustomPort(urlStr: string): boolean {
  */
 class NavigateTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.NAVIGATE;
+
+  private getBlockedUrlError(trimmedUrl: string): string | null {
+    if (isPopupUrl(trimmedUrl)) {
+      return 'Access denied: popup.html cannot be opened or navigated to by agent code paths. Popup is reserved exclusively for user manual interaction.';
+    }
+    if (isCloudMetadataUrl(trimmedUrl)) {
+      return restrictedUrlErrorMessage(trimmedUrl);
+    }
+    if (
+      /^(chrome|edge|chrome-untrusted|chrome-search|devtools|chrome-extension):\/\//i.test(
+        trimmedUrl,
+      ) ||
+      /^(view-source|data|blob):/i.test(trimmedUrl)
+    ) {
+      return `Access denied: navigation to privileged internal scheme "${trimmedUrl.split(':')[0]}" is blocked for security.`;
+    }
+    if (trimmedUrl.toLowerCase().startsWith('javascript:')) {
+      return 'Access denied: "javascript:" URLs cannot be executed via chrome_navigate. Use chrome_javascript for script execution.';
+    }
+    return null;
+  }
+
+  private async navigateHistoryViaCdp(
+    targetTabId: number,
+    direction: 'back' | 'forward',
+    context?: ToolCallContext,
+  ): Promise<
+    | { status: 'navigated' }
+    | { status: 'boundary' }
+    | { status: 'blocked'; error: string }
+    | { status: 'unavailable'; attachError?: string }
+  > {
+    if (typeof chrome === 'undefined' || typeof chrome.debugger?.attach !== 'function') {
+      return { status: 'unavailable' };
+    }
+    let attached = false;
+    try {
+      await cdpSessionManager.attach(targetTabId, 'navigate-history');
+      attached = true;
+    } catch (attachErr: any) {
+      const attachError = attachErr instanceof Error ? attachErr.message : String(attachErr);
+      return { status: 'unavailable', attachError };
+    }
+    try {
+      const history = await raceCdp<{
+        currentIndex?: number;
+        entries?: Array<{ id?: number; url?: string }>;
+      }>(targetTabId, 'Page.getNavigationHistory', {});
+      const entries = Array.isArray(history?.entries) ? history.entries : [];
+      const currentIndex = typeof history?.currentIndex === 'number' ? history.currentIndex : -1;
+      const targetIndex = direction === 'forward' ? currentIndex + 1 : currentIndex - 1;
+      if (currentIndex < 0 || targetIndex < 0 || targetIndex >= entries.length) {
+        return { status: 'boundary' };
+      }
+      const targetEntry = entries[targetIndex];
+      if (typeof targetEntry?.id !== 'number') {
+        return { status: 'boundary' };
+      }
+      const entryUrl = typeof targetEntry.url === 'string' ? targetEntry.url.trim() : '';
+      if (entryUrl) {
+        const blockedError = this.getBlockedUrlError(entryUrl);
+        if (blockedError) {
+          return { status: 'blocked', error: blockedError };
+        }
+      }
+      await this.navigateAndWait(
+        targetTabId,
+        () =>
+          raceCdp(targetTabId, 'Page.navigateToHistoryEntry', {
+            entryId: targetEntry.id,
+          }),
+        context,
+      );
+      return { status: 'navigated' };
+    } finally {
+      if (attached) {
+        await cdpSessionManager.detach(targetTabId, 'navigate-history').catch(() => {});
+      }
+    }
+  }
+
+  private async navigateHistoryInPage(
+    targetTabId: number,
+    direction: 'back' | 'forward',
+    context?: ToolCallContext,
+  ): Promise<
+    | { status: 'navigated' }
+    | { status: 'boundary' }
+    | { status: 'ambiguous' }
+    | { status: 'unavailable' }
+  > {
+    if (typeof chrome === 'undefined' || typeof chrome.scripting?.executeScript !== 'function') {
+      return { status: 'unavailable' };
+    }
+    let probe: { canMove: boolean | null; length: number } | undefined;
+    try {
+      const res = await raceInjection(
+        this.safeExecuteScript(targetTabId, {
+          target: { tabId: targetTabId },
+          func: (dir: string) => {
+            const nav = (globalThis as any).navigation;
+            const canMove =
+              dir === 'forward'
+                ? typeof nav?.canGoForward === 'boolean'
+                  ? nav.canGoForward
+                  : null
+                : typeof nav?.canGoBack === 'boolean'
+                  ? nav.canGoBack
+                  : null;
+            return { canMove, length: history.length };
+          },
+          args: [direction],
+        }),
+      );
+      probe = res?.[0]?.result;
+    } catch {
+      return { status: 'unavailable' };
+    }
+    if (!probe) return { status: 'unavailable' };
+    if (probe.canMove === false) {
+      return probe.length <= 1 ? { status: 'boundary' } : { status: 'ambiguous' };
+    }
+    if (probe.canMove !== true) {
+      return probe.length <= 1 ? { status: 'boundary' } : { status: 'ambiguous' };
+    }
+    const delta = direction === 'forward' ? 1 : -1;
+    await this.navigateAndWait(
+      targetTabId,
+      () =>
+        raceInjection(
+          this.safeExecuteScript(targetTabId, {
+            target: { tabId: targetTabId },
+            func: (step: number) => {
+              history.go(step);
+            },
+            args: [delta],
+          }),
+        ),
+      context,
+    );
+    return { status: 'navigated' };
+  }
 
   private async navigateAndWait(
     tabId: number,
@@ -338,33 +490,10 @@ class NavigateTool extends BaseBrowserToolExecutor {
 
       const trimmedUrl = url.trim();
 
-      // Guard against popup.html (P1-5: agent code paths must never open popup.html)
-      if (isPopupUrl(trimmedUrl)) {
-        return createErrorResponse(
-          'Access denied: popup.html cannot be opened or navigated to by agent code paths. Popup is reserved exclusively for user manual interaction.',
-        );
-      }
-
-      if (isCloudMetadataUrl(trimmedUrl)) {
-        return createErrorResponse(restrictedUrlErrorMessage(trimmedUrl));
-      }
-
-      // [ACT-02] Strict protocol & pattern guard (inspired by Chrome DevTools MCP)
-      if (
-        /^(chrome|edge|chrome-untrusted|chrome-search|devtools|chrome-extension):\/\//i.test(
-          trimmedUrl,
-        ) ||
-        /^(view-source|data|blob):/i.test(trimmedUrl)
-      ) {
-        return createErrorResponse(
-          `Access denied: navigation to privileged internal scheme "${trimmedUrl.split(':')[0]}" is blocked for security.`,
-        );
-      }
-
-      if (trimmedUrl.toLowerCase().startsWith('javascript:')) {
-        return createErrorResponse(
-          'Access denied: "javascript:" URLs cannot be executed via chrome_navigate. Use chrome_javascript for script execution.',
-        );
+      // Guard against popup.html (P1-5), cloud metadata, and privileged internal schemes ([ACT-02])
+      const blockedUrlError = this.getBlockedUrlError(trimmedUrl);
+      if (blockedUrlError) {
+        return createErrorResponse(blockedUrlError);
       }
 
       // Pre-flight check for file:// scheme permissions
@@ -388,6 +517,10 @@ class NavigateTool extends BaseBrowserToolExecutor {
         if (!targetTabId || (taskNavigation && targetTabId !== tabId)) {
           return createErrorResponse('No target tab found for history navigation');
         }
+        const existingDialog = cdpSessionManager.getPendingDialog(targetTabId);
+        if (existingDialog) {
+          return createDialogInterruptResponse(new DialogOpenedError(existingDialog, 'before'));
+        }
 
         try {
           if (url === 'forward') {
@@ -402,13 +535,44 @@ class NavigateTool extends BaseBrowserToolExecutor {
             console.log(`Navigated back in tab ID: ${targetTabId}`);
           }
         } catch (historyErr: any) {
-          const errMsg = historyErr instanceof Error ? historyErr.message : String(historyErr);
-          if (errMsg.toLowerCase().includes('cannot go')) {
-            return createErrorResponse(
-              `Cannot navigate ${url}: tab is already at the ${url === 'back' ? 'beginning' : 'end'} of browsing history`,
-            );
+          if (historyErr instanceof DialogOpenedError) {
+            return createDialogInterruptResponse(historyErr);
           }
-          return createErrorResponse(`History navigation failed: ${errMsg}`);
+          const errMsg = historyErr instanceof Error ? historyErr.message : String(historyErr);
+          if (isHistoryBoundaryError(errMsg)) {
+            try {
+              const cdpFallback = await this.navigateHistoryViaCdp(targetTabId, url, context);
+              if (cdpFallback.status === 'blocked') {
+                return createErrorResponse(cdpFallback.error);
+              }
+              if (cdpFallback.status === 'boundary') {
+                return createErrorResponse(historyBoundaryMessage(url));
+              }
+              if (cdpFallback.status === 'unavailable') {
+                const inPageFallback = await this.navigateHistoryInPage(targetTabId, url, context);
+                if (inPageFallback.status === 'boundary') {
+                  return createErrorResponse(historyBoundaryMessage(url));
+                }
+                if (inPageFallback.status === 'ambiguous' && cdpFallback.attachError) {
+                  return createErrorResponse(
+                    `History navigation failed: ${errMsg} (CDP fallback unavailable: ${cdpFallback.attachError})`,
+                  );
+                }
+                if (inPageFallback.status !== 'navigated') {
+                  return createErrorResponse(historyBoundaryMessage(url));
+                }
+              }
+            } catch (fallbackErr: any) {
+              if (fallbackErr instanceof DialogOpenedError) {
+                return createDialogInterruptResponse(fallbackErr);
+              }
+              const fallbackMsg =
+                fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+              return createErrorResponse(`History navigation failed: ${fallbackMsg}`);
+            }
+          } else {
+            return createErrorResponse(`History navigation failed: ${errMsg}`);
+          }
         }
 
         const updatedTab = await chrome.tabs.get(targetTabId);

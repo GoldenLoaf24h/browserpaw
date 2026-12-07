@@ -5,6 +5,25 @@ import { tabGroupManager } from './tab-group-manager';
 import { assertAgentSiteTab, type AgentSitePolicy } from '@/common/agent-policy';
 import { scrubUrl } from '@/utils/url-sanitizer';
 
+const TRANSIENT_TAB_EDIT_LOCK_RE = /tabs cannot be edited right now/i;
+
+async function retryTransientTabEdit<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (attempt >= maxAttempts || !TRANSIENT_TAB_EDIT_LOCK_RE.test(message)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+    }
+  }
+  throw lastError;
+}
+
 function isTabAllowed(policy: AgentSitePolicy | undefined, tab: chrome.tabs.Tab): boolean {
   if (!policy) return true;
   try {
@@ -62,7 +81,7 @@ export class TabGroupCreateTool extends BaseBrowserToolExecutor {
         groupOptions.createProperties = { windowId };
       }
 
-      const groupId = await chrome.tabs.group(groupOptions);
+      const groupId = await retryTransientTabEdit(() => chrome.tabs.group(groupOptions));
 
       // Update group styling/title if specified
       if (args.title !== undefined || args.color !== undefined || args.collapsed !== undefined) {
@@ -71,7 +90,7 @@ export class TabGroupCreateTool extends BaseBrowserToolExecutor {
         if (args.color !== undefined) updateProps.color = args.color;
         if (args.collapsed !== undefined) updateProps.collapsed = args.collapsed;
 
-        await chrome.tabGroups.update(groupId, updateProps);
+        await retryTransientTabEdit(() => chrome.tabGroups.update(groupId, updateProps));
       }
 
       await tabGroupManager.registerManagedGroup(groupId, args.title);
@@ -122,7 +141,9 @@ export class TabGroupUpdateTool extends BaseBrowserToolExecutor {
       if (args.color !== undefined) updateProps.color = args.color;
       if (args.collapsed !== undefined) updateProps.collapsed = args.collapsed;
 
-      const group = await chrome.tabGroups.update(args.groupId, updateProps);
+      const group = await retryTransientTabEdit(() =>
+        chrome.tabGroups.update(args.groupId, updateProps),
+      );
 
       return {
         content: [
@@ -231,7 +252,7 @@ export class TabGroupUngroupTool extends BaseBrowserToolExecutor {
     }
 
     try {
-      await chrome.tabs.ungroup(args.tabIds);
+      await retryTransientTabEdit(() => chrome.tabs.ungroup(args.tabIds));
       await tabGroupManager.cleanupEmptyOrOrphanGroups().catch(() => {});
       setTimeout(() => {
         tabGroupManager.cleanupEmptyOrOrphanGroups().catch(() => {});

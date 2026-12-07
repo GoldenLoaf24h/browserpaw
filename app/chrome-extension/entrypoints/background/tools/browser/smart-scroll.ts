@@ -339,7 +339,7 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
             target.selector,
             deltaX,
             deltaY,
-            args.smooth !== false,
+            false,
             target.selector ? undefined : refIndex,
             performEdgeJump,
           ]);

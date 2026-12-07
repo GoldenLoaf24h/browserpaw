@@ -9,7 +9,7 @@ import {
 import { animateAgentCursor } from './agent-cursor';
 import { executeInPage } from './in-page-engine';
 import type { InteractIndexParams } from './interact-index';
-import { dispatchMouseMovement, recordMousePosition } from './interact-mouse';
+import { dispatchMouseMovement, isTabActiveForMotion, recordMousePosition } from './interact-mouse';
 
 export interface IndexedDragOutcome {
   dragIntercepted: boolean;
@@ -51,9 +51,12 @@ export async function dispatchIndexedDrag({
   }
   await cdpSessionManager.withSession(tabId, 'interact-index-drag', async () => {
     await assertCaptureBinding();
+    const tabActive = await isTabActiveForMotion(tabId);
     const enableDnd = args.dnd !== false;
-    const dragSteps = Math.max(2, Math.min(120, args.steps ?? 48));
-    const holdMs = Math.max(0, Math.min(1000, args.holdMs ?? 80));
+    const dragSteps = tabActive
+      ? Math.max(2, Math.min(120, args.steps ?? 48))
+      : Math.max(2, Math.min(4, args.steps ?? 2));
+    const holdMs = Math.max(0, Math.min(1000, args.holdMs ?? (tabActive ? 80 : 0)));
     if (enableDnd) {
       await cdpSessionManager.sendCommand(tabId, 'Input.setInterceptDrags', {
         enabled: true,
@@ -107,12 +110,14 @@ export async function dispatchIndexedDrag({
       }
 
       // Concurrently animate virtual cursor to drag destination during physical drag
-      const dragCursorArrivalPromise = animateAgentCursor(tabId, endPoint.x, endPoint.y, {
-        immediate: false,
-        waitForArrival: true,
-        timeoutMs: 350,
-        actionNote: actNote,
-      });
+      const dragCursorArrivalPromise = tabActive
+        ? animateAgentCursor(tabId, endPoint.x, endPoint.y, {
+            immediate: false,
+            waitForArrival: true,
+            timeoutMs: 350,
+            actionNote: actNote,
+          })
+        : Promise.resolve();
 
       if (hasPath) {
         for (let pi = 1; pi < dragPoints.length && !dragData; pi++) {
@@ -129,7 +134,9 @@ export async function dispatchIndexedDrag({
             if (dragData && isCdpOutcomeUncertainError(err)) return;
             throw err;
           });
-          await new Promise((r) => setTimeout(r, 16));
+          if (tabActive) {
+            await new Promise((r) => setTimeout(r, 16));
+          }
         }
       } else {
         // D2 fix (TESTING-NOTES #43): after dragIntercepted fires, Chrome
@@ -159,11 +166,13 @@ export async function dispatchIndexedDrag({
           if (!dragIntercepted) {
             dragIntercepted = Boolean(dragData);
           }
-          await new Promise((r) => setTimeout(r, 12));
+          if (tabActive) {
+            await new Promise((r) => setTimeout(r, 12));
+          }
         }
       }
-      if (enableDnd) {
-        const deadline = Date.now() + 300;
+      if (enableDnd && !dragData) {
+        const deadline = Date.now() + (tabActive ? 300 : 100);
         while (!dragData && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 25));
         }
@@ -222,10 +231,12 @@ export async function dispatchIndexedDrag({
         clickCount: 1,
         modifiers: modifierMask,
       });
-      await animateAgentCursor(tabId, endPoint.x, endPoint.y, {
-        immediate: true,
-        waitForArrival: false,
-      });
+      if (tabActive) {
+        await animateAgentCursor(tabId, endPoint.x, endPoint.y, {
+          immediate: true,
+          waitForArrival: false,
+        });
+      }
       recordMousePosition(tabId, { x: endPoint.x, y: endPoint.y });
     } finally {
       cdpSessionManager.removeCdpEventObserver(observer);
