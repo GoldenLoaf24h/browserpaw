@@ -36,7 +36,7 @@ Stop on any nonzero exit. Preserve the generated verification report unchanged. 
 
 ## Commit, CI and tag
 
-Commit and push only within the authorized task. Use a clean release checkout and do not include unrelated work. Require CI for the exact source commit to pass on Linux, Windows and macOS.
+Commit and push only within the authorized task. Use a clean release checkout and do not include unrelated work. Start CI manually on the pushed release candidate and require the exact source commit to pass on Linux, Windows and macOS.
 
 Create and push the annotated tag on that verified commit. Wait for the tag-triggered CI workflow to pass on all three platforms before publishing.
 
@@ -112,6 +112,6 @@ Publish the tested npm tarball before distributing the matching DeepSeek Harness
 
 ## Automation boundary
 
-CI runs `pnpm release:check` on pushes and pull requests, and `pnpm verify` exercises the checker tests. This repository does not automatically publish a release. Formatting checks complement the explicit review of evidence, tag identity and assets.
+CI runs `pnpm release:check` on version tags, manual runs, and pull requests other than README preview-only changes. Start a manual run on the release candidate for the isolated Chrome CLI fixture as well. The `pnpm verify` gate exercises the checker tests. This repository does not automatically publish a release. Formatting checks complement the explicit review of evidence, tag identity and assets.
 
 Reference: [GitHub CLI release creation](https://cli.github.com/manual/gh_release_create), [GitHub release management](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).

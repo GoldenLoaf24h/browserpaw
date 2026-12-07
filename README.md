@@ -5,7 +5,6 @@
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Add%20to%20Chrome-007AFF?style=flat&logo=googlechrome&logoColor=white" alt="Add to Chrome on Chrome Web Store" /></a>
     <a href="https://www.npmjs.com/package/browserpaw"><img src="https://img.shields.io/npm/v/browserpaw?style=flat&label=npm&color=1d1d1f" alt="npm version" /></a>
-    <a href="https://github.com/GoldenLoaf24h/browserpaw/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GoldenLoaf24h/browserpaw/ci.yml?branch=main&style=flat&label=CI" alt="CI status" /></a>
     <a href="INSTALL.md"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.6-3c873a?style=flat" alt="Node.js 22.6 or later" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-6e7681?style=flat" alt="AGPL-3.0 License" /></a>
   </p>
@@ -25,11 +24,7 @@
     <a href="README.zh-CN.md">Simplified Chinese</a>
   </p>
   <br />
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
-    <img src="docs/images/readme/hero-light.png" alt="BrowserPaw Settings Center and local Chrome bridge overview" width="100%" />
-  </picture>
+  <img src="plugins/browserpaw-dsh/assets/preview-overview.png" alt="BrowserPaw Settings Center showing an activity comparison chart and an eight-week heatmap" width="100%" />
   <p><sub>Local-first Chrome bridge over Native Messaging · Zero cloud relay · <em>Screenshots show illustrative demo metrics.</em></sub></p>
 </div>
 
@@ -92,10 +87,10 @@ Complete the **Welcome Setup Assistant** inside the extension to confirm bridge 
 
 BrowserPaw ships a local Settings Center and compact toolbar Popup built with native macOS visual language, light and dark appearance support, and zero cloud telemetry. _Screenshots below display illustrative demo metrics._
 
-|                                   Overview & Activity Insights                                    |                                 Real-Time Control & Site Policy                                  |
-| :-----------------------------------------------------------------------------------------------: | :----------------------------------------------------------------------------------------------: |
-|            ![BrowserPaw Overview & Activity Insights](docs/images/readme/overview.png)            |            ![BrowserPaw Control & Site Policy](docs/images/readme/control-policy.png)            |
-| Companion days, streaks, 14-day pulse, 8-week heatmap, capability spectrum, and local milestones. | Live Popup/Options sync, persistent pause across restarts, and a 64-host allowlist or blocklist. |
+|                                 Real-Time Control & Site Policy                                  |                                  Local Learning                                  |
+| :----------------------------------------------------------------------------------------------: | :------------------------------------------------------------------------------: |
+|      ![BrowserPaw Control & Site Policy](plugins/browserpaw-dsh/assets/preview-control.png)      | ![BrowserPaw Local Learning](plugins/browserpaw-dsh/assets/preview-learning.png) |
+| Live Popup/Options sync, persistent pause across restarts, and a 64-host allowlist or blocklist. | Opt-in learning from repeated workflows, with scheduling and retention controls. |
 
 |                                                Curated Read-Only Marketplace                                                |                                      Dark Mode & Secret-Free Backups                                      |
 | :-------------------------------------------------------------------------------------------------------------------------: | :-------------------------------------------------------------------------------------------------------: |

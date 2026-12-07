@@ -5,7 +5,6 @@
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Add%20to%20Chrome-007AFF?style=flat&logo=googlechrome&logoColor=white" alt="前往 Chrome 应用商店安装" /></a>
     <a href="https://www.npmjs.com/package/browserpaw"><img src="https://img.shields.io/npm/v/browserpaw?style=flat&label=npm&color=1d1d1f" alt="npm 版本" /></a>
-    <a href="https://github.com/GoldenLoaf24h/browserpaw/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GoldenLoaf24h/browserpaw/ci.yml?branch=main&style=flat&label=CI" alt="CI 状态" /></a>
     <a href="INSTALL.md"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.6-3c873a?style=flat" alt="Node.js 22.6 及以上" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-6e7681?style=flat" alt="AGPL-3.0 许可证" /></a>
   </p>
@@ -25,11 +24,7 @@
     <a href="README.md">English</a>
   </p>
   <br />
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
-    <img src="docs/images/readme/hero-light.png" alt="BrowserPaw 设置中心与本地 Chrome 桥接总览" width="100%" />
-  </picture>
+  <img src="plugins/browserpaw-dsh/assets/preview-overview.png" alt="BrowserPaw 设置中心展示活动指标对比图和八周热力图" width="100%" />
   <p><sub>基于 Chrome Native Messaging 的本地回环桥接 · 零云端中转 · <em>截图中的统计数据为演示示例。</em></sub></p>
 </div>
 
@@ -92,10 +87,10 @@ browserpaw status
 
 BrowserPaw 内置全新本地设置中心与紧凑工具栏快捷弹窗，采用 macOS 视觉体系与浅色/深色自适应外观，全程零云端埋点。_以下截图展示演示示例数据。_
 
-|                             总览与活动观测                              |                            实时控制与站点安全围栏                             |
-| :---------------------------------------------------------------------: | :---------------------------------------------------------------------------: |
-|      ![BrowserPaw 总览与活动观测](docs/images/readme/overview.png)      |    ![BrowserPaw 实时控制与站点策略](docs/images/readme/control-policy.png)    |
-| 陪伴天数、连续使用、14 天活动脉冲、8 周热力图、能力光谱与本地成就徽章。 | 工具栏弹窗与设置页实时双向同步，支持跨重启持久暂停与 64 个域名允许/阻止列表。 |
+|                                 实时控制与站点策略                                  |                                  本地学习                                  |
+| :---------------------------------------------------------------------------------: | :------------------------------------------------------------------------: |
+| ![BrowserPaw 实时控制与站点策略](plugins/browserpaw-dsh/assets/preview-control.png) | ![BrowserPaw 本地学习](plugins/browserpaw-dsh/assets/preview-learning.png) |
+|    工具栏弹窗与设置页实时双向同步，支持跨重启持久暂停与 64 个域名允许/阻止列表。    |          可选开启，学习重复工作流，并设置学习计划和数据保留期限。          |
 
 |                             内置只读工作流插件市场                              |                      原生深色模式与无密备份还原                      |
 | :-----------------------------------------------------------------------------: | :------------------------------------------------------------------: |

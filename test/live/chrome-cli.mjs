@@ -667,19 +667,29 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
       await settings("document.querySelectorAll('.sidebar-nav button')[4].click()");
       await delay(520);
       await captureUi('diagnostics.png');
-      await settings("(async () => { await chrome.storage.local.set({ themePreference: 'dark' }); document.querySelectorAll('.sidebar-nav button')[0].click(); })()");
+      await settings(
+        "(async () => { await chrome.storage.local.set({ themePreference: 'dark' }); document.querySelectorAll('.sidebar-nav button')[0].click(); })()",
+      );
       await delay(520);
       await captureUi('overview-dark.png', true);
-      await settings("(async () => { await chrome.storage.local.set({ themePreference: 'auto' }); document.querySelectorAll('.sidebar-nav button')[1].click(); })()");
+      await settings(
+        "(async () => { await chrome.storage.local.set({ themePreference: 'auto' }); document.querySelectorAll('.sidebar-nav button')[1].click(); })()",
+      );
       await delay(490);
     }
-    await loaded.request('Emulation.setEmulatedMedia', {
-      features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
-    }, sessionId);
+    await loaded.request(
+      'Emulation.setEmulatedMedia',
+      {
+        features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+      },
+      sessionId,
+    );
     await settings("document.querySelector('.header-actions button').click()");
     await delay(550);
     assert.equal(
-      await settings("document.querySelector('.welcome-field').getContext('2d') !== null"),
+      await settings(
+        "getComputedStyle(document.querySelector('.welcome-field')).backgroundImage !== 'none'",
+      ),
       true,
       'First-run guide must render its dot field.',
     );
@@ -696,20 +706,19 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
       await delay(420);
     }
     const dotField = await settings(`(async () => {
-      const canvas = document.querySelector('.welcome-field');
-      const pause = document.querySelector('.welcome-motion-toggle');
-      const initial = canvas.toDataURL();
-      await new Promise((resolve) => setTimeout(resolve, 160));
-      const moved = initial !== canvas.toDataURL();
-      pause.click();
+      const field = document.querySelector('.welcome-field');
+      const toggle = document.querySelector('.welcome-motion-toggle');
+      const animation = () => getComputedStyle(field, '::before');
+      const running = animation().animationName !== 'none' && animation().animationPlayState === 'running';
+      toggle.click();
       await new Promise(requestAnimationFrame);
-      const paused = canvas.toDataURL();
-      await new Promise((resolve) => setTimeout(resolve, 160));
-      const stopped = paused === canvas.toDataURL();
-      pause.click();
-      return { moved, stopped };
+      const paused = toggle.getAttribute('aria-pressed') === 'true' && animation().animationPlayState === 'paused';
+      toggle.click();
+      await new Promise(requestAnimationFrame);
+      const resumed = toggle.getAttribute('aria-pressed') === 'false' && animation().animationPlayState === 'running';
+      return { running, paused, resumed };
     })()`);
-    assert.deepEqual(dotField, { moved: true, stopped: true });
+    assert.deepEqual(dotField, { running: true, paused: true, resumed: true });
     const guide = await settings(`(async () => {
       const heading = () => document.querySelector('.welcome-scene:not(.wizard-leave-active) h2');
       const first = heading().textContent;
@@ -729,21 +738,27 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
     assert.notEqual(guide.first, guide.second);
     assert.equal(guide.backward, 'backward');
     assert.equal(guide.returned, true);
-    await loaded.request('Emulation.setEmulatedMedia', {
-      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
-    }, sessionId);
+    await loaded.request(
+      'Emulation.setEmulatedMedia',
+      {
+        features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+      },
+      sessionId,
+    );
     const reducedMotion = await settings(`(async () => {
-      await new Promise(requestAnimationFrame);
-      const canvas = document.querySelector('.welcome-field');
-      const signature = canvas.toDataURL();
-      await new Promise((resolve) => setTimeout(resolve, 160));
+      const deadline = performance.now() + 1000;
+      while (document.querySelector('.welcome-motion-toggle') && performance.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const field = document.querySelector('.welcome-field');
+      const scenes = document.querySelector('.welcome-scenes');
       return {
-        still: signature === canvas.toDataURL(),
-        enabled: !document.querySelector('.welcome-motion-toggle'),
-        duration: getComputedStyle(document.documentElement).getPropertyValue('--motion-panel').trim(),
+        still: getComputedStyle(field, '::before').animationName === 'none',
+        toggleHidden: !document.querySelector('.welcome-motion-toggle'),
+        travel: getComputedStyle(scenes).getPropertyValue('--step-travel').trim(),
       };
     })()`);
-    assert.deepEqual(reducedMotion, { still: true, enabled: true, duration: '1ms' });
+    assert.deepEqual(reducedMotion, { still: true, toggleHidden: true, travel: '0px' });
     await loaded.request('Emulation.setEmulatedMedia', { features: [] }, sessionId);
     await settings("document.querySelector('.welcome-close').click()");
     report.checks.push('options-setup-bidirectional-and-reduced-motion');
@@ -854,45 +869,53 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
       const list = document.getElementById(mode.getAttribute('aria-controls'));
       mode.focus();
       const key = (key) => mode.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      const opacityDuration = () => {
+        const style = getComputedStyle(list);
+        const index = style.transitionProperty.split(', ').indexOf('opacity');
+        const durations = style.transitionDuration.split(', ');
+        return index < 0 ? null : durations[index % durations.length];
+      };
       key('ArrowDown');
       await new Promise(requestAnimationFrame);
       const opened = mode.getAttribute('aria-expanded') === 'true' && !list.inert;
-      const openCurve = getComputedStyle(list).transitionTimingFunction;
+      const openDuration = opacityDuration();
       key('Escape');
       await new Promise(requestAnimationFrame);
       const escaped = list.inert && document.activeElement === mode;
-      const closeCurve = getComputedStyle(list).transitionTimingFunction;
+      const closeDuration = opacityDuration();
       key('End');
       await new Promise(requestAnimationFrame);
       const secondOptionFocused = mode.getAttribute('aria-activedescendant') === list.lastElementChild.id;
       key('Enter');
       await new Promise(requestAnimationFrame);
-      return { opened, escaped, openCurve, closeCurve, secondOptionFocused,
+      return { opened, escaped, openDuration, closeDuration, secondOptionFocused,
         selected: list.lastElementChild.getAttribute('aria-selected') === 'true' };
     })()`);
     assert.ok(menus.opened && menus.escaped && menus.secondOptionFocused && menus.selected);
-    assert.match(menus.openCurve, /linear\(/);
-    assert.match(menus.closeCurve, /linear\(/);
-    assert.notEqual(menus.openCurve, menus.closeCurve);
+    assert.equal(menus.openDuration, '0.25s');
+    assert.equal(menus.closeDuration, '0.15s');
     await settings("document.querySelector('#site-policy-mode').click()");
     await delay(490);
     await captureUi('settings.png');
     await settings(`(async () => {
       const mode = document.querySelector('#site-policy-mode');
       mode.click();
-      const hosts = document.querySelector('#site-policy-hosts');
-      hosts.value = '127.0.0.1';
-      hosts.dispatchEvent(new Event('input', { bubbles: true }));
-      const submit = document.querySelector('#site-policy button[type=submit]');
+      const host = document.querySelector('#site-policy .host-chip-builder input');
+      host.value = '127.0.0.1';
+      host.dispatchEvent(new Event('input', { bubbles: true }));
+      host.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      const submit = document.querySelector('button[type="submit"][form="site-policy"]');
       submit.click();
       for (let attempt = 0; attempt < 25; attempt++) {
         const { agentSitePolicy } = await chrome.storage.local.get('agentSitePolicy');
-        if (agentSitePolicy?.mode === 'allowlist' && !submit.matches(':disabled')) return;
+        if (agentSitePolicy?.mode === 'allowlist' && agentSitePolicy.hosts.includes('127.0.0.1') &&
+          !submit.matches(':disabled')) return;
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
       throw new Error('Site policy was not saved');
     })()`);
-    report.checks.push('options-select-keyboard-and-curves');
+    report.checks.push('options-select-keyboard-and-motion');
     const denied = await run('extension-site-policy-blocks-open', ['open', 'http://localhost/'], 1);
     assert.equal(denied.error.code, 'site_policy_blocked');
     assert.equal(denied.data.requestDispatched, false);
