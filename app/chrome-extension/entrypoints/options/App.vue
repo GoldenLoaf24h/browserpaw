@@ -151,37 +151,6 @@ const categoryCounts = computed<Record<string, number>>(() => {
   }
   return counts;
 });
-const companionMilestone = computed(() => {
-  const badges = insights.value?.badges ?? [];
-  if (!badges.length) return null;
-  const nextBadge = badges.find((badge) => !badge.unlocked);
-  if (!nextBadge) {
-    return {
-      allUnlocked: true,
-      percent: 100,
-      label: t('companionAllUnlocked', { count: badges.length }),
-    };
-  }
-  const name =
-    nextBadge.id === 'first-link'
-      ? t('badgeFirstLink')
-      : nextBadge.id === 'centurion'
-        ? t('badgeCenturion')
-        : t('badgeCurator');
-  const percent =
-    nextBadge.target > 0
-      ? Math.min(100, Math.round((nextBadge.progress / nextBadge.target) * 100))
-      : 0;
-  return {
-    allUnlocked: false,
-    percent,
-    label: t('companionMilestoneNext', {
-      name,
-      progress: nextBadge.progress,
-      target: nextBadge.target,
-    }),
-  };
-});
 const filteredPlugins = computed(() => {
   const plugins = marketplace.value?.plugins ?? [];
   const query = searchQuery.value.trim().toLowerCase();
@@ -1057,7 +1026,7 @@ onUnmounted(() => {
           @before-enter="setViewInert($event, false)"
         >
           <section v-if="activeTab === 'overview'" key="overview" class="card-stack">
-            <section class="card-stack" :aria-label="t('observability')">
+            <section :aria-label="t('observability')">
               <div class="kpi-strip">
                 <div class="kpi-card">
                   <span class="icon-tile lg accent" aria-hidden="true"><i-lucide-calendar /></span>
@@ -1092,41 +1061,6 @@ onUnmounted(() => {
                     <small>{{ t('metricActivePlugins') }}</small>
                   </div>
                 </div>
-              </div>
-              <div
-                v-if="companionMilestone"
-                class="milestone-rail"
-                :class="{ complete: companionMilestone.allUnlocked }"
-              >
-                <span
-                  class="icon-tile lg"
-                  :class="companionMilestone.allUnlocked ? 'success' : 'accent'"
-                  aria-hidden="true"
-                >
-                  <i-lucide-award v-if="companionMilestone.allUnlocked" />
-                  <i-lucide-target v-else />
-                </span>
-                <div class="milestone-copy">
-                  <span>{{ companionMilestone.label }}</span>
-                  <svg
-                    class="meter-bar"
-                    viewBox="0 0 100 6"
-                    preserveAspectRatio="none"
-                    aria-hidden="true"
-                  >
-                    <rect class="meter-track" x="0" y="0" width="100" height="6" rx="3" />
-                    <rect
-                      class="meter-fill"
-                      :class="{ success: companionMilestone.allUnlocked }"
-                      x="0"
-                      y="0"
-                      :width="companionMilestone.percent"
-                      height="6"
-                      rx="3"
-                    />
-                  </svg>
-                </div>
-                <strong class="milestone-pct">{{ companionMilestone.percent }}%</strong>
               </div>
             </section>
 
@@ -1788,10 +1722,11 @@ onUnmounted(() => {
                     <span v-for="domain in plugin.domains.slice(0, 4)" :key="domain">{{
                       domain
                     }}</span>
-                    <details v-if="plugin.domains.length > 4" class="extra-domains">
-                      <summary>{{
-                        t('pluginDomainsMore', { count: plugin.domains.length - 4 })
-                      }}</summary>
+                    <details v-if="plugin.domains.length > 4" class="extra-domains reveal-details">
+                      <summary>
+                        <i-lucide-chevron-right aria-hidden="true" />
+                        {{ t('pluginDomainsMore', { count: plugin.domains.length - 4 }) }}
+                      </summary>
                       <div class="domain-pills">
                         <span v-for="domain in plugin.domains.slice(4)" :key="domain">{{
                           domain
@@ -1923,32 +1858,38 @@ onUnmounted(() => {
                   {{ t('confirmImport') }}
                 </button>
               </div>
-              <Transition name="tooltip">
-                <div v-if="backupPreview" class="kv-grid preview-grid">
-                  <div
-                    ><span>{{ t('backupFormat') }}</span
-                    ><strong>{{ backupPreview.appVersion }}</strong></div
-                  >
-                  <div
-                    ><span>{{ t('exportedAt') }}</span
-                    ><strong>{{ formatEventTime(backupPreview.exportedAt) }}</strong></div
-                  >
-                  <div
-                    ><span>{{ t('settingsCount') }}</span
-                    ><strong>{{ backupPreview.settingsCount }}</strong></div
-                  >
-                  <div
-                    ><span>{{ t('customSkills') }}</span
-                    ><strong>{{ backupPreview.customSkillIds.length }}</strong></div
-                  >
-                  <div
-                    ><span>{{ t('customRecipes') }}</span
-                    ><strong>{{ backupPreview.customRecipeIds.length }}</strong></div
-                  >
-                  <div
-                    ><span>{{ t('hasSitePolicy') }}</span
-                    ><strong>{{ backupPreview.hasSitePolicy ? t('on') : t('off') }}</strong></div
-                  >
+              <Transition name="disclosure">
+                <div v-if="backupPreview" class="disclosure">
+                  <div class="disclosure-inner">
+                    <div class="kv-grid preview-grid">
+                      <div
+                        ><span>{{ t('backupFormat') }}</span
+                        ><strong>{{ backupPreview.appVersion }}</strong></div
+                      >
+                      <div
+                        ><span>{{ t('exportedAt') }}</span
+                        ><strong>{{ formatEventTime(backupPreview.exportedAt) }}</strong></div
+                      >
+                      <div
+                        ><span>{{ t('settingsCount') }}</span
+                        ><strong>{{ backupPreview.settingsCount }}</strong></div
+                      >
+                      <div
+                        ><span>{{ t('customSkills') }}</span
+                        ><strong>{{ backupPreview.customSkillIds.length }}</strong></div
+                      >
+                      <div
+                        ><span>{{ t('customRecipes') }}</span
+                        ><strong>{{ backupPreview.customRecipeIds.length }}</strong></div
+                      >
+                      <div
+                        ><span>{{ t('hasSitePolicy') }}</span
+                        ><strong>{{
+                          backupPreview.hasSitePolicy ? t('on') : t('off')
+                        }}</strong></div
+                      >
+                    </div>
+                  </div>
                 </div>
               </Transition>
               <p v-if="backupNotice" class="muted-copy" role="status">{{ backupNotice }}</p>
@@ -2040,8 +1981,11 @@ onUnmounted(() => {
                 <p v-if="doctorLoading" class="muted-copy" role="status">{{
                   t('doctorScanRunning')
                 }}</p>
-                <details v-if="doctorData" class="doctor-report">
-                  <summary>{{ t('doctorReportTitle') }}</summary>
+                <details v-if="doctorData" class="doctor-report reveal-details">
+                  <summary>
+                    <i-lucide-chevron-right aria-hidden="true" />
+                    {{ t('doctorReportTitle') }}
+                  </summary>
                   <pre class="doctor-output">{{ JSON.stringify(doctorData, null, 2) }}</pre>
                 </details>
               </div>

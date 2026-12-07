@@ -327,18 +327,22 @@ onMounted(() => void load());
             @update:model-value="(value) => (schedule = value)"
           />
         </div>
-        <div v-if="schedule === 'custom'" class="setting-row">
-          <div class="setting-copy">
-            <strong>{{ t('learningCustomTime') }}</strong>
-            <p>{{ t('learningCustomTimeHelp') }}</p>
+        <div class="disclosure" :data-open="schedule === 'custom'" :inert="schedule !== 'custom'">
+          <div class="disclosure-inner">
+            <div class="setting-row">
+              <div class="setting-copy">
+                <strong>{{ t('learningCustomTime') }}</strong>
+                <p>{{ t('learningCustomTimeHelp') }}</p>
+              </div>
+              <input
+                v-model="customTime"
+                class="learning-time setting-control"
+                type="time"
+                :disabled="busy || schedule !== 'custom'"
+                :aria-label="t('learningCustomTime')"
+              />
+            </div>
           </div>
-          <input
-            v-model="customTime"
-            class="learning-time"
-            type="time"
-            :disabled="busy"
-            :aria-label="t('learningCustomTime')"
-          />
         </div>
         <div class="setting-row">
           <div class="setting-copy">
@@ -424,31 +428,40 @@ onMounted(() => void load());
           </div>
         </div>
         <div class="inline-actions">
-          <template v-if="!clearArmed">
-            <button
-              class="secondary-button"
-              type="button"
-              :disabled="busy"
-              @click="clearArmed = true"
-            >
-              <i-lucide-trash-2 aria-hidden="true" />
-              {{ t('learningClearButton') }}
-            </button>
-          </template>
-          <template v-else>
-            <span class="form-error" role="alert">{{ t('learningClearConfirm') }}</span>
-            <button class="danger-button" type="button" :disabled="busy" @click="clearAll">
-              {{ pending === 'clear' ? t('loading') : t('learningClearConfirmButton') }}
-            </button>
-            <button
-              class="secondary-button"
-              type="button"
-              :disabled="busy"
-              @click="clearArmed = false"
-            >
-              {{ t('cancel') }}
-            </button>
-          </template>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="busy || clearArmed"
+            :aria-expanded="clearArmed"
+            aria-controls="learning-clear-confirm"
+            @click="clearArmed = true"
+          >
+            <i-lucide-trash-2 aria-hidden="true" />
+            {{ t('learningClearButton') }}
+          </button>
+          <div
+            id="learning-clear-confirm"
+            class="disclosure clear-confirm"
+            :data-open="clearArmed"
+            :inert="!clearArmed"
+          >
+            <div class="disclosure-inner">
+              <div class="inline-actions">
+                <span class="form-error" role="alert">{{ t('learningClearConfirm') }}</span>
+                <button class="danger-button" type="button" :disabled="busy" @click="clearAll">
+                  {{ pending === 'clear' ? t('loading') : t('learningClearConfirmButton') }}
+                </button>
+                <button
+                  class="secondary-button"
+                  type="button"
+                  :disabled="busy"
+                  @click="clearArmed = false"
+                >
+                  {{ t('cancel') }}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
         <template v-if="resultArea === 'clear'">
           <p v-if="notice" class="form-success" role="status">{{ notice }}</p>

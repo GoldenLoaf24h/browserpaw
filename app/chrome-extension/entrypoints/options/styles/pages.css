@@ -63,45 +63,6 @@
   font-weight: var(--weight-medium);
 }
 
-/* Milestone rail */
-.milestone-rail {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--line);
-  border-radius: var(--r-panel);
-  background: var(--surface-raised);
-}
-
-.milestone-rail.complete {
-  border-color: color-mix(in srgb, var(--success-fill) 30%, var(--line));
-  background: color-mix(in srgb, var(--success-tint) 55%, var(--surface-raised));
-}
-
-.milestone-copy {
-  flex: 1;
-  min-width: 0;
-  display: grid;
-  gap: var(--space-2);
-}
-
-.milestone-copy span {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-}
-
-.milestone-pct {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-bold);
-  font-variant-numeric: tabular-nums;
-  color: var(--accent-text);
-}
-
-.milestone-rail.complete .milestone-pct {
-  color: var(--success-text);
-}
-
 /* ─── Overview: bento ───────────────────────────────────────────── */
 
 .bento {
@@ -450,11 +411,9 @@
 }
 
 .extra-domains {
-  font-size: var(--text-xs);
-}
-
-.extra-domains[open] {
   flex-basis: 100%;
+  min-width: 0;
+  font-size: var(--text-sm);
 }
 
 .extra-domains summary {
@@ -807,10 +766,8 @@
 }
 
 .doctor-report > summary {
-  width: fit-content;
   color: var(--accent-text);
   font-weight: var(--weight-semibold);
-  cursor: pointer;
 }
 
 .doctor-output {
@@ -841,6 +798,10 @@
 
 .learning-scan {
   --scan-ink: var(--violet);
+}
+
+.learning-danger .clear-confirm {
+  flex: 1 1 100%;
 }
 
 :is(.doctor-scan, .learning-scan).scanning::after {
@@ -875,6 +836,11 @@
 
 .learning-workbench .workbench-aside {
   position: static;
+}
+
+.learning-workbench .workbench-aside .card-heading {
+  flex-wrap: wrap;
+  row-gap: var(--space-2);
 }
 
 .learning-metrics {
@@ -953,8 +919,7 @@
 }
 
 .learning-time {
-  flex: none;
-  width: auto;
+  font-variant-numeric: tabular-nums;
 }
 
 .learning-danger {

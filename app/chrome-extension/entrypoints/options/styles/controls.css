@@ -51,6 +51,12 @@
   padding-block: var(--space-2);
 }
 
+.setting-row input.setting-control {
+  flex: none;
+  width: auto;
+  min-width: 168px;
+}
+
 /* ─── Live previews inside chips (flat, no mock chrome) ─────────── */
 
 .cursor-beacon {
@@ -117,15 +123,17 @@
 /* ─── Custom select (SettingsSelect) ────────────────────────────── */
 
 .select-field {
+  position: relative;
   display: grid;
   gap: var(--space-1);
   min-width: 0;
+  transition: z-index 0s var(--duration-dropdown-close) allow-discrete;
 }
 
 .select-field > label,
 .site-fields > label {
   color: var(--ink-secondary);
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
 }
 
@@ -135,8 +143,8 @@
 }
 
 .select-field[data-open='true'] {
-  position: relative;
   z-index: 6;
+  transition-delay: 0s;
 }
 
 .select-trigger {
@@ -145,7 +153,7 @@
   justify-content: space-between;
   gap: var(--space-2);
   width: 100%;
-  min-height: 36px;
+  min-height: 40px;
   padding: 0 var(--space-3);
   border: 1px solid var(--line);
   border-radius: var(--r-control);
@@ -267,13 +275,15 @@
   backdrop-filter: saturate(160%) blur(20px);
   box-shadow: var(--shadow-float);
   --menu-shift: calc(var(--distance-small) * -1);
+  visibility: hidden;
   opacity: 0;
   pointer-events: none;
   transform: translateY(var(--menu-shift)) scale(var(--scale-medium));
   transform-origin: top center;
   transition:
     opacity var(--duration-dropdown-close) var(--ease-smooth-out),
-    transform var(--duration-dropdown-close) var(--ease-smooth-out);
+    transform var(--duration-dropdown-close) var(--ease-smooth-out),
+    visibility var(--duration-dropdown-close);
 }
 
 .opens-up .select-menu {
@@ -283,12 +293,14 @@
 }
 
 .select-field[data-open='true'] .select-menu {
+  visibility: visible;
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0) scale(1);
   transition:
     opacity var(--duration-dropdown-open) var(--ease-smooth-out),
-    transform var(--duration-dropdown-open) var(--ease-smooth-out);
+    transform var(--duration-dropdown-open) var(--ease-smooth-out),
+    visibility var(--duration-dropdown-open);
 }
 
 .select-option {
@@ -296,11 +308,11 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  min-height: 32px;
+  min-height: 36px;
   padding: 0 var(--space-2);
   border-radius: var(--r-chip);
   cursor: pointer;
-  font-size: var(--text-sm);
+  font-size: var(--text-base);
   font-weight: var(--weight-medium);
   transition:
     background-color var(--duration-quick) var(--ease-smooth-out),

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { AchievementBadgeView, HeatmapCell, InsightsPayload } from 'chrome-mcp-shared';
 import {
   comparisonScales,
@@ -25,7 +25,7 @@ type ChartOverlay = 'none' | 'compare' | 'trend';
 
 const chartWidth = 760;
 const chartHeight = 240;
-const chartPadding = { top: 20, right: 48, bottom: 30, left: 48 };
+const chartPadding = { top: 20, right: 56, bottom: 32, left: 56 };
 const baseline = chartHeight - chartPadding.bottom;
 const plotLeft = chartPadding.left;
 const plotRight = chartWidth - chartPadding.right;
@@ -44,6 +44,10 @@ const hoverCell = ref<HeatmapCell | null>(null);
 const hoverCategory = ref<string | null>(null);
 const selectedCategory = ref<string | null>(null);
 const focusOpen = ref(false);
+const focusClosing = ref(false);
+const pulseCard = ref<HTMLElement>();
+const restingCardHeight = ref<number>();
+let cardResizeObserver: ResizeObserver | undefined;
 const brushStart = ref<number | null>(null);
 const brushEnd = ref<number | null>(null);
 const dragRange = ref<{ pointerId: number; start: number; end: number }>();
@@ -51,6 +55,7 @@ const plotRef = ref<SVGSVGElement>();
 const heatmapRef = ref<SVGSVGElement>();
 const heatKey = ref<number>();
 const focusDialog = ref<HTMLDialogElement>();
+const focusTrigger = ref<HTMLButtonElement>();
 
 const metricOptions = computed<Array<{ value: ChartMetric; label: string }>>(() => [
   { value: 'commands', label: t('commands') },
@@ -498,13 +503,24 @@ const focusRows = computed(() =>
 
 function openFocus() {
   if (!focusDialog.value || focusDialog.value.open) return;
+  restingCardHeight.value = pulseCard.value?.offsetHeight;
   focusDialog.value.showModal();
   focusOpen.value = true;
 }
 
-function closeFocus() {
-  focusDialog.value?.close();
+async function closeFocus() {
+  const dialog = focusDialog.value;
+  if (!dialog?.open || focusClosing.value) return;
+  focusClosing.value = true;
+  dialog.setAttribute('data-closing', 'true');
+  await nextTick();
+  await Promise.allSettled(dialog.getAnimations().map(({ finished }) => finished));
+  if (focusDialog.value !== dialog) return;
+  dialog.close();
+  dialog.removeAttribute('data-closing');
+  focusTrigger.value?.focus({ preventScroll: true });
   focusOpen.value = false;
+  focusClosing.value = false;
   hoverPoint.value = null;
 }
 
@@ -516,18 +532,39 @@ watch(
     clearBrush();
   },
 );
+
+onMounted(() => {
+  if (typeof ResizeObserver === 'undefined') return;
+  cardResizeObserver = new ResizeObserver(([entry]) => {
+    if (focusOpen.value || !entry) return;
+    restingCardHeight.value = Math.round(
+      entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height,
+    );
+  });
+  if (pulseCard.value) cardResizeObserver.observe(pulseCard.value);
+});
+
+onBeforeUnmount(() => cardResizeObserver?.disconnect());
 </script>
 
 <template>
   <div class="bento">
     <!-- ── Activity pulse: four shapes, two overlays, brush ── -->
-    <section class="surface-card bento-activity chart-card" aria-labelledby="insight-pulse-title">
+    <section
+      ref="pulseCard"
+      class="surface-card bento-activity chart-card"
+      aria-labelledby="insight-pulse-title"
+      :style="{
+        minBlockSize: focusOpen && restingCardHeight ? `${restingCardHeight}px` : undefined,
+      }"
+    >
       <header class="panel-heading compact">
         <div>
           <h2 id="insight-pulse-title">{{ t('last14Days') }}</h2>
           <p>{{ t('chartActivityHint') }}</p>
         </div>
         <button
+          ref="focusTrigger"
           class="secondary-button small"
           type="button"
           :disabled="!hasActivity"
@@ -541,7 +578,12 @@ watch(
       </header>
 
       <Teleport to="#chart-focus-target" defer :disabled="!focusOpen">
-        <div class="activity-surface" :data-metric="pulseMetric" :aria-busy="waitingForActivity">
+        <div
+          class="activity-surface"
+          :data-metric="pulseMetric"
+          :data-shape="chartShape"
+          :aria-busy="waitingForActivity"
+        >
           <div v-if="waitingForActivity" class="activity-placeholder" role="status">
             <span class="skeleton"></span>
             <span>{{ t('chartSkeletonLoading') }}</span>
@@ -553,82 +595,92 @@ watch(
             <span>{{ t('noData') }}</span>
           </div>
           <template v-else>
-            <div class="chart-toolbar">
-              <div class="chart-toolbar-group">
-                <div class="mini-segmented" role="group" :aria-label="t('chartSeriesPrimary')">
-                  <span
-                    class="mini-thumb"
-                    :style="{ '--thumb-index': metricIndex }"
-                    aria-hidden="true"
-                  />
-                  <button
-                    v-for="option in metricOptions"
-                    :key="option.value"
-                    type="button"
-                    :aria-pressed="pulseMetric === option.value"
-                    @click="selectMetric(option.value)"
-                  >
-                    {{ option.label }}
-                  </button>
+            <div class="chart-controls">
+              <div class="chart-toolbar">
+                <div class="chart-toolbar-group">
+                  <div class="mini-segmented" role="group" :aria-label="t('chartSeriesPrimary')">
+                    <span
+                      class="mini-thumb"
+                      :style="{ '--thumb-index': metricIndex }"
+                      aria-hidden="true"
+                    />
+                    <button
+                      v-for="option in metricOptions"
+                      :key="option.value"
+                      type="button"
+                      :aria-pressed="pulseMetric === option.value"
+                      @click="selectMetric(option.value)"
+                    >
+                      {{ option.label }}
+                    </button>
+                  </div>
+                  <div class="mini-segmented four" role="group" :aria-label="t('chartShapeLabel')">
+                    <span
+                      class="mini-thumb"
+                      :style="{ '--thumb-index': shapeIndex }"
+                      aria-hidden="true"
+                    />
+                    <button
+                      v-for="option in shapeOptions"
+                      :key="option.value"
+                      type="button"
+                      :aria-pressed="chartShape === option.value"
+                      @click="chartShape = option.value"
+                    >
+                      {{ option.label }}
+                    </button>
+                  </div>
                 </div>
-                <div class="mini-segmented four" role="group" :aria-label="t('chartShapeLabel')">
-                  <span
-                    class="mini-thumb"
-                    :style="{ '--thumb-index': shapeIndex }"
-                    aria-hidden="true"
-                  />
-                  <button
-                    v-for="option in shapeOptions"
-                    :key="option.value"
-                    type="button"
-                    :aria-pressed="chartShape === option.value"
-                    @click="chartShape = option.value"
-                  >
-                    {{ option.label }}
-                  </button>
+                <div class="chart-toolbar-group">
+                  <div class="mini-segmented" role="group" :aria-label="t('chartOverlayLabel')">
+                    <span
+                      class="mini-thumb"
+                      :style="{ '--thumb-index': overlayIndex }"
+                      aria-hidden="true"
+                    />
+                    <button
+                      v-for="option in overlayOptions"
+                      :key="option.value"
+                      type="button"
+                      :aria-pressed="chartOverlay === option.value"
+                      @click="selectOverlay(option.value)"
+                    >
+                      {{ option.label }}
+                    </button>
+                  </div>
                 </div>
               </div>
-              <div class="chart-toolbar-group">
-                <div class="mini-segmented" role="group" :aria-label="t('chartOverlayLabel')">
-                  <span
-                    class="mini-thumb"
-                    :style="{ '--thumb-index': overlayIndex }"
-                    aria-hidden="true"
-                  />
-                  <button
-                    v-for="option in overlayOptions"
-                    :key="option.value"
-                    type="button"
-                    :aria-pressed="chartOverlay === option.value"
-                    @click="selectOverlay(option.value)"
-                  >
-                    {{ option.label }}
-                  </button>
-                </div>
-              </div>
-            </div>
 
-            <div v-if="chartOverlay === 'compare'" class="chart-toolbar chart-compare-controls">
-              <span>{{ t('chartSeriesSecondary') }}</span>
               <div
-                class="mini-segmented compare-metric"
-                role="group"
-                :aria-label="t('chartSeriesSecondary')"
+                class="disclosure"
+                :data-open="chartOverlay === 'compare'"
+                :inert="chartOverlay !== 'compare'"
               >
-                <button
-                  v-for="option in metricOptions"
-                  :key="option.value"
-                  type="button"
-                  :aria-pressed="compareMetric === option.value"
-                  :disabled="option.value === pulseMetric"
-                  @click="compareMetric = option.value"
-                >
-                  {{ option.label }}
-                </button>
+                <div class="disclosure-inner">
+                  <div class="chart-toolbar chart-compare-controls">
+                    <span>{{ t('chartSeriesSecondary') }}</span>
+                    <div
+                      class="mini-segmented compare-metric"
+                      role="group"
+                      :aria-label="t('chartSeriesSecondary')"
+                    >
+                      <button
+                        v-for="option in metricOptions"
+                        :key="option.value"
+                        type="button"
+                        :aria-pressed="compareMetric === option.value"
+                        :disabled="option.value === pulseMetric"
+                        @click="compareMetric = option.value"
+                      >
+                        {{ option.label }}
+                      </button>
+                    </div>
+                    <span class="scale-note">{{
+                      t(scales.separateUnits ? 'chartSeparateScale' : 'chartSharedScale')
+                    }}</span>
+                  </div>
+                </div>
               </div>
-              <span class="scale-note">{{
-                t(scales.separateUnits ? 'chartSeparateScale' : 'chartSharedScale')
-              }}</span>
             </div>
 
             <div class="chart-legend">
@@ -723,7 +775,12 @@ watch(
                 />
 
                 <Transition name="series">
-                  <g :key="`${chartShape}-${pulseMetric}`">
+                  <g
+                    :key="`${chartShape}-${pulseMetric}`"
+                    class="pulse-series"
+                    :data-shape="chartShape"
+                    :data-metric="pulseMetric"
+                  >
                     <template v-if="chartShape === 'bar'">
                       <rect
                         v-for="entry in points.filter((entry) => entry.y < baseline)"
@@ -1085,6 +1142,7 @@ watch(
       ref="focusDialog"
       class="chart-focus"
       aria-labelledby="chart-focus-title"
+      :data-closing="focusClosing"
       @cancel.prevent="closeFocus"
       @click.self="closeFocus"
     >
