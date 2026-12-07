@@ -562,7 +562,7 @@ textarea {
   height: 26px;
   padding: 2.5px;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: 999px;
   background: color-mix(in srgb, var(--ink-tertiary) 42%, transparent);
   transition: background-color var(--duration-fast) var(--ease-smooth-out);
 }
@@ -577,7 +577,9 @@ textarea {
   height: 21px;
   border-radius: 50%;
   background: #fff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.22),
+    0 0 0 0.5px rgba(0, 0, 0, 0.04);
   transform-origin: left center;
   transition: transform var(--duration-fast) var(--ease-smooth-out);
 }

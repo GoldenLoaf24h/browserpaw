@@ -168,7 +168,6 @@
   ),
   :where(
     .select-trigger,
-    .toggle,
     .segmented,
     .mini-segmented,
     .icon-tile,
