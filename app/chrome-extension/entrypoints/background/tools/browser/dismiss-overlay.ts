@@ -41,119 +41,167 @@ export class DismissOverlayTool extends BaseBrowserToolExecutor {
       const maxDismissals =
         typeof args.maxOverlays === 'number' && args.maxOverlays > 0 ? args.maxOverlays : 5;
 
-      const [scan] = await executeInPage<DismissOverlaysResult>(
-        { tabId: targetTabId },
-        'inPageDismissOverlays',
-        [{ maxDismissals, collectClickTargets: true }],
-      );
-      if (!scan?.result) throw new Error('Could not inspect overlays in the target document');
-      const { overlays } = scan.result;
-      let { dismissedCount } = scan.result;
+      const overlays: DismissedOverlayInfo[] = [];
+      let dismissedCount = 0;
       const clickErrors: string[] = [];
       let outcomeUnknown = false;
-      const needsVerification: Array<{ overlay: DismissedOverlayInfo; targetId: number }> = [];
-      const targets = overlays.flatMap((overlay) => {
-        const targetId = overlay.targetId;
-        delete overlay.targetId;
-        return targetId === undefined ? [] : [{ overlay, targetId }];
-      });
+      let firstDocumentId: string | undefined;
 
-      const probe = async (targetId: number, dispatch = false) => {
-        const documentId = scan.documentId;
-        if (!documentId) throw new Error('Could not identify the overlay document');
-        const [response] = await executeInPage<DismissOverlayTargetState>(
-          { tabId: targetTabId, documentIds: [documentId] },
-          'inPageDismissOverlays',
-          [{ targetId, dispatch }],
-        );
-        return response?.result;
-      };
+      for (let round = 0; round < maxDismissals; round++) {
+        const remainingBudget = maxDismissals - dismissedCount;
+        if (remainingBudget <= 0) break;
 
-      const closeTargets = async (canClickPhysically: boolean) => {
-        for (const { overlay, targetId } of targets) {
-          const escape = overlay.action === 'escape_ready';
-          const physical = canClickPhysically && !escape;
-          let state: DismissOverlayTargetState | undefined;
-          try {
-            state = await probe(targetId, !physical);
-          } catch (error) {
-            if (!physical) outcomeUnknown = true;
-            throw error;
-          }
-          if (!state?.point) {
-            overlay.action = 'close_control_not_actionable';
-            continue;
-          }
+        let scanResults:
+          Awaited<ReturnType<typeof executeInPage<DismissOverlaysResult>>> | undefined;
+        try {
+          scanResults = await executeInPage<DismissOverlaysResult>(
+            { tabId: targetTabId },
+            'inPageDismissOverlays',
+            [{ maxDismissals: remainingBudget, collectClickTargets: true }],
+          );
+        } catch (error) {
+          if (round === 0) throw error;
+          break;
+        }
+        const scan = scanResults?.[0];
+        if (!scan?.result) {
+          if (round === 0) throw new Error('Could not inspect overlays in the target document');
+          break;
+        }
+        if (round === 0) {
+          firstDocumentId = scan.documentId;
+        } else if (firstDocumentId && scan.documentId && scan.documentId !== firstDocumentId) {
+          break;
+        }
 
-          if (!escape) Object.assign(overlay, state.point);
-          if (physical) {
-            overlay.action = 'physical_attempted_still_present';
-            await dispatchMousePressRelease(
-              (params) => raceCdp(targetTabId, 'Input.dispatchMouseEvent', params),
-              {
-                ...state.point,
-                type: 'mousePressed',
-                button: 'left',
-                buttons: 1,
-                clickCount: 1,
-              },
-            );
-            overlay.isTrusted = true;
-          } else {
-            overlay.action = escape ? 'dispatched_escape' : 'synthetic_attempted_still_present';
-            if (state.dismissed === true) {
-              if (!escape) overlay.action = 'clicked_close_button';
-              overlay.dismissed = true;
-              dismissedCount++;
+        const roundOverlays = scan.result.overlays;
+        if (roundOverlays.length === 0) break;
+
+        let roundDismissed = scan.result.dismissedCount;
+        const roundClickErrors: string[] = [];
+        let roundOutcomeUnknown = false;
+        const needsVerification: Array<{ overlay: DismissedOverlayInfo; targetId: number }> = [];
+        const targets = roundOverlays.flatMap((overlay) => {
+          const targetId = overlay.targetId;
+          delete overlay.targetId;
+          return targetId === undefined ? [] : [{ overlay, targetId }];
+        });
+
+        const probe = async (targetId: number, dispatch = false) => {
+          const documentId = scan.documentId;
+          if (!documentId) throw new Error('Could not identify the overlay document');
+          const [response] = await executeInPage<DismissOverlayTargetState>(
+            { tabId: targetTabId, documentIds: [documentId] },
+            'inPageDismissOverlays',
+            [{ targetId, dispatch }],
+          );
+          return response?.result;
+        };
+
+        const closeTargets = async (canClickPhysically: boolean) => {
+          for (const { overlay, targetId } of targets) {
+            const escape = overlay.action === 'escape_ready';
+            const physical = canClickPhysically && !escape;
+            let state: DismissOverlayTargetState | undefined;
+            try {
+              state = await probe(targetId, !physical);
+            } catch (error) {
+              if (!physical) roundOutcomeUnknown = true;
+              throw error;
+            }
+            if (!state?.point) {
+              overlay.action = 'close_control_not_actionable';
               continue;
             }
-          }
-          needsVerification.push({ overlay, targetId });
-        }
-      };
 
-      if (targets.length > 0) {
-        let attached = false;
-        try {
-          if (targets.some(({ overlay }) => overlay.action === 'close_control_ready')) {
-            try {
-              await cdpSessionManager.withSession(targetTabId, 'dismiss-overlay', async () => {
-                attached = true;
-                await closeTargets(true);
-              });
-            } catch (error) {
-              // Once the session starts, a failed input may already have reached the page.
-              if (attached) throw error;
+            if (!escape) Object.assign(overlay, state.point);
+            if (physical) {
+              overlay.action = 'physical_attempted_still_present';
+              await dispatchMousePressRelease(
+                (params) => raceCdp(targetTabId, 'Input.dispatchMouseEvent', params),
+                {
+                  ...state.point,
+                  type: 'mousePressed',
+                  button: 'left',
+                  buttons: 1,
+                  clickCount: 1,
+                },
+              );
+              overlay.isTrusted = true;
+            } else {
+              overlay.action = escape ? 'dispatched_escape' : 'synthetic_attempted_still_present';
+              if (state.dismissed === true) {
+                if (!escape) overlay.action = 'clicked_close_button';
+                overlay.dismissed = true;
+                roundDismissed++;
+                continue;
+              }
+            }
+            needsVerification.push({ overlay, targetId });
+          }
+        };
+
+        if (targets.length > 0) {
+          let attached = false;
+          try {
+            if (targets.some(({ overlay }) => overlay.action === 'close_control_ready')) {
+              try {
+                await cdpSessionManager.withSession(targetTabId, 'dismiss-overlay', async () => {
+                  attached = true;
+                  await closeTargets(true);
+                });
+              } catch (error) {
+                // Once the session starts, a failed input may already have reached the page.
+                if (attached) throw error;
+                await closeTargets(false);
+              }
+            } else {
               await closeTargets(false);
             }
-          } else {
-            await closeTargets(false);
+          } catch (error) {
+            roundOutcomeUnknown ||= isCdpOutcomeUncertainError(error);
+            roundClickErrors.push(error instanceof Error ? error.message : String(error));
           }
-        } catch (error) {
-          outcomeUnknown ||= isCdpOutcomeUncertainError(error);
-          clickErrors.push(error instanceof Error ? error.message : String(error));
         }
-      }
 
-      if (args.waitForSettle !== false && (dismissedCount > 0 || needsVerification.length > 0)) {
-        await waitForPageSettle(targetTabId, {
-          timeoutMs: args.settleTimeoutMs ?? 800,
-        });
-      }
+        if (args.waitForSettle !== false && (roundDismissed > 0 || needsVerification.length > 0)) {
+          await waitForPageSettle(targetTabId, {
+            timeoutMs: args.settleTimeoutMs ?? 800,
+          });
+        }
 
-      for (const { overlay, targetId } of needsVerification) {
-        try {
-          const state = await probe(targetId);
-          if (state?.dismissed === true) {
-            if (overlay.action !== 'dispatched_escape') overlay.action = 'clicked_close_button';
-            overlay.dismissed = true;
-            dismissedCount++;
-          } else if (state?.dismissed !== false) {
-            throw new Error('Could not verify the overlay after clicking its close control');
+        for (const { overlay, targetId } of needsVerification) {
+          try {
+            const state = await probe(targetId);
+            if (state?.dismissed === true) {
+              if (overlay.action !== 'dispatched_escape') overlay.action = 'clicked_close_button';
+              overlay.dismissed = true;
+              roundDismissed++;
+            } else if (state?.dismissed !== false) {
+              throw new Error('Could not verify the overlay after clicking its close control');
+            }
+          } catch (error) {
+            roundOutcomeUnknown = true;
+            roundClickErrors.push(error instanceof Error ? error.message : String(error));
           }
-        } catch (error) {
-          outcomeUnknown = true;
-          clickErrors.push(error instanceof Error ? error.message : String(error));
+        }
+
+        overlays.push(...roundOverlays);
+        dismissedCount += roundDismissed;
+        clickErrors.push(...roundClickErrors);
+        outcomeUnknown ||= roundOutcomeUnknown;
+
+        const roundRemaining = roundOverlays.filter(
+          (overlay) => overlay.dismissed === false,
+        ).length;
+        if (
+          targets.length === 0 ||
+          roundDismissed === 0 ||
+          roundClickErrors.length > 0 ||
+          roundOutcomeUnknown ||
+          roundRemaining > 0
+        ) {
+          break;
         }
       }
 

@@ -1,4 +1,9 @@
-import { isProfileCommand, type CallToolResult, type ParsedCommand } from 'chrome-mcp-shared';
+import {
+  commandContext,
+  isProfileCommand,
+  type CallToolResult,
+  type ParsedCommand,
+} from 'chrome-mcp-shared';
 import { handleBrowserCall } from './browser-dispatch';
 import { CommandError, integer, parseTarget, type CommandRun } from './command-utils';
 
@@ -40,6 +45,7 @@ const withoutPage = new Set([
   'recipe rm',
   'doctor',
   'webfetch',
+  'websearch',
 ]);
 
 export function createCommandContext(command: ParsedCommand, signal: AbortSignal): CommandContext {
@@ -59,8 +65,13 @@ export function createCommandContext(command: ParsedCommand, signal: AbortSignal
   const frameId = options.frame === undefined ? undefined : integer(options.frame, 'Frame ID', 0);
   const timeoutMs =
     options.timeout === undefined ? undefined : integer(options.timeout, 'Timeout', 1, 300000);
-  if (!withoutPage.has(name) && !isProfileCommand(name) && !taskId && tabId === undefined)
+  if (!withoutPage.has(name) && !isProfileCommand(name) && !taskId && tabId === undefined) {
+    const targetContext = commandContext(name);
+    if (!targetContext.task && targetContext.tab) {
+      throw new CommandError('Select a tab with --tab ID.');
+    }
     throw new CommandError('Select a page with --task ID or --tab ID.');
+  }
   const owner = taskId ? taskPrefix + taskId : tabId ? 'cli-tab:' + tabId : undefined;
   const context = { ...(taskId ? { taskId } : {}), ...(tabId ? { tabId } : {}) };
   const run: CommandRun = (backend, args = {}, includeContext = true) =>

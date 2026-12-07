@@ -211,11 +211,29 @@ class DebugTool extends BaseBrowserToolExecutor {
           try {
             await cdpSessionManager.sendCommand(tabId, method, params);
           } catch (error) {
-            if (!reset || !/only available to trusted clients/i.test(String(error))) {
-              throw error;
+            if (/only available to trusted clients/i.test(String(error))) {
+              if (reset) return;
+              if (
+                method === 'Emulation.setTimezoneOverride' ||
+                method === 'Emulation.setLocaleOverride'
+              ) {
+                const flag = method === 'Emulation.setTimezoneOverride' ? '--timezone' : '--locale';
+                throw new Error(
+                  `${flag} is only available to trusted clients in Chrome's debugger API and cannot be set by a browser extension. No emulation changes were applied; retry without ${flag}.`,
+                );
+              }
             }
+            throw error;
           }
         };
+        if (!reset && args.timezoneId !== undefined)
+          await sendEmulationCommand('Emulation.setTimezoneOverride', {
+            timezoneId: args.timezoneId,
+          });
+        if (!reset && args.locale !== undefined)
+          await sendEmulationCommand('Emulation.setLocaleOverride', {
+            locale: args.locale,
+          });
         if (
           reset ||
           args.width !== undefined ||
@@ -235,13 +253,13 @@ class DebugTool extends BaseBrowserToolExecutor {
           await sendEmulationCommand('Emulation.setEmulatedMedia', {
             features: reset ? [] : [{ name: 'prefers-color-scheme', value: args.colorScheme }],
           });
-        if (reset || args.timezoneId !== undefined)
+        if (reset)
           await sendEmulationCommand('Emulation.setTimezoneOverride', {
-            timezoneId: reset ? '' : args.timezoneId,
+            timezoneId: '',
           });
-        if (reset || args.locale !== undefined)
+        if (reset)
           await sendEmulationCommand('Emulation.setLocaleOverride', {
-            locale: reset ? undefined : args.locale,
+            locale: undefined,
           });
         if (reset || args.userAgent !== undefined)
           await sendEmulationCommand('Emulation.setUserAgentOverride', {

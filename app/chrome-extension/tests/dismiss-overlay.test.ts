@@ -227,4 +227,100 @@ describe('chrome_dismiss_overlay verifies the original target', () => {
     expect(data).toMatchObject({ success: true, dismissedCount: 0, overlays: [] });
     expect(data.message).toContain('No active marketing popups');
   });
+
+  it('re-scans and dismisses stacked overlays uncovered after removing the top layer', async () => {
+    const bottomOverlay = document.createElement('div');
+    bottomOverlay.id = 'promo-overlay';
+    bottomOverlay.setAttribute('role', 'dialog');
+    bottomOverlay.setAttribute('aria-modal', 'true');
+    bottomOverlay.style.position = 'fixed';
+    bottomOverlay.style.zIndex = '9998';
+    bottomOverlay.getBoundingClientRect = () => new DOMRect(0, 0, 500, 400);
+    const bottomClose = document.createElement('button');
+    bottomClose.setAttribute('aria-label', 'Close');
+    bottomClose.textContent = 'X';
+    bottomClose.getBoundingClientRect = () => new DOMRect(420, 40, 32, 32);
+    bottomOverlay.append(bottomClose);
+
+    const topOverlay = document.createElement('div');
+    topOverlay.id = 'news-modal';
+    topOverlay.className = 'overlay';
+    topOverlay.style.position = 'fixed';
+    topOverlay.style.zIndex = '9999';
+    topOverlay.getBoundingClientRect = () => new DOMRect(0, 0, 500, 400);
+    const topClose = document.createElement('button');
+    topClose.textContent = 'Close';
+    topClose.getBoundingClientRect = () => new DOMRect(420, 40, 32, 32);
+    topOverlay.append(topClose);
+
+    document.body.append(bottomOverlay, topOverlay);
+
+    const hit = vi.fn((): Element | null => {
+      if (topOverlay.isConnected) return topClose;
+      if (bottomOverlay.isConnected) return bottomClose;
+      return document.body;
+    });
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: hit });
+
+    vi.spyOn(raceCdpModule, 'raceCdp').mockImplementation(async (_tab, _method, params) => {
+      if (params?.type === 'mouseReleased') {
+        if (topOverlay.isConnected) topOverlay.remove();
+        else if (bottomOverlay.isConnected) bottomOverlay.remove();
+      }
+      return {} as any;
+    });
+
+    const { response, data } = await dismiss();
+
+    expect(response.isError).toBe(false);
+    expect(data.dismissedCount).toBe(2);
+    expect(data.overlays.map((entry: any) => entry.id)).toEqual(['news-modal', 'promo-overlay']);
+    expect(topOverlay.isConnected).toBe(false);
+    expect(bottomOverlay.isConnected).toBe(false);
+  });
+
+  it('respects maxOverlays budget across stacked re-scan rounds', async () => {
+    const bottomOverlay = document.createElement('div');
+    bottomOverlay.id = 'promo-overlay';
+    bottomOverlay.setAttribute('role', 'dialog');
+    bottomOverlay.style.position = 'fixed';
+    bottomOverlay.getBoundingClientRect = () => new DOMRect(0, 0, 500, 400);
+    const bottomClose = document.createElement('button');
+    bottomClose.textContent = 'Close';
+    bottomClose.getBoundingClientRect = () => new DOMRect(420, 40, 32, 32);
+    bottomOverlay.append(bottomClose);
+
+    const topOverlay = document.createElement('div');
+    topOverlay.id = 'news-modal';
+    topOverlay.setAttribute('role', 'dialog');
+    topOverlay.style.position = 'fixed';
+    topOverlay.getBoundingClientRect = () => new DOMRect(0, 0, 500, 400);
+    const topClose = document.createElement('button');
+    topClose.textContent = 'Close';
+    topClose.getBoundingClientRect = () => new DOMRect(420, 40, 32, 32);
+    topOverlay.append(topClose);
+
+    document.body.append(bottomOverlay, topOverlay);
+
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: vi.fn(() => (topOverlay.isConnected ? topClose : bottomClose)),
+    });
+    vi.spyOn(raceCdpModule, 'raceCdp').mockImplementation(async (_tab, _method, params) => {
+      if (params?.type === 'mouseReleased' && topOverlay.isConnected) topOverlay.remove();
+      return {} as any;
+    });
+
+    const response = await dismissOverlayTool.execute({
+      tabId: tab.id,
+      maxOverlays: 1,
+      waitForSettle: false,
+    });
+    const data = JSON.parse((response.content[0] as any).text);
+
+    expect(response.isError).toBe(false);
+    expect(data.dismissedCount).toBe(1);
+    expect(topOverlay.isConnected).toBe(false);
+    expect(bottomOverlay.isConnected).toBe(true);
+  });
 });

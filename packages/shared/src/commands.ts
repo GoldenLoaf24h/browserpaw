@@ -154,6 +154,36 @@ export const COMMANDS = {
       },
     ),
   },
+  websearch: {
+    usage:
+      'websearch QUERY... [--limit N] [--provider NAME] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-throttle]',
+    summary:
+      'Search the web without opening a browser tab, with automatic provider failover and optional parallel webfetch extraction.',
+    keywords: [
+      'web search',
+      'search web',
+      'ask search',
+      'fast search',
+      '网页搜索',
+      '联网搜索',
+      '快速搜索',
+    ],
+    ...metadata(
+      {},
+      {
+        limit: 'value',
+        provider: 'value',
+        site: 'value',
+        time: 'value',
+        lang: 'value',
+        fetch: 'value',
+        'fetch-chars': 'value',
+        format: 'value',
+        timeout: 'value',
+        'no-throttle': 'flag',
+      },
+    ),
+  },
   screenshot: {
     usage: 'screenshot [TARGET] [--full] [--out FILE]',
     summary: 'Save an image locally and return its capture ID.',
@@ -266,9 +296,10 @@ export const COMMANDS = {
   },
   cdp: {
     usage: 'cdp METHOD [JSON]',
-    summary: 'Call a supported DevTools command in the selected tab.',
+    summary:
+      'Call a supported DevTools command in an explicit tab (--tab ID; disabled in task mode).',
     keywords: ['Chrome DevTools Protocol'],
-    ...metadata({ task: true, tab: true }, {}),
+    ...metadata({ tab: true }, {}),
   },
   'ask-human': {
     usage: 'ask-human MESSAGE [--timeout MS]',
@@ -831,6 +862,11 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
     'webfetch https://example.com/article',
     'webfetch https://example.com/article --format text --max-chars 8000',
   ],
+  websearch: [
+    'websearch typescript handbook --limit 5',
+    'websearch "chrome mv3 debugger" --fetch 3 --fetch-chars 4000',
+  ],
+  cdp: ['cdp Page.getLayoutMetrics "{}" --tab 12'],
   scroll: ['scroll --down --tab 12', 'scroll --until Results --max 10 --tab 12'],
   dismiss: ['dismiss --tab 12'],
 };
@@ -838,7 +874,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
 export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
   install: ['setup', 'status', 'doctor', 'uninstall'],
   page: ['tabs', 'tab', 'window', 'group', 'open', 'nav'],
-  read: ['observe', 'text', 'webfetch', 'find', 'screenshot', 'wait'],
+  read: ['observe', 'text', 'webfetch', 'websearch', 'find', 'screenshot', 'wait'],
   act: [
     'click',
     'fill',

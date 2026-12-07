@@ -403,4 +403,38 @@ describe('debug slice CDP actions', () => {
       },
     });
   });
+
+  it('fails emulate before mutating viewport or UA when timezone/locale is rejected for untrusted clients', async () => {
+    vi.stubGlobal('chrome', {
+      tabs: { get: vi.fn().mockResolvedValue(tab) },
+    });
+    vi.spyOn(cdpSessionManager, 'attach').mockResolvedValue();
+    vi.spyOn(cdpSessionManager, 'detach').mockResolvedValue();
+    const send = vi
+      .spyOn(cdpSessionManager, 'sendCommand')
+      .mockImplementation(async (_tabId, method) => {
+        if (method === 'Emulation.setTimezoneOverride') {
+          throw new Error(
+            '{"code":-32000,"message":"Timezone override is only available to trusted clients"}',
+          );
+        }
+        return {};
+      });
+
+    const result = await debugTool.execute({
+      action: 'emulate',
+      tabId: tab.id,
+      width: 390,
+      height: 844,
+      mobile: true,
+      userAgent: 'TestAgent/1.0',
+      timezoneId: 'UTC',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('--timezone');
+    expect(text(result)).toContain('only available to trusted clients');
+    expect(text(result)).toContain('No emulation changes were applied');
+    expect(send.mock.calls.map((call) => call[1])).toEqual(['Emulation.setTimezoneOverride']);
+  });
 });

@@ -6,13 +6,25 @@ import {
   parseCommand,
   searchCommands,
 } from 'chrome-mcp-shared';
+import { createCommandContext } from './command-context';
 
 describe('structured command metadata', () => {
   it('rejects context flags that a command does not consume', () => {
     expect(() => parseCommand(['setup', '--task', 'abc'])).toThrow('does not accept --task');
     expect(() => parseCommand(['search', 'alpha', '--tab', '12'])).toThrow('does not accept --tab');
     expect(() => parseCommand(['recipe', 'find', '--tab', '12'])).toThrow('does not accept --tab');
+    expect(() => parseCommand(['cdp', 'Page.getLayoutMetrics', '--task', 'abc'])).toThrow(
+      'cdp does not accept --task',
+    );
+    expect(parseCommand(['cdp', 'Page.getLayoutMetrics', '--tab', '12']).options.tab).toBe('12');
+    expect(() =>
+      createCommandContext(
+        parseCommand(['cdp', 'Page.getLayoutMetrics']),
+        new AbortController().signal,
+      ),
+    ).toThrow('Select a tab with --tab ID.');
     expect(commandContext('setup')).toEqual({});
+    expect(commandContext('cdp')).toEqual({ tab: true });
     expect(commandContext('click')).toMatchObject({ task: true, tab: true, frame: true });
   });
 

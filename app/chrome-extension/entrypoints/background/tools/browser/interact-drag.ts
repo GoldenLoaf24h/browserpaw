@@ -63,9 +63,22 @@ export async function dispatchIndexedDrag({
       });
     }
     let dragData: any = null;
+    let resolveDragIntercepted!: () => void;
+    let dragInterceptedResolved = false;
+    const dragInterceptedPromise = new Promise<void>((resolve) => {
+      resolveDragIntercepted = resolve;
+    });
+    const notifyDragIntercepted = () => {
+      if (dragInterceptedResolved) return;
+      dragInterceptedResolved = true;
+      resolveDragIntercepted();
+    };
     const observer: CdpEventObserver = (tid, method, params) => {
       if (tid === tabId && method === 'Input.dragIntercepted') {
         dragData = (params as any)?.data ?? null;
+        if (dragData) {
+          notifyDragIntercepted();
+        }
       }
     };
     cdpSessionManager.addCdpEventObserver(observer);
@@ -119,21 +132,49 @@ export async function dispatchIndexedDrag({
           })
         : Promise.resolve();
 
+      const dispatchMoveStep = async (
+        moveX: number,
+        moveY: number,
+        swallowUncertainWithoutDragData: boolean,
+      ): Promise<boolean> => {
+        if (dragData) return true;
+        const movePromise = raceCdp(tabId, 'Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: moveX,
+          y: moveY,
+          button: 'left',
+          buttons: 1,
+          modifiers: modifierMask,
+        });
+        void movePromise.catch(() => {});
+        const outcome = await Promise.race([
+          movePromise.then(
+            () => ({ kind: 'moved' as const }),
+            (error: unknown) => ({ kind: 'error' as const, error }),
+          ),
+          dragInterceptedPromise.then(() => ({ kind: 'intercepted' as const })),
+        ]);
+        if (outcome.kind === 'intercepted') {
+          return true;
+        }
+        if (outcome.kind === 'error') {
+          if (
+            isCdpOutcomeUncertainError(outcome.error) &&
+            (dragData || swallowUncertainWithoutDragData)
+          ) {
+            return true;
+          }
+          throw outcome.error;
+        }
+        return Boolean(dragData);
+      };
+
       if (hasPath) {
         for (let pi = 1; pi < dragPoints.length && !dragData; pi++) {
           throwIfAborted(signal, 'during drag step');
           const pt = dragPoints[pi];
-          await raceCdp(tabId, 'Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x: Math.round(pt.x),
-            y: Math.round(pt.y),
-            button: 'left',
-            buttons: 1,
-            modifiers: modifierMask,
-          }).catch((err) => {
-            if (dragData && isCdpOutcomeUncertainError(err)) return;
-            throw err;
-          });
+          const intercepted = await dispatchMoveStep(Math.round(pt.x), Math.round(pt.y), false);
+          if (intercepted) break;
           if (tabActive) {
             await new Promise((r) => setTimeout(r, 16));
           }
@@ -149,24 +190,8 @@ export async function dispatchIndexedDrag({
           throwIfAborted(signal, 'during drag step');
           const curX = Math.round(startX + (endPoint.x - startX) * (i / dragSteps));
           const curY = Math.round(startY + (endPoint.y - startY) * (i / dragSteps));
-          await raceCdp(tabId, 'Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x: curX,
-            y: curY,
-            button: 'left',
-            buttons: 1,
-            modifiers: modifierMask,
-          }).catch((err) => {
-            if (isCdpOutcomeUncertainError(err)) {
-              dragIntercepted = true;
-              return undefined;
-            }
-            throw err;
-          });
-          if (!dragIntercepted) {
-            dragIntercepted = Boolean(dragData);
-          }
-          if (tabActive) {
+          dragIntercepted = await dispatchMoveStep(curX, curY, true);
+          if (!dragIntercepted && tabActive) {
             await new Promise((r) => setTimeout(r, 12));
           }
         }
@@ -239,6 +264,7 @@ export async function dispatchIndexedDrag({
       }
       recordMousePosition(tabId, { x: endPoint.x, y: endPoint.y });
     } finally {
+      notifyDragIntercepted();
       cdpSessionManager.removeCdpEventObserver(observer);
       await dragMouseGuard.compensate();
       if (enableDnd) {
