@@ -1,5 +1,10 @@
 import { querySelectorAllDeep } from './deep-query';
-import { derefElement, getIsolatedIndexMap, indexElement } from './index-state';
+import {
+  adoptDetachedIndexForElement,
+  derefElement,
+  getIsolatedIndexMap,
+  indexElement,
+} from './index-state';
 import { getInputValuePreview, type InputValuePreview } from './input-value-preview';
 import { extractComposedVisibleText, isElementHiddenInComposedTree } from './composed-dom';
 import {
@@ -36,7 +41,9 @@ export interface PerceptiveSignature {
  * - Currently visible active inputs/controls
  * - Active validation alerts and error banners
  */
-export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
+export function inPageDetectPerceptiveSignature(options?: {
+  readOnly?: boolean;
+}): PerceptiveSignature {
   const win = window;
   const doc = document;
   const vh = win.innerHeight || 800;
@@ -305,8 +312,8 @@ export function inPageDetectPerceptiveSignature(): PerceptiveSignature {
     const ariaLabel = inp.getAttribute('aria-label') || undefined;
 
     let inpIndex = indexLookup.get(inp);
-    if (typeof inpIndex !== 'number') {
-      inpIndex = indexElement(inp);
+    if (typeof inpIndex !== 'number' && !options?.readOnly) {
+      inpIndex = adoptDetachedIndexForElement(inp) ?? indexElement(inp);
       indexLookup.set(inp, inpIndex);
     }
 
@@ -469,7 +476,7 @@ export function inPageQueryChoiceCandidates(): ChoiceCandidateItem[] {
 
     let idx = indexLookup.get(el);
     if (typeof idx !== 'number') {
-      idx = indexElement(el);
+      idx = adoptDetachedIndexForElement(el) ?? indexElement(el);
       indexLookup.set(el, idx);
     }
 

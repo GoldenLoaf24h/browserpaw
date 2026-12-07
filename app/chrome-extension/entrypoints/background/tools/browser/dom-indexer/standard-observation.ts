@@ -387,9 +387,16 @@ export function inPageDOMPruner(options?: {
   const selectedNodes = selectedCandidates
     ? new Set(Array.from(selectedCandidates, (candidate) => candidate.node))
     : undefined;
+  const assignCandidateIndex = (node: Element): number => {
+    const semanticSignature = semanticSignatures.get(node) ?? null;
+    const assigned =
+      (semanticSignature ? adoptReplacedIndex(node, semanticSignature, '') : undefined) ??
+      indexElement(node, '', startingIndex);
+    if (semanticSignature) setElementSemanticSignature(assigned, semanticSignature);
+    return assigned;
+  };
   const indexTableReference = selectedNodes
-    ? (node: Element) =>
-        selectedNodes.has(node) ? indexElement(node, '', startingIndex) : undefined
+    ? (node: Element) => (selectedNodes.has(node) ? assignCandidateIndex(node) : undefined)
     : undefined;
 
   for (const cand of candidates) {
@@ -431,10 +438,7 @@ export function inPageDOMPruner(options?: {
     }
 
     const semanticSignature = semanticSignatures.get(cand.node) ?? null;
-    const assignedIndex =
-      (semanticSignature ? adoptReplacedIndex(cand.node, semanticSignature, '') : undefined) ??
-      indexElement(cand.node, '', startingIndex);
-    if (semanticSignature) setElementSemanticSignature(assignedIndex, semanticSignature);
+    const assignedIndex = assignCandidateIndex(cand.node);
 
     // Detect visual geometric shape if styled or transformed (diamond, circle, hex, triangle, square)
     let detectedShape: string | undefined = undefined;

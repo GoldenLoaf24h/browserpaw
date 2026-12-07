@@ -627,7 +627,8 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
   }
 
   // Durable semantic signatures for cross-rerender ref recovery (document order).
-  const semanticSignatures = computeSemanticSignatures(rawElements);
+  const visibleElements = rawElements.filter((e) => !isExcluded(e) && visible(e));
+  const semanticSignatures = computeSemanticSignatures(visibleElements);
 
   let structuralElements: IndexedElement[] = [];
   const rank = new Map<number, number>();
@@ -635,8 +636,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     rank.set(masterId, Math.max(rank.get(masterId) || 0, priority));
   };
 
-  for (const e of rawElements) {
-    if (isExcluded(e) || !visible(e)) continue;
+  for (const e of visibleElements) {
     const rect = getCachedBoundingRect(e);
     if (!inViewport(rect)) continue;
     const inScope = withinObservationFocusScope(e, focusScope);

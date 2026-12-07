@@ -11,11 +11,20 @@
  */
 import { getLocatorAccessibleName } from './accessible-names';
 import { resolveAriaRole } from './aria-roles';
-import { composedChildren, isElementHiddenInComposedTree } from './composed-dom';
+import { composedChildren, composedParent } from './composed-dom';
 import { querySelectorDeep } from './deep-query';
+import { createDomQueryCache, getCachedComputedStyle, type DomQueryCache } from './dom-cache';
 
 const DEFAULT_MAX_SEMANTIC_NAME_LEN = 100;
 const DEFAULT_MAX_NODES = 5000;
+
+const SKIP_SUBTREE_TAGS: ReadonlySet<string> = new Set([
+  'head',
+  'script',
+  'style',
+  'noscript',
+  'template',
+]);
 
 /** Roles that never carry a durable, agent-meaningful identity. */
 const NON_SEMANTIC_ROLES: ReadonlySet<string> = new Set([
@@ -77,6 +86,27 @@ export function isReliableSemanticSignature(role: string, name: string): boolean
   return !NON_SEMANTIC_ROLES.has(role.trim().toLowerCase());
 }
 
+/**
+ * Resolve a durable semantic name for an element. Prefers its accessible name
+ * and falls back to HTML-AAM `placeholder` (for text controls) and `name` (for
+ * form controls) when the control has no explicit label.
+ */
+export function resolveSemanticName(el: Element): string {
+  const accessible = normalizeSemanticName(getLocatorAccessibleName(el));
+  if (accessible) return accessible;
+
+  const tag = el.tagName?.toLowerCase();
+  if (tag === 'input' || tag === 'textarea') {
+    const placeholder = normalizeSemanticName(el.getAttribute?.('placeholder') || '');
+    if (placeholder) return placeholder;
+  }
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    const fieldName = normalizeSemanticName(el.getAttribute?.('name') || '');
+    if (fieldName) return fieldName;
+  }
+  return '';
+}
+
 export interface SemanticSignatureKey {
   role: string;
   name: string;
@@ -89,7 +119,7 @@ export interface SemanticSignatureKey {
  */
 export function buildSemanticSignatureKey(el: Element): SemanticSignatureKey | null {
   const role = resolveSemanticRole(el);
-  const name = normalizeSemanticName(getLocatorAccessibleName(el));
+  const name = resolveSemanticName(el);
   if (!isReliableSemanticSignature(role, name)) return null;
   return { role, name, baseKey: `${role}::${name}` };
 }
@@ -142,6 +172,43 @@ export interface ResolveSemanticRefOptions {
   maxNodes?: number;
 }
 
+function isSubtreePruned(
+  el: Element,
+  view: Window | null,
+  cache: DomQueryCache,
+): { pruned: boolean; selfHidden: boolean } {
+  const tag = el.tagName?.toLowerCase() ?? '';
+  if (SKIP_SUBTREE_TAGS.has(tag)) return { pruned: true, selfHidden: true };
+  if (
+    (el as HTMLElement).hidden === true ||
+    el.hasAttribute?.('hidden') ||
+    (el as any).inert === true ||
+    el.hasAttribute?.('inert') ||
+    el.getAttribute?.('aria-hidden') === 'true'
+  ) {
+    return { pruned: true, selfHidden: true };
+  }
+  const style = getCachedComputedStyle(el, view, cache);
+  if (style) {
+    if (style.display === 'none') return { pruned: true, selfHidden: true };
+    const opacity = Number.parseFloat(style.opacity);
+    if (Number.isFinite(opacity) && opacity <= 0) return { pruned: true, selfHidden: true };
+    if (style.visibility === 'hidden' || style.visibility === 'collapse') {
+      return { pruned: false, selfHidden: true };
+    }
+  }
+  return { pruned: false, selfHidden: false };
+}
+
+function hasPrunedAncestor(root: Element, view: Window | null, cache: DomQueryCache): boolean {
+  const seen = new Set<Element>();
+  for (let cur = composedParent(root); cur && !seen.has(cur); cur = composedParent(cur)) {
+    seen.add(cur);
+    if (isSubtreePruned(cur, view, cache).pruned) return true;
+  }
+  return false;
+}
+
 /**
  * Re-resolve a semantic signature to the exact `nth` connected element by
  * walking the composed DOM in document order. Bounded by `maxNodes` so a huge
@@ -170,7 +237,10 @@ export function inPageResolveSemanticRef(
   }
 
   const view = root.ownerDocument?.defaultView ?? null;
-  const stack: Array<{ el: Element; hidden: boolean }> = [{ el: root, hidden: false }];
+  const domCache = createDomQueryCache();
+  if (options?.scopeSelector && hasPrunedAncestor(root, view, domCache)) return null;
+
+  const stack: Element[] = [root];
   let visited = 0;
   let matched = 0;
 
@@ -178,24 +248,25 @@ export function inPageResolveSemanticRef(
     const current = stack.pop()!;
     if (++visited > maxNodes) return null;
 
-    const hidden = current.hidden || isElementHiddenInComposedTree(current.el, view);
-    if (!hidden) {
-      const role = resolveSemanticRole(current.el);
+    const { pruned, selfHidden } = isSubtreePruned(current, view, domCache);
+    if (pruned) continue;
+
+    if (!selfHidden) {
+      const role = resolveSemanticRole(current);
       if (role === parsed.role) {
-        const name = normalizeSemanticName(getLocatorAccessibleName(current.el));
+        const name = resolveSemanticName(current);
         if (name === parsed.name) {
           if (matched === parsed.nth) {
-            const el = current.el;
-            return el.isConnected && el.ownerDocument === document ? el : null;
+            return current.isConnected && current.ownerDocument === document ? current : null;
           }
           matched++;
         }
       }
     }
 
-    const children = composedChildren(current.el);
+    const children = composedChildren(current);
     for (let i = children.length - 1; i >= 0; i--) {
-      stack.push({ el: children[i], hidden });
+      stack.push(children[i]);
     }
   }
 

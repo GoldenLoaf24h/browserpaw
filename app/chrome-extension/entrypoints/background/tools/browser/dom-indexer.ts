@@ -69,6 +69,7 @@ export {
   inPageScrollToIndex,
 } from './dom-indexer/highlights';
 export {
+  adoptDetachedIndexForElement,
   adoptReplacedIndex,
   derefElement,
   findExistingElementIndex,
@@ -183,6 +184,7 @@ export {
   type ParsedSemanticSignature,
   parseSemanticRefSignature,
   type ResolveSemanticRefOptions,
+  resolveSemanticName,
   resolveSemanticRole,
   type SemanticSignatureKey,
 } from './dom-indexer/semantic-refs';

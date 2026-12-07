@@ -6,9 +6,11 @@ import {
   isReliableSemanticSignature,
   normalizeSemanticName,
   parseSemanticRefSignature,
+  resolveSemanticName,
   resolveSemanticRole,
 } from '../entrypoints/background/tools/browser/dom-indexer/semantic-refs';
 import {
+  adoptDetachedIndexForElement,
   adoptReplacedIndex,
   findIndexedElement,
   getElementSemanticSignature,
@@ -23,6 +25,8 @@ import {
   inPageGetElementCoordinates,
   inPageWaitForActionable,
 } from '../entrypoints/background/tools/browser/dom-indexer/inpage-interactions';
+import { inPageDetectPerceptiveSignature } from '../entrypoints/background/tools/browser/dom-indexer/perceptive-signature';
+import { fastSnapshot } from '../entrypoints/background/tools/browser/fast-snapshot';
 
 function resetIndexState(): void {
   const g = globalThis as any;
@@ -251,6 +255,97 @@ describe('semantic stable refs', () => {
       expect(actionable.actionable).toBe(false);
       expect(actionable.reason).toBe('disconnected');
       expect(detachedOriginal.isConnected).toBe(false);
+    });
+
+    it('recovers remounted inputs even when pre-action and post-action perceptive signatures run', () => {
+      document.body.innerHTML =
+        '<input id="customer-name" type="text" aria-label="Customer Name" />';
+      const original = document.getElementById('customer-name') as HTMLInputElement;
+      const index = indexElement(original);
+      setElementSemanticSignature(index, 'textbox::Customer Name::0');
+
+      original.remove();
+      document.body.innerHTML =
+        '<input id="customer-name-2" type="text" aria-label="Customer Name" />';
+      const replacement = document.getElementById('customer-name-2') as HTMLInputElement;
+
+      // Pre-action readOnly telemetry must not mint a competing live index.
+      const pre = inPageDetectPerceptiveSignature({ readOnly: true });
+      expect(pre.activeInputs).toHaveLength(1);
+      expect(pre.activeInputs[0].index).toBeUndefined();
+      expect(findIndexedElement(index)).toBeNull();
+
+      const coords = inPageGetElementCoordinates(index);
+      expect(coords.success).toBe(true);
+      const fill = inPageFillIndex(index, 'Alice');
+      expect(fill.success).toBe(true);
+      expect(replacement.value).toBe('Alice');
+
+      // Remount a second time and run post-action signature: it must adopt `index`
+      // instead of minting a fresh competing index.
+      replacement.remove();
+      document.body.innerHTML =
+        '<input id="customer-name-3" type="text" aria-label="Customer Name" />';
+      const secondReplacement = document.getElementById('customer-name-3') as HTMLInputElement;
+      const post = inPageDetectPerceptiveSignature();
+      expect(post.activeInputs[0].index).toBe(index);
+      expect(findIndexedElement(index)).toBe(secondReplacement);
+      expect(adoptDetachedIndexForElement(secondReplacement)).toBe(index);
+    });
+
+    it('derives semantic signatures from placeholder and name attributes for unlabeled inputs', () => {
+      document.body.innerHTML =
+        '<input id="p1" type="text" placeholder="Search orders" /><input id="n1" type="text" name="email_field" />';
+      const placeholderInput = document.getElementById('p1') as HTMLInputElement;
+      const namedInput = document.getElementById('n1') as HTMLInputElement;
+      expect(resolveSemanticName(placeholderInput)).toBe('Search orders');
+      expect(resolveSemanticName(namedInput)).toBe('email_field');
+
+      const pIdx = indexElement(placeholderInput);
+      const nIdx = indexElement(namedInput);
+      setElementSemanticSignature(
+        pIdx,
+        `${buildSemanticSignatureKey(placeholderInput)!.baseKey}::0`,
+      );
+      setElementSemanticSignature(nIdx, `${buildSemanticSignatureKey(namedInput)!.baseKey}::0`);
+
+      document.body.innerHTML =
+        '<input id="p2" type="text" placeholder="Search orders" /><input id="n2" type="text" name="email_field" />';
+      const p2 = document.getElementById('p2') as HTMLInputElement;
+      const n2 = document.getElementById('n2') as HTMLInputElement;
+
+      expect(inPageFillIndex(pIdx, 'order-42').success).toBe(true);
+      expect(inPageFillIndex(nIdx, 'a@b.test').success).toBe(true);
+      expect(p2.value).toBe('order-42');
+      expect(n2.value).toBe('a@b.test');
+    });
+
+    it('ignores display:none duplicates during fastSnapshot signature indexing and skips pruned subtrees', () => {
+      const hiddenNoise = '<span>noise</span>'.repeat(100);
+      document.body.innerHTML = `
+        <div style="display:none">
+          ${hiddenNoise}
+          <input id="hidden-dup" type="text" aria-label="Customer Name" />
+        </div>
+        <input id="visible-field" type="text" aria-label="Customer Name" />
+      `;
+      const snapshot = fastSnapshot();
+      const action = snapshot.actions.find((a) => a.kind === 'fill');
+      expect(action).toBeDefined();
+      const numericIndex = Number(action!.id.slice(1));
+      expect(getElementSemanticSignature(numericIndex)).toBe('textbox::Customer Name::0');
+
+      document.getElementById('visible-field')!.remove();
+      const fresh = document.createElement('input');
+      fresh.id = 'visible-field-2';
+      fresh.type = 'text';
+      fresh.setAttribute('aria-label', 'Customer Name');
+      document.body.appendChild(fresh);
+
+      // Even with a tight maxNodes cap (< 100), display:none noise must be pruned.
+      expect(inPageResolveSemanticRef('textbox::Customer Name::0', { maxNodes: 20 })).toBe(fresh);
+      expect(inPageFillIndex(numericIndex, 'Recovered').success).toBe(true);
+      expect(fresh.value).toBe('Recovered');
     });
   });
 });

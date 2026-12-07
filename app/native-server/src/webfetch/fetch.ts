@@ -17,6 +17,12 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 60_000;
 const CROSS_ORIGIN_STRIPPED_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization']);
+const LOCAL_HOSTNAME_SUFFIXES = ['.localhost', '.local', '.lan', '.internal', '.home.arpa'];
+
+function isPublicHostnameForFakeIp(hostname: string): boolean {
+  if (!hostname.includes('.')) return false;
+  return !LOCAL_HOSTNAME_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+}
 
 export type WebfetchErrorCode =
   | 'INVALID_URL'
@@ -149,8 +155,9 @@ async function assertSafeUrl(
       'DNS_RESOLUTION',
     );
   }
+  const allowBenchmarkRange = isPublicHostnameForFakeIp(hostname);
   for (const address of addresses) {
-    if (isPrivateOrLoopbackIp(address.address)) {
+    if (isPrivateOrLoopbackIp(address.address, { allowBenchmarkRange })) {
       throw new WebfetchError(
         `DNS address for ${hostname} resolves to a private, loopback, or link-local address: ${address.address}`,
         'PRIVATE_NETWORK',

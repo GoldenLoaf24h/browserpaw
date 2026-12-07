@@ -80,6 +80,43 @@ describe('webfetch security and transport', () => {
     });
   });
 
+  it('allows RFC 2544 TUN Fake-IP DNS results for public hostnames while blocking literal and local targets', async () => {
+    const fetchImpl = fetchMock(async () => textResponse('fake-ip ok'));
+    const ok = await fetchWebPage(
+      'https://example.com/article',
+      {},
+      { fetchImpl, lookupImpl: async () => [{ address: '198.19.129.69', family: 4 }] },
+    );
+    expect(ok.status).toBe(200);
+    expect(new TextDecoder().decode(ok.body)).toBe('fake-ip ok');
+
+    await expect(
+      fetchWebPage('http://198.19.129.69/', {}, { fetchImpl, lookupImpl: publicLookup }),
+    ).rejects.toMatchObject({ code: 'PRIVATE_NETWORK' });
+
+    await expect(
+      fetchWebPage(
+        'http://router.local/',
+        {},
+        { fetchImpl, lookupImpl: async () => [{ address: '198.19.129.69', family: 4 }] },
+      ),
+    ).rejects.toMatchObject({ code: 'PRIVATE_NETWORK' });
+
+    await expect(
+      fetchWebPage(
+        'https://mixed-fake.example/',
+        {},
+        {
+          fetchImpl,
+          lookupImpl: async () => [
+            { address: '198.19.129.69', family: 4 },
+            { address: '10.0.0.1', family: 4 },
+          ],
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'PRIVATE_NETWORK' });
+  });
+
   it('rejects every redirect hop that targets a private address', async () => {
     const fetchImpl = fetchMock(
       async () =>
@@ -585,5 +622,29 @@ describe('webfetch dispatch integration', () => {
     await expect(
       webfetchModule.runWebfetch({ url: 'not-a-valid-url' }, new AbortController().signal),
     ).rejects.toMatchObject({ code: 'INVALID_URL' });
+  });
+
+  it('maps WebfetchError to CommandError for invalid input and structured CallToolResult for runtime blocks', async () => {
+    await expect(
+      dispatchCommand(
+        parseCommand(['webfetch', 'file:///etc/passwd']),
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({
+      name: 'Error',
+      code: 'unsupported_scheme',
+    });
+
+    const blocked = await dispatchCommand(
+      parseCommand(['webfetch', 'http://127.0.0.1/']),
+      new AbortController().signal,
+    );
+    expect(blocked.isError).toBe(true);
+    expect(blocked.structuredContent).toMatchObject({
+      ok: false,
+      status: 'blocked',
+      code: 'private_network',
+      url: 'http://127.0.0.1/',
+    });
   });
 });

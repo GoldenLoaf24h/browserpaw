@@ -4,6 +4,7 @@
  * Stored as WeakRef to prevent Detached DOM Trees in Blink C++ memory.
  */
 import {
+  buildSemanticSignatureKey,
   inPageResolveSemanticRef,
   isReliableSemanticSignature,
   parseSemanticRefSignature,
@@ -225,6 +226,58 @@ export function adoptReplacedIndex(
   elIds.set(key, oldIndex);
   state.indexToSignature.set(oldIndex, signature);
   return oldIndex;
+}
+
+/**
+ * For incremental/post-action indexers that inspect a single freshly-mounted
+ * element without running a full observation pass: adopt a matching detached
+ * index only when re-resolving that exact `role::name::nth` signature in
+ * document order lands on `el`. Prevents auxiliary scanners from minting a
+ * competing live index that would block subsequent semantic recovery.
+ */
+export function adoptDetachedIndexForElement(el: Element, key = ''): number | undefined {
+  if (!el || !el.isConnected || el.ownerDocument !== document) return undefined;
+  const existing = findExistingElementIndex(el, key);
+  if (existing !== undefined) return existing;
+
+  const state = getIndexState();
+  if (state.indexToSignature.size === 0) return undefined;
+
+  const sigKey = buildSemanticSignatureKey(el);
+  if (!sigKey) return undefined;
+  const prefix = `${sigKey.baseKey}::`;
+  const map = getIsolatedIndexMap();
+
+  const tryAdopt = (candidateIndex: number, signature: string): number | undefined => {
+    if (!signature.startsWith(prefix)) return undefined;
+    const bound = derefElement(map.get(candidateIndex));
+    if (bound && bound.isConnected && bound.ownerDocument === document) return undefined;
+    if (inPageResolveSemanticRef(signature) !== el) return undefined;
+    state.replacedCandidates.delete(signature);
+    map.set(candidateIndex, wrapElement(el));
+    let elIds = state.ids.get(el);
+    if (!elIds) {
+      elIds = new Map<string, number>();
+      state.ids.set(el, elIds);
+    }
+    elIds.set(key, candidateIndex);
+    state.indexToSignature.set(candidateIndex, signature);
+    return candidateIndex;
+  };
+
+  for (const [signature, candidateIndex] of state.replacedCandidates) {
+    const adopted = tryAdopt(candidateIndex, signature);
+    if (adopted !== undefined) return adopted;
+  }
+  for (const [candidateIndex, entry] of map) {
+    const bound = derefElement(entry);
+    if (bound && bound.isConnected && bound.ownerDocument === document) continue;
+    const signature = state.indexToSignature.get(candidateIndex);
+    if (!signature) continue;
+    const adopted = tryAdopt(candidateIndex, signature);
+    if (adopted !== undefined) return adopted;
+  }
+  return undefined;
 }
 
 export interface SemanticRecoveryResult {

@@ -292,7 +292,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         const initialBindingError = await validateCaptureBinding();
         if (initialBindingError) return createErrorResponse(initialBindingError);
 
-        const preSignature = await sampleActionSignature(tabId);
+        const preSignature = await sampleActionSignature(tabId, { readOnly: true });
 
         await ensureSnapshotBaseline(tabId, !args.expectedGuard && args.includeDelta !== false);
 

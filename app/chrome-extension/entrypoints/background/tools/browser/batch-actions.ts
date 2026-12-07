@@ -366,7 +366,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
         let recordedLocator: RecordedLocator | undefined;
         let recordedClickDelivered = false;
 
-        const preSignature = await sampleActionSignature(tabId);
+        const preSignature = await sampleActionSignature(tabId, { readOnly: true });
 
         await ensureSnapshotBaseline(tabId, args.includeDelta);
 

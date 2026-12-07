@@ -19,8 +19,15 @@ export function runBrowserAction<Result extends object>(
   return alreadySerialized ? withReceipt() : sessionTabAffinity.runSerialized(tabId, withReceipt);
 }
 
-export function sampleActionSignature(tabId: number): Promise<PerceptiveSignature | null> {
-  return executeInPage<PerceptiveSignature>({ tabId }, 'inPageDetectPerceptiveSignature', [])
+export function sampleActionSignature(
+  tabId: number,
+  options?: { readOnly?: boolean },
+): Promise<PerceptiveSignature | null> {
+  return executeInPage<PerceptiveSignature>(
+    { tabId },
+    'inPageDetectPerceptiveSignature',
+    options?.readOnly ? [{ readOnly: true }] : [],
+  )
     .then((results) => results?.[0]?.result ?? null)
     .catch(() => null);
 }

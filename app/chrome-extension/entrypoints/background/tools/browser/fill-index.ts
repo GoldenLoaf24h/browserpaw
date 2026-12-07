@@ -155,7 +155,7 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
         const previousUrl = tab.url || '';
         tabFaviconManager.markTabActive(targetTabId);
 
-        const preSignature = await sampleActionSignature(targetTabId);
+        const preSignature = await sampleActionSignature(targetTabId, { readOnly: true });
 
         await ensureSnapshotBaseline(
           targetTabId,

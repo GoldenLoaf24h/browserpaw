@@ -142,7 +142,38 @@ export function isCloudMetadataUrl(url: string | undefined | null): boolean {
   }
 }
 
-export function isPrivateOrLoopbackIpv4(octets: readonly number[]): boolean {
+export interface PrivateIpCheckOptions {
+  /**
+   * Allow RFC 2544 benchmark range (198.18.0.0/15), commonly used by local TUN
+   * proxies (Clash/Mihomo/Surge/sing-box) as synthetic Fake-IP mappings for
+   * public hostnames. Keep false for literal IP URLs and local hostnames.
+   */
+  allowBenchmarkRange?: boolean;
+}
+
+export function isBenchmarkOrFakeIpv4(octets: readonly number[]): boolean {
+  return octets.length === 4 && octets[0] === 198 && (octets[1] === 18 || octets[1] === 19);
+}
+
+export function isBenchmarkOrFakeIp(rawIp: string | undefined | null): boolean {
+  if (!rawIp) return false;
+  const normalized = rawIp
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (!normalized) return false;
+  const ipv4 = parseIpv4Octets(normalized);
+  if (ipv4) return isBenchmarkOrFakeIpv4(ipv4);
+  const groups = parseIpv6Groups(normalized);
+  if (!groups) return false;
+  const embedded = extractEmbeddedIpv4FromIpv6(groups);
+  return embedded ? isBenchmarkOrFakeIpv4(embedded) : false;
+}
+
+export function isPrivateOrLoopbackIpv4(
+  octets: readonly number[],
+  options?: PrivateIpCheckOptions,
+): boolean {
   if (octets.length !== 4) return false;
   const [first, second] = octets;
   if (first === 0) return true;
@@ -152,12 +183,17 @@ export function isPrivateOrLoopbackIpv4(octets: readonly number[]): boolean {
   if (first === 169 && second === 254) return true;
   if (first === 172 && second >= 16 && second <= 31) return true;
   if (first === 192 && second === 168) return true;
-  if (first === 198 && (second === 18 || second === 19)) return true;
+  if (!options?.allowBenchmarkRange && first === 198 && (second === 18 || second === 19)) {
+    return true;
+  }
   if (first >= 224) return true;
   return false;
 }
 
-export function isPrivateOrLoopbackIp(rawIp: string | undefined | null): boolean {
+export function isPrivateOrLoopbackIp(
+  rawIp: string | undefined | null,
+  options?: PrivateIpCheckOptions,
+): boolean {
   if (!rawIp) return false;
   const normalized = rawIp
     .trim()
@@ -166,7 +202,7 @@ export function isPrivateOrLoopbackIp(rawIp: string | undefined | null): boolean
   if (!normalized) return false;
   const ipv4 = parseIpv4Octets(normalized);
   if (ipv4) {
-    return isPrivateOrLoopbackIpv4(ipv4);
+    return isPrivateOrLoopbackIpv4(ipv4, options);
   }
   const groups = parseIpv6Groups(normalized);
   if (!groups) return false;
@@ -181,7 +217,7 @@ export function isPrivateOrLoopbackIp(rawIp: string | undefined | null): boolean
   if ((g0 & 0xff00) === 0xff00) return true;
   const embedded = extractEmbeddedIpv4FromIpv6(groups);
   if (embedded) {
-    return isPrivateOrLoopbackIpv4(embedded);
+    return isPrivateOrLoopbackIpv4(embedded, options);
   }
   return CLOUD_METADATA_IPV4_HOSTS.has(ipv4FromHighLow(g6, g7)) && isCloudMetadataIpv6(groups);
 }
