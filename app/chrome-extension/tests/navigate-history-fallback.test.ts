@@ -134,6 +134,50 @@ describe('NavigateTool history back/forward fallback', () => {
     expect(sendSpy).toHaveBeenCalledWith(201, 'Page.navigateToHistoryEntry', { entryId: 11 });
   });
 
+  it('uses CDP single-step history navigation first so tabs.goForward cannot skip intermediate entries', async () => {
+    const { tabState, tabs } = stubBaseChrome({
+      tabs: {
+        goForward: vi.fn(async () => {
+          tabState.url = 'http://127.0.0.1:4000/third';
+        }),
+      },
+    });
+    tabState.url = 'http://127.0.0.1:4000/first';
+    vi.spyOn(cdpSessionManager, 'attach').mockResolvedValue(undefined);
+    vi.spyOn(cdpSessionManager, 'detach').mockResolvedValue(undefined);
+    const sendSpy = vi
+      .spyOn(cdpSessionManager, 'sendCommand')
+      .mockImplementation(async (_tabId, method, params: any) => {
+        if (method === 'Page.getNavigationHistory') {
+          return {
+            currentIndex: 0,
+            entries: [
+              { id: 10, url: 'http://127.0.0.1:4000/first' },
+              { id: 11, url: 'http://127.0.0.1:4000/second' },
+              { id: 12, url: 'http://127.0.0.1:4000/third' },
+            ],
+          };
+        }
+        if (method === 'Page.navigateToHistoryEntry') {
+          expect(params).toEqual({ entryId: 11 });
+          tabState.url = 'http://127.0.0.1:4000/second';
+          return {};
+        }
+        throw new Error(`Unexpected CDP method: ${method}`);
+      });
+
+    const res = await navigateTool.execute({ url: 'forward', tabId: 201 });
+
+    expect(res.isError).toBe(false);
+    expect(tabs.goForward).not.toHaveBeenCalled();
+    expect(sendSpy).toHaveBeenCalledWith(201, 'Page.navigateToHistoryEntry', { entryId: 11 });
+    expect(JSON.parse((res.content[0] as any).text)).toMatchObject({
+      success: true,
+      action: 'forward',
+      url: 'http://127.0.0.1:4000/second',
+    });
+  });
+
   it('returns clear beginning/end diagnostic for real Chrome boundary errors', async () => {
     stubBaseChrome();
     vi.spyOn(cdpSessionManager, 'attach').mockResolvedValue(undefined);
@@ -186,7 +230,6 @@ describe('NavigateTool history back/forward fallback', () => {
   it('enforces task document identity before CDP history fallback navigation', async () => {
     const getFrame = vi
       .fn()
-      .mockResolvedValueOnce({ documentId: 'doc-second', url: 'http://127.0.0.1:4000/second' })
       .mockResolvedValueOnce({ documentId: 'doc-changed', url: 'http://127.0.0.1:4000/other' });
     stubBaseChrome({ extra: { webNavigation: { getFrame } } });
     vi.spyOn(browserIdentity, 'getBrowserInstanceId').mockResolvedValue('browser-1');

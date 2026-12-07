@@ -266,8 +266,18 @@ class NavigateTool extends BaseBrowserToolExecutor {
 
     let cleanup: (() => void) | undefined;
     const navPromise = new Promise<void>((resolve) => {
-      const listener = (updatedTabId: number, changeInfo: chrome.tabs.TabChangeInfo) => {
-        if (updatedTabId === tabId && changeInfo.status === 'complete') {
+      const listener = (
+        updatedTabId: number,
+        changeInfo: chrome.tabs.TabChangeInfo,
+        updatedTab?: chrome.tabs.Tab,
+      ) => {
+        if (
+          updatedTabId === tabId &&
+          (changeInfo.status === 'complete' ||
+            (Boolean(changeInfo.url) &&
+              changeInfo.status !== 'loading' &&
+              updatedTab?.status === 'complete'))
+        ) {
           if (cleanup) cleanup();
           resolve();
         }
@@ -523,56 +533,58 @@ class NavigateTool extends BaseBrowserToolExecutor {
         }
 
         try {
-          if (url === 'forward') {
-            await this.navigateAndWait(
-              targetTabId,
-              () => chrome.tabs.goForward(targetTabId),
-              context,
-            );
-            console.log(`Navigated forward in tab ID: ${targetTabId}`);
-          } else {
-            await this.navigateAndWait(targetTabId, () => chrome.tabs.goBack(targetTabId), context);
-            console.log(`Navigated back in tab ID: ${targetTabId}`);
+          const cdpHistory = await this.navigateHistoryViaCdp(targetTabId, url, context);
+          if (cdpHistory.status === 'blocked') {
+            return createErrorResponse(cdpHistory.error);
           }
-        } catch (historyErr: any) {
-          if (historyErr instanceof DialogOpenedError) {
-            return createDialogInterruptResponse(historyErr);
+          if (cdpHistory.status === 'boundary') {
+            return createErrorResponse(historyBoundaryMessage(url));
           }
-          const errMsg = historyErr instanceof Error ? historyErr.message : String(historyErr);
-          if (isHistoryBoundaryError(errMsg)) {
+          if (cdpHistory.status === 'unavailable') {
             try {
-              const cdpFallback = await this.navigateHistoryViaCdp(targetTabId, url, context);
-              if (cdpFallback.status === 'blocked') {
-                return createErrorResponse(cdpFallback.error);
+              if (url === 'forward') {
+                await this.navigateAndWait(
+                  targetTabId,
+                  () => chrome.tabs.goForward(targetTabId),
+                  context,
+                );
+              } else {
+                await this.navigateAndWait(
+                  targetTabId,
+                  () => chrome.tabs.goBack(targetTabId),
+                  context,
+                );
               }
-              if (cdpFallback.status === 'boundary') {
-                return createErrorResponse(historyBoundaryMessage(url));
+            } catch (historyErr: any) {
+              if (historyErr instanceof DialogOpenedError) {
+                return createDialogInterruptResponse(historyErr);
               }
-              if (cdpFallback.status === 'unavailable') {
+              const errMsg = historyErr instanceof Error ? historyErr.message : String(historyErr);
+              if (isHistoryBoundaryError(errMsg)) {
                 const inPageFallback = await this.navigateHistoryInPage(targetTabId, url, context);
                 if (inPageFallback.status === 'boundary') {
                   return createErrorResponse(historyBoundaryMessage(url));
                 }
-                if (inPageFallback.status === 'ambiguous' && cdpFallback.attachError) {
+                if (inPageFallback.status === 'ambiguous' && cdpHistory.attachError) {
                   return createErrorResponse(
-                    `History navigation failed: ${errMsg} (CDP fallback unavailable: ${cdpFallback.attachError})`,
+                    `History navigation failed: ${errMsg} (CDP fallback unavailable: ${cdpHistory.attachError})`,
                   );
                 }
                 if (inPageFallback.status !== 'navigated') {
                   return createErrorResponse(historyBoundaryMessage(url));
                 }
+              } else {
+                return createErrorResponse(`History navigation failed: ${errMsg}`);
               }
-            } catch (fallbackErr: any) {
-              if (fallbackErr instanceof DialogOpenedError) {
-                return createDialogInterruptResponse(fallbackErr);
-              }
-              const fallbackMsg =
-                fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-              return createErrorResponse(`History navigation failed: ${fallbackMsg}`);
             }
-          } else {
-            return createErrorResponse(`History navigation failed: ${errMsg}`);
           }
+          console.log(`Navigated ${url} in tab ID: ${targetTabId}`);
+        } catch (historyErr: any) {
+          if (historyErr instanceof DialogOpenedError) {
+            return createDialogInterruptResponse(historyErr);
+          }
+          const errMsg = historyErr instanceof Error ? historyErr.message : String(historyErr);
+          return createErrorResponse(`History navigation failed: ${errMsg}`);
         }
 
         const updatedTab = await chrome.tabs.get(targetTabId);
