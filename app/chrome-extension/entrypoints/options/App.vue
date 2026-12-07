@@ -17,15 +17,18 @@ import type {
 import { normalizeAgentSitePolicy } from '@/common/agent-policy';
 import { useConnectionStatus } from '@/common/connection-status';
 import { callManagement } from '@/common/management-client';
-import { formatDuration, useI18n } from '@/common/i18n';
+import { formatDuration } from '@/common/i18n';
+import CategoryGlyph from './components/CategoryGlyph.vue';
 import InsightCharts from './components/InsightCharts.vue';
 import LearningPanel from './components/LearningPanel.vue';
 import WelcomeModal from './components/WelcomeModal.vue';
 import SettingsSelect, { type SelectSwatch } from './components/SettingsSelect.vue';
+import { useOptionsI18n } from './i18n';
 
 type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics';
 
-const { t, language, languagePreference, themePreference, setLanguage, setTheme } = useI18n();
+const { t, language, languagePreference, themePreference, setLanguage, setTheme } =
+  useOptionsI18n();
 const { status: connectionStatus, reason: connectionReason, repairCommand } = useConnectionStatus();
 const version = chrome.runtime.getManifest().version;
 const installGuide = GITHUB_REPO_URL + '/blob/main/INSTALL.md';
@@ -44,30 +47,25 @@ const navItems = computed<Array<{ id: TabId; label: string }>>(() => [
   { id: 'backup', label: t('navBackup') },
   { id: 'diagnostics', label: t('navDiagnostics') },
 ]);
-const activeTabIndex = computed(() =>
-  Math.max(
-    0,
-    navItems.value.findIndex((item) => item.id === activeTab.value),
-  ),
-);
+type NavGroupId = 'insights' | 'control' | 'ecosystem';
+const navGroups = computed<Array<{ id: NavGroupId; label: string; items: TabId[] }>>(() => [
+  { id: 'insights', label: t('navGroupInsights'), items: ['overview'] },
+  { id: 'control', label: t('navGroupControl'), items: ['control', 'learning'] },
+  {
+    id: 'ecosystem',
+    label: t('navGroupEcosystem'),
+    items: ['marketplace', 'backup', 'diagnostics'],
+  },
+]);
+const navIconTone: Record<TabId, string> = {
+  overview: 'accent',
+  control: 'success',
+  learning: 'violet',
+  marketplace: 'indigo',
+  backup: 'warning',
+  diagnostics: 'danger',
+};
 const appIconUrl = chrome.runtime.getURL('icon/48.png');
-const mirrorIconUrl = chrome.runtime.getURL('images/ui/mirror-accel.png');
-const categoryIconMap: Record<MarketplaceCategory, string> = {
-  social: chrome.runtime.getURL('images/ui/cat-social.png'),
-  code: chrome.runtime.getURL('images/ui/cat-code.png'),
-  video: chrome.runtime.getURL('images/ui/cat-video.png'),
-  community: chrome.runtime.getURL('images/ui/cat-community.png'),
-  research: chrome.runtime.getURL('images/ui/cat-research.png'),
-  custom: chrome.runtime.getURL('images/ui/cat-custom.png'),
-};
-const badgeIconMap: Record<'first-link' | 'centurion' | 'curator', string> = {
-  'first-link': chrome.runtime.getURL('images/ui/badge-first-link.png'),
-  centurion: chrome.runtime.getURL('images/ui/badge-centurion.png'),
-  curator: chrome.runtime.getURL('images/ui/badge-curator.png'),
-};
-function pluginIconUrl(category: MarketplaceCategory): string {
-  return categoryIconMap[category] ?? categoryIconMap.custom;
-}
 const languageChoices = computed<
   readonly { value: 'auto' | 'zh-CN' | 'en'; label: string; swatch: SelectSwatch; badge: string }[]
 >(() => [
@@ -97,6 +95,9 @@ const sectionCopy = computed<Record<TabId, { title: string; subtitle: string }>>
   diagnostics: { title: t('diagnosticsTitle'), subtitle: t('diagnosticsSubtitle') },
 }));
 const currentSection = computed(() => sectionCopy.value[activeTab.value]);
+const currentGroup = computed(() =>
+  navGroups.value.find((group) => group.items.includes(activeTab.value)),
+);
 const connectionLabel = computed(
   () =>
     ({
@@ -112,16 +113,17 @@ const commands = computed(() => [
 ]);
 
 const insights = ref<InsightsPayload | null>(null);
-const insightsLoading = ref(false);
+const insightsLoading = ref(true);
 const marketplace = ref<MarketplaceStatePayload | null>(null);
 const marketplaceLoading = ref(false);
 const marketplaceBusy = ref('');
 const marketplaceError = ref('');
-const nativePreferences = ref<NativePreferences>({ pureCore: false, mirrorEnabled: false });
 const mirrorEnabled = ref(false);
 const customMirrorBase = ref('');
 const savingMirror = ref(false);
 const searchQuery = ref('');
+const searchField = ref<HTMLInputElement>();
+const installedFirst = ref(false);
 const categoryFilter = ref<'all' | MarketplaceCategory>('all');
 const showImportPanel = ref(false);
 const importText = ref('');
@@ -138,6 +140,7 @@ const categoryFilters = computed<Array<{ value: 'all' | MarketplaceCategory; lab
     { value: 'video', label: t('video') },
     { value: 'community', label: t('community') },
     { value: 'research', label: t('research') },
+    { value: 'custom', label: t('pluginSourceCustom') },
   ],
 );
 const categoryCounts = computed<Record<string, number>>(() => {
@@ -156,7 +159,6 @@ const companionMilestone = computed(() => {
     return {
       allUnlocked: true,
       percent: 100,
-      image: badgeIconMap.centurion,
       label: t('companionAllUnlocked', { count: badges.length }),
     };
   }
@@ -173,7 +175,6 @@ const companionMilestone = computed(() => {
   return {
     allUnlocked: false,
     percent,
-    image: badgeIconMap[nextBadge.id],
     label: t('companionMilestoneNext', {
       name,
       progress: nextBadge.progress,
@@ -184,7 +185,7 @@ const companionMilestone = computed(() => {
 const filteredPlugins = computed(() => {
   const plugins = marketplace.value?.plugins ?? [];
   const query = searchQuery.value.trim().toLowerCase();
-  return plugins.filter((plugin) => {
+  const matches = plugins.filter((plugin) => {
     if (categoryFilter.value !== 'all' && plugin.category !== categoryFilter.value) return false;
     if (!query) return true;
     return [plugin.name, plugin.nameZh, plugin.description, plugin.descriptionZh, ...plugin.domains]
@@ -192,6 +193,9 @@ const filteredPlugins = computed(() => {
       .toLowerCase()
       .includes(query);
   });
+  return installedFirst.value
+    ? matches.sort((left, right) => Number(right.installed) - Number(left.installed))
+    : matches;
 });
 
 const persistentPaused = ref(false);
@@ -203,7 +207,9 @@ const agentControlEnabled = computed(() => !sessionPaused.value && !persistentPa
 const cursorMode = ref<'off' | 'auto' | 'always'>('always');
 const windowMode = ref<'tab' | 'window'>('tab');
 const pureCore = ref(false);
+const savingPureCore = ref(false);
 const policyMode = ref<'blocklist' | 'allowlist'>('blocklist');
+const policyEditor = ref<'chips' | 'bulk'>('chips');
 const policyHosts = ref('');
 const savedPolicy = ref<ReturnType<typeof normalizeAgentSitePolicy>>();
 const reading = ref(true);
@@ -221,6 +227,12 @@ const parsedHosts = computed(() =>
     .filter(Boolean),
 );
 const hostCount = computed(() => parsedHosts.value.length);
+const policyDirty = computed(
+  () =>
+    policyMode.value !== (savedPolicy.value?.mode ?? 'blocklist') ||
+    parsedHosts.value.join('\n') !== (savedPolicy.value?.hosts.join('\n') ?? '') ||
+    (policyEditor.value === 'chips' && Boolean(newHostInput.value.trim())),
+);
 const hostCapacityPercent = computed(() => Math.min(100, Math.round((hostCount.value / 64) * 100)));
 const savedDurationParts = computed(() => {
   const formatted = formatDuration(insights.value?.estimatedSecondsSaved ?? 0, language.value);
@@ -256,6 +268,11 @@ function addHostChip() {
 function removeHostChip(target: string) {
   policyHosts.value = parsedHosts.value.filter((host) => host !== target).join('\n');
 }
+
+function editPolicyAs(mode: 'chips' | 'bulk') {
+  if (mode === 'bulk') addHostChip();
+  policyEditor.value = mode;
+}
 const mirrorChain = computed(() => marketplace.value?.mirrorChain ?? []);
 
 const backupText = ref('');
@@ -272,6 +289,7 @@ const diagnosticsLoading = ref(false);
 const doctorLoading = ref(false);
 const cleaningCache = ref(false);
 const diagnosticsNotice = ref('');
+const diagnosticsFailed = ref(false);
 const doctorData = ref<Record<string, unknown> | null>(null);
 
 function notify(message: string) {
@@ -319,7 +337,6 @@ async function loadInsights() {
 
 function applyMarketplaceState(state: MarketplaceStatePayload) {
   marketplace.value = state;
-  nativePreferences.value = state.preferences;
   mirrorEnabled.value = state.preferences.mirrorEnabled;
   customMirrorBase.value = state.preferences.customMirrorBase ?? '';
   pureCore.value = state.preferences.pureCore;
@@ -401,6 +418,7 @@ async function importPlugin() {
 }
 
 async function saveMirrorPreferences() {
+  if (savingMirror.value) return;
   savingMirror.value = true;
   marketplaceError.value = '';
   const response = await callManagement<{ preferences: NativePreferences }>('preferences_set', {
@@ -408,9 +426,12 @@ async function saveMirrorPreferences() {
     customMirrorBase: customMirrorBase.value.trim(),
   });
   if (response.ok && response.data) {
-    nativePreferences.value = response.data.preferences;
+    if (marketplace.value) marketplace.value.preferences = response.data.preferences;
+    mirrorEnabled.value = response.data.preferences.mirrorEnabled;
+    customMirrorBase.value = response.data.preferences.customMirrorBase ?? '';
     notify(t('mirrorSaved'));
   } else {
+    mirrorEnabled.value = marketplace.value?.preferences.mirrorEnabled ?? false;
     marketplaceError.value = responseError(response, t('mirrorInvalid'));
   }
   savingMirror.value = false;
@@ -571,10 +592,9 @@ async function saveSegmentedSetting(
 }
 
 function saveSitePolicy() {
-  const hosts = policyHosts.value
-    .split(/\r?\n/)
-    .map((host) => host.trim())
-    .filter(Boolean);
+  if (reading.value || saving.value || storageUnavailable.value) return;
+  if (policyEditor.value === 'chips') addHostChip();
+  const hosts = parsedHosts.value;
   if (hosts.length > 64) {
     statusMessage.value = '';
     settingsError.value = t('hostsHelp');
@@ -602,18 +622,22 @@ function clearSitePolicy() {
 }
 
 async function togglePureCore() {
+  if (savingPureCore.value || marketplaceLoading.value) return;
+  savingPureCore.value = true;
   const next = !pureCore.value;
   pureCore.value = next;
   const response = await callManagement<{ preferences: NativePreferences }>('preferences_set', {
     pureCore: next,
   });
   if (response.ok && response.data) {
-    nativePreferences.value = response.data.preferences;
+    if (marketplace.value) marketplace.value.preferences = response.data.preferences;
+    pureCore.value = response.data.preferences.pureCore;
     notify(t('settingsSaved'));
   } else {
     pureCore.value = !next;
     notify(responseError(response, t('settingSaveFailed')));
   }
+  savingPureCore.value = false;
 }
 
 function pluginDisplayName(plugin: MarketplacePluginView): string {
@@ -630,6 +654,18 @@ function pluginStatus(plugin: MarketplacePluginView): string {
   if (plugin.active) return t('active');
   if (plugin.installed) return t('disabled');
   return t('notAvailable');
+}
+
+function pluginSource(plugin: MarketplacePluginView): string {
+  if (plugin.sourceType === 'builtin') return t('pluginSourceBuiltin');
+  if (plugin.category === 'custom' || plugin.installSource === 'custom')
+    return t('pluginSourceCustom');
+  return t('pluginSourceMarketplace');
+}
+
+function clearSearch() {
+  searchQuery.value = '';
+  searchField.value?.focus();
 }
 
 async function exportBackup() {
@@ -727,19 +763,25 @@ async function confirmBackupImport() {
 }
 
 async function loadDiagnostics() {
+  if (diagnosticsLoading.value || doctorLoading.value || cleaningCache.value) return;
   diagnosticsLoading.value = true;
+  diagnosticsNotice.value = '';
+  diagnosticsFailed.value = false;
   const response = await callManagement<DiagnosticsSummaryPayload>('diagnostics_summary');
   if (response.ok && response.data) {
     diagnostics.value = response.data;
   } else {
+    diagnosticsFailed.value = true;
     diagnosticsNotice.value = responseError(response, t('managementFailed'));
   }
   diagnosticsLoading.value = false;
 }
 
 async function runDoctor() {
+  if (doctorLoading.value || diagnosticsLoading.value || cleaningCache.value) return;
   doctorLoading.value = true;
   diagnosticsNotice.value = '';
+  diagnosticsFailed.value = false;
   const response = await callManagement<{
     doctor: Record<string, unknown>;
     diagnostics: DiagnosticsSummaryPayload;
@@ -749,14 +791,17 @@ async function runDoctor() {
     diagnostics.value = response.data.diagnostics;
     diagnosticsNotice.value = t('doctorSuccess');
   } else {
+    diagnosticsFailed.value = true;
     diagnosticsNotice.value = responseError(response, t('doctorFailed'));
   }
   doctorLoading.value = false;
 }
 
 async function cleanOutCache() {
+  if (cleaningCache.value || diagnosticsLoading.value || doctorLoading.value) return;
   cleaningCache.value = true;
   diagnosticsNotice.value = '';
+  diagnosticsFailed.value = false;
   const response = await callManagement<CleanOutResultPayload>('diagnostics_clean_out');
   if (response.ok && response.data) {
     if (diagnostics.value)
@@ -766,6 +811,7 @@ async function cleanOutCache() {
       files: response.data.removedFiles,
     });
   } else {
+    diagnosticsFailed.value = true;
     diagnosticsNotice.value = responseError(response, t('cleanFailed'));
   }
   cleaningCache.value = false;
@@ -813,32 +859,63 @@ function closeWelcome() {
   if (new URLSearchParams(window.location.search).has('welcome')) {
     window.history.replaceState({}, '', window.location.pathname + window.location.hash);
   }
-  void nextTick(() => welcomeTrigger?.focus({ preventScroll: true }));
+  void nextTick(() => {
+    (welcomeTrigger ?? document.getElementById('options-title'))?.focus({ preventScroll: true });
+    welcomeTrigger = undefined;
+  });
 }
 
 function handleWelcomeComplete() {
   void Promise.all([loadInsights(), loadMarketplace()]);
 }
 
-function selectTab(tab: TabId) {
-  if (tab === activeTab.value) return;
-  const indexOf = (id: TabId) => navItems.value.findIndex((item) => item.id === id);
-  navigationDirection.value = indexOf(tab) > indexOf(activeTab.value) ? 'forward' : 'backward';
-  activeTab.value = tab;
-  window.scrollTo({ top: 0 });
+function selectTab(tab: TabId, writeHash = true) {
+  if (tab !== activeTab.value) {
+    const indexOf = (id: TabId) => navItems.value.findIndex((item) => item.id === id);
+    navigationDirection.value = indexOf(tab) > indexOf(activeTab.value) ? 'forward' : 'backward';
+    activeTab.value = tab;
+    window.scrollTo({ top: 0 });
+  }
+  if (writeHash && TAB_HASH[tab] !== window.location.hash) {
+    window.history.replaceState(
+      {},
+      '',
+      window.location.pathname + window.location.search + TAB_HASH[tab],
+    );
+  }
 }
+
+const TAB_HASH: Record<TabId, string> = {
+  overview: '#overview',
+  control: '#agent-control-settings',
+  learning: '#learning',
+  marketplace: '#marketplace',
+  backup: '#backup',
+  diagnostics: '#diagnostics',
+};
 
 watch(activeTab, (tab) => {
   if (tab === 'diagnostics' && !diagnostics.value) void loadDiagnostics();
-  if (tab === 'marketplace' && !marketplace.value) void loadMarketplace();
+  if (tab === 'marketplace' && !marketplace.value && !marketplaceLoading.value)
+    void loadMarketplace();
 });
 
 function syncTabFromHash() {
   const hash = window.location.hash;
-  if (hash === '#agent-control-settings' || hash === '#site-policy') {
-    selectTab('control');
-    void nextTick(() => document.querySelector(hash)?.scrollIntoView({ block: 'start' }));
+  if (hash === '#site-policy') {
+    selectTab('control', false);
+    void nextTick(() => document.getElementById('site-policy')?.scrollIntoView({ block: 'start' }));
+    return;
   }
+  const match = (Object.entries(TAB_HASH) as Array<[TabId, string]>).find(
+    ([, value]) => value === hash,
+  );
+  if (match) selectTab(match[0], false);
+  else if (!hash) selectTab('overview', false);
+}
+
+function setViewInert(element: Element, inert: boolean) {
+  element.toggleAttribute('inert', inert);
 }
 
 onMounted(() => {
@@ -868,38 +945,50 @@ onUnmounted(() => {
         <small>v{{ version }}</small>
       </div>
       <nav class="sidebar-nav" :aria-label="t('settings')">
-        <span class="nav-active-pill" :data-index="activeTabIndex" aria-hidden="true"></span>
-        <button
-          v-for="item in navItems"
-          :key="item.id"
-          type="button"
-          class="nav-item"
-          :class="{ active: activeTab === item.id }"
-          :aria-current="activeTab === item.id ? 'page' : undefined"
-          @click="selectTab(item.id)"
-        >
-          <span class="nav-icon" :class="`nav-tone-${item.id}`" aria-hidden="true">
-            <i-lucide-layout-dashboard v-if="item.id === 'overview'" />
-            <i-lucide-shield-check v-else-if="item.id === 'control'" />
-            <i-lucide-layers v-else-if="item.id === 'learning'" />
-            <i-lucide-store v-else-if="item.id === 'marketplace'" />
-            <i-lucide-archive v-else-if="item.id === 'backup'" />
-            <i-lucide-activity v-else />
-          </span>
-          <span class="nav-label">{{ item.label }}</span>
-          <span
-            v-if="item.id === 'marketplace' && (insights?.activePluginsCount ?? 0) > 0"
-            class="nav-badge"
-          >
-            {{ insights?.activePluginsCount }}
-          </span>
-          <span
-            v-else-if="item.id === 'diagnostics'"
-            class="nav-dot"
-            :class="connectionStatus"
-            aria-hidden="true"
-          ></span>
-        </button>
+        <div v-for="group in navGroups" :key="group.id" class="nav-group">
+          <span class="nav-group-label">{{ group.label }}</span>
+          <div class="nav-items">
+            <span
+              v-if="group.items.includes(activeTab)"
+              class="nav-active-pill"
+              :style="{ '--nav-index': group.items.indexOf(activeTab) }"
+              aria-hidden="true"
+            ></span>
+            <button
+              v-for="itemId in group.items"
+              :key="itemId"
+              type="button"
+              class="nav-item"
+              :class="{ active: activeTab === itemId }"
+              :aria-current="activeTab === itemId ? 'page' : undefined"
+              @click="selectTab(itemId)"
+            >
+              <span class="icon-tile" :class="navIconTone[itemId]" aria-hidden="true">
+                <i-lucide-layout-dashboard v-if="itemId === 'overview'" />
+                <i-lucide-shield-check v-else-if="itemId === 'control'" />
+                <i-lucide-layers v-else-if="itemId === 'learning'" />
+                <i-lucide-store v-else-if="itemId === 'marketplace'" />
+                <i-lucide-archive v-else-if="itemId === 'backup'" />
+                <i-lucide-activity v-else />
+              </span>
+              <span class="nav-label">{{
+                navItems.find((item) => item.id === itemId)?.label
+              }}</span>
+              <span
+                v-if="itemId === 'marketplace' && (insights?.activePluginsCount ?? 0) > 0"
+                class="nav-badge"
+              >
+                {{ insights?.activePluginsCount }}
+              </span>
+              <span
+                v-else-if="itemId === 'diagnostics'"
+                class="nav-dot"
+                :class="connectionStatus"
+                aria-hidden="true"
+              ></span>
+            </button>
+          </div>
+        </div>
       </nav>
       <div class="sidebar-footer">
         <SettingsSelect
@@ -932,7 +1021,8 @@ onUnmounted(() => {
     <main class="main-content" :inert="welcomeOpen">
       <header class="page-header">
         <div>
-          <h1>{{ currentSection.title }}</h1>
+          <p class="page-kicker">{{ currentGroup?.label }}</p>
+          <h1 id="options-title" tabindex="-1">{{ currentSection.title }}</h1>
           <p>{{ currentSection.subtitle }}</p>
         </div>
         <div class="header-actions">
@@ -961,66 +1051,78 @@ onUnmounted(() => {
       </section>
 
       <div class="workspace-views" :data-direction="navigationDirection">
-        <Transition name="workspace">
-          <section v-if="activeTab === 'overview'" key="overview" class="section-stack">
-            <section class="companion-hero" :aria-label="t('observability')">
-              <div class="companion-metrics">
-                <div class="metric-card">
-                  <span class="metric-icon blue" aria-hidden="true"><i-lucide-calendar /></span>
-                  <div class="metric-body">
-                    <strong>{{ insights?.companionDays ?? 0 }}</strong>
-                    <small>{{ t('companionDays') }}</small>
+        <Transition
+          name="workspace"
+          @before-leave="setViewInert($event, true)"
+          @before-enter="setViewInert($event, false)"
+        >
+          <section v-if="activeTab === 'overview'" key="overview" class="card-stack">
+            <section class="card-stack" :aria-label="t('observability')">
+              <div class="kpi-strip">
+                <div class="kpi-card">
+                  <span class="icon-tile lg accent" aria-hidden="true"><i-lucide-calendar /></span>
+                  <div class="kpi-body">
+                    <span class="kpi-value">{{ insights?.companionDays ?? 0 }}</span>
+                    <small>{{ t('metricCompanionDays') }}</small>
                   </div>
                 </div>
-                <div class="metric-card">
-                  <span class="metric-icon green" aria-hidden="true"><i-lucide-flame /></span>
-                  <div class="metric-body">
-                    <strong>{{ insights?.streakDays ?? 0 }}</strong>
-                    <small>{{ t('streak') }}</small>
+                <div class="kpi-card">
+                  <span class="icon-tile lg success" aria-hidden="true"><i-lucide-flame /></span>
+                  <div class="kpi-body">
+                    <span class="kpi-value">{{ insights?.streakDays ?? 0 }}</span>
+                    <small>{{ t('metricStreak') }}</small>
                   </div>
                 </div>
-                <div class="metric-card">
-                  <span class="metric-icon purple" aria-hidden="true"><i-lucide-clock /></span>
-                  <div class="metric-body">
-                    <strong class="metric-value">
+                <div class="kpi-card">
+                  <span class="icon-tile lg violet" aria-hidden="true"><i-lucide-clock /></span>
+                  <div class="kpi-body">
+                    <span class="kpi-value">
                       {{ savedDurationParts.value }}
-                      <em v-if="savedDurationParts.unit" class="metric-unit">{{
+                      <em v-if="savedDurationParts.unit" class="kpi-unit">{{
                         savedDurationParts.unit
                       }}</em>
-                    </strong>
-                    <small>{{ t('timeSaved') }}</small>
+                    </span>
+                    <small>{{ t('metricTimeSaved') }}</small>
                   </div>
                 </div>
-                <div class="metric-card">
-                  <span class="metric-icon orange" aria-hidden="true"><i-lucide-box /></span>
-                  <div class="metric-body">
-                    <strong>{{ insights?.activePluginsCount ?? 0 }}</strong>
-                    <small>{{ t('activePlugins') }}</small>
+                <div class="kpi-card">
+                  <span class="icon-tile lg warning" aria-hidden="true"><i-lucide-box /></span>
+                  <div class="kpi-body">
+                    <span class="kpi-value">{{ insights?.activePluginsCount ?? 0 }}</span>
+                    <small>{{ t('metricActivePlugins') }}</small>
                   </div>
                 </div>
               </div>
               <div
                 v-if="companionMilestone"
-                class="milestone-strip"
+                class="milestone-rail"
                 :class="{ complete: companionMilestone.allUnlocked }"
               >
-                <img class="milestone-thumb" :src="companionMilestone.image" alt="" />
+                <span
+                  class="icon-tile lg"
+                  :class="companionMilestone.allUnlocked ? 'success' : 'accent'"
+                  aria-hidden="true"
+                >
+                  <i-lucide-award v-if="companionMilestone.allUnlocked" />
+                  <i-lucide-target v-else />
+                </span>
                 <div class="milestone-copy">
                   <span>{{ companionMilestone.label }}</span>
                   <svg
                     class="meter-bar"
-                    viewBox="0 0 100 5"
+                    viewBox="0 0 100 6"
                     preserveAspectRatio="none"
                     aria-hidden="true"
                   >
-                    <rect class="meter-track" x="0" y="0" width="100" height="5" rx="2.5" />
+                    <rect class="meter-track" x="0" y="0" width="100" height="6" rx="3" />
                     <rect
                       class="meter-fill"
+                      :class="{ success: companionMilestone.allUnlocked }"
                       x="0"
                       y="0"
                       :width="companionMilestone.percent"
-                      height="5"
-                      rx="2.5"
+                      height="6"
+                      rx="3"
                     />
                   </svg>
                 </div>
@@ -1030,418 +1132,516 @@ onUnmounted(() => {
 
             <InsightCharts :insights="insights" :loading="insightsLoading" />
 
-            <div class="quick-grid">
-              <section class="settings-card quick-card">
+            <section class="surface-card quick-card">
+              <div class="card-heading">
+                <div>
+                  <h2>{{ t('cliSetup') }}</h2>
+                </div>
+                <a class="text-link" :href="installGuide" target="_blank" rel="noopener noreferrer">
+                  INSTALL.md
+                </a>
+              </div>
+              <ul class="command-list">
+                <li v-for="entry in commands" :key="entry.command">
+                  <div>
+                    <span>{{ entry.name }}</span>
+                    <code>{{ entry.command }}</code>
+                  </div>
+                  <button
+                    class="icon-button"
+                    :class="{ copied: copiedCommand === entry.command }"
+                    type="button"
+                    :aria-label="t('copyCommand')"
+                    @click="copyCliCommand(entry.command)"
+                  >
+                    <Transition name="icon-swap" mode="out-in">
+                      <i-lucide-check
+                        v-if="copiedCommand === entry.command"
+                        key="ok"
+                        aria-hidden="true"
+                      />
+                      <i-lucide-copy v-else key="cp" aria-hidden="true" />
+                    </Transition>
+                  </button>
+                </li>
+              </ul>
+            </section>
+          </section>
+
+          <div v-else-if="activeTab === 'control'" key="control" class="workbench">
+            <div class="card-stack">
+              <section id="agent-control-settings" class="surface-card">
                 <div class="card-heading">
                   <div>
-                    <h2>{{ t('cliSetup') }}</h2>
+                    <h2>{{ t('agentControl') }}</h2>
                   </div>
-                  <a
-                    class="text-link"
-                    :href="installGuide"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    INSTALL.md
-                  </a>
+                  <span class="status-pill" :class="agentControlEnabled ? 'online' : 'offline'">
+                    <i></i>{{ agentControlEnabled ? t('runningBadge') : t('pausedBadge') }}
+                  </span>
                 </div>
-                <ul class="command-list">
-                  <li v-for="entry in commands" :key="entry.command">
-                    <div>
-                      <span>{{ entry.name }}</span>
-                      <code>{{ entry.command }}</code>
-                    </div>
-                    <button
-                      class="icon-button"
-                      :class="{ copied: copiedCommand === entry.command }"
-                      type="button"
-                      :aria-label="t('copyCommand')"
-                      @click="copyCliCommand(entry.command)"
-                    >
-                      <Transition name="icon-swap" mode="out-in">
-                        <i-lucide-check
-                          v-if="copiedCommand === entry.command"
-                          key="ok"
-                          aria-hidden="true"
-                        />
-                        <i-lucide-copy v-else key="cp" aria-hidden="true" />
-                      </Transition>
-                    </button>
-                  </li>
-                </ul>
-              </section>
-            </div>
-          </section>
-
-          <section v-else-if="activeTab === 'control'" key="control" class="section-stack">
-            <section id="agent-control-settings" class="settings-card">
-              <div class="card-heading">
-                <div>
-                  <h2>{{ t('agentControl') }}</h2>
-                </div>
-                <span class="status-pill" :class="agentControlEnabled ? 'online' : 'offline'">
-                  <i></i>{{ agentControlEnabled ? t('runningBadge') : t('pausedBadge') }}
-                </span>
-              </div>
-              <p v-if="storageUnavailable" class="form-error" role="alert">
-                {{ t('storageUnavailable') }}
-                <button
-                  class="text-button"
-                  type="button"
-                  :disabled="reading || saving"
-                  @click="readSettings()"
-                >
-                  {{ t('retry') }}
-                </button>
-              </p>
-              <div class="setting-row">
-                <div class="setting-copy">
-                  <strong>{{ t('agentControl') }}</strong>
-                  <p>
-                    {{
-                      persistentPaused
-                        ? t('pausePersistent')
-                        : sessionPaused
-                          ? t('pausedSession')
-                          : t('sessionControlDesc')
-                    }}
-                  </p>
-                </div>
-                <button
-                  id="agent-control-toggle"
-                  type="button"
-                  class="toggle"
-                  :class="{ on: agentControlEnabled }"
-                  role="switch"
-                  :aria-label="t('agentControl')"
-                  :aria-checked="agentControlEnabled"
-                  :disabled="reading || saving || storageUnavailable || persistentPaused"
-                  @click="toggleAgentControl"
-                >
-                  <span></span>
-                </button>
-              </div>
-              <div class="setting-row">
-                <div class="setting-copy">
-                  <strong>{{ t('persistentPauseTitle') }}</strong>
-                  <p>{{ t('persistentPauseDesc') }}</p>
-                  <p v-if="invalidPause" class="form-error" role="alert">{{ t('invalidPause') }}</p>
-                </div>
-                <button
-                  id="persistent-pause-toggle"
-                  type="button"
-                  class="toggle"
-                  :class="{ on: persistentPaused }"
-                  role="switch"
-                  :aria-label="t('persistentPauseTitle')"
-                  :aria-checked="persistentPaused"
-                  :disabled="reading || saving || storageUnavailable"
-                  @click="togglePersistentPause"
-                >
-                  <span></span>
-                </button>
-              </div>
-              <div class="setting-row">
-                <div class="setting-copy">
-                  <div class="setting-title-row">
-                    <strong>{{ t('agentCursorTitle') }}</strong>
-                    <span
-                      class="visual-chip cursor-preview"
-                      :data-mode="cursorMode"
-                      aria-hidden="true"
-                    >
-                      <i class="cursor-beacon"></i>
-                      {{
-                        cursorMode === 'off'
-                          ? t('cursorPreviewOff')
-                          : cursorMode === 'auto'
-                            ? t('cursorPreviewAuto')
-                            : t('cursorPreviewAlways')
-                      }}
-                    </span>
-                  </div>
-                  <p>{{ t('agentCursorDesc') }}</p>
-                </div>
-                <div class="segmented" role="group" :aria-label="t('agentCursorTitle')">
-                  <span class="segment-label" :data-position="cursorMode" aria-hidden="true"></span>
+                <p v-if="storageUnavailable" class="form-error" role="alert">
+                  {{ t('storageUnavailable') }}
                   <button
-                    v-for="option in ['off', 'auto', 'always'] as const"
-                    :key="option"
+                    class="text-button"
                     type="button"
-                    :aria-pressed="cursorMode === option"
-                    :disabled="reading || saving || storageUnavailable"
-                    @click="saveSegmentedSetting('agentCursorMode', option)"
+                    :disabled="reading || saving"
+                    @click="readSettings()"
                   >
-                    {{
-                      option === 'off'
-                        ? t('cursorOff')
-                        : option === 'auto'
-                          ? t('cursorAuto')
-                          : t('cursorAlways')
-                    }}
+                    {{ t('retry') }}
                   </button>
-                </div>
-              </div>
-              <div class="setting-row">
-                <div class="setting-copy">
-                  <div class="setting-title-row">
-                    <strong>{{ t('windowModeTitle') }}</strong>
-                    <span
-                      class="visual-chip window-preview"
-                      :data-mode="windowMode"
-                      aria-hidden="true"
-                    >
-                      <span class="mini-chrome">
-                        <i class="mini-pane a"></i>
-                        <i class="mini-pane b"></i>
-                      </span>
-                      {{ windowMode === 'tab' ? t('windowPreviewTab') : t('windowPreviewWindow') }}
-                    </span>
-                  </div>
-                  <p>{{ t('windowModeDesc') }}</p>
-                </div>
-                <div class="segmented two" role="group" :aria-label="t('windowModeTitle')">
-                  <span class="segment-label" :data-position="windowMode" aria-hidden="true"></span>
-                  <button
-                    v-for="option in ['tab', 'window'] as const"
-                    :key="option"
-                    type="button"
-                    :aria-pressed="windowMode === option"
-                    :disabled="reading || saving || storageUnavailable"
-                    @click="saveSegmentedSetting('agentWindowMode', option)"
-                  >
-                    {{ option === 'tab' ? t('windowTab') : t('windowWindow') }}
-                  </button>
-                </div>
-              </div>
-              <div class="setting-row">
-                <div class="setting-copy">
-                  <div class="setting-title-row">
-                    <strong>{{ t('pureCoreTitle') }}</strong>
-                    <span class="visual-chip" :class="{ accented: pureCore }">
-                      {{ pureCore ? t('coreOnly') : t('fullSuite') }}
-                    </span>
-                  </div>
-                  <p>{{ t('pureCoreDesc') }}</p>
-                </div>
-                <button
-                  type="button"
-                  class="toggle"
-                  :class="{ on: pureCore }"
-                  role="switch"
-                  :aria-checked="pureCore"
-                  @click="togglePureCore"
-                >
-                  <span></span>
-                </button>
-              </div>
-            </section>
-
-            <form id="site-policy" class="settings-card" @submit.prevent="saveSitePolicy">
-              <div class="card-heading">
-                <div>
-                  <h2>{{ t('sitePolicyTitle') }}</h2>
-                </div>
-                <span class="status-pill" :class="savedPolicy ? 'online' : 'muted'">
-                  <i></i>
-                  {{
-                    savedPolicy
-                      ? savedPolicy.mode === 'allowlist'
-                        ? t('policyAllowShort')
-                        : t('policyBlockShort')
-                      : t('off')
-                  }}
-                </span>
-              </div>
-              <fieldset :disabled="reading || saving || storageUnavailable">
-                <p id="site-policy-help" class="policy-lead">{{ t('sitePolicyHelp') }}</p>
-                <p v-if="invalidPolicy" class="form-error" role="alert">{{ t('invalidPolicy') }}</p>
-                <p v-else-if="!reading && !storageUnavailable" class="muted-copy">
-                  {{
-                    savedPolicy
-                      ? t('policyActive', {
-                          mode:
-                            savedPolicy.mode === 'allowlist'
-                              ? t('modeAllowlist')
-                              : t('modeBlocklist'),
-                          count: savedPolicy.hosts.length,
-                        })
-                      : t('policyOff')
-                  }}
                 </p>
-                <div class="site-fields">
-                  <div class="policy-top-bar">
-                    <SettingsSelect
-                      id="site-policy-mode"
-                      v-model="policyMode"
-                      :label="t('status')"
-                      :options="policyChoices"
-                      described-by="site-policy-help"
-                      :disabled="reading || saving || storageUnavailable"
-                    />
-                    <div class="capacity-meter">
-                      <div class="capacity-head">
-                        <span>{{ t('hosts') }}</span>
-                        <small class="host-count">{{
-                          t('hostsCount', { count: hostCount })
-                        }}</small>
-                      </div>
-                      <svg
-                        class="meter-bar"
-                        viewBox="0 0 100 5"
-                        preserveAspectRatio="none"
-                        aria-hidden="true"
-                      >
-                        <rect class="meter-track" x="0" y="0" width="100" height="5" rx="2.5" />
-                        <rect
-                          class="meter-fill"
-                          :class="{ warn: hostCount >= 52 }"
-                          x="0"
-                          y="0"
-                          :width="hostCapacityPercent"
-                          height="5"
-                          rx="2.5"
-                        />
-                      </svg>
-                    </div>
-                  </div>
-
-                  <div class="host-chip-builder">
-                    <div class="inline-field">
-                      <input
-                        v-model="newHostInput"
-                        type="text"
-                        spellcheck="false"
-                        :placeholder="t('addHostPlaceholder')"
-                        @keydown.enter.prevent="addHostChip"
-                      />
-                      <button
-                        class="secondary-button"
-                        type="button"
-                        :disabled="!newHostInput.trim()"
-                        @click="addHostChip"
-                      >
-                        <i-lucide-plus aria-hidden="true" />
-                        {{ t('addHost') }}
-                      </button>
-                    </div>
-                    <TransitionGroup
-                      v-if="parsedHosts.length"
-                      name="chip"
-                      tag="div"
-                      class="host-chips"
-                    >
-                      <span v-for="host in parsedHosts" :key="host" class="host-chip">
-                        <i-lucide-globe aria-hidden="true" />
-                        <span>{{ host }}</span>
-                        <button
-                          type="button"
-                          class="chip-remove"
-                          :aria-label="t('removeHost', { host })"
-                          @click="removeHostChip(host)"
-                        >
-                          <i-lucide-x aria-hidden="true" />
-                        </button>
-                      </span>
-                    </TransitionGroup>
-                  </div>
-
-                  <label for="site-policy-hosts">{{ t('rawHostList') }}</label>
-                  <textarea
-                    id="site-policy-hosts"
-                    v-model="policyHosts"
-                    aria-describedby="site-hosts-help"
-                    rows="5"
-                    maxlength="16384"
-                    spellcheck="false"
-                  ></textarea>
-                  <small id="site-hosts-help">{{ t('hostsHelp') }}</small>
-                </div>
-                <div class="site-actions">
-                  <button class="primary-button" type="submit">{{ t('savePolicy') }}</button>
-                  <button
-                    id="site-policy-clear"
-                    class="secondary-button"
-                    type="button"
-                    :disabled="!savedPolicy && !invalidPolicy"
-                    @click="clearSitePolicy"
-                  >
-                    {{ t('turnOffPolicy') }}
-                  </button>
-                </div>
-              </fieldset>
-              <p v-if="statusMessage" class="form-success" role="status">{{ statusMessage }}</p>
-              <p v-if="settingsError" class="form-error" role="alert">{{ settingsError }}</p>
-            </form>
-          </section>
-
-          <LearningPanel v-else-if="activeTab === 'learning'" key="learning" />
-
-          <section v-else-if="activeTab === 'marketplace'" key="marketplace" class="section-stack">
-            <section class="settings-card mirror-card">
-              <div class="mirror-content">
-                <div class="mirror-header">
-                  <img class="apple-app-icon mirror-icon" :src="mirrorIconUrl" alt="" />
-                  <div class="mirror-title-copy">
-                    <div class="setting-title-row">
-                      <h2>{{ t('chinaMirror') }}</h2>
-                      <span class="status-pill" :class="mirrorEnabled ? 'online' : 'muted'">
-                        <i></i>{{ mirrorEnabled ? t('mirrorActive') : t('mirrorStandby') }}
-                      </span>
-                    </div>
-                    <p>{{ t('chinaMirrorDesc') }}</p>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <strong>{{ t('agentControl') }}</strong>
+                    <p>
+                      {{
+                        persistentPaused
+                          ? t('pausePersistent')
+                          : sessionPaused
+                            ? t('pausedSession')
+                            : t('sessionControlDesc')
+                      }}
+                    </p>
                   </div>
                   <button
+                    id="agent-control-toggle"
                     type="button"
                     class="toggle"
-                    :class="{ on: mirrorEnabled }"
+                    :class="{ on: agentControlEnabled }"
                     role="switch"
-                    :aria-checked="mirrorEnabled"
-                    :disabled="savingMirror"
-                    @click="
-                      mirrorEnabled = !mirrorEnabled;
-                      saveMirrorPreferences();
-                    "
+                    :aria-label="t('agentControl')"
+                    :aria-checked="agentControlEnabled"
+                    :disabled="reading || saving || storageUnavailable || persistentPaused"
+                    @click="toggleAgentControl"
                   >
                     <span></span>
                   </button>
                 </div>
-                <div
-                  class="disclosure"
-                  :data-open="mirrorEnabled || Boolean(customMirrorBase)"
-                  :inert="!mirrorEnabled && !customMirrorBase"
-                >
-                  <div class="disclosure-inner">
-                    <div class="mirror-drawer">
-                      <label class="field-label" for="custom-mirror">{{ t('customMirror') }}</label>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <strong>{{ t('persistentPauseTitle') }}</strong>
+                    <p>{{ t('persistentPauseDesc') }}</p>
+                    <p v-if="invalidPause" class="form-error" role="alert">{{
+                      t('invalidPause')
+                    }}</p>
+                  </div>
+                  <button
+                    id="persistent-pause-toggle"
+                    type="button"
+                    class="toggle"
+                    :class="{ on: persistentPaused }"
+                    role="switch"
+                    :aria-label="t('persistentPauseTitle')"
+                    :aria-checked="persistentPaused"
+                    :disabled="reading || saving || storageUnavailable"
+                    @click="togglePersistentPause"
+                  >
+                    <span></span>
+                  </button>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title-row">
+                      <strong>{{ t('agentCursorTitle') }}</strong>
+                      <span
+                        class="visual-chip cursor-preview"
+                        :data-mode="cursorMode"
+                        aria-hidden="true"
+                      >
+                        <i class="cursor-beacon"></i>
+                        {{
+                          cursorMode === 'off'
+                            ? t('cursorPreviewOff')
+                            : cursorMode === 'auto'
+                              ? t('cursorPreviewAuto')
+                              : t('cursorPreviewAlways')
+                        }}
+                      </span>
+                    </div>
+                    <p>{{ t('agentCursorDesc') }}</p>
+                  </div>
+                  <div class="segmented" role="group" :aria-label="t('agentCursorTitle')">
+                    <span
+                      class="segment-label"
+                      :data-position="cursorMode"
+                      aria-hidden="true"
+                    ></span>
+                    <button
+                      v-for="option in ['off', 'auto', 'always'] as const"
+                      :key="option"
+                      type="button"
+                      :aria-pressed="cursorMode === option"
+                      :disabled="reading || saving || storageUnavailable"
+                      @click="saveSegmentedSetting('agentCursorMode', option)"
+                    >
+                      {{
+                        option === 'off'
+                          ? t('cursorOff')
+                          : option === 'auto'
+                            ? t('cursorAuto')
+                            : t('cursorAlways')
+                      }}
+                    </button>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title-row">
+                      <strong>{{ t('windowModeTitle') }}</strong>
+                      <span
+                        class="visual-chip window-preview"
+                        :data-mode="windowMode"
+                        aria-hidden="true"
+                      >
+                        <span class="mini-chrome">
+                          <i class="mini-pane a"></i>
+                          <i class="mini-pane b"></i>
+                        </span>
+                        {{
+                          windowMode === 'tab' ? t('windowPreviewTab') : t('windowPreviewWindow')
+                        }}
+                      </span>
+                    </div>
+                    <p>{{ t('windowModeDesc') }}</p>
+                  </div>
+                  <div class="segmented two" role="group" :aria-label="t('windowModeTitle')">
+                    <span
+                      class="segment-label"
+                      :data-position="windowMode"
+                      aria-hidden="true"
+                    ></span>
+                    <button
+                      v-for="option in ['tab', 'window'] as const"
+                      :key="option"
+                      type="button"
+                      :aria-pressed="windowMode === option"
+                      :disabled="reading || saving || storageUnavailable"
+                      @click="saveSegmentedSetting('agentWindowMode', option)"
+                    >
+                      {{ option === 'tab' ? t('windowTab') : t('windowWindow') }}
+                    </button>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <div class="setting-title-row">
+                      <strong>{{ t('pureCoreTitle') }}</strong>
+                      <span class="visual-chip" :class="{ accented: pureCore }">
+                        {{ pureCore ? t('coreOnly') : t('fullSuite') }}
+                      </span>
+                    </div>
+                    <p>{{ t('pureCoreDesc') }}</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="toggle"
+                    :class="{ on: pureCore }"
+                    role="switch"
+                    :aria-label="t('pureCoreTitle')"
+                    :aria-checked="pureCore"
+                    :disabled="savingPureCore || marketplaceLoading"
+                    @click="togglePureCore"
+                  >
+                    <span></span>
+                  </button>
+                </div>
+              </section>
+
+              <form id="site-policy" class="surface-card" @submit.prevent="saveSitePolicy">
+                <div class="card-heading">
+                  <div>
+                    <h2>{{ t('sitePolicyTitle') }}</h2>
+                  </div>
+                  <span class="status-pill" :class="savedPolicy ? 'online' : 'muted'">
+                    <i></i>
+                    {{
+                      savedPolicy
+                        ? savedPolicy.mode === 'allowlist'
+                          ? t('policyAllowShort')
+                          : t('policyBlockShort')
+                        : t('off')
+                    }}
+                  </span>
+                </div>
+                <fieldset :disabled="reading || saving || storageUnavailable">
+                  <p id="site-policy-help" class="policy-lead">{{ t('sitePolicyHelp') }}</p>
+                  <p v-if="invalidPolicy" class="form-error" role="alert">{{
+                    t('invalidPolicy')
+                  }}</p>
+                  <p v-else-if="!reading && !storageUnavailable" class="muted-copy">
+                    {{
+                      savedPolicy
+                        ? t('policyActive', {
+                            mode:
+                              savedPolicy.mode === 'allowlist'
+                                ? t('modeAllowlist')
+                                : t('modeBlocklist'),
+                            count: savedPolicy.hosts.length,
+                          })
+                        : t('policyOff')
+                    }}
+                  </p>
+                  <div class="site-fields">
+                    <div class="policy-top-bar">
+                      <SettingsSelect
+                        id="site-policy-mode"
+                        v-model="policyMode"
+                        :label="t('policyModeLabel')"
+                        :options="policyChoices"
+                        described-by="site-policy-help"
+                        :disabled="reading || saving || storageUnavailable"
+                      />
+                      <div class="capacity-meter">
+                        <div class="capacity-head">
+                          <span>{{ t('hosts') }}</span>
+                          <small class="host-count">{{
+                            t('hostsCount', { count: hostCount })
+                          }}</small>
+                        </div>
+                        <svg
+                          class="meter-bar"
+                          viewBox="0 0 100 5"
+                          preserveAspectRatio="none"
+                          aria-hidden="true"
+                        >
+                          <rect class="meter-track" x="0" y="0" width="100" height="5" rx="2.5" />
+                          <rect
+                            class="meter-fill"
+                            :class="{ warn: hostCount >= 52 }"
+                            x="0"
+                            y="0"
+                            :width="hostCapacityPercent"
+                            height="5"
+                            rx="2.5"
+                          />
+                        </svg>
+                      </div>
+                    </div>
+
+                    <div class="editor-tabs" role="group" :aria-label="t('hosts')">
+                      <button
+                        type="button"
+                        :aria-pressed="policyEditor === 'chips'"
+                        @click="editPolicyAs('chips')"
+                      >
+                        {{ t('policyEditorChips') }}
+                      </button>
+                      <button
+                        type="button"
+                        :aria-pressed="policyEditor === 'bulk'"
+                        @click="editPolicyAs('bulk')"
+                      >
+                        {{ t('policyEditorBulk') }}
+                      </button>
+                    </div>
+                    <div v-if="policyEditor === 'chips'" class="host-chip-builder">
                       <div class="inline-field">
                         <input
-                          id="custom-mirror"
-                          v-model="customMirrorBase"
-                          type="url"
-                          inputmode="url"
-                          :placeholder="t('customMirrorPlaceholder')"
-                          :disabled="savingMirror || !mirrorEnabled"
+                          v-model="newHostInput"
+                          type="text"
+                          spellcheck="false"
+                          :aria-label="t('addHostPlaceholder')"
+                          :placeholder="t('addHostPlaceholder')"
+                          @keydown.enter.prevent="addHostChip"
                         />
                         <button
                           class="secondary-button"
                           type="button"
-                          :disabled="savingMirror"
-                          @click="saveMirrorPreferences"
+                          :disabled="!newHostInput.trim()"
+                          @click="addHostChip"
                         >
-                          {{ t('save') }}
+                          <i-lucide-plus aria-hidden="true" />
+                          {{ t('addHost') }}
                         </button>
                       </div>
-                      <div class="mirror-pills">
-                        <span v-for="mirror in mirrorChain" :key="mirror">{{ mirror }}</span>
-                      </div>
+                      <TransitionGroup
+                        v-if="parsedHosts.length"
+                        name="chip"
+                        tag="div"
+                        class="host-chips"
+                      >
+                        <span v-for="host in new Set(parsedHosts)" :key="host" class="host-chip">
+                          <i-lucide-globe aria-hidden="true" />
+                          <span>{{ host }}</span>
+                          <button
+                            type="button"
+                            class="chip-remove"
+                            :aria-label="t('removeHost', { host })"
+                            @click="removeHostChip(host)"
+                          >
+                            <i-lucide-x aria-hidden="true" />
+                          </button>
+                        </span>
+                      </TransitionGroup>
+                    </div>
+
+                    <template v-else>
+                      <label for="site-policy-hosts">{{ t('rawHostList') }}</label>
+                      <textarea
+                        id="site-policy-hosts"
+                        v-model="policyHosts"
+                        aria-describedby="site-hosts-help"
+                        rows="5"
+                        maxlength="16384"
+                        spellcheck="false"
+                      ></textarea>
+                    </template>
+                    <small id="site-hosts-help">{{ t('hostsHelp') }}</small>
+                  </div>
+                </fieldset>
+              </form>
+            </div>
+            <aside class="workbench-aside">
+              <section class="surface-card control-summary" aria-labelledby="control-summary-title">
+                <div class="card-heading">
+                  <div class="section-label">
+                    <span class="icon-tile accent" aria-hidden="true"
+                      ><i-lucide-shield-check
+                    /></span>
+                    <h2 id="control-summary-title">{{ t('summaryRailTitle') }}</h2>
+                  </div>
+                </div>
+                <dl class="aside-list">
+                  <div class="aside-row">
+                    <dt>{{ t('agentControl') }}</dt>
+                    <dd>{{
+                      reading || storageUnavailable
+                        ? '—'
+                        : agentControlEnabled
+                          ? t('runningBadge')
+                          : t('pausedBadge')
+                    }}</dd>
+                  </div>
+                  <div class="aside-row">
+                    <dt>{{ t('sitePolicyTitle') }}</dt>
+                    <dd>{{
+                      savedPolicy
+                        ? t(
+                            savedPolicy.mode === 'allowlist'
+                              ? 'policyAllowShort'
+                              : 'policyBlockShort',
+                          )
+                        : invalidPolicy || storageUnavailable || reading
+                          ? '—'
+                          : t('off')
+                    }}</dd>
+                  </div>
+                  <div class="aside-row">
+                    <dt>{{ t('hosts') }}</dt>
+                    <dd>{{
+                      reading || storageUnavailable || invalidPolicy
+                        ? '—'
+                        : (savedPolicy?.hosts.length ?? 0)
+                    }}</dd>
+                  </div>
+                </dl>
+                <div class="summary-actions" role="group" :aria-label="t('summaryRailActions')">
+                  <p
+                    class="muted-copy"
+                    v-if="
+                      !storageUnavailable &&
+                      !reading &&
+                      !invalidPolicy &&
+                      !statusMessage &&
+                      !settingsError
+                    "
+                  >
+                    {{ policyDirty ? t('summaryPendingChanges') : t('summaryAllSaved') }}
+                  </p>
+                  <div class="site-actions">
+                    <button
+                      class="primary-button"
+                      type="submit"
+                      form="site-policy"
+                      :disabled="reading || saving || storageUnavailable"
+                    >
+                      {{ t('savePolicy') }}
+                    </button>
+                    <button
+                      id="site-policy-clear"
+                      class="secondary-button"
+                      type="button"
+                      :disabled="
+                        reading || saving || storageUnavailable || (!savedPolicy && !invalidPolicy)
+                      "
+                      @click="clearSitePolicy"
+                    >
+                      {{ t('turnOffPolicy') }}
+                    </button>
+                  </div>
+                  <p v-if="statusMessage" class="form-success" role="status">{{ statusMessage }}</p>
+                  <p v-if="settingsError" class="form-error" role="alert">{{ settingsError }}</p>
+                </div>
+              </section>
+            </aside>
+          </div>
+
+          <LearningPanel v-else-if="activeTab === 'learning'" key="learning" />
+
+          <section v-else-if="activeTab === 'marketplace'" key="marketplace" class="card-stack">
+            <section class="surface-card mirror-banner">
+              <div class="mirror-header">
+                <span class="icon-tile lg accent" aria-hidden="true"><i-lucide-zap /></span>
+                <div class="mirror-title-copy">
+                  <div class="setting-title-row">
+                    <h2>{{ t('chinaMirror') }}</h2>
+                    <span class="status-pill" :class="mirrorEnabled ? 'online' : 'muted'">
+                      <i></i>{{ mirrorEnabled ? t('mirrorActive') : t('mirrorStandby') }}
+                    </span>
+                  </div>
+                  <p>{{ t('chinaMirrorDesc') }}</p>
+                </div>
+                <button
+                  type="button"
+                  class="toggle"
+                  :class="{ on: mirrorEnabled }"
+                  role="switch"
+                  :aria-label="t('chinaMirror')"
+                  :aria-checked="mirrorEnabled"
+                  :disabled="savingMirror || marketplaceLoading"
+                  @click="
+                    mirrorEnabled = !mirrorEnabled;
+                    saveMirrorPreferences();
+                  "
+                >
+                  <span></span>
+                </button>
+              </div>
+              <div
+                class="disclosure"
+                :data-open="mirrorEnabled || Boolean(customMirrorBase)"
+                :inert="!mirrorEnabled && !customMirrorBase"
+              >
+                <div class="disclosure-inner">
+                  <div class="mirror-drawer">
+                    <label class="field-label" for="custom-mirror">{{ t('customMirror') }}</label>
+                    <div class="inline-field">
+                      <input
+                        id="custom-mirror"
+                        v-model="customMirrorBase"
+                        type="url"
+                        inputmode="url"
+                        :placeholder="t('customMirrorPlaceholder')"
+                        :disabled="savingMirror || !mirrorEnabled"
+                      />
+                      <button
+                        class="secondary-button"
+                        type="button"
+                        :disabled="savingMirror || marketplaceLoading"
+                        @click="saveMirrorPreferences"
+                      >
+                        {{ t('save') }}
+                      </button>
+                    </div>
+                    <div class="mirror-pills">
+                      <span v-for="mirror in mirrorChain" :key="mirror">{{ mirror }}</span>
                     </div>
                   </div>
                 </div>
               </div>
             </section>
 
-            <section class="settings-card">
+            <section class="surface-card">
               <div class="card-heading">
                 <div>
                   <h2>{{ t('marketplaceTitle') }}</h2>
@@ -1498,25 +1698,44 @@ onUnmounted(() => {
               </div>
 
               <div class="market-toolbar">
-                <label class="search-field">
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <circle cx="11" cy="11" r="6.5" />
-                    <path d="m16 16 4 4" />
-                  </svg>
-                  <input v-model="searchQuery" type="search" :placeholder="t('searchPlugins')" />
+                <div class="search-field" role="search">
+                  <i-lucide-search aria-hidden="true" />
+                  <input
+                    ref="searchField"
+                    v-model="searchQuery"
+                    type="search"
+                    :placeholder="t('searchPlugins')"
+                    :aria-label="t('searchPlugins')"
+                  />
+                  <span class="search-clear-slot">
+                    <Transition name="clear">
+                      <button
+                        v-if="searchQuery"
+                        type="button"
+                        class="search-clear"
+                        :aria-label="t('clearSearch')"
+                        @click="clearSearch"
+                      >
+                        <i-lucide-x aria-hidden="true" />
+                      </button>
+                    </Transition>
+                  </span>
+                </div>
+                <div class="market-results">
+                  <span class="plugin-count" role="status">{{
+                    t('pluginsCount', { count: filteredPlugins.length })
+                  }}</span>
                   <button
-                    v-if="searchQuery"
+                    class="secondary-button small sort-toggle"
                     type="button"
-                    class="search-clear"
-                    :aria-label="t('clearSearch')"
-                    @click="searchQuery = ''"
+                    :aria-pressed="installedFirst"
+                    @click="installedFirst = !installedFirst"
                   >
-                    <i-lucide-x aria-hidden="true" />
+                    <i-lucide-arrow-down-up aria-hidden="true" />{{
+                      t('marketplaceInstalledFirst')
+                    }}
                   </button>
-                </label>
-                <span class="plugin-count">{{
-                  t('pluginsCount', { count: filteredPlugins.length })
-                }}</span>
+                </div>
               </div>
               <div class="category-row" role="group" :aria-label="t('allCategories')">
                 <button
@@ -1527,13 +1746,7 @@ onUnmounted(() => {
                   :aria-pressed="categoryFilter === category.value"
                   @click="categoryFilter = category.value"
                 >
-                  <img
-                    v-if="category.value !== 'all'"
-                    class="category-chip-icon"
-                    :src="pluginIconUrl(category.value)"
-                    alt=""
-                    aria-hidden="true"
-                  />
+                  <CategoryGlyph :category="category.value" />
                   <span>{{ category.label }}</span>
                   <small>{{ categoryCounts[category.value] ?? 0 }}</small>
                 </button>
@@ -1552,15 +1765,15 @@ onUnmounted(() => {
                   :class="{ installed: plugin.installed, active: plugin.active }"
                 >
                   <div class="plugin-head">
-                    <img
-                      class="apple-app-icon plugin-app-icon"
-                      :src="pluginIconUrl(plugin.category)"
-                      alt=""
-                      aria-hidden="true"
-                    />
+                    <CategoryGlyph class="icon-tile lg" :category="plugin.category" />
                     <div class="plugin-title-stack">
                       <h3>{{ pluginDisplayName(plugin) }}</h3>
-                      <span class="plugin-meta">{{ plugin.category }} · v{{ plugin.version }}</span>
+                      <span class="plugin-meta"
+                        >{{
+                          t(plugin.category === 'custom' ? 'pluginSourceCustom' : plugin.category)
+                        }}
+                        · v{{ plugin.version }}</span
+                      >
                     </div>
                     <span
                       v-if="plugin.installed"
@@ -1575,11 +1788,21 @@ onUnmounted(() => {
                     <span v-for="domain in plugin.domains.slice(0, 4)" :key="domain">{{
                       domain
                     }}</span>
+                    <details v-if="plugin.domains.length > 4" class="extra-domains">
+                      <summary>{{
+                        t('pluginDomainsMore', { count: plugin.domains.length - 4 })
+                      }}</summary>
+                      <div class="domain-pills">
+                        <span v-for="domain in plugin.domains.slice(4)" :key="domain">{{
+                          domain
+                        }}</span>
+                      </div>
+                    </details>
                   </div>
                   <div class="plugin-actions">
                     <button
                       v-if="!plugin.installed"
-                      class="get-pill-button"
+                      class="primary-button small"
                       type="button"
                       :disabled="marketplaceBusy === plugin.id"
                       @click="installPlugin(plugin)"
@@ -1604,19 +1827,15 @@ onUnmounted(() => {
                     >
                       {{ t('pluginUninstall') }}
                     </button>
-                    <span class="plugin-source">{{ plugin.sourceType }}</span>
+                    <span class="plugin-source">{{ pluginSource(plugin) }}</span>
                   </div>
                 </article>
               </div>
             </section>
           </section>
 
-          <section
-            v-else-if="activeTab === 'backup'"
-            key="backup"
-            class="section-stack backup-grid"
-          >
-            <section class="settings-card">
+          <section v-else-if="activeTab === 'backup'" key="backup" class="backup-grid">
+            <section class="surface-card">
               <div class="card-heading">
                 <div>
                   <h2>{{ t('backupExportTitle') }}</h2>
@@ -1652,7 +1871,7 @@ onUnmounted(() => {
               </button>
             </section>
 
-            <section class="settings-card">
+            <section class="surface-card">
               <div class="card-heading">
                 <div>
                   <h2>{{ t('backupImportTitle') }}</h2>
@@ -1705,7 +1924,7 @@ onUnmounted(() => {
                 </button>
               </div>
               <Transition name="tooltip">
-                <div v-if="backupPreview" class="preview-grid">
+                <div v-if="backupPreview" class="kv-grid preview-grid">
                   <div
                     ><span>{{ t('backupFormat') }}</span
                     ><strong>{{ backupPreview.appVersion }}</strong></div
@@ -1739,8 +1958,8 @@ onUnmounted(() => {
             </section>
           </section>
 
-          <section v-else key="diagnostics" class="section-stack">
-            <section class="settings-card">
+          <section v-else key="diagnostics" class="card-stack">
+            <section class="surface-card">
               <div class="card-heading">
                 <div>
                   <h2>{{ t('hostStatus') }}</h2>
@@ -1749,7 +1968,7 @@ onUnmounted(() => {
                   <button
                     class="primary-button small"
                     type="button"
-                    :disabled="doctorLoading"
+                    :disabled="doctorLoading || diagnosticsLoading || cleaningCache"
                     @click="runDoctor"
                   >
                     <i-lucide-stethoscope aria-hidden="true" />
@@ -1758,7 +1977,7 @@ onUnmounted(() => {
                   <button
                     class="secondary-button small"
                     type="button"
-                    :disabled="diagnosticsLoading"
+                    :disabled="doctorLoading || diagnosticsLoading || cleaningCache"
                     @click="loadDiagnostics"
                   >
                     <i-lucide-refresh-cw aria-hidden="true" />
@@ -1766,7 +1985,7 @@ onUnmounted(() => {
                   </button>
                 </div>
               </div>
-              <div class="diagnostic-grid">
+              <div class="kv-grid" :aria-busy="diagnosticsLoading || doctorLoading">
                 <div
                   ><span>{{ t('cliVersion') }}</span
                   ><strong>{{ diagnostics?.cliVersion ?? '—' }}</strong></div
@@ -1807,13 +2026,29 @@ onUnmounted(() => {
                   </strong>
                 </div>
               </div>
-              <p v-if="diagnosticsNotice" class="form-success" role="status">{{
-                diagnosticsNotice
-              }}</p>
+              <p
+                v-if="diagnosticsNotice"
+                :class="diagnosticsFailed ? 'form-error' : 'form-success'"
+                :role="diagnosticsFailed ? 'alert' : 'status'"
+                >{{ diagnosticsNotice }}</p
+              >
+              <div
+                v-if="doctorLoading || doctorData"
+                class="doctor-scan"
+                :class="{ scanning: doctorLoading }"
+              >
+                <p v-if="doctorLoading" class="muted-copy" role="status">{{
+                  t('doctorScanRunning')
+                }}</p>
+                <details v-if="doctorData" class="doctor-report">
+                  <summary>{{ t('doctorReportTitle') }}</summary>
+                  <pre class="doctor-output">{{ JSON.stringify(doctorData, null, 2) }}</pre>
+                </details>
+              </div>
             </section>
 
             <div class="diagnostic-columns">
-              <section class="settings-card">
+              <section class="surface-card">
                 <div class="card-heading">
                   <div>
                     <h2>{{ t('recentEvents') }}</h2>
@@ -1844,7 +2079,7 @@ onUnmounted(() => {
                 <p v-else class="muted-copy">{{ t('noEvents') }}</p>
               </section>
 
-              <section class="settings-card">
+              <section class="surface-card">
                 <div class="card-heading">
                   <div>
                     <h2>{{ t('outCache') }}</h2>
@@ -1869,7 +2104,7 @@ onUnmounted(() => {
                     rx="3"
                   />
                 </svg>
-                <div class="cache-card">
+                <div class="kv-grid cache-card">
                   <div
                     ><span>{{ t('cacheLocation') }}</span
                     ><code>{{ diagnostics?.outCache.directory ?? '~/.browserpaw/out' }}</code></div
@@ -1886,15 +2121,12 @@ onUnmounted(() => {
                 <button
                   class="secondary-button"
                   type="button"
-                  :disabled="cleaningCache"
+                  :disabled="cleaningCache || doctorLoading || diagnosticsLoading"
                   @click="cleanOutCache"
                 >
                   <i-lucide-trash-2 aria-hidden="true" />
                   {{ cleaningCache ? t('loading') : t('cleanCache') }}
                 </button>
-                <pre v-if="doctorData" class="doctor-output">{{
-                  JSON.stringify(doctorData, null, 2)
-                }}</pre>
               </section>
             </div>
           </section>

@@ -2,8 +2,9 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { callManagement } from '@/common/management-client';
 import { useI18n } from '@/common/i18n';
+import CategoryGlyph from './CategoryGlyph.vue';
 import WelcomeField from './WelcomeField.vue';
-import './welcome.css';
+import '../styles/welcome.css';
 
 const props = defineProps<{
   open: boolean;
@@ -27,6 +28,7 @@ const doctorState = ref<'idle' | 'running' | 'ok' | 'error'>('idle');
 const starterMode = ref<'pure' | 'starter'>('pure');
 const mirrorEnabled = ref(false);
 const finishing = ref(false);
+const dismissing = ref(false);
 const finishError = ref('');
 const setupCopied = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -53,15 +55,7 @@ const doctorLabel = computed(() => {
   if (doctorState.value === 'error') return t('doctorFailed');
   return t('runDoctor');
 });
-const starterIcons = [
-  chrome.runtime.getURL('images/ui/cat-social.png'),
-  chrome.runtime.getURL('images/ui/cat-code.png'),
-  chrome.runtime.getURL('images/ui/cat-video.png'),
-  chrome.runtime.getURL('images/ui/cat-community.png'),
-  chrome.runtime.getURL('images/ui/cat-research.png'),
-];
-const mirrorIconUrl = chrome.runtime.getURL('images/ui/mirror-accel.png');
-const appIconUrl = chrome.runtime.getURL('icon/48.png');
+const starterCategories = ['social', 'code', 'video', 'community', 'research'] as const;
 
 const connectionLabel = computed(
   () =>
@@ -137,7 +131,7 @@ async function applyStarterPack() {
 }
 
 async function finishSetup() {
-  if (finishing.value) return;
+  if (finishing.value || dismissing.value) return;
   finishing.value = true;
   finishError.value = '';
   try {
@@ -164,14 +158,23 @@ async function finishSetup() {
   }
 }
 
-function close() {
-  if (finishing.value) return;
-  emit('close');
+async function close() {
+  if (finishing.value || dismissing.value) return;
+  dismissing.value = true;
+  try {
+    await chrome.storage.local.set({ welcomeCompleted: true }).catch(() => undefined);
+  } finally {
+    dismissing.value = false;
+    emit('close');
+  }
 }
 
 function changeStep(offset: number) {
+  if (dismissing.value || finishing.value || step.value + offset < 1 || step.value + offset > 3)
+    return;
   direction.value = offset > 0 ? 'forward' : 'backward';
   step.value += offset;
+  void nextTick(focusStep);
 }
 
 function focusStep() {
@@ -194,7 +197,9 @@ function onDialogKey(event: KeyboardEvent) {
   const last = items.at(-1);
   if (
     event.shiftKey &&
-    [first, dialog.value?.querySelector('h2')].includes(document.activeElement as HTMLElement)
+    [first, dialog.value?.querySelector('.welcome-scene:not(.wizard-leave-active) h2')].includes(
+      document.activeElement as HTMLElement,
+    )
   ) {
     event.preventDefault();
     last?.focus();
@@ -267,7 +272,7 @@ onUnmounted(() => {
             <button
               class="welcome-close"
               type="button"
-              :disabled="finishing"
+              :disabled="finishing || dismissing"
               :aria-label="t('close')"
               @click="close"
             >
@@ -279,7 +284,7 @@ onUnmounted(() => {
           </div>
 
           <div class="welcome-scenes" :data-direction="direction">
-            <Transition name="wizard" @after-enter="focusStep">
+            <Transition name="wizard">
               <div v-if="step === 1" key="bridge" class="welcome-scene">
                 <div class="welcome-heading">
                   <span class="welcome-symbol blue" aria-hidden="true"><i-lucide-link-2 /></span>
@@ -343,7 +348,9 @@ onUnmounted(() => {
                   <div class="chrome-menu-mock">
                     <span class="chrome-menu-title">{{ t('toolbarExtensions') }}</span>
                     <div class="chrome-menu-item">
-                      <img class="chrome-app-icon" :src="appIconUrl" alt="" />
+                      <span class="icon-tile accent" aria-hidden="true"
+                        ><i-lucide-paw-print
+                      /></span>
                       <strong>BrowserPaw</strong>
                       <span class="chrome-pin-pill" :class="{ pinned: pinState === 'pinned' }">
                         <i-lucide-check v-if="pinState === 'pinned'" />
@@ -398,19 +405,19 @@ onUnmounted(() => {
                     </div>
                     <strong>{{ t('starterPack') }}</strong>
                     <span class="choice-app-fan" aria-hidden="true">
-                      <img v-for="(src, idx) in starterIcons" :key="idx" :src="src" alt="" />
+                      <CategoryGlyph
+                        v-for="category in starterCategories"
+                        :key="category"
+                        class="icon-tile"
+                        :category="category"
+                      />
                     </span>
                     <span class="choice-pill">{{ t('starterPluginsBadge') }}</span>
                   </button>
                 </div>
                 <label class="welcome-mirror">
                   <span class="welcome-mirror-label">
-                    <img
-                      class="welcome-mirror-icon"
-                      :src="mirrorIconUrl"
-                      alt=""
-                      aria-hidden="true"
-                    />
+                    <span class="icon-tile accent" aria-hidden="true"><i-lucide-zap /></span>
                     <span>{{ t('chinaMirror') }}</span>
                   </span>
                   <input
@@ -427,7 +434,13 @@ onUnmounted(() => {
           </div>
 
           <footer class="welcome-bottom">
-            <button v-if="step === 1" class="welcome-quiet" type="button" @click="close">
+            <button
+              v-if="step === 1"
+              class="welcome-quiet"
+              type="button"
+              :disabled="dismissing"
+              @click="close"
+            >
               {{ t('welcomeSkip') }}
             </button>
             <button
@@ -440,7 +453,13 @@ onUnmounted(() => {
               <i-lucide-arrow-left aria-hidden="true" />
               {{ t('back') }}
             </button>
-            <button v-if="step < 3" class="welcome-next" type="button" @click="changeStep(1)">
+            <button
+              v-if="step < 3"
+              class="welcome-next"
+              type="button"
+              :disabled="dismissing"
+              @click="changeStep(1)"
+            >
               {{ step === 1 ? t('welcomeStart') : t('welcomeContinue') }}
               <i-lucide-arrow-right aria-hidden="true" />
             </button>

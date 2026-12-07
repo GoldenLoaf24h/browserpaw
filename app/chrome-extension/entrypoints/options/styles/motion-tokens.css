@@ -1,0 +1,88 @@
+/* ──────────────────────────────────────────────────────────────────────────
+   BrowserPaw Options · Motion Tokens
+   Scale: transitions.dev. Matched on *usage*, never on the nearest number.
+   `entrypoints/styles/motion.css` stays untouched so the popup contract
+   (--motion-settle, --motion-crisp, …) keeps its meaning.
+   ────────────────────────────────────────────────────────────────────────── */
+
+:root {
+  /* Durations */
+  --duration-stagger: 40ms;
+  --duration-micro: 80ms;
+  --duration-quick: 150ms;
+  --duration-fast: 250ms;
+  --duration-medium: 350ms;
+  --duration-slow: 400ms;
+  --duration-very-slow: 500ms;
+  --duration-press: 110ms;
+  --duration-scan: 900ms;
+  --duration-skeleton: 1.6s;
+  --duration-ambient: 8s;
+
+  /* Easings */
+  --ease-smooth-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: ease-in-out;
+  --ease-out: ease-out;
+  --ease-linear: linear;
+  --ease-bounce: cubic-bezier(0.34, 1.36, 0.64, 1);
+  --ease-bounce-strong: cubic-bezier(0.34, 3.85, 0.64, 1);
+
+  /* Distances */
+  --distance-micro: 4px;
+  --distance-small: 6px;
+  --distance-base: 8px;
+  --distance-medium: 12px;
+  --distance-large: 30px;
+
+  /* Scales (the non-resting "pre" scale a surface animates from) */
+  --scale-large: 0.96;
+  --scale-medium: 0.97;
+  --scale-small: 0.98;
+  --scale-tiny: 0.99;
+
+  /* Blur */
+  --blur-small: 2px;
+  --blur-medium: 3px;
+  --blur-large: 8px;
+
+  /* Open/close pairs — opens invite, closes get out of the way. */
+  --duration-dropdown-open: var(--duration-fast);
+  --duration-dropdown-close: var(--duration-quick);
+  --duration-modal-open: var(--duration-fast);
+  --duration-modal-close: var(--duration-quick);
+  --duration-panel-open: var(--duration-slow);
+  --duration-panel-close: var(--duration-medium);
+  --duration-toast-close: var(--duration-medium);
+
+  /* Hover: quick in, springy out. */
+  --duration-hover-in: var(--duration-quick);
+  --duration-hover-out: var(--duration-medium);
+
+  /* Gating. Never delay a close. */
+  --delay-intent: var(--duration-micro);
+  --delay-none: 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-stagger: 1ms;
+    --duration-micro: 1ms;
+    --duration-quick: 1ms;
+    --duration-fast: 1ms;
+    --duration-medium: 1ms;
+    --duration-slow: 1ms;
+    --duration-very-slow: 1ms;
+    --duration-press: 1ms;
+    --duration-hover-in: 1ms;
+    --duration-hover-out: 1ms;
+    --delay-intent: 0ms;
+    --distance-micro: 0px;
+    --distance-small: 0px;
+    --distance-base: 0px;
+    --distance-medium: 0px;
+    --distance-large: 0px;
+    --blur-small: 0px;
+    --blur-medium: 0px;
+    --blur-large: 0px;
+  }
+}

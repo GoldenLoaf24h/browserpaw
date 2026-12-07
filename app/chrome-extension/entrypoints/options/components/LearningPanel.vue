@@ -3,10 +3,10 @@ import { computed, onMounted, ref } from 'vue';
 import type { LearningSettings, LearningStatus } from 'chrome-mcp-shared';
 import { MAX_LEARNING_HOSTS, normalizeLearningHost } from 'chrome-mcp-shared';
 import { callManagement } from '@/common/management-client';
-import { useI18n } from '@/common/i18n';
+import { useOptionsI18n } from '../i18n';
 import SettingsSelect from './SettingsSelect.vue';
 
-const { t, language } = useI18n();
+const { t, language } = useOptionsI18n();
 
 const status = ref<LearningStatus | null>(null);
 const pending = ref<'load' | 'save' | 'run' | 'clear' | null>(null);
@@ -15,6 +15,7 @@ const loading = computed(() => pending.value === 'load');
 const clearArmed = ref(false);
 const error = ref('');
 const notice = ref('');
+const resultArea = ref<'settings' | 'activity' | 'clear'>('activity');
 const cliEnabled = ref(false);
 const clicksEnabled = ref(false);
 const hosts = ref<string[]>([]);
@@ -64,6 +65,8 @@ async function load() {
 
 function addHost() {
   if (busy.value) return;
+  resultArea.value = 'settings';
+  notice.value = '';
   const host = normalizeLearningHost(hostInput.value);
   if (!host) {
     error.value = t('learningHostInvalid');
@@ -91,6 +94,7 @@ function isValidTime(value: string): boolean {
 
 async function save() {
   if (busy.value) return;
+  resultArea.value = 'settings';
   error.value = '';
   notice.value = '';
   if ((cliEnabled.value || clicksEnabled.value) && hosts.value.length === 0) {
@@ -128,6 +132,7 @@ async function save() {
 
 async function runNow() {
   if (busy.value) return;
+  resultArea.value = 'activity';
   pending.value = 'run';
   notice.value = '';
   error.value = '';
@@ -146,6 +151,7 @@ async function runNow() {
 
 async function clearAll() {
   if (busy.value) return;
+  resultArea.value = 'clear';
   pending.value = 'clear';
   notice.value = '';
   error.value = '';
@@ -185,233 +191,270 @@ const retentionChoices = computed<
   { value: 'forever', label: t('learningRetentionForever') },
 ]);
 
+function roleLabel(role: string) {
+  switch (role) {
+    case 'button':
+      return t('learningRoleButton');
+    case 'link':
+      return t('learningRoleLink');
+    case 'tab':
+      return t('learningRoleTab');
+    case 'menuitem':
+      return t('learningRoleMenuItem');
+    case 'summary':
+      return t('learningRoleSummary');
+    default:
+      return role;
+  }
+}
+
 onMounted(() => void load());
 </script>
 
 <template>
-  <section class="section-stack">
-    <section class="settings-card">
-      <div class="card-heading">
-        <div>
-          <h2>{{ t('learningTitle') }}</h2>
+  <div class="workbench learning-workbench">
+    <div class="card-stack">
+      <section class="surface-card">
+        <div class="card-heading">
+          <div>
+            <h2>{{ t('learningTitle') }}</h2>
+          </div>
+          <span class="status-pill" :class="cliEnabled || clicksEnabled ? 'online' : 'muted'">
+            <i></i>{{ cliEnabled || clicksEnabled ? t('learningEnabled') : t('learningDisabled') }}
+          </span>
         </div>
-        <span class="status-pill" :class="cliEnabled || clicksEnabled ? 'online' : 'muted'">
-          <i></i>{{ cliEnabled || clicksEnabled ? t('learningEnabled') : t('learningDisabled') }}
-        </span>
-      </div>
-      <p class="muted-copy">{{ t('learningDisclosure') }}</p>
-      <p class="muted-copy learning-note">{{ t('learningChromeNote') }}</p>
-      <div class="setting-row">
-        <div class="setting-copy">
-          <strong>{{ t('learningCliToggle') }}</strong>
-          <p>{{ t('learningCliToggleDesc') }}</p>
-        </div>
-        <button
-          type="button"
-          class="toggle"
-          :class="{ on: cliEnabled }"
-          role="switch"
-          :aria-checked="cliEnabled"
-          :aria-label="t('learningCliToggle')"
-          :disabled="busy"
-          @click="cliEnabled = !cliEnabled"
-        >
-          <span></span>
-        </button>
-      </div>
-      <div class="setting-row">
-        <div class="setting-copy">
-          <strong>{{ t('learningClicksToggle') }}</strong>
-          <p>{{ t('learningClicksToggleDesc') }}</p>
-        </div>
-        <button
-          type="button"
-          class="toggle"
-          :class="{ on: clicksEnabled }"
-          role="switch"
-          :aria-checked="clicksEnabled"
-          :aria-label="t('learningClicksToggle')"
-          :disabled="busy"
-          @click="clicksEnabled = !clicksEnabled"
-        >
-          <span></span>
-        </button>
-      </div>
-      <div class="setting-row learning-hosts-intro">
-        <div class="setting-copy">
-          <strong>{{ t('learningHostsTitle') }}</strong>
-          <p>{{ t('learningHostsDesc') }}</p>
-        </div>
-      </div>
-      <div class="host-chip-builder">
-        <div class="inline-field">
-          <input
-            v-model="hostInput"
-            type="text"
-            spellcheck="false"
-            :disabled="busy"
-            :placeholder="t('learningHostsPlaceholder')"
-            @keydown.enter.prevent="addHost"
-          />
+        <p class="muted-copy">{{ t('learningDisclosure') }}</p>
+        <p class="muted-copy learning-note">{{ t('learningChromeNote') }}</p>
+        <div class="setting-row">
+          <div class="setting-copy">
+            <strong>{{ t('learningCliToggle') }}</strong>
+            <p>{{ t('learningCliToggleDesc') }}</p>
+          </div>
           <button
-            class="secondary-button"
             type="button"
-            :disabled="busy || !hostInput.trim()"
-            @click="addHost"
+            class="toggle"
+            :class="{ on: cliEnabled }"
+            role="switch"
+            :aria-checked="cliEnabled"
+            :aria-label="t('learningCliToggle')"
+            :disabled="busy"
+            @click="cliEnabled = !cliEnabled"
           >
-            <i-lucide-plus aria-hidden="true" />
-            {{ t('learningHostsTitle') }}
+            <span></span>
           </button>
         </div>
-        <TransitionGroup v-if="hosts.length" name="chip" tag="div" class="host-chips">
-          <span v-for="host in hosts" :key="host" class="host-chip">
-            <i-lucide-globe aria-hidden="true" />
-            <span>{{ host }}</span>
-            <button
-              type="button"
-              class="chip-remove"
-              :aria-label="host"
+        <div class="setting-row">
+          <div class="setting-copy">
+            <strong>{{ t('learningClicksToggle') }}</strong>
+            <p>{{ t('learningClicksToggleDesc') }}</p>
+          </div>
+          <button
+            type="button"
+            class="toggle"
+            :class="{ on: clicksEnabled }"
+            role="switch"
+            :aria-checked="clicksEnabled"
+            :aria-label="t('learningClicksToggle')"
+            :disabled="busy"
+            @click="clicksEnabled = !clicksEnabled"
+          >
+            <span></span>
+          </button>
+        </div>
+        <div class="setting-row note-only">
+          <div class="setting-copy">
+            <strong>{{ t('learningHostsTitle') }}</strong>
+            <p>{{ t('learningHostsDesc') }}</p>
+          </div>
+        </div>
+        <div class="host-chip-builder">
+          <div class="inline-field">
+            <input
+              v-model="hostInput"
+              type="text"
+              spellcheck="false"
               :disabled="busy"
-              @click="removeHost(host)"
+              :aria-label="t('learningHostsTitle')"
+              :placeholder="t('learningHostsPlaceholder')"
+              @keydown.enter.prevent="addHost"
+            />
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="busy || !hostInput.trim()"
+              @click="addHost"
             >
-              <i-lucide-x aria-hidden="true" />
+              <i-lucide-plus aria-hidden="true" />
+              {{ t('learningHostsTitle') }}
             </button>
-          </span>
-        </TransitionGroup>
-        <small>{{ t('learningHostsHelp') }}</small>
-      </div>
-    </section>
+          </div>
+          <TransitionGroup v-if="hosts.length" name="chip" tag="div" class="host-chips">
+            <span v-for="host in hosts" :key="host" class="host-chip">
+              <i-lucide-globe aria-hidden="true" />
+              <span>{{ host }}</span>
+              <button
+                type="button"
+                class="chip-remove"
+                :aria-label="t('removeHost', { host })"
+                :disabled="busy"
+                @click="removeHost(host)"
+              >
+                <i-lucide-x aria-hidden="true" />
+              </button>
+            </span>
+          </TransitionGroup>
+          <small>{{ t('learningHostsHelp') }}</small>
+        </div>
+      </section>
 
-    <section class="settings-card">
-      <div class="card-heading">
-        <div>
-          <h2>{{ t('learningScheduleTitle') }}</h2>
-          <p>{{ t('learningScheduleDesc') }}</p>
+      <section class="surface-card">
+        <div class="card-heading">
+          <div>
+            <h2>{{ t('learningScheduleTitle') }}</h2>
+            <p>{{ t('learningScheduleDesc') }}</p>
+          </div>
         </div>
-      </div>
-      <div class="setting-row">
-        <div class="setting-copy">
-          <strong>{{ t('learningScheduleTitle') }}</strong>
-        </div>
-        <SettingsSelect
-          id="learning-schedule"
-          :label="t('learningScheduleTitle')"
-          :model-value="schedule"
-          :options="scheduleChoices"
-          :disabled="busy"
-          @update:model-value="(value) => (schedule = value)"
-        />
-      </div>
-      <div v-if="schedule === 'custom'" class="setting-row">
-        <div class="setting-copy">
-          <strong>{{ t('learningCustomTime') }}</strong>
-          <p>{{ t('learningCustomTimeHelp') }}</p>
-        </div>
-        <input
-          v-model="customTime"
-          class="learning-time"
-          type="time"
-          :disabled="busy"
-          :aria-label="t('learningCustomTime')"
-        />
-      </div>
-      <div class="setting-row">
-        <div class="setting-copy">
-          <strong>{{ t('learningRetentionTitle') }}</strong>
-          <p>{{ t('learningRetentionDesc') }}</p>
-        </div>
-        <SettingsSelect
-          id="learning-retention"
-          :label="t('learningRetentionTitle')"
-          :model-value="retention"
-          :options="retentionChoices"
-          :disabled="busy"
-          @update:model-value="(value) => (retention = value)"
-        />
-      </div>
-      <div class="site-actions">
-        <button class="primary-button" type="button" :disabled="busy" @click="save">
-          {{ pending === 'save' ? t('loading') : t('learningSave') }}
-        </button>
-      </div>
-      <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
-      <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-    </section>
-
-    <section class="settings-card">
-      <div class="card-heading">
-        <div>
-          <h2>{{ t('learningStatsTitle') }}</h2>
-        </div>
-        <button class="secondary-button" type="button" :disabled="busy" @click="runNow">
-          <i-lucide-refresh-cw aria-hidden="true" />
-          {{ pending === 'run' ? t('learningRunning') : t('learningRunNow') }}
-        </button>
-      </div>
-      <div class="learning-metrics">
-        <div class="learning-metric">
-          <strong>{{ status?.eventCount ?? 0 }}</strong>
-          <small>{{ t('learningStatEvents') }}</small>
-        </div>
-        <div class="learning-metric">
-          <strong>{{ status?.suggestionCount ?? 0 }}</strong>
-          <small>{{ t('learningStatSuggestions') }}</small>
-        </div>
-        <div class="learning-metric">
-          <strong>{{ lastRunLabel() }}</strong>
-          <small>{{ t('learningStatLastRun') }}</small>
-        </div>
-      </div>
-      <p v-if="loading" class="muted-copy">{{ t('loading') }}</p>
-      <ul v-else-if="status && status.sites.length" class="learning-sites">
-        <li v-for="site in status.sites" :key="site.host" class="learning-site-row">
-          <span class="learning-site-host">{{ site.host }}</span>
-          <span class="learning-site-meta">
-            {{ t('learningSiteClicks', { count: site.clickCount }) }} ·
-            {{ t('learningSiteCli', { count: site.cliCount }) }}
-          </span>
-          <span v-if="site.topClicks.length" class="learning-site-top">
-            {{ t('learningTopRole', { role: site.topClicks[0].role }) }}
-          </span>
-        </li>
-      </ul>
-      <p v-else class="muted-copy">{{ t('learningStatsEmpty') }}</p>
-    </section>
-
-    <section class="settings-card">
-      <div class="card-heading">
-        <div>
-          <h2>{{ t('learningClearTitle') }}</h2>
-          <p>{{ t('learningClearDesc') }}</p>
-        </div>
-      </div>
-      <div class="inline-actions">
-        <template v-if="!clearArmed">
-          <button
-            class="secondary-button"
-            type="button"
+        <div class="setting-row">
+          <div class="setting-copy">
+            <strong>{{ t('learningScheduleTitle') }}</strong>
+          </div>
+          <SettingsSelect
+            id="learning-schedule"
+            :label="t('learningScheduleTitle')"
+            :model-value="schedule"
+            :options="scheduleChoices"
             :disabled="busy"
-            @click="clearArmed = true"
-          >
-            <i-lucide-trash-2 aria-hidden="true" />
-            {{ t('learningClearButton') }}
-          </button>
-        </template>
-        <template v-else>
-          <span class="form-error" role="alert">{{ t('learningClearConfirm') }}</span>
-          <button class="primary-button" type="button" :disabled="busy" @click="clearAll">
-            {{ pending === 'clear' ? t('loading') : t('learningClearConfirmButton') }}
-          </button>
-          <button
-            class="secondary-button"
-            type="button"
+            @update:model-value="(value) => (schedule = value)"
+          />
+        </div>
+        <div v-if="schedule === 'custom'" class="setting-row">
+          <div class="setting-copy">
+            <strong>{{ t('learningCustomTime') }}</strong>
+            <p>{{ t('learningCustomTimeHelp') }}</p>
+          </div>
+          <input
+            v-model="customTime"
+            class="learning-time"
+            type="time"
             :disabled="busy"
-            @click="clearArmed = false"
-          >
-            {{ t('cancel') }}
+            :aria-label="t('learningCustomTime')"
+          />
+        </div>
+        <div class="setting-row">
+          <div class="setting-copy">
+            <strong>{{ t('learningRetentionTitle') }}</strong>
+            <p>{{ t('learningRetentionDesc') }}</p>
+          </div>
+          <SettingsSelect
+            id="learning-retention"
+            :label="t('learningRetentionTitle')"
+            :model-value="retention"
+            :options="retentionChoices"
+            :disabled="busy"
+            @update:model-value="(value) => (retention = value)"
+          />
+        </div>
+        <div class="site-actions">
+          <button class="primary-button" type="button" :disabled="busy" @click="save">
+            {{ pending === 'save' ? t('loading') : t('learningSave') }}
           </button>
+        </div>
+        <template v-if="resultArea === 'settings'">
+          <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
+          <p v-if="error" class="form-error" role="alert">{{ error }}</p>
         </template>
-      </div>
-    </section>
-  </section>
+      </section>
+    </div>
+
+    <aside class="workbench-aside">
+      <section class="surface-card">
+        <div class="card-heading">
+          <div>
+            <h2>{{ t('learningStatsTitle') }}</h2>
+          </div>
+          <button class="secondary-button" type="button" :disabled="busy" @click="runNow">
+            <i-lucide-refresh-cw aria-hidden="true" />
+            {{ pending === 'run' ? t('learningRunning') : t('learningRunNow') }}
+          </button>
+        </div>
+        <div class="learning-metrics" :aria-busy="loading || pending === 'run'">
+          <div class="learning-metric">
+            <strong>{{ status?.eventCount ?? 0 }}</strong>
+            <small>{{ t('learningStatEvents') }}</small>
+          </div>
+          <div class="learning-metric">
+            <strong>{{ status?.suggestionCount ?? 0 }}</strong>
+            <small>{{ t('learningStatSuggestions') }}</small>
+          </div>
+          <div class="learning-metric">
+            <strong>{{ lastRunLabel() }}</strong>
+            <small>{{ t('learningStatLastRun') }}</small>
+          </div>
+        </div>
+        <div class="learning-scan" :class="{ scanning: pending === 'run' }">
+          <p v-if="pending === 'run'" class="muted-copy" role="status">{{
+            t('learningScanRunning')
+          }}</p>
+          <p v-if="loading" class="muted-copy" role="status">{{ t('loading') }}</p>
+          <ul v-else-if="status?.sites.length" class="learning-sites">
+            <li v-for="site in status.sites" :key="site.host" class="learning-site-row">
+              <span class="learning-site-host">{{ site.host }}</span>
+              <span class="learning-site-meta">
+                {{ t('learningSiteClicks', { count: site.clickCount }) }} ·
+                {{ t('learningSiteCli', { count: site.cliCount }) }}
+              </span>
+              <span v-if="site.topClicks.length" class="learning-site-top">
+                {{ t('learningTopRole', { role: roleLabel(site.topClicks[0].role) }) }}
+              </span>
+            </li>
+          </ul>
+          <p v-else-if="pending !== 'run'" class="muted-copy">{{ t('learningStatsEmpty') }}</p>
+        </div>
+        <template v-if="resultArea === 'activity'">
+          <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
+          <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+        </template>
+      </section>
+
+      <section class="surface-card learning-danger">
+        <div class="card-heading">
+          <div>
+            <h2>{{ t('learningClearTitle') }}</h2>
+            <p>{{ t('learningClearDesc') }}</p>
+          </div>
+        </div>
+        <div class="inline-actions">
+          <template v-if="!clearArmed">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="busy"
+              @click="clearArmed = true"
+            >
+              <i-lucide-trash-2 aria-hidden="true" />
+              {{ t('learningClearButton') }}
+            </button>
+          </template>
+          <template v-else>
+            <span class="form-error" role="alert">{{ t('learningClearConfirm') }}</span>
+            <button class="danger-button" type="button" :disabled="busy" @click="clearAll">
+              {{ pending === 'clear' ? t('loading') : t('learningClearConfirmButton') }}
+            </button>
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="busy"
+              @click="clearArmed = false"
+            >
+              {{ t('cancel') }}
+            </button>
+          </template>
+        </div>
+        <template v-if="resultArea === 'clear'">
+          <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
+          <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+        </template>
+      </section>
+    </aside>
+  </div>
 </template>
