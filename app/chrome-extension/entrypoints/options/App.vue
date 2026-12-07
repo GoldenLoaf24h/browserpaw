@@ -1332,23 +1332,13 @@ onUnmounted(() => {
                             t('hostsCount', { count: hostCount })
                           }}</small>
                         </div>
-                        <svg
-                          class="meter-bar"
-                          viewBox="0 0 100 5"
-                          preserveAspectRatio="none"
-                          aria-hidden="true"
-                        >
-                          <rect class="meter-track" x="0" y="0" width="100" height="5" rx="2.5" />
-                          <rect
+                        <div class="meter-bar" aria-hidden="true">
+                          <i
                             class="meter-fill"
                             :class="{ warn: hostCount >= 52 }"
-                            x="0"
-                            y="0"
-                            :width="hostCapacityPercent"
-                            height="5"
-                            rx="2.5"
-                          />
-                        </svg>
+                            :style="{ width: `${hostCapacityPercent}%` }"
+                          ></i>
+                        </div>
                       </div>
                     </div>
 
@@ -2032,22 +2022,9 @@ onUnmounted(() => {
                     formatBytes(diagnostics?.outCache.totalBytes ?? 0)
                   }}</strong>
                 </div>
-                <svg
-                  class="meter-bar cache-meter"
-                  viewBox="0 0 100 6"
-                  preserveAspectRatio="none"
-                  aria-hidden="true"
-                >
-                  <rect class="meter-track" x="0" y="0" width="100" height="6" rx="3" />
-                  <rect
-                    class="meter-fill"
-                    x="0"
-                    y="0"
-                    :width="cacheFillPercent"
-                    height="6"
-                    rx="3"
-                  />
-                </svg>
+                <div class="meter-bar cache-meter" role="progressbar" aria-hidden="true">
+                  <i class="meter-fill" :style="{ width: `${cacheFillPercent}%` }"></i>
+                </div>
                 <div class="kv-grid cache-card">
                   <div
                     ><span>{{ t('cacheLocation') }}</span

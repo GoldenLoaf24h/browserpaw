@@ -671,24 +671,26 @@ textarea {
   width: 100%;
   height: 6px;
   border-radius: var(--r-pill);
+  background: var(--surface-active);
   overflow: hidden;
 }
 
-.meter-track {
-  fill: var(--surface-active);
-}
-
 .meter-fill {
-  fill: var(--accent);
+  display: block;
+  height: 100%;
+  /* Never narrower than the track is tall, so a tiny value is a round dot. */
+  min-width: 6px;
+  border-radius: inherit;
+  background: var(--accent);
   transition: width var(--duration-slow) var(--ease-smooth-out);
 }
 
 .meter-fill.warn {
-  fill: var(--warning-fill);
+  background: var(--warning-fill);
 }
 
 .meter-fill.success {
-  fill: var(--success-fill);
+  background: var(--success-fill);
 }
 
 /* ─── Disclosure (accordion, symmetric 250ms) ───────────────────── */
