@@ -78,6 +78,10 @@ async function extension(
 
 let services: ReturnType<typeof createBrowserServices> | undefined;
 
+export function getLearningTaskPage(taskId: string, owner: string) {
+  return services?.tasks.getLearningTaskPage(taskId, owner);
+}
+
 export function updateRecipeRecording(
   ...args: Parameters<ReturnType<typeof createBrowserServices>['tasks']['updateRecipeRecording']>
 ) {

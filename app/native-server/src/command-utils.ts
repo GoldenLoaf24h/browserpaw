@@ -50,6 +50,7 @@ export function assertBatchStep({ name, options }: ParsedCommand): void {
     STANDALONE_COMMANDS.has(name) ||
     isProfileCommand(name) ||
     name.startsWith('recipe ') ||
+    name.startsWith('context learn ') ||
     options.file ||
     options.input ||
     (name !== 'download' && options.out !== undefined)

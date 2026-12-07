@@ -4,6 +4,7 @@ import { constants, lstatSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
+  COMMANDS,
   commandHelp,
   commandContext,
   searchCommands,
@@ -43,6 +44,7 @@ export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'recipe list',
   'recipe find',
   'recipe show',
+  ...Object.keys(COMMANDS).filter((name) => name.startsWith('context learn ')),
 ]);
 
 type Fields = Record<string, unknown>;
@@ -1076,9 +1078,11 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       return 0;
     }
     const offlineRecipe = isOfflineRecipeCommand(command);
+    const offlineLearning = command.name.startsWith('context learn ');
     const allowNetworkUpdateCheck =
       !offlineRecipe &&
       process.env.BROWSERPAW_NO_AUTO_UPDATE !== '1' &&
+      !offlineLearning &&
       !['recipe list', 'recipe find', 'recipe show'].includes(command.name);
     if (command.name !== 'setup' && command.name !== 'uninstall')
       update = checkForCliUpdate({ allowNetwork: allowNetworkUpdateCheck });
@@ -1113,6 +1117,18 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       const end = argv.indexOf('--');
       argv.splice(end === -1 ? argv.length : end, 0, '--task', process.env.BROWSERPAW_TASK);
       command = parseCommand(argv);
+    }
+    if (offlineLearning) {
+      const { runLearningCommand } = await import('./commands-learning.js');
+      try {
+        const data = runLearningCommand(command);
+        writeReceipt({ ok: true, command: command.name, requestId, outcome: 'done', data }, json);
+        return 0;
+      } catch (error) {
+        const parsedError = error as Error & { code?: string };
+        const code = parsedError.code || 'invalid_arguments';
+        return failure(code === 'invalid_arguments' ? 2 : 1, code, parsedError.message);
+      }
     }
     if (offlineRecipe) {
       const { runOfflineRecipeCommand } = await import('./recipe-offline.js');

@@ -9,13 +9,10 @@ import {
 import { taskPrefix } from './command-context';
 import { commandFailed } from './command-result';
 import { argumentCount, CommandError, parseTarget } from './command-utils';
-import {
-  assertNoStoredCredentials,
-  browserPawHome,
-  saveRecipeCandidate,
-  type SavedRecipe,
-} from './learned-recipes';
-import { recipeCandidateReceipt } from './recipe-offline';
+import { assertNoStoredCredentials, browserPawHome, saveRecipeCandidate } from './learned-recipes';
+import { recipeCandidateReceipt, recordedRecipe } from './recipe-offline';
+
+export { recordedRecipe } from './recipe-offline';
 
 const allowedOptions = new Map<string, readonly string[]>([
   ['open', []],
@@ -177,39 +174,6 @@ export function recordableRecipeStep(
   if (replayOperands.length) argv.push('--', ...replayOperands);
   if (argv.some((part) => part.length > 512)) return;
   return { argv, inputs };
-}
-
-export function recordedRecipe(id: string, steps: readonly RecipeRecordingStep[], title?: string) {
-  const inputs: NonNullable<SavedRecipe['inputs']> = {};
-  const recipeSteps = steps.map((step, index) => {
-    if (typeof step === 'object') {
-      const aliases = new Map<string, string>();
-      for (const parameter of step.inputs) {
-        const extra = /^input_extra(\d+)$/.exec(parameter.name)?.[1];
-        const input = extra
-          ? 'input_' + (index + 1) + '_' + extra
-          : parameter.name + '_' + (index + 1);
-        aliases.set(parameter.name, input);
-        inputs[input] = parameter.allowEmpty
-          ? { type: 'string', default: '' }
-          : { type: 'string', required: true };
-      }
-      return step.argv.map((part) =>
-        part.replace(/\{\{([a-z0-9_]+)\}\}/g, (placeholder, name) => {
-          const input = aliases.get(name);
-          return input ? '{{' + input + '}}' : placeholder;
-        }),
-      );
-    }
-    if (step === 'open' || step === 'nav' || step === 'find') {
-      const input = `${step === 'find' ? 'pattern' : 'url'}_${index + 1}`;
-      inputs[input] = { type: 'string', required: true };
-      return [step, '--', `{{${input}}}`];
-    }
-    if (step === 'observe' || step === 'text' || step === 'screenshot') return [step];
-    throw new CommandError('The recorded step is unsupported.');
-  });
-  return { id, ...(title ? { name: title } : {}), steps: recipeSteps, inputs };
 }
 
 export async function recordCompletedRecipeStep(command: ParsedCommand, result: CallToolResult) {

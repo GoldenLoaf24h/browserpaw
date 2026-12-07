@@ -58,6 +58,7 @@ export interface EvalNavigationAdoption {
 
 export interface TaskPage {
   tabId: number;
+  incognito?: boolean;
   windowId?: number;
   openerTabId?: number;
   url: string;
@@ -151,6 +152,7 @@ export interface TaskLedgerLoad {
 
 export interface BrowserTabSnapshot {
   tabId: number;
+  incognito?: boolean;
   windowId?: number;
   openerTabId?: number;
   url: string;

@@ -12,6 +12,7 @@ import { dispatchRecipe } from './commands-recipes';
 import { dispatchTask } from './commands-tasks';
 import { dispatchWait } from './commands-wait';
 import { dispatchContext, dispatchContextClear, dispatchContextMemory } from './commands-context';
+import { runLearningCommand } from './commands-learning';
 import { dispatchWebfetch } from './commands-webfetch';
 import { dispatchWebsearch } from './commands-websearch';
 import { runOfflineRecipeCommand } from './recipe-offline';
@@ -52,6 +53,12 @@ async function dispatch(
   if (name === 'websearch') return dispatchWebsearch(command, signal);
   if (name === 'context memory') return dispatchContextMemory(command);
   if (name === 'context clear') return dispatchContextClear(command);
+  if (name.startsWith('context learn ')) {
+    return {
+      content: [],
+      structuredContent: runLearningCommand(command) as unknown as Record<string, unknown>,
+    };
+  }
   const context = createCommandContext(command, signal);
   if (name === 'context') return dispatchContext(command, context, signal);
   const { run } = context;

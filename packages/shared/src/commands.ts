@@ -231,6 +231,42 @@ export const COMMANDS = {
     ],
     ...metadata({}, { domain: 'value', yes: 'flag' }),
   },
+  'context learn start': {
+    usage: 'context learn start [--domain HOST]',
+    summary: 'Opt into learning from eligible CLI task steps on allowed hosts.',
+    ...metadata({}, { domain: 'value' }),
+  },
+  'context learn stop': {
+    usage: 'context learn stop',
+    summary: 'Stop CLI step learning without deleting the data or changing click capture.',
+    ...metadata({}, {}),
+  },
+  'context learn status': {
+    usage: 'context learn status',
+    summary: 'Show local learning consent, schedule, retention, and per-site activity counts.',
+    keywords: ['local learning', '本地学习', '操作频率'],
+    ...metadata({}, {}),
+  },
+  'context learn run': {
+    usage: 'context learn run',
+    summary: 'Analyze retained activity locally now without running or activating recipes.',
+    ...metadata({}, {}),
+  },
+  'context learn suggest': {
+    usage: 'context learn suggest',
+    summary: 'List parameterized suggestions found by the last local analysis.',
+    ...metadata({}, {}),
+  },
+  'context learn promote': {
+    usage: 'context learn promote SUGGESTION_ID --id NAME',
+    summary: 'Save a reviewed suggestion as a new, inactive recipe candidate.',
+    ...metadata({}, { id: 'value' }),
+  },
+  'context learn clear': {
+    usage: 'context learn clear --yes',
+    summary: 'Delete local learning activity and suggestions without changing saved recipes.',
+    ...metadata({}, { yes: 'flag' }),
+  },
   screenshot: {
     usage: 'screenshot [TARGET] [--full] [--out FILE]',
     summary: 'Save an image locally and return its capture ID.',

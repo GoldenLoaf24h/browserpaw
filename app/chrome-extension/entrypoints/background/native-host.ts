@@ -1,6 +1,12 @@
-import { formatErrorForAgent, NativeMessageType } from 'chrome-mcp-shared';
+import {
+  formatErrorForAgent,
+  NativeMessageType,
+  type ManagementAction,
+  type ManagementResponseEnvelope,
+} from 'chrome-mcp-shared';
 import {
   BACKGROUND_MESSAGE_TYPES,
+  LEARNING_MESSAGE_TYPES,
   NATIVE_CONNECTION_STATUS_KEY,
   type NativeConnectionIssue,
   type NativeConnectionStatus,
@@ -8,6 +14,15 @@ import {
 import { NATIVE_HOST, STORAGE_KEYS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '@/common/constants';
 import { handleCallTool } from './tools';
 import { acquireKeepalive } from './keepalive-manager';
+import {
+  applyLearningSettings,
+  beginAgentActivity,
+  endAgentActivity,
+  handleClickCandidate,
+  initLearningCapture,
+  onNativeHandshake,
+  syncLearningStatus,
+} from './learning-capture';
 import { sessionTabAffinity } from '@/utils/session-tab-affinity';
 import {
   safePostMessage,
@@ -562,6 +577,81 @@ export async function ensureNativeConnected(
 
 export { safePostMessage, MAX_NATIVE_MESSAGE_BYTES, ChunkReassembler };
 
+/**
+ * Sends a management operation to the native host over the existing port and
+ * invokes `onResponse` directly on reply, timeout, or port disconnect so
+ * message-channel responders receive synchronous disconnect notifications.
+ */
+function dispatchManagementOperation(
+  action: ManagementAction,
+  params?: Record<string, unknown>,
+  timeoutMs = 15_000,
+  onResponse: (response: ManagementResponseEnvelope) => void = () => {},
+): void {
+  (async () => {
+    if (!nativePort) await ensureNativeConnected('management_operation');
+    if (!nativePort) {
+      onResponse({
+        ok: false,
+        code: 'native_disconnected',
+        error: 'BrowserPaw Native Host is disconnected.',
+      });
+      return;
+    }
+    const requestId = `management-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    const timer = setTimeout(() => {
+      if (!managementCallbacks.delete(requestId)) return;
+      onResponse({
+        ok: false,
+        code: 'native_timeout',
+        error: 'BrowserPaw Native Host did not respond in time.',
+      });
+    }, timeoutMs);
+    managementCallbacks.set(requestId, (response: ManagementResponseEnvelope) => {
+      clearTimeout(timer);
+      onResponse(response);
+    });
+    const posted = safePostMessage(
+      nativePort,
+      {
+        type: NativeMessageType.MANAGEMENT_OPERATION,
+        requestId,
+        payload: { action, params },
+      },
+      requestId,
+    );
+    if (!posted) {
+      managementCallbacks.delete(requestId);
+      clearTimeout(timer);
+      onResponse({
+        ok: false,
+        code: 'native_send_failed',
+        error: 'BrowserPaw Native Host could not accept the management request.',
+      });
+    }
+  })().catch((error) => {
+    onResponse({
+      ok: false,
+      code: 'management_failed',
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+}
+
+/**
+ * Promise wrapper around `dispatchManagementOperation` for internal callers
+ * such as the opt-in learning capture worker.
+ */
+export function requestManagementOperation(
+  action: ManagementAction,
+  params?: Record<string, unknown>,
+  timeoutMs = 15_000,
+): Promise<ManagementResponseEnvelope> {
+  return new Promise<ManagementResponseEnvelope>((resolve) => {
+    dispatchManagementOperation(action, params, timeoutMs, resolve);
+  });
+}
+
 export type FileOperationResponseCallback = (response: any) => void;
 const fileOperationCallbacks = new Map<string, FileOperationResponseCallback>();
 
@@ -728,6 +818,9 @@ export function connectNativeHost(
         handshakePublishing = false;
       }
       if (!isCurrentPort()) return;
+      // Sync learning settings and fire any catch-up scheduled run / prune now
+      // that the native host is verified.
+      void onNativeHandshake();
       void import('./tools/browser/file-upload')
         .then(({ fileBackingLeaseManager }) => fileBackingLeaseManager.reconcile())
         .catch((error) =>
@@ -845,6 +938,10 @@ export function connectNativeHost(
           const requestId = message.requestId;
           const controller = new AbortController();
           activeToolCalls.set(requestId, controller);
+          // Suppress human-learning capture for the entire agent tool call (not
+          // just a fixed window), so a CDP-dispatched click after a long settle
+          // is never mistaken for user activity.
+          beginAgentActivity();
           try {
             const result = await handleCallTool(message.payload, {
               signal: controller.signal,
@@ -883,6 +980,7 @@ export function connectNativeHost(
             if (activeToolCalls.get(requestId) === controller) {
               activeToolCalls.delete(requestId);
             }
+            endAgentActivity();
           }
         } else if (message.type === NativeMessageType.TASK_PAGE_CONTROL && message.requestId) {
           try {
@@ -1174,6 +1272,10 @@ export const initNativeHostListener = () => {
   // Auto-connect on SW activation (covers SW restart after idle termination)
   void ensureNativeConnected('sw_startup').catch(() => {});
 
+  // Opt-in local learning: restore cached settings, reconcile the tick alarm and
+  // runtime content-script registration (no global script, capture is off by default).
+  initLearningCapture(requestManagementOperation);
+
   // Auto-connect on Chrome browser startup
   chrome.runtime.onStartup.addListener(() => {
     void ensureNativeConnected('onStartup').catch(() => {});
@@ -1198,62 +1300,38 @@ export const initNativeHostListener = () => {
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (_sender.id !== chrome.runtime.id) return false;
 
+    // Opt-in human learning capture. The claimed origin is ignored here: the host
+    // is derived from the verified sender tab and gated again inside the native host.
+    if (message?.type === LEARNING_MESSAGE_TYPES.CLICK_CANDIDATE) {
+      handleClickCandidate(_sender, message);
+      return false;
+    }
+    if (message?.type === LEARNING_MESSAGE_TYPES.SYNC) {
+      const senderPage = _sender.url?.split(/[?#]/, 1)[0];
+      if (_sender.frameId !== 0 || senderPage !== chrome.runtime.getURL('options.html')) {
+        return false;
+      }
+      void syncLearningStatus();
+      return false;
+    }
+
     if (message?.type === NativeMessageType.MANAGEMENT_OPERATION) {
       const senderPage = _sender.url?.split(/[?#]/, 1)[0];
       if (_sender.frameId !== 0 || senderPage !== chrome.runtime.getURL('options.html')) {
         return false;
       }
 
-      (async () => {
-        if (!nativePort) {
-          await ensureNativeConnected('management_operation');
+      const action = message.payload?.action;
+      dispatchManagementOperation(action, message.payload?.params, 15_000, (response) => {
+        if (response?.ok && typeof action === 'string' && action.startsWith('learning.')) {
+          const updatedSettings = (response.data as { settings?: unknown } | undefined)?.settings;
+          if (updatedSettings) {
+            applyLearningSettings(updatedSettings);
+          } else {
+            void syncLearningStatus();
+          }
         }
-        if (!nativePort) {
-          sendResponse({
-            ok: false,
-            code: 'native_disconnected',
-            error: 'BrowserPaw Native Host is disconnected.',
-          });
-          return;
-        }
-
-        const requestId = `management-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-        const timer = setTimeout(() => {
-          if (!managementCallbacks.delete(requestId)) return;
-          sendResponse({
-            ok: false,
-            code: 'native_timeout',
-            error: 'BrowserPaw Native Host did not respond in time.',
-          });
-        }, 15_000);
-        managementCallbacks.set(requestId, (response) => {
-          clearTimeout(timer);
-          sendResponse(response);
-        });
-        const posted = safePostMessage(
-          nativePort,
-          {
-            type: NativeMessageType.MANAGEMENT_OPERATION,
-            requestId,
-            payload: message.payload,
-          },
-          requestId,
-        );
-        if (!posted) {
-          managementCallbacks.delete(requestId);
-          clearTimeout(timer);
-          sendResponse({
-            ok: false,
-            code: 'native_send_failed',
-            error: 'BrowserPaw Native Host could not accept the management request.',
-          });
-        }
-      })().catch((error) => {
-        sendResponse({
-          ok: false,
-          code: 'management_failed',
-          error: error instanceof Error ? error.message : String(error),
-        });
+        sendResponse(response);
       });
       return true;
     }
@@ -1262,11 +1340,13 @@ export const initNativeHostListener = () => {
 
     // Allow UI to call tools directly
     if (message && message.type === 'call_tool' && message.name) {
+      beginAgentActivity();
       handleCallTool({ name: message.name, args: message.args, sessionId: message.sessionId })
         .then((res) => sendResponse({ success: true, result: res }))
         .catch((err) =>
           sendResponse({ success: false, error: err instanceof Error ? err.message : String(err) }),
-        );
+        )
+        .finally(() => endAgentActivity());
       return true;
     }
 

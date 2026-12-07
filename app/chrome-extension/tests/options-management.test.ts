@@ -119,12 +119,13 @@ describe('typed management client', () => {
 });
 
 describe('Options and onboarding source contracts', () => {
-  it('wires all five sections and observability data sources', () => {
+  it('wires all six sections and observability data sources', () => {
     expect(optionsSource).toContain(
-      "type TabId = 'overview' | 'control' | 'marketplace' | 'backup' | 'diagnostics'",
+      "type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics'",
     );
     expect(optionsSource).toContain('i-lucide-layout-dashboard');
     expect(optionsSource).toContain('i-lucide-shield-check');
+    expect(optionsSource).toContain('LearningPanel');
     expect(optionsSource).toContain('i-lucide-store');
     expect(optionsSource).toContain('i-lucide-archive');
     expect(optionsSource).toContain('i-lucide-activity');
@@ -268,6 +269,67 @@ describe('background management bridge', () => {
       ok: false,
       code: 'native_disconnected',
       error: 'Native host disconnected',
+    });
+  });
+
+  it('syncs background learning capture settings immediately after Options learning.configure', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const listener = await loadListener(nativeHost, port, true);
+    const sendResponse = vi.fn();
+    vi.mocked(chrome.storage.local.set).mockClear();
+
+    expect(
+      listener(
+        {
+          type: NativeMessageType.MANAGEMENT_OPERATION,
+          payload: {
+            action: 'learning.configure',
+            params: { clicksEnabled: true, hosts: ['example.com'] },
+          },
+        },
+        optionsSender(),
+        sendResponse,
+      ),
+    ).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(
+        port.postMessage.mock.calls.some(
+          ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+        ),
+      ).toBe(true);
+    });
+    const outbound = port.postMessage.mock.calls.find(
+      ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+    )?.[0];
+
+    const nativeMessages = port.onMessage.addListener.mock.calls[0][0];
+    const updatedSettings = {
+      cliEnabled: false,
+      clicksEnabled: true,
+      hosts: ['example.com'],
+      schedule: 'nightly',
+      customTime: '02:00',
+      retention: 'week',
+    };
+    await nativeMessages({
+      type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+      responseToRequestId: outbound.requestId,
+      payload: {
+        ok: true,
+        data: { settings: updatedSettings, eventCount: 0, suggestionCount: 0, sites: [] },
+      },
+    });
+
+    expect(sendResponse).toHaveBeenCalledWith({
+      ok: true,
+      data: { settings: updatedSettings, eventCount: 0, suggestionCount: 0, sites: [] },
+    });
+    await vi.waitFor(() => {
+      expect(chrome.storage.local.set).toHaveBeenCalledWith({
+        browserpawLearningSettings: updatedSettings,
+      });
     });
   });
 

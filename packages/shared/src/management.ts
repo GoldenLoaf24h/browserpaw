@@ -181,6 +181,42 @@ export interface CleanOutResultPayload {
   outCache: DiagnosticsSummaryPayload['outCache'];
 }
 
+export const LEARNING_CLICK_ROLES = ['button', 'link', 'tab', 'menuitem', 'summary'] as const;
+export const MAX_LEARNING_HOSTS = 64;
+
+export function normalizeLearningHost(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const host = value.trim().toLowerCase().replace(/\.$/, '');
+  if (!host || host.length > 253) return undefined;
+  return host.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+    ? host
+    : undefined;
+}
+
+export type LearningClickRole = (typeof LEARNING_CLICK_ROLES)[number];
+
+export interface LearningSettings {
+  cliEnabled: boolean;
+  clicksEnabled: boolean;
+  hosts: string[];
+  schedule: 'off' | 'nightly' | 'custom';
+  customTime: string;
+  retention: 'day' | 'week' | 'month' | 'year' | 'forever';
+}
+
+export interface LearningStatus {
+  settings: LearningSettings;
+  eventCount: number;
+  suggestionCount: number;
+  lastRunAt?: string;
+  sites: Array<{
+    host: string;
+    clickCount: number;
+    cliCount: number;
+    topClicks: Array<{ role: string; count: number }>;
+  }>;
+}
+
 export type ManagementAction =
   | 'get_insights'
   | 'marketplace_list'
@@ -195,7 +231,13 @@ export type ManagementAction =
   | 'backup_import'
   | 'diagnostics_summary'
   | 'diagnostics_clean_out'
-  | 'diagnostics_doctor';
+  | 'diagnostics_doctor'
+  | 'learning.status'
+  | 'learning.configure'
+  | 'learning.run'
+  | 'learning.clear'
+  | 'learning.capture'
+  | 'learning.tick';
 
 export interface ManagementRequestPayload {
   action: ManagementAction;

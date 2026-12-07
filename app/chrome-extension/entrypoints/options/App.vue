@@ -19,10 +19,11 @@ import { useConnectionStatus } from '@/common/connection-status';
 import { callManagement } from '@/common/management-client';
 import { formatDuration, useI18n } from '@/common/i18n';
 import InsightCharts from './components/InsightCharts.vue';
+import LearningPanel from './components/LearningPanel.vue';
 import WelcomeModal from './components/WelcomeModal.vue';
 import SettingsSelect, { type SelectSwatch } from './components/SettingsSelect.vue';
 
-type TabId = 'overview' | 'control' | 'marketplace' | 'backup' | 'diagnostics';
+type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics';
 
 const { t, language, languagePreference, themePreference, setLanguage, setTheme } = useI18n();
 const { status: connectionStatus, reason: connectionReason, repairCommand } = useConnectionStatus();
@@ -38,6 +39,7 @@ let welcomeTrigger: HTMLElement | undefined;
 const navItems = computed<Array<{ id: TabId; label: string }>>(() => [
   { id: 'overview', label: t('navOverview') },
   { id: 'control', label: t('navControl') },
+  { id: 'learning', label: t('navLearning') },
   { id: 'marketplace', label: t('navMarketplace') },
   { id: 'backup', label: t('navBackup') },
   { id: 'diagnostics', label: t('navDiagnostics') },
@@ -89,6 +91,7 @@ const policyChoices = computed<
 const sectionCopy = computed<Record<TabId, { title: string; subtitle: string }>>(() => ({
   overview: { title: t('overviewTitle'), subtitle: t('overviewSubtitle') },
   control: { title: t('controlTitle'), subtitle: t('controlSubtitle') },
+  learning: { title: t('learningTitle'), subtitle: t('learningSubtitle') },
   marketplace: { title: t('marketplaceTitle'), subtitle: t('marketplaceSubtitle') },
   backup: { title: t('backupTitle'), subtitle: t('backupSubtitle') },
   diagnostics: { title: t('diagnosticsTitle'), subtitle: t('diagnosticsSubtitle') },
@@ -878,6 +881,7 @@ onUnmounted(() => {
           <span class="nav-icon" :class="`nav-tone-${item.id}`" aria-hidden="true">
             <i-lucide-layout-dashboard v-if="item.id === 'overview'" />
             <i-lucide-shield-check v-else-if="item.id === 'control'" />
+            <i-lucide-layers v-else-if="item.id === 'learning'" />
             <i-lucide-store v-else-if="item.id === 'marketplace'" />
             <i-lucide-archive v-else-if="item.id === 'backup'" />
             <i-lucide-activity v-else />
@@ -1370,6 +1374,8 @@ onUnmounted(() => {
               <p v-if="settingsError" class="form-error" role="alert">{{ settingsError }}</p>
             </form>
           </section>
+
+          <LearningPanel v-else-if="activeTab === 'learning'" key="learning" />
 
           <section v-else-if="activeTab === 'marketplace'" key="marketplace" class="section-stack">
             <section class="settings-card mirror-card">

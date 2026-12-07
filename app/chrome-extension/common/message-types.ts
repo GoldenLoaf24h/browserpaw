@@ -10,6 +10,12 @@ export const BACKGROUND_MESSAGE_TYPES = {
   SERVER_STATUS_CHANGED: 'server_status_changed',
 } as const;
 
+// Opt-in human learning capture message types (content script -> background)
+export const LEARNING_MESSAGE_TYPES = {
+  CLICK_CANDIDATE: 'learning_click_candidate',
+  SYNC: 'learning_sync',
+} as const;
+
 export const NATIVE_CONNECTION_STATUS_KEY = 'nativeConnectionStatus';
 
 export type NativeConnectionIssue =

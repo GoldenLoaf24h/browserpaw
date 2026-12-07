@@ -1,5 +1,5 @@
 import type { CallToolResult } from 'chrome-mcp-shared';
-import { tryParseCallResult } from './browser-tasks';
+import { tryParseCallResult } from './browser-task-results';
 
 export function commandFailed(result: CallToolResult) {
   const data = tryParseCallResult(result);

@@ -95,6 +95,7 @@ export async function readBrowserInventory(
       if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId <= 0) continue;
       tabs.push({
         tabId,
+        ...(typeof rawTab.incognito === 'boolean' ? { incognito: rawTab.incognito } : {}),
         ...(typeof rawTab.windowId === 'number'
           ? { windowId: rawTab.windowId }
           : typeof window.windowId === 'number'

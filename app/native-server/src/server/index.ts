@@ -14,6 +14,7 @@ import {
 import type { NativeMessagingHost } from '../native-messaging-host';
 import { batchCommands, CommandError, dispatchCommand } from '../command-dispatch';
 import { commandTabReservation } from '../command-tab-reservation';
+import { captureCliLearning } from '../learning-cli-capture';
 import { tryParseCallResult } from '../browser-tasks';
 import { readTaskLedger, taskLedgerFile } from '../browser-task-ledger';
 import { initializeBridgeToken, isValidBridgeToken, TOKEN_DIR } from './token';
@@ -575,7 +576,12 @@ export class Server {
         owned.add(key);
       }
       const result = await commandTabReservation.run(reserveTab, () =>
-        dispatchCommand(command, controller.signal, input, batch),
+        captureCliLearning(
+          command,
+          controller.signal,
+          () => dispatchCommand(command, controller.signal, input, batch),
+          batch,
+        ),
       );
       requestState.stage = 'completed';
       requestState.stageStartedAt = Date.now();

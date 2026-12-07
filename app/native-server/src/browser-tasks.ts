@@ -193,6 +193,22 @@ export class BrowserTaskManager {
     this.reserveTab = options.reserveTab ?? reserveCommandTab;
   }
 
+  getLearningTaskPage(taskId: string, owner: string) {
+    if (isForbiddenTaskId(taskId)) return undefined;
+    const task = this.ledgerStore.current.tasks[taskId];
+    if (task?.status !== 'active' || task.ownerSessionId !== owner) return undefined;
+    const page = task.pages.find((candidate) => candidate.tabId === task.currentTabId);
+    if (
+      page?.ownership !== 'owned' ||
+      page.incognito !== false ||
+      page.state !== 'active' ||
+      page.navigationPending
+    ) {
+      return undefined;
+    }
+    return { tabId: page.tabId, documentId: page.documentId, url: page.url };
+  }
+
   async execute(
     args: Record<string, unknown> & { action?: string },
     sessionId?: string,
@@ -1236,6 +1252,9 @@ export class BrowserTaskManager {
             sameStoredIdentity || (adoptPendingIdentity && !adoptLeaseConflict);
           if (identityVerified) {
             page.url = observed!.url || page.url;
+            if (typeof observed?.incognito === 'boolean') {
+              page.incognito = observed.incognito;
+            }
             page.lastVerifiedAt = Date.now();
             if (page.ownership === 'owned') {
               restore.push({
@@ -1313,6 +1332,7 @@ export class BrowserTaskManager {
 
           const page: TaskPage = {
             tabId,
+            ...(typeof observed.incognito === 'boolean' ? { incognito: observed.incognito } : {}),
             ...(observed.windowId !== undefined
               ? { windowId: observed.windowId }
               : pending.windowId !== undefined
@@ -1679,6 +1699,7 @@ export class BrowserTaskManager {
 
           const page: TaskPage = {
             tabId,
+            ...(typeof observed.incognito === 'boolean' ? { incognito: observed.incognito } : {}),
             ...(windowId !== undefined ? { windowId } : {}),
             url: observed.url || url,
             documentId: observed.documentId!,
@@ -2098,6 +2119,7 @@ export class BrowserTaskManager {
 
         const page: TaskPage = existing ?? {
           tabId,
+          ...(typeof observed.incognito === 'boolean' ? { incognito: observed.incognito } : {}),
           ...(observed.windowId !== undefined ? { windowId: observed.windowId } : {}),
           url: observed.url,
           documentId,

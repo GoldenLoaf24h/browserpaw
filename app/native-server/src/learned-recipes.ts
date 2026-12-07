@@ -223,7 +223,11 @@ export function readRecipeDefinition(file: string): unknown {
   return JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
 }
 
-export function saveRecipeCandidate(input: unknown, homeDir = browserPawHome()) {
+export function saveRecipeCandidate(
+  input: unknown,
+  homeDir = browserPawHome(),
+  { createOnly = false } = {},
+) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('Expected a recipe object with id and steps.');
   }
@@ -231,6 +235,16 @@ export function saveRecipeCandidate(input: unknown, homeDir = browserPawHome()) 
   const file = candidateRecipeFilePath(recipe.id, homeDir);
   const serialized = serializeSavedRecipe(recipe);
   return withRecipeLock(recipe.id, homeDir, () => {
+    if (
+      createOnly &&
+      [
+        file,
+        savedRecipeFilePath(recipe.id, homeDir),
+        previousRecipeFilePath(recipe.id, homeDir),
+      ].some((target) => fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined)
+    ) {
+      throw new CommandError(`Recipe ID ${recipe.id} already exists.`, 'recipe_id_conflict');
+    }
     const skillCollision = loadLearnedWorkflows(homeDir, { includeCandidates: true }).some(
       (workflow) => workflow.id === recipe.id && workflow.kind === 'skill',
     );

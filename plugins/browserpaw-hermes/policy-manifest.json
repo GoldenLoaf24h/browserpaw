@@ -68,7 +68,17 @@
     "window list",
     "window open"
   ],
-  "THREE_WORD_COMMANDS": ["recipe record start", "recipe record stop"],
+  "THREE_WORD_COMMANDS": [
+    "context learn clear",
+    "context learn promote",
+    "context learn run",
+    "context learn start",
+    "context learn status",
+    "context learn stop",
+    "context learn suggest",
+    "recipe record start",
+    "recipe record stop"
+  ],
   "VALUE_OPTIONS": [
     "allow-domain",
     "body",
@@ -290,6 +300,13 @@
       "task": true
     },
     "context clear": { "domain": true, "help": false, "json": false, "yes": false },
+    "context learn clear": { "help": false, "json": false, "yes": false },
+    "context learn promote": { "help": false, "id": true, "json": false },
+    "context learn run": { "help": false, "json": false },
+    "context learn start": { "domain": true, "help": false, "json": false },
+    "context learn status": { "help": false, "json": false },
+    "context learn stop": { "help": false, "json": false },
+    "context learn suggest": { "help": false, "json": false },
     "context memory": {
       "domain": true,
       "help": false,

@@ -2,6 +2,7 @@ import { lstatSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ParsedCommand } from 'chrome-mcp-shared';
 import { batchCommands } from './batch-parse';
+import type { RecipeRecordingStep } from './browser-task-types';
 import { argumentCount, CommandError } from './command-utils';
 import { assertNotSensitivePath } from './file-handler';
 import {
@@ -20,6 +21,39 @@ import {
   validateSavedRecipe,
   type SavedRecipe,
 } from './learned-recipes';
+
+export function recordedRecipe(id: string, steps: readonly RecipeRecordingStep[], title?: string) {
+  const inputs: NonNullable<SavedRecipe['inputs']> = {};
+  const recipeSteps = steps.map((step, index) => {
+    if (typeof step === 'object') {
+      const aliases = new Map<string, string>();
+      for (const parameter of step.inputs) {
+        const extra = /^input_extra(\d+)$/.exec(parameter.name)?.[1];
+        const input = extra
+          ? 'input_' + (index + 1) + '_' + extra
+          : parameter.name + '_' + (index + 1);
+        aliases.set(parameter.name, input);
+        inputs[input] = parameter.allowEmpty
+          ? { type: 'string', default: '' }
+          : { type: 'string', required: true };
+      }
+      return step.argv.map((part) =>
+        part.replace(/\{\{([a-z0-9_]+)\}\}/g, (placeholder, name) => {
+          const input = aliases.get(name);
+          return input ? '{{' + input + '}}' : placeholder;
+        }),
+      );
+    }
+    if (step === 'open' || step === 'nav' || step === 'find') {
+      const input = `${step === 'find' ? 'pattern' : 'url'}_${index + 1}`;
+      inputs[input] = { type: 'string', required: true };
+      return [step, '--', `{{${input}}}`];
+    }
+    if (step === 'observe' || step === 'text' || step === 'screenshot') return [step];
+    throw new CommandError('The recorded step is unsupported.');
+  });
+  return { id, ...(title ? { name: title } : {}), steps: recipeSteps, inputs };
+}
 
 export function recipeCandidateReceipt(recipe: SavedRecipe, path: string, homeDir: string) {
   const routing = syncLearnedRouting(homeDir);

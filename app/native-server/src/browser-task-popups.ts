@@ -89,6 +89,7 @@ export function adoptOwnedPopups(
 
       task.pages.push({
         tabId: observed.tabId,
+        ...(typeof observed.incognito === 'boolean' ? { incognito: observed.incognito } : {}),
         ...(observed.windowId !== undefined ? { windowId: observed.windowId } : {}),
         openerTabId,
         url: observed.url,

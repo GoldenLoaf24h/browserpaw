@@ -737,7 +737,7 @@ def _validate_and_sanitize_argv(
         cmd in (
             "batch", "recipe save", "recipe patch", "recipe run", "recipe validate",
             "recipe install", "recipe lint", "recipe export", "recipe record", "recipe rollback",
-        ) or cmd.startswith("recipe record ")
+        ) or cmd.startswith(("recipe record ", "context learn "))
     ):
         return None, None, f"Subcommand '{cmd}' is not allowed inside a batch or recipe step."
 

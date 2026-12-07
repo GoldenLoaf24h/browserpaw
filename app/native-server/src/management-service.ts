@@ -23,6 +23,13 @@ import {
 } from 'chrome-mcp-shared';
 import type { Server } from './server';
 import type { NativeMessagingHost } from './native-messaging-host';
+import {
+  addLearningClick,
+  clearLearning,
+  configureLearning,
+  getLearningStatus,
+  runLearning,
+} from './activity-learning';
 import { BrowserSkillStore, type SkillDefinition } from './browser-skills';
 import { readTaskLedger, taskLedgerFile } from './browser-task-ledger';
 import { tryParseCallResult } from './browser-task-results';
@@ -1136,6 +1143,33 @@ type ManagementHandler = (
 ) => Promise<ManagementResponseEnvelope> | ManagementResponseEnvelope;
 
 const managementHandlers: Record<string, ManagementHandler> = {
+  'learning.status': (_params, homeDir) => ({ ok: true, data: getLearningStatus(homeDir) }),
+  'learning.configure': (params, homeDir) => {
+    configureLearning(params, homeDir);
+    return { ok: true, data: getLearningStatus(homeDir) };
+  },
+  'learning.run': (_params, homeDir) => {
+    runLearning({ homeDir });
+    return { ok: true, data: getLearningStatus(homeDir) };
+  },
+  'learning.clear': (params, homeDir) => {
+    if (params.confirm !== true) {
+      throw new ManagementError(
+        'Confirm before deleting local learning data.',
+        'confirmation_required',
+      );
+    }
+    clearLearning(homeDir);
+    return { ok: true, data: getLearningStatus(homeDir) };
+  },
+  'learning.capture': (params, homeDir) => ({
+    ok: true,
+    data: { recorded: addLearningClick(params, homeDir) },
+  }),
+  'learning.tick': (_params, homeDir) => {
+    runLearning({ homeDir, scheduled: true });
+    return { ok: true };
+  },
   get_insights: (_params, homeDir) => {
     const active = loadLearnedWorkflows(homeDir, {
       includeCandidates: false,

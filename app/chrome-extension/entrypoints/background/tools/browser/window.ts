@@ -68,6 +68,7 @@ class WindowTool extends BaseBrowserToolExecutor {
                 ? { groupId: tab.groupId }
                 : {}),
               ...(tab.pinned ? { pinned: true } : {}),
+              ...(typeof tab.incognito === 'boolean' ? { incognito: tab.incognito } : {}),
               // 'unloaded'/'loading'/'complete' distinguishes blank placeholders
               // from real pages when debugging why input silently misses a tab.
               status: tab.status || 'unknown',
