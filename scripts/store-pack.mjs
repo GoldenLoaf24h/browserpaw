@@ -319,7 +319,10 @@ export function auditStoreBuild(outDir, expectedVersion, profile) {
 
 export function buildAndPackStore(root, profile) {
   const rootPkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
-  const version = rootPkg.version;
+  const projectVersion = rootPkg.version;
+  const version = profile.manifestRevision
+    ? `${projectVersion}.${profile.manifestRevision}`
+    : projectVersion;
   const extRoot = resolve(root, 'app/chrome-extension');
   const tmpBuildDir = resolve(extRoot, '.wxt/tmp-build');
   const storeBaseOut = resolve(extRoot, profile.outBaseRelative);
@@ -349,6 +352,17 @@ export function buildAndPackStore(root, profile) {
     throw new Error(
       `${profile.shortLabel} extension build failed (exit ${built.status}):\n${built.stdout}\n${built.stderr}`,
     );
+  }
+
+  if (profile.manifestRevision) {
+    const manifestPath = resolve(storeOutDir, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    if (manifest.version !== projectVersion) {
+      throw new Error(`Extension build version ${manifest.version} must match ${projectVersion}.`);
+    }
+    manifest.version = version;
+    manifest.version_name = projectVersion;
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   }
 
   const audit = auditStoreBuild(storeOutDir, version, profile);
@@ -382,6 +396,7 @@ export function buildAndPackStore(root, profile) {
       manifest_version: audit.manifest.manifest_version,
       name: audit.manifest.name,
       version: audit.manifest.version,
+      version_name: audit.manifest.version_name,
       description: audit.manifest.description,
       descriptionLength: audit.manifest.description.length,
       hasKey: 'key' in audit.manifest,

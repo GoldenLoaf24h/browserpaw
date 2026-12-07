@@ -10,7 +10,8 @@ declare const __BROWSERPAW_BUILD_ID__: string;
 declare const __BROWSERPAW_CWS_BUILD__: boolean;
 
 const buildId = __BROWSERPAW_BUILD_ID__;
-const version = chrome.runtime.getManifest().version;
+const manifest = chrome.runtime.getManifest();
+const version = manifest.version_name ?? manifest.version;
 const DEFAULT_RELEASE_URL = GITHUB_REPO_URL + '/releases/latest';
 const releaseUrl = ref(DEFAULT_RELEASE_URL);
 const cursorIconUrl = chrome.runtime.getURL('images/cursor-chat.png');

@@ -30,7 +30,8 @@ type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'd
 const { t, language, languagePreference, themePreference, setLanguage, setTheme } =
   useOptionsI18n();
 const { status: connectionStatus, reason: connectionReason, repairCommand } = useConnectionStatus();
-const version = chrome.runtime.getManifest().version;
+const manifest = chrome.runtime.getManifest();
+const version = manifest.version_name ?? manifest.version;
 const installGuide = GITHUB_REPO_URL + '/blob/main/INSTALL.md';
 const activeTab = ref<TabId>('overview');
 const navigationDirection = ref<'forward' | 'backward'>('forward');

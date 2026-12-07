@@ -1,7 +1,8 @@
 # Chrome Web Store Listing — BrowserPaw
 
 > - Last Updated: 2026-12-08
-> - Target Version: `5.1.0` (Manifest V3)
+> - Target Upload Version: `5.1.0.1` (Manifest V3)
+> - Display Version: `5.1.0`
 > - Store Status: Published (`kdghgnagnmhiajodpddfjelnfcdmdkac`)
 > - Chrome Web Store URL: https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac
 
@@ -201,7 +202,7 @@ BrowserPaw is an open-source, local-first bridge connecting Chrome to a locally 
 1. **Manifest `key` removal & Extension ID alignment (BLOCKING if skipped):**
    - Unpacked builds include `"key"` in `manifest.json` so local developer installs share fixed ID `acgijhnbfiojlegncoakpnllhbepgjnf`.
    - Chrome Web Store rejects new items whose uploaded ZIP contains a `"key"` field in `manifest.json`.
-   - `node scripts/pack-cws.mjs` builds `.artifacts/chrome-web-store/browserpaw-chrome-web-store-5.1.0.zip` (794,704 bytes, 34 files, SHA-256 `0ddd6bb99cf623a8283ffd17024256378839025ae509fb9a7d5a32a175471c5b`; live metadata in `.artifacts/chrome-web-store/CWS-AUDIT-REPORT.json`) with `"key"` omitted, internal `browserpaw-build.json` omitted, `"name"` set to `"BrowserPaw"`, and `"description"` set to the 121-character summary above.
+   - `pnpm pack:cws` builds `.artifacts/chrome-web-store/browserpaw-chrome-web-store-5.1.0.1.zip` with manifest `version` set to `5.1.0.1` for store updates and `version_name` set to `5.1.0` for display. It omits the unpacked `key` and internal `browserpaw-build.json`. See `.artifacts/chrome-web-store/CWS-AUDIT-REPORT.json` for the archive checksum.
    - **Extension ID registered (`COMPLETED`):** Store-assigned 32-character Extension ID `kdghgnagnmhiajodpddfjelnfcdmdkac` (derived from the Chrome Web Store public key) has been added alongside the local unpacked ID in `app/native-server/src/cli-setup.ts` (`allowed_origins`).
 2. **MV3 Remote Code (`Blue Argon`) & Off-Store Update Hardening (CLEARED):**
    - Built via `BROWSERPAW_CWS_BUILD=1` (`node scripts/pack-cws.mjs`): dead-code elimination removes `executeViaScripting` (`new Function` / `Function` = **0 hits**) and removes the popup's GitHub Releases update fetcher (**0 off-store update requests**, relying exclusively on Chrome Web Store automatic updates).

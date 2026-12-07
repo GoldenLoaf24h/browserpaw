@@ -67,6 +67,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
   it('evaluates isCompatibleExtensionVersion across matching, patch-skew, floor, and major-mismatch pairs', () => {
     expect(isCompatibleExtensionVersion('5.0.0', '5.0.0')).toBe(true);
     expect(isCompatibleExtensionVersion('5.0.1', '5.0.0')).toBe(true);
+    expect(isCompatibleExtensionVersion('5.1.0.1', '5.1.0')).toBe(true);
     expect(isCompatibleExtensionVersion('5.0.0', '5.0.1')).toBe(true);
     expect(isCompatibleExtensionVersion('4.9.0', '5.0.0')).toBe(false);
     expect(isCompatibleExtensionVersion('6.0.0', '5.0.1')).toBe(false);
