@@ -1,32 +1,83 @@
-const fs = require('node:fs');
-const path = require('node:path');
-const { randomUUID } = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const STALE_LOCK_AGE_MS = 10 * 60 * 1000;
-const MAX_JSON_FILE_BYTES = 4 * 1024 * 1024;
-const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120];
+export const MAX_JSON_FILE_BYTES = 4 * 1024 * 1024;
+const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120] as const;
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
-function sleepSync(milliseconds) {
+interface LockPayload {
+  pid: number;
+  token: string;
+  createdAt: string;
+  processIdentity?: string;
+}
+
+interface LockOwner {
+  pid: number;
+  token?: string;
+  createdAt?: unknown;
+  processIdentity?: unknown;
+}
+
+/**
+ * `timeoutMs` and `retryDelayMs` are accepted for compatibility with existing
+ * call sites. Lock acquisition is intentionally non-blocking, so they do not
+ * alter behavior.
+ */
+export interface AcquireLockOptions {
+  verifyProcessIdentity?: boolean;
+  timeoutMs?: number;
+  retryDelayMs?: number;
+}
+
+let cachedSelfIdentity: string | undefined;
+let cachedSelfIdentityComputed = false;
+
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
+}
+
+function isLockOwner(value: unknown, allowLegacyGuard: boolean): value is LockOwner {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.pid !== 'number' ||
+    !Number.isSafeInteger(record.pid) ||
+    record.pid < 1 ||
+    record.pid > 0x7fffffff ||
+    (!allowLegacyGuard && typeof record.token !== 'string')
+  )
+    return false;
+  return true;
+}
+
+function sleepSync(milliseconds: number): void {
   const shared = new SharedArrayBuffer(4);
   Atomics.wait(new Int32Array(shared), 0, 0, milliseconds);
 }
 
-function renameWithRetry(from, to) {
+export function renameWithRetry(from: string, to: string): void {
   for (let attempt = 0; ; attempt++) {
     try {
       fs.renameSync(from, to);
       return;
     } catch (error) {
-      if (!RENAME_RETRY_CODES.has(error.code) || attempt >= RENAME_RETRY_DELAYS_MS.length)
+      if (
+        !RENAME_RETRY_CODES.has(errorCode(error) ?? '') ||
+        attempt >= RENAME_RETRY_DELAYS_MS.length
+      )
         throw error;
       sleepSync(RENAME_RETRY_DELAYS_MS[attempt]);
     }
   }
 }
 
-function assertNoLinks(target) {
+export function assertNoLinks(target: string): void {
   let current = path.resolve(target);
   for (;;) {
     const stat = fs.lstatSync(current, { throwIfNoEntry: false });
@@ -42,14 +93,14 @@ function assertNoLinks(target) {
   }
 }
 
-function ensureDirectory(target) {
+export function ensureDirectory(target: string): void {
   assertNoLinks(target);
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
   assertNoLinks(target);
   if (!fs.statSync(target).isDirectory()) throw new Error(`Not a directory: ${target}`);
 }
 
-function readJson(target) {
+export function readJson<T = unknown>(target: string): T | undefined {
   assertNoLinks(target);
   const stat = fs.lstatSync(target, { throwIfNoEntry: false });
   if (!stat) return undefined;
@@ -57,10 +108,10 @@ function readJson(target) {
   if (!stat.isFile()) throw new Error(`Not a regular file: ${target}`);
   if (stat.size > MAX_JSON_FILE_BYTES)
     throw new Error(`JSON file exceeds ${MAX_JSON_FILE_BYTES} byte limit: ${target}`);
-  return JSON.parse(fs.readFileSync(target, 'utf8'));
+  return JSON.parse(fs.readFileSync(target, 'utf8')) as unknown as T;
 }
 
-function atomicWrite(target, data) {
+export function atomicWrite(target: string, data: string | Buffer): void {
   assertNoLinks(target);
   const temporary = path.join(
     path.dirname(target),
@@ -80,17 +131,22 @@ function atomicWrite(target, data) {
   }
 }
 
-function readProcessIdentity(pid) {
+function probeProcessIdentity(pid: number): string | undefined {
   try {
     if (process.platform === 'linux') {
       const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
       const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/ +/);
-      return bootId && fields[19] ? `${bootId}:${fields[0] === 'Z' ? 'exited' : fields[19]}` : undefined;
+      const fields = stat
+        .slice(stat.lastIndexOf(')') + 2)
+        .trim()
+        .split(/ +/);
+      return bootId && fields[19]
+        ? `${bootId}:${fields[0] === 'Z' ? 'exited' : fields[19]}`
+        : undefined;
     }
-    const options = {
+    const options: ExecFileSyncOptionsWithStringEncoding = {
       encoding: 'utf8',
-      timeout: 1500,
+      timeout: 3000,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
     };
@@ -128,15 +184,31 @@ function readProcessIdentity(pid) {
   return undefined;
 }
 
-function ownerExited(owner, now = Date.now()) {
+function readProcessIdentity(pid: number): string | undefined {
+  if (pid === process.pid) {
+    if (!cachedSelfIdentityComputed) {
+      cachedSelfIdentity = probeProcessIdentity(pid);
+      cachedSelfIdentityComputed = true;
+    }
+    return cachedSelfIdentity;
+  }
+  return probeProcessIdentity(pid);
+}
+
+export function __resetSelfIdentityCacheForTests(): void {
+  cachedSelfIdentity = undefined;
+  cachedSelfIdentityComputed = false;
+}
+
+function ownerExited(owner: LockOwner, now = Date.now()): boolean {
   try {
     process.kill(owner.pid, 0);
   } catch (error) {
     // ESRCH means the process is gone. EPERM means it exists but is not ours;
     // treat it as alive instead of throwing. Any other unexpected error keeps
     // the lock conservative (not reaped).
-    if (error.code === 'ESRCH') return true;
-    if (error.code !== 'EPERM') return false;
+    if (errorCode(error) === 'ESRCH') return true;
+    if (errorCode(error) !== 'EPERM') return false;
   }
   if (typeof owner.processIdentity === 'string') {
     const currentIdentity = readProcessIdentity(owner.pid);
@@ -144,19 +216,23 @@ function ownerExited(owner, now = Date.now()) {
   }
   // Without a process identity we can still recover locks left behind after a
   // PID was reused by an unrelated process: fall back to the lock's age.
-  const createdAt = Date.parse(owner.createdAt);
+  const createdAt = Date.parse(String(owner.createdAt));
   return Number.isFinite(createdAt) && now - createdAt > STALE_LOCK_AGE_MS;
 }
 
-function sameFile(left, right) {
-  return left?.isFile() && right?.isFile() && left.dev === right.dev && left.ino === right.ino;
+function sameFile(left: fs.Stats | undefined, right: fs.Stats | undefined): boolean {
+  if (!left?.isFile() || !right?.isFile()) return false;
+  return left.dev === right.dev && left.ino === right.ino;
 }
 
-function acquireLock(target, { verifyProcessIdentity = false } = {}) {
+export function acquireLock(
+  target: string,
+  { verifyProcessIdentity = false }: AcquireLockOptions = {},
+): () => void {
   assertNoLinks(target);
   const reapTarget = `${target}.reap`;
   assertNoLinks(reapTarget);
-  const busy = () =>
+  const busy = (): Error =>
     Object.assign(
       new Error(
         'Session busy or stale lock; verify the previous owner has stopped before removing its .lock file. Unknown actions must not be replayed.',
@@ -164,38 +240,35 @@ function acquireLock(target, { verifyProcessIdentity = false } = {}) {
       { code: 'EBUSY' },
     );
   const token = randomUUID();
-  const payload = { pid: process.pid, token, createdAt: new Date().toISOString() };
+  const payload: LockPayload = {
+    pid: process.pid,
+    token,
+    createdAt: new Date().toISOString(),
+  };
   if (verifyProcessIdentity || process.platform === 'linux')
     payload.processIdentity = readProcessIdentity(process.pid);
 
-  const readOwner = (filename, allowLegacyGuard = false) => {
+  const readOwner = (filename: string, allowLegacyGuard = false): LockOwner | undefined => {
     try {
       const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
       if (!stat?.isFile()) return undefined;
-      const value = JSON.parse(fs.readFileSync(filename, 'utf8'));
-      if (
-        !value ||
-        !Number.isSafeInteger(value.pid) ||
-        value.pid < 1 ||
-        value.pid > 0x7fffffff ||
-        (!allowLegacyGuard && typeof value.token !== 'string')
-      )
-        return undefined;
+      const value: unknown = JSON.parse(fs.readFileSync(filename, 'utf8'));
+      if (!isLockOwner(value, allowLegacyGuard)) return undefined;
       return value;
     } catch {
       return undefined;
     }
   };
-  const readLock = () => readOwner(target);
-  const readGuard = () => readOwner(reapTarget, true);
-  const isOurs = (owner) => owner?.pid === process.pid && owner?.token === token;
-  const clearStaleGuard = () => {
+  const readLock = (): LockOwner | undefined => readOwner(target);
+  const readGuard = (): LockOwner | undefined => readOwner(reapTarget, true);
+  const isOurs = (owner: LockOwner | undefined): boolean =>
+    owner !== undefined && owner.pid === process.pid && owner.token === token;
+  const clearStaleGuard = (): boolean => {
     const stat = fs.lstatSync(reapTarget, { throwIfNoEntry: false });
     if (!stat) return true;
     if (!stat.isFile()) return false;
     const guard = readGuard();
-    if (guard ? !ownerExited(guard) : Date.now() - stat.mtimeMs <= STALE_LOCK_AGE_MS)
-      return false;
+    if (guard ? !ownerExited(guard) : Date.now() - stat.mtimeMs <= STALE_LOCK_AGE_MS) return false;
     const current = fs.lstatSync(reapTarget, { throwIfNoEntry: false });
     if (!current) return true;
     if (
@@ -208,16 +281,16 @@ function acquireLock(target, { verifyProcessIdentity = false } = {}) {
     fs.rmSync(reapTarget, { force: true });
     return true;
   };
-  const isStaleCorruptLock = () => {
+  const isStaleCorruptLock = (): boolean => {
     const stat = fs.lstatSync(target, { throwIfNoEntry: false });
     return (
       Boolean(stat?.isFile()) &&
-      Date.now() - stat.mtimeMs > STALE_LOCK_AGE_MS &&
+      Date.now() - (stat?.mtimeMs ?? 0) > STALE_LOCK_AGE_MS &&
       !readLock()
     );
   };
-  const writeExclusive = (filename, owner) => {
-    let descriptor;
+  const writeExclusive = (filename: string, owner: LockPayload): void => {
+    let descriptor: number | undefined;
     try {
       descriptor = fs.openSync(filename, 'wx', 0o600);
       fs.writeFileSync(descriptor, JSON.stringify(owner));
@@ -232,10 +305,10 @@ function acquireLock(target, { verifyProcessIdentity = false } = {}) {
       if (descriptor !== undefined) fs.closeSync(descriptor);
     }
   };
-  const unlock = () => {
+  const unlock = (): void => {
     if (isOurs(readLock())) fs.rmSync(target, { force: true });
   };
-  const writeFresh = (reaping = false) => {
+  const writeFresh = (reaping = false): void => {
     writeExclusive(target, payload);
     try {
       if (reaping) {
@@ -253,13 +326,13 @@ function acquireLock(target, { verifyProcessIdentity = false } = {}) {
   try {
     writeFresh();
   } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
+    if (errorCode(error) !== 'EEXIST') throw error;
 
     const existing = readLock();
     if (!existing && !isStaleCorruptLock()) throw busy();
     if (existing && !ownerExited(existing)) throw busy();
 
-    const guard = {
+    const guard: LockPayload = {
       ...payload,
       processIdentity: payload.processIdentity ?? readProcessIdentity(process.pid),
     };
@@ -269,7 +342,7 @@ function acquireLock(target, { verifyProcessIdentity = false } = {}) {
         writeExclusive(reapTarget, guard);
         break;
       } catch (reapError) {
-        if (reapError.code !== 'EEXIST') throw reapError;
+        if (errorCode(reapError) !== 'EEXIST') throw reapError;
         if (attempt >= 3 || !clearStaleGuard()) throw busy();
       }
     }
@@ -296,13 +369,3 @@ function acquireLock(target, { verifyProcessIdentity = false } = {}) {
 
   return unlock;
 }
-
-module.exports = {
-  assertNoLinks,
-  ensureDirectory,
-  readJson,
-  atomicWrite,
-  renameWithRetry,
-  acquireLock,
-  MAX_JSON_FILE_BYTES,
-};

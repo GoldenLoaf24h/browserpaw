@@ -239,7 +239,7 @@ function buildLearningStatus() {
   };
 }
 
-function buildDiagnostics(version = '5.1.1') {
+function buildDiagnostics(version = '5.2.0') {
   const now = Date.parse('2026-12-07T13:28:00.000Z');
   const events = [
     ['open', 'https://github.com/GoldenLoaf24h/browserpaw', true],
@@ -314,7 +314,7 @@ function buildMarketplaceState(catalog) {
   };
 }
 
-function createMockState(theme, edge, version = '5.1.1') {
+function createMockState(theme, edge, version = '5.2.0') {
   const insights = buildInsights();
   const learning = buildLearningStatus();
   const diagnostics = buildDiagnostics(version);

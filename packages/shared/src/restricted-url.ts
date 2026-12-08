@@ -23,6 +23,19 @@ const CLOUD_METADATA_HOSTNAME_SUFFIXES = [
 
 const CHROMIUM_ERROR_PAGE_URL = /^[a-z][a-z0-9+.-]*-error:\/\/chromewebdata(?:[/:?#]|$)/i;
 
+const LOCAL_HOSTNAME_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.localdomain',
+  '.internal',
+  '.lan',
+  '.home.arpa',
+  '.home',
+  '.corp',
+  '.intranet',
+  '.private',
+];
+
 export function parseIpv4Octets(host: string): number[] | null {
   const parts = host.split('.');
   if (parts.length !== 4) return null;
@@ -170,22 +183,66 @@ export function isBenchmarkOrFakeIp(rawIp: string | undefined | null): boolean {
   return embedded ? isBenchmarkOrFakeIpv4(embedded) : false;
 }
 
+function isNumericIpv4Hostname(hostname: string): boolean {
+  const parts = hostname.split('.');
+  if (parts.length === 0 || parts.length > 4) return false;
+  return parts.every((part) => {
+    if (!part) return false;
+    if (/^0x[0-9a-f]+$/i.test(part)) return true;
+    if (/^0[0-7]+$/.test(part)) return true;
+    return /^\d+$/.test(part);
+  });
+}
+
+export interface PublicHostnameFakeIpOptions {
+  strictBenchmarkIp?: boolean;
+}
+
+/**
+ * Returns true only for hostnames that are plausibly public DNS names. Local
+ * suffixes and every literal IPv4 form (including integer, hex, octal, dotted
+ * shorthand, and IPv6) are rejected so RFC 2544 Fake-IP allowances can never
+ * be applied to a literal address or local-only target.
+ */
+export function isPublicHostnameForFakeIp(
+  hostname: string,
+  options?: PublicHostnameFakeIpOptions,
+): boolean {
+  if (options?.strictBenchmarkIp) {
+    return false;
+  }
+  if (typeof hostname !== 'string') return false;
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (!normalized || normalized.startsWith('.')) return false;
+  if (normalized.includes(':')) return false;
+  if (isNumericIpv4Hostname(normalized)) return false;
+  if (!normalized.includes('.')) return false;
+  return !LOCAL_HOSTNAME_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
+}
+
 export function isPrivateOrLoopbackIpv4(
   octets: readonly number[],
   options?: PrivateIpCheckOptions,
 ): boolean {
   if (octets.length !== 4) return false;
-  const [first, second] = octets;
+  const [first, second, third] = octets;
   if (first === 0) return true;
   if (first === 10) return true;
   if (first === 100 && second >= 64 && second <= 127) return true;
   if (first === 127) return true;
   if (first === 169 && second === 254) return true;
   if (first === 172 && second >= 16 && second <= 31) return true;
+  if (first === 192 && second === 0 && (third === 0 || third === 2)) return true;
   if (first === 192 && second === 168) return true;
   if (!options?.allowBenchmarkRange && first === 198 && (second === 18 || second === 19)) {
     return true;
   }
+  if (first === 198 && second === 51 && third === 100) return true;
+  if (first === 203 && second === 0 && third === 113) return true;
   if (first >= 224) return true;
   return false;
 }
@@ -204,16 +261,31 @@ export function isPrivateOrLoopbackIp(
   if (ipv4) {
     return isPrivateOrLoopbackIpv4(ipv4, options);
   }
+  if (!normalized.includes(':')) return false;
   const groups = parseIpv6Groups(normalized);
-  if (!groups) return false;
+  if (!groups) return true;
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
   const isUnspecified =
     g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0;
   const isLoopback =
     g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1;
   if (isUnspecified || isLoopback) return true;
+  // IPv4-compatible ::/96 (deprecated) is a common SSRF bypass form; block it entirely.
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+  // IPv4-translated ::ffff:0:0/96.
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true;
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 1) return true;
+  // Site-local unicast fec0::/10 (deprecated).
+  if ((g0 & 0xffc0) === 0xfec0) return true;
   if ((g0 & 0xfe00) === 0xfc00) return true;
   if ((g0 & 0xffc0) === 0xfe80) return true;
+  // Discard-only 100::/64.
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  // Teredo 2001:0::/32 and documentation 2001:db8::/32.
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  if (g0 === 0x2001 && g1 === 0x0db8) return true;
   if ((g0 & 0xff00) === 0xff00) return true;
   const embedded = extractEmbeddedIpv4FromIpv6(groups);
   if (embedded) {

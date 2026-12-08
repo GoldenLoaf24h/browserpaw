@@ -12,6 +12,10 @@ import {
 } from './learned-index.mjs';
 
 const MAX_WORKFLOWS = 30;
+const CHROME_WEB_STORE_URL =
+  'https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac';
+const EDGE_ADDONS_URL =
+  'https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo';
 
 export { resolveBrowserPawHome };
 
@@ -39,7 +43,7 @@ export function buildSessionContext(env = process.env, platform = process.platfo
     ? mismatch
       ? `${mismatch} Align the CLI with \`npm install -g ${packageSpec}\`.`
       : 'BrowserPaw CLI is available locally.'
-    : `BrowserPaw CLI (\`browserpaw\`) was not found on PATH. Install with \`npm install -g ${packageSpec} && browserpaw setup --no-skill\` (or use \`npx --yes ${packageSpec}\`) and load the Chrome extension.`;
+    : `BrowserPaw CLI (\`browserpaw\`) was not found on PATH. Install with \`npm install -g ${packageSpec} && browserpaw setup --no-skill\` (or use \`npx --yes ${packageSpec}\`), then install the extension from Chrome Web Store (${CHROME_WEB_STORE_URL}) or Microsoft Edge Add-ons (${EDGE_ADDONS_URL}) (or load the printed unpacked extension directory for Chromium/offline setups).`;
   const state = readLearnedWorkflowState(homeDir);
   const hints = buildLearnedWorkflowHints(
     state.workflows,

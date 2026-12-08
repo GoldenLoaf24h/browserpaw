@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { TaskLedger, TaskLedgerLoad } from './browser-task-types';
+import { acquireLock, assertNoLinks, ensureDirectory } from './cli-files';
 
 export const LEDGER_VERSION = 1 as const;
 export const MAX_LEDGER_BYTES = 4 * 1024 * 1024;
@@ -11,12 +12,6 @@ export const MAX_ACTIVE_TASKS = 200;
 const FORBIDDEN_TASK_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const TASK_STATUSES = new Set(['active', 'finished', 'cancelled']);
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
-
-const { acquireLock, assertNoLinks, ensureDirectory } = require('./cli-files.cjs') as {
-  acquireLock: (target: string, options: { verifyProcessIdentity: boolean }) => () => void;
-  assertNoLinks: (target: string) => void;
-  ensureDirectory: (directory: string) => void;
-};
 
 export function taskLedgerFile(storageDir?: string): string {
   return path.join(

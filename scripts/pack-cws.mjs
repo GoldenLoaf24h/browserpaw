@@ -11,7 +11,6 @@ const CWS_PROFILE = {
   outBaseRelative: '.wxt/cws-output',
   artifactsRelative: '.artifacts/chrome-web-store',
   zipPrefix: 'browserpaw-chrome-web-store',
-  manifestRevision: 1,
   auditFileName: 'CWS-AUDIT-REPORT.json',
   hardeningKey: 'cwsHardening',
   copyPrivacy: false,

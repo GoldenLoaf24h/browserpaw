@@ -7,6 +7,74 @@ import {
   type AgentSitePolicy,
 } from '@/common/agent-policy';
 
+type BrowserDataApiName = 'history' | 'bookmarks' | 'downloads' | 'cookies';
+
+const BROWSER_DATA_PERMISSIONS = {
+  history: 'history',
+  bookmarks: 'bookmarks',
+  downloads: 'downloads',
+  cookies: 'cookies',
+} as const satisfies Record<BrowserDataApiName, chrome.runtime.ManifestPermissions>;
+
+function browserDataPermissionError(
+  apiName: BrowserDataApiName,
+  reason: 'api_missing' | 'permission_denied',
+): ToolResult {
+  const permission = BROWSER_DATA_PERMISSIONS[apiName];
+  const detail =
+    reason === 'api_missing'
+      ? `The required chrome.${apiName} API is unavailable.`
+      : `Chrome has not granted the "${permission}" permission required by chrome_${apiName}.`;
+  const data = {
+    success: false,
+    code: 'browser_permission_missing',
+    api: `chrome.${apiName}`,
+    permission,
+    error: `${detail} Enable it in the BrowserPaw extension settings and reload the extension.`,
+  };
+  return {
+    ...createErrorResponse(data.error),
+    structuredContent: data,
+  };
+}
+
+async function ensureBrowserDataApi(apiName: BrowserDataApiName): Promise<ToolResult | null> {
+  if (typeof chrome === 'undefined') {
+    return browserDataPermissionError(apiName, 'api_missing');
+  }
+  let api: unknown;
+  switch (apiName) {
+    case 'history':
+      api = chrome.history;
+      break;
+    case 'bookmarks':
+      api = chrome.bookmarks;
+      break;
+    case 'downloads':
+      api = chrome.downloads;
+      break;
+    case 'cookies':
+      api = chrome.cookies;
+      break;
+  }
+  if (!api) return browserDataPermissionError(apiName, 'api_missing');
+
+  const permissionsApi = chrome.permissions;
+  if (permissionsApi && typeof permissionsApi.contains === 'function') {
+    try {
+      const granted = await permissionsApi.contains({
+        permissions: [BROWSER_DATA_PERMISSIONS[apiName]],
+      });
+      if (granted === false) {
+        return browserDataPermissionError(apiName, 'permission_denied');
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function result(data: Record<string, unknown>): ToolResult {
   return { content: [], structuredContent: data, isError: false };
 }
@@ -69,6 +137,8 @@ export const historyTool = {
     },
     context?: ToolCallContext,
   ): Promise<ToolResult> {
+    const accessError = await ensureBrowserDataApi('history');
+    if (accessError) return accessError;
     const { action, since, until, limit = 50 } = args;
     const sitePolicy = context?.agentSitePolicy;
     if (action === 'rm') {
@@ -285,6 +355,8 @@ export const bookmarksTool = {
     },
     context?: ToolCallContext,
   ): Promise<ToolResult> {
+    const accessError = await ensureBrowserDataApi('bookmarks');
+    if (accessError) return accessError;
     const { action, id, title } = args;
     const api = chrome.bookmarks;
     const sitePolicy = context?.agentSitePolicy;
@@ -421,6 +493,8 @@ export const downloadsTool = {
     },
     context?: ToolCallContext,
   ): Promise<ToolResult> {
+    const accessError = await ensureBrowserDataApi('downloads');
+    if (accessError) return accessError;
     const api = chrome.downloads;
     const sitePolicy = context?.agentSitePolicy;
     if (args.action === 'list') {
@@ -498,6 +572,8 @@ export const cookiesTool = {
     },
     context?: ToolCallContext,
   ): Promise<ToolResult> {
+    const accessError = await ensureBrowserDataApi('cookies');
+    if (accessError) return accessError;
     const { action, url, domain, name, value, path, secure, httpOnly, sameSite, expirationDate } =
       args;
     const sitePolicy = context?.agentSitePolicy;

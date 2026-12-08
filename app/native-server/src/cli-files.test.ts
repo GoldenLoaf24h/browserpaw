@@ -1,15 +1,20 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import {
+  acquireLock,
+  atomicWrite,
+  readJson,
+  renameWithRetry,
+  __resetSelfIdentityCacheForTests,
+} from './cli-files';
 
-const { acquireLock, atomicWrite, readJson, renameWithRetry } = require('./cli-files.cjs') as {
-  acquireLock: (target: string) => () => void;
-  atomicWrite: (target: string, data: string | Buffer) => void;
-  readJson: (target: string) => unknown;
-  renameWithRetry: (from: string, to: string) => void;
-};
+jest.mock('node:child_process', () => ({
+  ...jest.requireActual<typeof import('node:child_process')>('node:child_process'),
+  execFileSync: jest.fn(),
+}));
 
 const directories: string[] = [];
 function testDir(): string {
@@ -145,6 +150,36 @@ describe('cli-files hardening', () => {
       expect(() => acquireLock(target)).toThrow(/busy or stale lock/i);
     } finally {
       killSpy.mockRestore();
+    }
+  });
+
+  it('caches the self process identity across win32 lock acquisitions', () => {
+    const originalPlatform = process.platform;
+    const execFileSyncMock = jest.mocked(execFileSync);
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    execFileSyncMock.mockReset().mockReturnValue('123456789\n');
+    __resetSelfIdentityCacheForTests();
+    try {
+      const first = acquireLock(join(testDir(), '.first.lock'), { verifyProcessIdentity: true });
+      first();
+      const second = acquireLock(join(testDir(), '.second.lock'), {
+        verifyProcessIdentity: true,
+      });
+      second();
+
+      expect(execFileSyncMock).toHaveBeenCalledTimes(1);
+      expect(execFileSyncMock).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Array),
+        expect.objectContaining({ timeout: 3000 }),
+      );
+    } finally {
+      Object.defineProperty(process, 'platform', {
+        value: originalPlatform,
+        configurable: true,
+      });
+      execFileSyncMock.mockReset();
+      __resetSelfIdentityCacheForTests();
     }
   });
 });

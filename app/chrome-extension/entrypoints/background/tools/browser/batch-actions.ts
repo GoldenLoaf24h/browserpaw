@@ -6,7 +6,10 @@ import {
   TOOL_NAMES,
   type BatchActionItem,
   type BatchActionResult,
+  type CapturedNetworkResult,
   type CaptureNetworkOptions,
+  type FillFormField,
+  type InteractionOutcome,
   type RecordedLocator,
 } from 'chrome-mcp-shared';
 import { parseElementIndex } from './dom-indexer/index-state';
@@ -29,7 +32,11 @@ import {
   createDialogInterruptResponse,
   isCdpOutcomeUncertainError,
 } from '@/utils/race-cdp';
-import { resolveTargetLocation, formatLocatorDiagnostics } from './unified-locator';
+import {
+  resolveTargetLocation,
+  formatLocatorDiagnostics,
+  type BrowserLocatorResult,
+} from './unified-locator';
 import { captureDeltaIfRequested, ensureSnapshotBaseline } from '@/utils/delta-helper';
 import { projectFramePoint } from '../../../../utils/frame-coordinates';
 import { tabFaviconManager } from './tab-favicon';
@@ -94,6 +101,88 @@ const MUTATING_BATCH_ACTION_TYPES = new Set([
 // It still dispatches native mouse movement, which requestDispatched must
 // account for separately.
 const POINTER_MOVE_BATCH_ACTION_TYPES = new Set(['hover']);
+
+interface BatchFillFormField extends FillFormField {
+  frameId?: number;
+  deadlineAt?: number;
+  deadline?: number;
+}
+
+interface BatchSubmitResultSummary {
+  status?: string;
+  message?: string;
+}
+
+interface BatchFillFormResult {
+  fieldIndex: number;
+  success: boolean;
+  status?: string;
+  committed?: boolean;
+  ref?: string | number;
+  selector?: string;
+  resolutionPath?: string;
+  submitResult?: BatchSubmitResultSummary;
+  interaction?: InteractionOutcome;
+  error?: string;
+}
+
+interface BatchStepOutput {
+  success?: boolean;
+  passed?: boolean;
+  status?: string;
+  message?: string;
+  committed?: boolean;
+  requestDispatched?: boolean;
+  isTrusted?: boolean;
+  x?: number;
+  y?: number;
+  action?: string;
+  tagName?: string;
+  text?: string;
+  submitResult?: BatchSubmitResultSummary;
+  interaction?: InteractionOutcome;
+  fields?: BatchFillFormResult[];
+  networkSettled?: boolean;
+  settle?: PageSettleResult;
+  networkResult?: CapturedNetworkResult;
+  [key: string]: unknown;
+}
+
+interface BatchRuntimeErrorDetails {
+  status?: string;
+  code?: string;
+  committed?: boolean;
+  output?: BatchStepOutput;
+  locator?: BrowserLocatorResult;
+  occludedBy?: string;
+  requestDispatched?: boolean;
+  scrollGuardViolation?: boolean;
+}
+
+interface MutableBatchActionItem {
+  index?: number | string;
+  pressEnter?: boolean | string;
+  submit?: boolean | string;
+  clear?: boolean | string;
+  coordinates?: { x: number; y: number };
+  note?: string;
+  actionNote?: string;
+  type?: string;
+  fields?: BatchFillFormField[];
+}
+
+function asBatchRuntimeErrorDetails(err: unknown): BatchRuntimeErrorDetails {
+  return err && typeof err === 'object' ? (err as BatchRuntimeErrorDetails) : {};
+}
+
+function readBatchDeadline(source: unknown): number | undefined {
+  if (!source || typeof source !== 'object') return undefined;
+  const deadlineSource = source as { deadlineAt?: unknown; deadline?: unknown };
+  const value = deadlineSource.deadlineAt ?? deadlineSource.deadline;
+  // Preserve the original pass-through behaviour for malformed (non-numeric)
+  // deadline values; callers treat the value exactly as the former `any` path.
+  return value as number | undefined;
+}
 
 /**
  * Background-only readiness settle for a batch step. Foreground steps keep the
@@ -168,12 +257,13 @@ function isPointerMoveBatchAction(type: unknown): boolean {
   return typeof type === 'string' && POINTER_MOVE_BATCH_ACTION_TYPES.has(type);
 }
 
-function dispatchedCountForOutput(type: unknown, output: any): number {
+function dispatchedCountForOutput(type: unknown, output: unknown): number {
   const mutating = isMutatingBatchAction(type);
   const pointerMove = isPointerMoveBatchAction(type);
   if (!mutating && !pointerMove) return 0;
   if (!output || typeof output !== 'object') return 0;
-  const interaction = output?.interaction?.execution;
+  const stepOutput = output as BatchStepOutput;
+  const interaction = stepOutput.interaction?.execution;
   if (interaction?.status === 'unknown' || interaction?.status === 'dispatched') {
     return Math.max(1, Number(interaction.dispatchedCount) || 1);
   }
@@ -181,12 +271,12 @@ function dispatchedCountForOutput(type: unknown, output: any): number {
   if (pointerMove) {
     // A completed hover step is not proof of dispatch by itself. Require
     // positive pointer evidence: an explicit dispatch flag or trusted movement.
-    if (output?.requestDispatched === true || output?.committed === true) return 1;
-    return output?.isTrusted === true ? 1 : 0;
+    if (stepOutput.requestDispatched === true || stepOutput.committed === true) return 1;
+    return stepOutput.isTrusted === true ? 1 : 0;
   }
-  if (type === 'fill_form' && Array.isArray(output?.fields)) {
-    const count = output.fields.filter(
-      (field: any) =>
+  if (type === 'fill_form' && Array.isArray(stepOutput.fields)) {
+    const count = stepOutput.fields.filter(
+      (field: BatchFillFormResult) =>
         field?.committed === true ||
         field?.status === 'unknown' ||
         field?.interaction?.execution?.status === 'dispatched' ||
@@ -194,10 +284,10 @@ function dispatchedCountForOutput(type: unknown, output: any): number {
     ).length;
     if (count > 0) return count;
   }
-  if (output?.requestDispatched === true || output?.committed === true) return 1;
+  if (stepOutput.requestDispatched === true || stepOutput.committed === true) return 1;
   // Successful batch step outputs are often factual objects without a
   // `success` field; a completed mutating step in that shape was dispatched.
-  if (output?.success !== false) return 1;
+  if (stepOutput.success !== false) return 1;
   return 0;
 }
 
@@ -348,7 +438,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           requestDispatched?: boolean;
           error?: string;
           occludedBy?: string;
-          output?: any;
+          output?: BatchStepOutput;
         }> = [];
         const extractedData: Record<string, string> = {};
         const assertions: Array<{
@@ -390,21 +480,19 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           }
           const item = actions[i];
           let stepDispatchedCount = 0;
+          const mutableItem = item as unknown as MutableBatchActionItem;
           if (item && typeof item === 'object') {
-            if (
-              typeof (item as any).index === 'string' &&
-              /^-?\d+$/.test((item as any).index.trim())
-            ) {
-              item.index = parseInt((item as any).index.trim(), 10);
+            if (typeof mutableItem.index === 'string' && /^-?\d+$/.test(mutableItem.index.trim())) {
+              item.index = parseInt(mutableItem.index.trim(), 10);
             }
-            if (typeof (item as any).pressEnter === 'string') {
-              item.pressEnter = (item as any).pressEnter.trim() === 'true';
+            if (typeof mutableItem.pressEnter === 'string') {
+              item.pressEnter = mutableItem.pressEnter.trim() === 'true';
             }
-            if (typeof (item as any).submit === 'string') {
-              (item as any).submit = (item as any).submit.trim() === 'true';
+            if (typeof mutableItem.submit === 'string') {
+              item.submit = mutableItem.submit.trim() === 'true';
             }
-            if (typeof (item as any).clear === 'string') {
-              item.clear = (item as any).clear.trim() === 'true';
+            if (typeof mutableItem.clear === 'string') {
+              item.clear = mutableItem.clear.trim() === 'true';
             }
           }
           // Runtime URL drift guard: verify URL has not navigated to a different origin
@@ -447,7 +535,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
 
             await assertBatchDocument();
             if (isMutatingBatchAction(item.type)) mutationAttempted = true;
-            let stepOutput: any;
+            let stepOutput: BatchStepOutput | undefined;
 
             switch (item.type) {
               case 'click':
@@ -456,7 +544,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
               case 'hover': {
                 const rawCoord =
                   item.coordinate ??
-                  (item as any).coordinates ??
+                  mutableItem.coordinates ??
                   (typeof item.x === 'number' && typeof item.y === 'number'
                     ? { x: item.x, y: item.y }
                     : undefined);
@@ -503,12 +591,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                   operation: 'click',
                   taskId: context?.taskId,
                   signal,
-                  deadlineAt:
-                    (item as any)?.deadlineAt ??
-                    (item as any)?.deadline ??
-                    (args as any)?.deadlineAt ??
-                    (args as any)?.deadline,
-                } as any);
+                  deadlineAt: readBatchDeadline(item) ?? readBatchDeadline(args),
+                });
 
                 if (!loc.success) {
                   throw Object.assign(
@@ -881,7 +965,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                 }
                 let targetRef = item.ref ?? item.index ?? item.selector;
                 let targetFrameId = item.frameId;
-                let fillLoc: any;
+                let fillLoc: BrowserLocatorResult | undefined;
                 if (hasSemanticTarget) {
                   fillLoc = await resolveTargetLocation(tabId, {
                     ref: item.ref ?? item.index,
@@ -894,12 +978,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                     operation: 'fill',
                     taskId: context?.taskId,
                     signal,
-                    deadlineAt:
-                      (item as any)?.deadlineAt ??
-                      (item as any)?.deadline ??
-                      (args as any)?.deadlineAt ??
-                      (args as any)?.deadline,
-                  } as any);
+                    deadlineAt: readBatchDeadline(item) ?? readBatchDeadline(args),
+                  });
                   if (!fillLoc.success) {
                     throw Object.assign(
                       new Error(
@@ -942,11 +1022,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                   frameId: targetFrameId,
                   signal,
                   recordLocator: context?.recordLocator && actions.length === 1,
-                  deadlineAt:
-                    (item as any)?.deadlineAt ??
-                    (item as any)?.deadline ??
-                    (args as any)?.deadlineAt ??
-                    (args as any)?.deadline,
+                  deadlineAt: readBatchDeadline(item) ?? readBatchDeadline(args),
                 });
 
                 if (!fillRes.success || fillRes.committed === false) {
@@ -1006,13 +1082,13 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
               }
 
               case 'fill_form': {
-                const fields = (item as any).fields;
+                const fields = item.fields as BatchFillFormField[] | undefined;
                 if (!Array.isArray(fields) || fields.length === 0) {
                   throw new Error(
                     `Action ${i} of type 'fill_form' requires non-empty 'fields' array`,
                   );
                 }
-                const fillFormResults: any[] = [];
+                const fillFormResults: BatchFillFormResult[] = [];
                 for (let f = 0; f < fields.length; f++) {
                   const field = fields[f];
                   const target = field.ref ?? field.index ?? field.selector;
@@ -1042,11 +1118,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                       sessionContext: args.sessionContext,
                       frameId: field.frameId,
                       signal,
-                      deadlineAt:
-                        (field as any)?.deadlineAt ??
-                        (field as any)?.deadline ??
-                        (args as any)?.deadlineAt ??
-                        (args as any)?.deadline,
+                      deadlineAt: readBatchDeadline(field) ?? readBatchDeadline(args),
                     });
                     const fieldStatus =
                       fillRes.status === 'unknown' ||
@@ -1181,7 +1253,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                 try {
                   const rawCoord =
                     item.coordinate ??
-                    (item as any).coordinates ??
+                    mutableItem.coordinates ??
                     (typeof item.x === 'number' && typeof item.y === 'number'
                       ? { x: item.x, y: item.y }
                       : undefined);
@@ -1222,8 +1294,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                   const scrollY = parsedCoord?.y ?? 400;
                   const scrollDir = item.direction || 'down';
                   const scrollNote =
-                    (item as any).note ||
-                    (item as any).actionNote ||
+                    mutableItem.note ||
+                    mutableItem.actionNote ||
                     (scrollDir === 'up' ? 'Scrolling back up' : 'Scrolling down timeline');
                   await animateAgentCursor(tabId, scrollX, scrollY, {
                     waitForArrival: true,
@@ -1260,7 +1332,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                   if (scrollErr instanceof DialogOpenedError) {
                     throw scrollErr;
                   }
-                  if ((scrollErr as any)?.scrollGuardViolation) {
+                  if (asBatchRuntimeErrorDetails(scrollErr).scrollGuardViolation) {
                     throw scrollErr;
                   }
                   // An unacknowledged wheel may already have scrolled; fail the
@@ -1312,10 +1384,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                   item,
                   i,
                   signal,
-                  (item as any)?.deadlineAt ??
-                    (item as any)?.deadline ??
-                    (args as any)?.deadlineAt ??
-                    (args as any)?.deadline,
+                  readBatchDeadline(item) ?? readBatchDeadline(args),
                 );
                 assertions.push(assertion);
                 if (abortError !== undefined) throw new Error(abortError);
@@ -1336,7 +1405,9 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
               }
 
               default:
-                throw new Error(`Unsupported batch action type: ${(item as any).type}`);
+                throw new Error(
+                  `Unsupported batch action type: ${mutableItem.type ?? String(item.type)}`,
+                );
             }
 
             const stepStatus = stepOutput?.status ?? stepOutput?.submitResult?.status;
@@ -1413,6 +1484,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           } catch (stepErr) {
             itemNetCapture.dispose();
             batchNetCapture.dispose();
+            const stepErrDetails = asBatchRuntimeErrorDetails(stepErr);
             const latePendingDialog = !(stepErr instanceof DialogOpenedError)
               ? cdpSessionManager.getPendingDialog(tabId)
               : undefined;
@@ -1447,8 +1519,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                 retry: dialogDispatchUnknown ? false : undefined,
                 requestDispatched: stepDispatchedCount > 0,
                 error: `Dialog opened: ${effectiveStepErr.dialog.message}`,
-                ...((effectiveStepErr as any)?.output
-                  ? { output: (effectiveStepErr as any).output }
+                ...(asBatchRuntimeErrorDetails(effectiveStepErr).output
+                  ? { output: asBatchRuntimeErrorDetails(effectiveStepErr).output }
                   : {}),
               });
               interruptedReason = `Dialog opened during action ${i} (${item.type}); batch stopped for handoff`;
@@ -1456,26 +1528,26 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
             }
             const uncertain =
               isCdpOutcomeUncertainError(stepErr) ||
-              (stepErr as any)?.status === 'unknown' ||
-              (stepErr as any)?.status === 'timeout';
+              stepErrDetails.status === 'unknown' ||
+              stepErrDetails.status === 'timeout';
             if (stepErr instanceof BatchDocumentChangedError) interruptionCode = 'document_changed';
             else if (stepErr instanceof TaskDomainPolicyError) interruptionCode = stepErr.code;
             else if (stepErr instanceof BatchPointerTargetError)
               interruptionCode = 'pointer_target';
             else if (signal?.aborted) interruptionCode = 'cancelled';
-            else if ((stepErr as any)?.code === 'stale_ref') interruptionCode = 'stale_ref';
+            else if (stepErrDetails.code === 'stale_ref') interruptionCode = 'stale_ref';
             if (uncertain) unknownOutcome = true;
             if (uncertain) unclassifiedUnknownOutcome = true;
             stepDispatchedCount = Math.max(
               stepDispatchedCount,
-              dispatchedCountForOutput(item.type, (stepErr as any)?.output),
+              dispatchedCountForOutput(item.type, stepErrDetails.output),
               uncertain && (isMutatingBatchAction(item.type) || isPointerMoveBatchAction(item.type))
                 ? 1
                 : 0,
-              (stepErr as any)?.committed === true ? 1 : 0,
+              stepErrDetails.committed === true ? 1 : 0,
             );
             dispatchedActions += stepDispatchedCount;
-            const locatorDiag = formatLocatorDiagnostics((stepErr as any)?.locator);
+            const locatorDiag = formatLocatorDiagnostics(stepErrDetails.locator);
             actionResults.push({
               actionIndex: i,
               success: false,
@@ -1483,10 +1555,10 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
               retry: uncertain ? false : undefined,
               requestDispatched: stepDispatchedCount > 0,
               error: stepErr instanceof Error ? stepErr.message : String(stepErr),
-              ...(typeof (stepErr as any)?.occludedBy === 'string'
-                ? { occludedBy: (stepErr as any).occludedBy }
+              ...(typeof stepErrDetails.occludedBy === 'string'
+                ? { occludedBy: stepErrDetails.occludedBy }
                 : {}),
-              ...((stepErr as any)?.output ? { output: (stepErr as any).output } : {}),
+              ...(stepErrDetails.output ? { output: stepErrDetails.output } : {}),
               ...locatorDiag,
             });
             interruptedReason = interruptionCode
@@ -1568,7 +1640,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
         const batchResult: BatchActionResult & {
           spaDriftNotice?: string;
           networkSettled?: boolean;
-          perceptiveDelta?: any;
+          perceptiveDelta?: ReturnType<typeof computePerceptiveDelta>;
           status?: 'success' | 'partial' | 'unknown' | 'blocked' | 'cancelled';
           partial?: boolean;
           retry?: boolean;
@@ -1646,7 +1718,14 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
 
         if (dialogInterrupt) {
           const interruptResult = createDialogInterruptResponse(dialogInterrupt);
-          const dialogPayload = JSON.parse((interruptResult.content[0] as any).text);
+          const firstContent = interruptResult.content[0];
+          const dialogPayload = JSON.parse(
+            firstContent && firstContent.type === 'text' ? firstContent.text : '{}',
+          ) as {
+            error?: string;
+            interaction?: InteractionOutcome;
+            [key: string]: unknown;
+          };
           const dialogInteraction = dialogPayload.interaction;
           const assertionsIncomplete =
             requestedAssertions > 0 && assertions.length < requestedAssertions;

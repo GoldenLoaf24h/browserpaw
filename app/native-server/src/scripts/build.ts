@@ -88,9 +88,13 @@ export function copyPortableSkill(canonicalDir: string, destDir: string): void {
   copy(canonicalDir, destDir);
 }
 
-export function copyCliClientFiles(srcDir: string, destDir: string): void {
+export function verifyBuiltCliFiles(distDir: string): void {
   for (const name of ['cli-files.cjs']) {
-    fs.copyFileSync(path.join(srcDir, name), path.join(destDir, name));
+    const filePath = path.join(distDir, name);
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size === 0) {
+      throw new Error(`[CLI] Required CLI module missing from build output: ${filePath}`);
+    }
   }
 }
 
@@ -137,7 +141,7 @@ export async function runBuild(): Promise<void> {
   console.log('Created dist and dist/logs directories');
 
   await build({
-    entry: { cli: 'src/cli.ts', host: 'src/index.ts' },
+    entry: { cli: 'src/cli.ts', host: 'src/index.ts', 'cli-files': 'src/cli-files.ts' },
     config: false,
     format: ['cjs'],
     outDir: distDir,
@@ -156,7 +160,7 @@ export async function runBuild(): Promise<void> {
     },
   });
 
-  copyCliClientFiles(path.join(__dirname, '..'), distDir);
+  verifyBuiltCliFiles(distDir);
   fs.copyFileSync(path.join(__dirname, '../../../..', 'NOTICE'), path.join(distDir, 'NOTICE'));
 
   // Copy installation instructions

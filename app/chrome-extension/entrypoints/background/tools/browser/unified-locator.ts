@@ -7,6 +7,7 @@ import {
   formatLocatorDiagnostics,
   type BrowserLocatorOptions,
   type BrowserLocatorResult,
+  type InPageLocatorMatch,
 } from '@/utils/unified-locator';
 
 export { baseResolveTargetLocation, formatLocatorDiagnostics };
@@ -25,7 +26,8 @@ export async function resolveTargetLocation(
   options: BrowserLocatorOptions,
 ): Promise<BrowserLocatorResult> {
   return baseResolveTargetLocation(tabId, options, {
-    executeInPage: (target, fnName, args) => executeInPage(target, fnName as any, args),
+    executeInPage: (target, fnName, args) =>
+      executeInPage<InPageLocatorMatch>(target, fnName, args),
     coordinateScaler: (tId, x, y) => {
       const ctx = screenshotContextManager.getContext(tId);
       if (ctx) {
@@ -40,10 +42,9 @@ export async function resolveTargetLocation(
         : undefined;
     },
     validateScreenshotCoordinateBinding,
-    sendCdpCommand: async (tId, method, params) => {
-      return cdpSessionManager.withSession(tId, 'validate-coordinate', async () => {
-        return cdpSessionManager.sendCommand(tId, method, params);
-      });
-    },
+    sendCdpCommand: <T = unknown>(tId: number, method: string, params: object) =>
+      cdpSessionManager.withSession(tId, 'validate-coordinate', async () =>
+        cdpSessionManager.sendCommand<T>(tId, method, params),
+      ),
   });
 }

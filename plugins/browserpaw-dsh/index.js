@@ -16,6 +16,11 @@ import {
 const SKILL_NAME = 'browserpaw';
 const DEFAULT_DESCRIPTION =
   "Control the user's Chrome or Chromium through the BrowserPaw CLI and run learned site workflows stored in ~/.browserpaw.";
+const CHROME_WEB_STORE_URL =
+  'https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac';
+const EDGE_ADDONS_URL =
+  'https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo';
+const EXTENSION_INSTALL_NOTE = `Install the BrowserPaw extension from the Chrome Web Store (${CHROME_WEB_STORE_URL}) or Microsoft Edge Add-ons (${EDGE_ADDONS_URL}); for Chromium or offline setups, load the printed unpacked extension directory instead.`;
 export const name = 'browserpaw-skill';
 export const inject = ['skills'];
 export { readLearnedWorkflowState, resolveBrowserPawHome };
@@ -69,12 +74,12 @@ export function buildRuntimeNote({ bundledCliPath = null, env = process.env } = 
     const bin = /^[\p{L}\p{M}\p{N} ._+:/\\@()-]{1,1024}$/u.test(bundledCliPath)
       ? `node "${bundledCliPath}"`
       : 'dsh plugin --profile <name> exec browserpaw';
-    const usage = `Invoke the plugin-bundled CLI via \`${bin}\`. For first setup, run \`dsh plugin --profile <name> exec browserpaw setup --no-skill\` and load the printed extension directory.`;
+    const usage = `Invoke the plugin-bundled CLI via \`${bin}\`. For first setup, run \`dsh plugin --profile <name> exec browserpaw setup --no-skill\`. ${EXTENSION_INSTALL_NOTE}`;
     return mismatch
       ? `${usage}\n${mismatch} Reinstall the plugin with its matching CLI dependency.`
       : usage;
   }
-  const setup = `\`${install}\` and \`browserpaw setup --no-skill\`, then load the printed extension directory in Chrome.`;
+  const setup = `\`${install}\` and \`browserpaw setup --no-skill\`. ${EXTENSION_INSTALL_NOTE}`;
   return mismatch ? `${mismatch} Run ${setup}` : `If the CLI is missing, run ${setup}`;
 }
 

@@ -45,7 +45,7 @@ Pull requests touching these surfaces must preserve the following invariants:
 - **Anti-CSRF and DNS-rebinding rejection**: Every HTTP request must match `Host: 127.0.0.1:<port>` and must not include an `Origin` header (`403` otherwise).
 - **Constant-time token auth**: All routes except `GET /ping` require `x-browserpaw-token`, verified via `crypto.timingSafeEqual` in [server/token.ts](app/native-server/src/server/token.ts) against the local hex secret in `$BROWSERPAW_HOME/token` (generated as 64 hex chars / 256-bit; legacy 48-hex / 192-bit tokens remain accepted).
 - **Request bounds and locking**: Request bodies are capped at 8 MiB; per-context concurrency locks reject overlapping commands on the same page, task, or profile command group.
-- **Restrictive permissions and symlink checks**: Token, discovery, lock, ledger, and state files are written atomically (`flag: 'wx'`, mode `0o600`) inside `0o700` directories. [cli-files.cjs](app/native-server/src/cli-files.cjs) enforces `assertNoLinks` to reject symlinks and Windows junctions.
+- **Restrictive permissions and symlink checks**: Token, discovery, lock, ledger, and state files are written atomically (`flag: 'wx'`, mode `0o600`) inside `0o700` directories. [cli-files.ts](app/native-server/src/cli-files.ts) enforces `assertNoLinks` to reject symlinks and Windows junctions.
 
 ### 2. Native Messaging and Extension Isolation
 

@@ -12,13 +12,7 @@ import { isRecord } from './browser-task-results';
 import type { RecipeRecordingStep } from './browser-task-types';
 import { browserPawHome } from './learned-recipes';
 import { isLearningRecipeStep } from './learning-recipe-step';
-
-const { acquireLock, assertNoLinks, atomicWrite, ensureDirectory } = require('./cli-files.cjs') as {
-  acquireLock(target: string, options?: { timeoutMs?: number; retryDelayMs?: number }): () => void;
-  assertNoLinks(target: string): void;
-  atomicWrite(target: string, data: string): void;
-  ensureDirectory(target: string): void;
-};
+import { acquireLock, assertNoLinks, atomicWrite, ensureDirectory } from './cli-files';
 
 export const ACTIVITY_LEARNING_VERSION = 1 as const;
 export const ACTIVITY_LEARNING_FILENAME = 'activity-learning.json';

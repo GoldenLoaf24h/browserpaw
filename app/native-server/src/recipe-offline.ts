@@ -5,6 +5,7 @@ import { batchCommands } from './batch-parse';
 import type { RecipeRecordingStep } from './browser-task-types';
 import { argumentCount, CommandError } from './command-utils';
 import { assertNotSensitivePath } from './file-handler';
+import { assertNoLinks, atomicWrite } from './cli-files';
 import {
   browserPawHome,
   coerceWorkflowInputs,
@@ -121,7 +122,6 @@ export function runOfflineRecipeCommand(command: ParsedCommand, stdin?: string) 
     if (name === 'recipe export') {
       if (typeof options.out !== 'string') throw new CommandError('Select a file with --out FILE.');
       const path = resolve(options.out);
-      const { assertNoLinks, atomicWrite } = require('./cli-files.cjs');
       assertNotSensitivePath(path);
       assertNoLinks(path);
       const serialized = serializeSavedRecipe(recipe);

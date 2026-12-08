@@ -20,6 +20,7 @@ import type {
   InsightsPayload,
 } from 'chrome-mcp-shared';
 import { redactDiagnosticText } from './diagnostic-redaction';
+import { atomicWrite } from './cli-files';
 
 const MAX_EVENT_LOG_BYTES = 5 * 1024 * 1024;
 const MAX_DAILY_DAYS = 90;
@@ -347,9 +348,6 @@ function recordTelemetry(event: Record<string, unknown>): void {
 
   try {
     mkdirSync(dirname(telemetrySummaryPath(homeDir)), { recursive: true, mode: 0o700 });
-    const { atomicWrite } = require('./cli-files.cjs') as {
-      atomicWrite(target: string, data: string): void;
-    };
     atomicWrite(telemetrySummaryPath(homeDir), `${JSON.stringify(summary, null, 2)}\n`);
   } catch {
     // Diagnostics must never fail because telemetry could not be persisted.

@@ -1,8 +1,8 @@
 # Chrome Web Store Listing — BrowserPaw
 
 > - Last Updated: 2026-12-08
-> - Target Upload Version: `5.1.0.1` (Manifest V3)
-> - Display Version: `5.1.0`
+> - Target Upload Version: `5.2.0` (Manifest V3)
+> - Display Version: `5.2.0`
 > - Store Status: Published (`kdghgnagnmhiajodpddfjelnfcdmdkac`)
 > - Chrome Web Store URL: https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac
 
@@ -59,7 +59,7 @@ BrowserPaw is open source under AGPL-3.0-or-later.
 Documentation & source: https://github.com/GoldenLoaf24h/browserpaw
 Bug reports & support: https://github.com/GoldenLoaf24h/browserpaw/issues
 
-Version 5.1.0 — Introduces the redesigned Settings Center with Overview Insights, interactive activity charts, Local Self-Learning workbench, real-time Popup/Options synchronization, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, curated read-only Marketplace, backup import/export, and local diagnostics.
+Version 5.2.0 — Security hardening across CDP execution (`DOM.setFileInputFiles`, `Network.getCookies`, `Fetch.*`, `Runtime.evaluate`), Native Host agent-control fail-closed enforcement, unified SSRF/Fake-IP protection, stricter CDP/DOM TypeScript typing, and modular Options Center architecture alongside Overview Insights, interactive activity charts, Local Self-Learning, Persistent Pause, Site Policy, Marketplace, Backup, and Diagnostics.
 ```
 
 **Primary Category** [REQUIRED]
@@ -193,6 +193,7 @@ BrowserPaw is an open-source, local-first bridge connecting Chrome to a locally 
 
 | Version | Date       | Changes                                                                                                                                                                                                                                      | Status    |
 | ------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `5.2.0` | 2026-12-08 | Security hardening (`DOM.setFileInputFiles`, `Network.getCookies`, `Fetch.*`, `Runtime.evaluate`, fail-closed policy/agent-control), modular Options Center components, and stronger CDP/DOM protocol typing.                                | Staged    |
 | `5.1.0` | 2026-12-03 | Initial Chrome Web Store release (Apple-styled Settings Center, Overview Insights, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, Curated Read-Only Marketplace, Backup/Diagnostics, live Popup/Options sync). | Published |
 
 ## Review Notes & Pre-Submission Audit
@@ -202,7 +203,7 @@ BrowserPaw is an open-source, local-first bridge connecting Chrome to a locally 
 1. **Manifest `key` removal & Extension ID alignment (BLOCKING if skipped):**
    - Unpacked builds include `"key"` in `manifest.json` so local developer installs share fixed ID `acgijhnbfiojlegncoakpnllhbepgjnf`.
    - Chrome Web Store rejects new items whose uploaded ZIP contains a `"key"` field in `manifest.json`.
-   - `pnpm pack:cws` builds `.artifacts/chrome-web-store/browserpaw-chrome-web-store-5.1.0.1.zip` with manifest `version` set to `5.1.0.1` for store updates and `version_name` set to `5.1.0` for display. It omits the unpacked `key` and internal `browserpaw-build.json`. See `.artifacts/chrome-web-store/CWS-AUDIT-REPORT.json` for the archive checksum.
+   - `pnpm pack:cws` builds `.artifacts/chrome-web-store/browserpaw-chrome-web-store-5.2.0.zip` with manifest `version` set to `5.2.0`. It omits the unpacked `key` and internal `browserpaw-build.json`. See `.artifacts/chrome-web-store/CWS-AUDIT-REPORT.json` for the archive checksum.
    - **Extension ID registered (`COMPLETED`):** Store-assigned 32-character Extension ID `kdghgnagnmhiajodpddfjelnfcdmdkac` (derived from the Chrome Web Store public key) has been added alongside the local unpacked ID in `app/native-server/src/cli-setup.ts` (`allowed_origins`).
 2. **MV3 Remote Code (`Blue Argon`) & Off-Store Update Hardening (CLEARED):**
    - Built via `BROWSERPAW_CWS_BUILD=1` (`node scripts/pack-cws.mjs`): dead-code elimination removes `executeViaScripting` (`new Function` / `Function` = **0 hits**) and removes the popup's GitHub Releases update fetcher (**0 off-store update requests**, relying exclusively on Chrome Web Store automatic updates).

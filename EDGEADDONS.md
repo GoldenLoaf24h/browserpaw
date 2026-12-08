@@ -1,8 +1,10 @@
 # Microsoft Edge Add-ons Listing — BrowserPaw
 
 > - Last Updated: 2026-12-08
-> - Target Version: `5.1.0` (Manifest V3)
-> - Store Package: `.artifacts/edge-addons/browserpaw-edge-addons-5.1.0.zip`
+> - Target Version: `5.2.0` (Manifest V3)
+> - Store Status: Published (`kicdjjpdheljnbcoepjpaaecjlinobfo`)
+> - Edge Add-ons URL: https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo
+> - Store Package: `.artifacts/edge-addons/browserpaw-edge-addons-5.2.0.zip`
 > - Build Command: `pnpm pack:edge` (or `node scripts/pack-edge.mjs`)
 
 ## Store Listing
@@ -58,7 +60,7 @@ BrowserPaw is open source under AGPL-3.0-or-later.
 Documentation & source: https://github.com/GoldenLoaf24h/browserpaw
 Bug reports & support: https://github.com/GoldenLoaf24h/browserpaw/issues
 
-Version 5.1.0 — Introduces the redesigned Settings Center with Overview Insights, interactive activity charts, a Self-Learning workbench, real-time Popup/Options synchronization, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, curated read-only Marketplace, backup import/export, and local diagnostics.
+Version 5.2.0 — Security hardening across CDP execution (`DOM.setFileInputFiles`, `Network.getCookies`, `Fetch.*`, `Runtime.evaluate`), Native Host agent-control fail-closed enforcement, unified SSRF/Fake-IP protection, stricter CDP/DOM TypeScript typing, and modular Options Center architecture alongside Overview Insights, interactive activity charts, Self-Learning, Persistent Pause, Site Policy, Marketplace, Backup, and Diagnostics.
 ```
 
 **Primary Category** [REQUIRED]
@@ -199,9 +201,10 @@ BrowserPaw is an open-source, local-first bridge connecting Microsoft Edge to a 
 
 ## Version History
 
-| Version | Date       | Changes                                                                                                                                                                                                                                                                                             | Status |
-| ------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
-| `5.1.0` | 2026-12-08 | Initial Microsoft Edge Add-ons submission candidate: redesigned Settings Center, interactive Overview charts, Self-Learning workbench, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, curated read-only Marketplace, Backup/Diagnostics, and live Popup/Options sync. | Draft  |
+| Version | Date       | Changes                                                                                                                                                                                                                                                                                                                     | Status    |
+| ------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `5.2.0` | 2026-12-08 | Security hardening (`DOM.setFileInputFiles`, `Network.getCookies`, `Fetch.*`, `Runtime.evaluate`, fail-closed policy/agent-control), modular Options Center components, and stronger CDP/DOM protocol typing.                                                                                                               | Staged    |
+| `5.1.0` | 2026-12-08 | Initial Microsoft Edge Add-ons release (`kicdjjpdheljnbcoepjpaaecjlinobfo`): redesigned Settings Center, interactive Overview charts, Self-Learning workbench, Guided Welcome Assistant, Persistent Pause, Site Policy allowlist/blocklist, curated read-only Marketplace, Backup/Diagnostics, and live Popup/Options sync. | Published |
 
 ## Review Notes & Pre-Submission Audit
 

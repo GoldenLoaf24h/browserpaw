@@ -3,6 +3,7 @@ import {
   bookmarkDuplicates,
   bookmarksTool,
   cookiesTool,
+  downloadsTool,
   historyTool,
   storageTool,
 } from '../entrypoints/background/tools/browser/browser-data';
@@ -74,6 +75,51 @@ describe('browser data tools', () => {
       { name: 'login', domain: 'example.com' },
     ]);
   });
+
+  it.each([
+    ['history', historyTool, { action: 'search' }, 'chrome.history', 'history'],
+    ['bookmarks', bookmarksTool, { action: 'tree' }, 'chrome.bookmarks', 'bookmarks'],
+    ['downloads', downloadsTool, { action: 'list' }, 'chrome.downloads', 'downloads'],
+    ['cookies', cookiesTool, { action: 'list' }, 'chrome.cookies', 'cookies'],
+  ])(
+    'returns a structured error when the %s API is unavailable',
+    async (_name, tool, args, api, permission) => {
+      vi.stubGlobal('chrome', {});
+      const response = await tool.execute(args as never);
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toMatchObject({
+        success: false,
+        code: 'browser_permission_missing',
+        api,
+        permission,
+      });
+      expect(String((response.content[0] as { text?: string }).text)).toContain(
+        'BrowserPaw extension settings',
+      );
+    },
+  );
+
+  it.each([
+    ['history', historyTool, { action: 'search' }, 'chrome.history', 'history'],
+    ['bookmarks', bookmarksTool, { action: 'tree' }, 'chrome.bookmarks', 'bookmarks'],
+    ['downloads', downloadsTool, { action: 'list' }, 'chrome.downloads', 'downloads'],
+    ['cookies', cookiesTool, { action: 'list' }, 'chrome.cookies', 'cookies'],
+  ])(
+    'returns a structured error when the %s permission is explicitly denied',
+    async (name, tool, args, api, permission) => {
+      const contains = vi.fn().mockResolvedValue(false);
+      vi.stubGlobal('chrome', { [name]: {}, permissions: { contains } });
+      const response = await tool.execute(args as never);
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toMatchObject({
+        success: false,
+        code: 'browser_permission_missing',
+        api,
+        permission,
+      });
+      expect(contains).toHaveBeenCalledWith({ permissions: [permission] });
+    },
+  );
 
   it('binds storage to a specific main document', async () => {
     const executeScript = vi.fn().mockResolvedValue([{ result: { key: 'name', value: 'value' } }]);

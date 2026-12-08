@@ -360,6 +360,7 @@ describe('Phase 2: Extension security hardening & MV3 SW resilience', () => {
       'Browser.setDownloadBehavior',
       'Page.setDownloadBehavior',
       'Target.disposeBrowserContext',
+      'DOM.setFileInputFiles',
     ];
 
     it('tests every entry in BLOCKED_CDP_METHODS', () => {

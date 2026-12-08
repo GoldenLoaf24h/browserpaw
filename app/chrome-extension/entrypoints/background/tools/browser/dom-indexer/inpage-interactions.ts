@@ -1,7 +1,12 @@
 import { composedClosest, composedContains, composedParent, isCustomElement } from './composed-dom';
 import { getDeepActiveElement } from './composed-focus';
 import { querySelectorAllDeep } from './deep-query';
-import { actionPointForElement, extractElementLocationDetails } from './element-location';
+import {
+  INSTANT_SCROLL_BEHAVIOR,
+  actionPointForElement,
+  elementStateProbe,
+  extractElementLocationDetails,
+} from './element-location';
 import { getFrameViewportOffset } from './frame-offset';
 import {
   derefElement,
@@ -25,6 +30,28 @@ import {
 import { isClippedOutOfView } from './viewport-clipping';
 
 export { isClippedOutOfView } from './viewport-clipping';
+
+type ElementCoordinates = ReturnType<typeof extractElementLocationDetails> & {
+  isSelectOption?: boolean;
+  semanticRef?: string;
+};
+
+interface DeliveryProbeHit {
+  type: string;
+  isTrusted: boolean;
+  target?: string;
+}
+
+interface DeliveryProbe {
+  events: string[];
+  hits: DeliveryProbeHit[];
+  armed: boolean;
+  remove: () => void;
+}
+
+type GlobalWithDeliveryProbe = typeof globalThis & {
+  __MCP_DELIVERY_PROBE__?: DeliveryProbe;
+};
 
 /**
  * Retrieve element coordinates and info for native CDP interaction.
@@ -78,7 +105,7 @@ export function inPageGetElementCoordinates(refOrIndex: number | string): {
     };
   }
 
-  const details: any = extractElementLocationDetails(el);
+  const details: ElementCoordinates = extractElementLocationDetails(el);
   if (el instanceof HTMLOptionElement || el.tagName.toLowerCase() === 'option') {
     details.isSelectOption = true;
   }
@@ -108,18 +135,19 @@ function getActionableBlockReason(
   const isOption = el instanceof HTMLOptionElement || el.tagName.toLowerCase() === 'option';
   const isHover = action === 'hover' || action === 'mouse_move';
   const isFill = action === 'fill' || action === 'type' || action === 'clear';
+  const state = elementStateProbe(el);
 
   // 1. Disabled (hover allows disabled for tooltips)
   if (!isHover) {
     try {
-      if (el.matches?.(':disabled') || (el as any).disabled === true) return 'disabled';
+      if (el.matches?.(':disabled') || state.disabled === true) return 'disabled';
     } catch {
-      if ((el as any).disabled === true || el.hasAttribute('disabled')) return 'disabled';
+      if (state.disabled === true || el.hasAttribute('disabled')) return 'disabled';
     }
   }
 
   // 2. Readonly for fill actions
-  if (isFill && ((el as any).readOnly === true || el.hasAttribute('readonly'))) {
+  if (isFill && (state.readOnly === true || el.hasAttribute('readonly'))) {
     return 'readonly';
   }
 
@@ -134,9 +162,10 @@ function getActionableBlockReason(
 
   // 4. Single composed ancestor pass: inert, aria-disabled, display:none, hidden attribute
   for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
-    if ((cur as any).inert === true || cur.hasAttribute('inert')) return 'inert';
+    const curState = elementStateProbe(cur);
+    if (curState.inert === true || cur.hasAttribute('inert')) return 'inert';
     if (!isHover && cur.getAttribute('aria-disabled') === 'true') return 'aria-disabled';
-    if ((cur as any).hidden === true || cur.hasAttribute('hidden')) return 'hidden';
+    if (curState.hidden === true || cur.hasAttribute('hidden')) return 'hidden';
     if (typeof win.getComputedStyle === 'function') {
       try {
         if (win.getComputedStyle(cur).display === 'none') return 'hidden';
@@ -163,7 +192,7 @@ function waitForNextTick(): Promise<'raf' | 'timer'> {
       return;
     }
     let settled = false;
-    let timerId: any = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
     const rafId = requestAnimationFrame(() => {
       if (!settled) {
         settled = true;
@@ -393,7 +422,7 @@ export function inPageSnapCoordinate(
             : undefined;
         const borderLeft = parseFloat(frameStyle?.borderLeftWidth || '0') || 0;
         const borderTop = parseFloat(frameStyle?.borderTopWidth || '0') || 0;
-        const zoom = parseFloat((frameStyle as any)?.zoom || '1') || 1;
+        const zoom = parseFloat(frameStyle?.zoom || '1') || 1;
         frameOffsetX += (frameRect.left + borderLeft) / zoom;
         frameOffsetY += (frameRect.top + borderTop) / zoom;
         curWin = curWin.parent;
@@ -490,13 +519,13 @@ export function inPageSnapCoordinate(
       /^(button|link|checkbox|radio|menuitem|tab|switch|option|combobox|treeitem)$/.test(role)
     )
       return true;
-    if (el.hasAttribute('onclick') || el.hasAttribute('data-action') || (el as any).onclick)
-      return true;
+    const state = elementStateProbe(el);
+    if (el.hasAttribute('onclick') || el.hasAttribute('data-action') || state.onclick) return true;
     const tabIndex =
       typeof (el as HTMLElement).tabIndex === 'number' ? (el as HTMLElement).tabIndex : -1;
     if (tabIndex >= 0) return true;
-    if (tag === 'svg' || (el as any).ownerSVGElement) {
-      const svgRoot = tag === 'svg' ? el : (el as any).ownerSVGElement;
+    if (tag === 'svg' || state.ownerSVGElement) {
+      const svgRoot = tag === 'svg' ? el : state.ownerSVGElement;
       if (svgRoot && (svgRoot.hasAttribute('onclick') || svgRoot.getAttribute('role') === 'button'))
         return true;
     }
@@ -631,11 +660,11 @@ export function inPageSnapCoordinate(
         bestRect.left < 0 ||
         bestRect.right > curVw
       ) {
-        if (typeof (bestEl as any).scrollIntoView === 'function') {
-          (bestEl as any).scrollIntoView({
+        if (typeof bestEl.scrollIntoView === 'function') {
+          bestEl.scrollIntoView({
             block: 'center',
             inline: 'center',
-            behavior: 'instant',
+            behavior: INSTANT_SCROLL_BEHAVIOR,
           });
           bestRect = bestEl.getBoundingClientRect();
         }
@@ -692,19 +721,19 @@ export function inPageSnapCoordinate(
 // Returns a marker because executeInPage's retrieve protocol throws on
 // undefined returns (its undefined sentinel means 'entrypoint vanished').
 export function inPageArmDeliveryProbe(events: string[]): { armed: true } {
-  const g = globalThis as any;
+  const g = globalThis as GlobalWithDeliveryProbe;
   const prev = g.__MCP_DELIVERY_PROBE__;
   if (prev && typeof prev.remove === 'function') {
     try {
       prev.remove();
     } catch {}
   }
-  const probe: any = { events, hits: [], armed: true, remove: () => {} };
+  const probe: DeliveryProbe = { events, hits: [], armed: true, remove: () => {} };
   const listener = (e: Event) => {
     if (!probe.armed) return;
     probe.hits.push({
       type: e.type,
-      isTrusted: (e as any).isTrusted === true,
+      isTrusted: e.isTrusted === true,
       target: (e.target as Element | null | undefined)?.tagName?.toLowerCase?.(),
     });
     if (probe.hits.length > 8) probe.hits.shift();
@@ -723,10 +752,10 @@ export function inPageArmDeliveryProbe(events: string[]): { armed: true } {
 
 export function inPageReadDeliveryProbe(disarm?: boolean): {
   delivered: boolean;
-  hits: any[];
+  hits: DeliveryProbeHit[];
   missing?: boolean;
 } {
-  const probe = (globalThis as any).__MCP_DELIVERY_PROBE__;
+  const probe = (globalThis as GlobalWithDeliveryProbe).__MCP_DELIVERY_PROBE__;
   if (!probe) return { delivered: false, hits: [], missing: true };
   const hits = probe.hits.slice();
   if (disarm !== false) {
@@ -776,7 +805,11 @@ export function inPageGetIndexCropRect(
   }
 
   try {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
+    el.scrollIntoView({
+      block: 'center',
+      inline: 'center',
+      behavior: INSTANT_SCROLL_BEHAVIOR,
+    });
   } catch {}
 
   const rawRect = el.getBoundingClientRect();
@@ -897,7 +930,11 @@ export function inPageFocusIndex(index: number): {
   }
 
   try {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
+    el.scrollIntoView({
+      block: 'center',
+      inline: 'center',
+      behavior: INSTANT_SCROLL_BEHAVIOR,
+    });
   } catch {}
 
   const htmlEl = el as HTMLElement;
@@ -949,7 +986,11 @@ export function inPageInteractIndex(
   }
 
   try {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
+    el.scrollIntoView({
+      block: 'center',
+      inline: 'center',
+      behavior: INSTANT_SCROLL_BEHAVIOR,
+    });
   } catch {}
 
   const text = ((el as HTMLElement).innerText || el.textContent || '').trim().slice(0, 100);
@@ -1082,7 +1123,11 @@ export function inPagePrepareAppend(refOrIndex: number | string): {
   }
 
   try {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
+    el.scrollIntoView({
+      block: 'center',
+      inline: 'center',
+      behavior: INSTANT_SCROLL_BEHAVIOR,
+    });
   } catch {}
 
   const editTarget = resolveEditableTextTarget(el);
@@ -1267,7 +1312,11 @@ export function inPageFillIndex(
   const isCheckable = isNativeCheckable(el);
   if (!isCheckable && !(el instanceof HTMLSelectElement)) {
     try {
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
+      el.scrollIntoView({
+        block: 'center',
+        inline: 'center',
+        behavior: INSTANT_SCROLL_BEHAVIOR,
+      });
     } catch {}
     if (typeof (el as HTMLElement).focus === 'function') (el as HTMLElement).focus();
     if (!el.isConnected || el.ownerDocument !== document) {
@@ -1288,7 +1337,7 @@ export function inPageFillIndex(
     expectedAfterFill = `${prepared.currentValue}${textToFill}`;
   }
 
-  const getNativeSetter = (element: any, prop: string) => {
+  const getNativeSetter = (element: object, prop: string) => {
     let proto = Object.getPrototypeOf(element);
     while (proto) {
       const desc = Object.getOwnPropertyDescriptor(proto, prop);
@@ -1532,7 +1581,7 @@ export function inPageFillIndex(
     }
     editTarget.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   } else {
-    (el as any).value = textToFill;
+    elementStateProbe(el).value = textToFill;
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   }

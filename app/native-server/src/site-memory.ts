@@ -4,13 +4,7 @@ import path from 'node:path';
 import { isPrivateOrLoopbackIp } from 'chrome-mcp-shared';
 import { browserPawHome } from './learned-recipes';
 import { normalizeThrottleHost } from './webfetch/throttle-registry';
-
-const { acquireLock, assertNoLinks, atomicWrite, ensureDirectory } = require('./cli-files.cjs') as {
-  acquireLock(target: string, options?: { timeoutMs?: number; retryDelayMs?: number }): () => void;
-  assertNoLinks(target: string): void;
-  atomicWrite(target: string, data: string): void;
-  ensureDirectory(target: string): void;
-};
+import { acquireLock, assertNoLinks, atomicWrite, ensureDirectory } from './cli-files';
 
 export const SITE_MEMORY_VERSION = 1 as const;
 export const SITE_MEMORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;

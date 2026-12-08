@@ -8,7 +8,7 @@ import {
   cleanDistDir,
   copyRecipeDataFiles,
   copyPortableSkill,
-  copyCliClientFiles,
+  verifyBuiltCliFiles,
 } from './build';
 
 const EXPECTED_BUNDLED_RECIPES = [
@@ -36,17 +36,15 @@ const EXPECTED_BUNDLED_RECIPES = [
 ];
 
 describe('QUAL-01: build script fail-fast verification', () => {
-  it('copies the shared CLI modules into the Native distribution', () => {
+  it('verifies the compiled CLI module exists in the Native distribution', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-build-test-'));
     try {
-      const source = path.resolve(__dirname, '..');
-      copyCliClientFiles(source, tmpDir);
-      for (const name of ['cli-files.cjs']) {
-        expect(fs.readFileSync(path.join(tmpDir, name)).toString()).toBe(
-          fs.readFileSync(path.join(source, name)).toString(),
-        );
-      }
-      expect(() => copyCliClientFiles(tmpDir, path.join(tmpDir, 'missing'))).toThrow();
+      expect(() => verifyBuiltCliFiles(tmpDir)).toThrow(/required cli module missing/i);
+      fs.writeFileSync(path.join(tmpDir, 'cli-files.cjs'), 'module.exports = {};\n');
+      expect(() => verifyBuiltCliFiles(tmpDir)).not.toThrow();
+      fs.rmSync(path.join(tmpDir, 'cli-files.cjs'));
+      fs.mkdirSync(path.join(tmpDir, 'cli-files.cjs'));
+      expect(() => verifyBuiltCliFiles(tmpDir)).toThrow(/required cli module missing/i);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

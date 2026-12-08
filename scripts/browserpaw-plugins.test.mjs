@@ -133,6 +133,14 @@ test('dsh-browserpaw apply registers read-only runtime skill and surfaces ~/.bro
     });
     assert.match(note, /node "\/opt\/dsh\/node_modules\/browserpaw\/dist\/v5\/cli\.cjs"/);
     assert.match(note, /Invoke the plugin-bundled CLI via/);
+    assert.match(
+      note,
+      /chromewebstore\.google\.com\/detail\/browserpaw\/kdghgnagnmhiajodpddfjelnfcdmdkac/,
+    );
+    assert.match(
+      note,
+      /microsoftedge\.microsoft\.com\/addons\/detail\/browserpaw\/kicdjjpdheljnbcoepjpaaecjlinobfo/,
+    );
     const table = buildLearnedWorkflowsSection(readDshLearnedWorkflows(tempHome));
     assert.match(table, /Active workflow hints/);
     assert.match(table, /x-search-thread/);
@@ -277,6 +285,14 @@ test('claude plugin has SessionStart hook without top-level bin/ and emits valid
       missing.hookSpecificOutput.additionalContext.includes(
         `npm install -g browserpaw@${rootManifest.version}`,
       ),
+    );
+    assert.match(
+      missing.hookSpecificOutput.additionalContext,
+      /chromewebstore\.google\.com\/detail\/browserpaw\/kdghgnagnmhiajodpddfjelnfcdmdkac/,
+    );
+    assert.match(
+      missing.hookSpecificOutput.additionalContext,
+      /microsoftedge\.microsoft\.com\/addons\/detail\/browserpaw\/kicdjjpdheljnbcoepjpaaecjlinobfo/,
     );
 
     const isolatedPlugin = path.join(tempRoot, 'standalone-plugin');

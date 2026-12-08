@@ -7,6 +7,7 @@ import * as http from 'http';
 import * as https from 'https';
 
 import * as dns from 'dns';
+import { isPrivateOrLoopbackIp, isPublicHostnameForFakeIp } from 'chrome-mcp-shared';
 import { FileLeaseStore } from './file-lease-store';
 
 /**
@@ -30,180 +31,13 @@ function comparablePath(value: string): string {
 }
 
 /**
- * Parses IPv6 address into 8 16-bit numeric blocks, supporting compression (::)
- * and embedded IPv4 notations (::ffff:127.0.0.1 or ::ffff:7f00:1).
- */
-function parseIpv6Blocks(ip: string): number[] | null {
-  const norm = ip.toLowerCase();
-  const doubleColon = norm.indexOf('::');
-  const leftParts =
-    doubleColon !== -1 ? norm.slice(0, doubleColon).split(':').filter(Boolean) : norm.split(':');
-  const rightParts =
-    doubleColon !== -1
-      ? norm
-          .slice(doubleColon + 2)
-          .split(':')
-          .filter(Boolean)
-      : [];
-
-  // Handle embedded IPv4 (e.g., ::ffff:127.0.0.1)
-  const lastPart =
-    rightParts.length > 0 ? rightParts[rightParts.length - 1] : leftParts[leftParts.length - 1];
-  let embeddedV4: number[] | null = null;
-  if (lastPart && lastPart.includes('.')) {
-    if (net.isIPv4(lastPart)) {
-      const v4Bytes = lastPart.split('.').map((p) => Number.parseInt(p, 10));
-      embeddedV4 = [(v4Bytes[0] << 8) | v4Bytes[1], (v4Bytes[2] << 8) | v4Bytes[3]];
-      if (rightParts.length > 0) rightParts.pop();
-      else leftParts.pop();
-    } else {
-      return null;
-    }
-  }
-
-  const leftNums = leftParts.map((p) => Number.parseInt(p, 16));
-  const rightNums = rightParts.map((p) => Number.parseInt(p, 16));
-  if (leftNums.some(isNaN) || rightNums.some(isNaN)) return null;
-  if (embeddedV4) rightNums.push(...embeddedV4);
-
-  const missing = 8 - (leftNums.length + rightNums.length);
-  if (missing < 0) return null;
-  if (doubleColon === -1 && missing !== 0) return null;
-  const middle = new Array(missing).fill(0);
-  return [...leftNums, ...middle, ...rightNums];
-}
-
-/**
  * Check whether an IP string belongs to private, loopback, or link-local ranges.
  */
-export function isPrivateOrBlockedIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
-    if (parts.length !== 4 || parts.some(isNaN)) return true;
-
-    // 0.0.0.0/8 (Current network)
-    if (parts[0] === 0) return true;
-    // 10.0.0.0/8 (Private RFC 1918)
-    if (parts[0] === 10) return true;
-    // 100.64.0.0/10 (Shared Address Space / CGNAT RFC 6598)
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-    // 127.0.0.0/8 (Loopback)
-    if (parts[0] === 127) return true;
-    // 169.254.0.0/16 (Link-Local & Cloud Metadata e.g. 169.254.169.254)
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    // 172.16.0.0/12 (Private RFC 1918)
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    // 192.0.0.0/24 (IETF Protocol Assignments)
-    if (parts[0] === 192 && parts[1] === 0 && parts[2] === 0) return true;
-    // 192.0.2.0/24 (TEST-NET-1)
-    if (parts[0] === 192 && parts[1] === 0 && parts[2] === 2) return true;
-    // 192.168.0.0/16 (Private RFC 1918)
-    if (parts[0] === 192 && parts[1] === 168) return true;
-    // 198.18.0.0/15 (Network Benchmark Tests)
-    if (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) return true;
-    // 198.51.100.0/24 (TEST-NET-2)
-    if (parts[0] === 198 && parts[1] === 51 && parts[2] === 100) return true;
-    // 203.0.113.0/24 (TEST-NET-3)
-    if (parts[0] === 203 && parts[1] === 0 && parts[2] === 113) return true;
-    // 224.0.0.0/4 (Multicast/Reserved 224-255, including broadcast)
-    if (parts[0] >= 224) return true;
-
-    return false;
-  }
-
-  if (net.isIPv6(ip)) {
-    const blocks = parseIpv6Blocks(ip);
-    if (!blocks) return true; // Malformed IPv6 representation: fail-safe block
-
-    // Unspecified :: (all 0)
-    if (blocks.every((b) => b === 0)) return true;
-
-    // Loopback ::1
-    if (blocks.every((b, i) => (i === 7 ? b === 1 : b === 0))) return true;
-
-    // IPv4-mapped IPv6 (::ffff:w.x.y.z or ::ffff:hex:hex)
-    if (
-      blocks[0] === 0 &&
-      blocks[1] === 0 &&
-      blocks[2] === 0 &&
-      blocks[3] === 0 &&
-      blocks[4] === 0 &&
-      blocks[5] === 0xffff
-    ) {
-      const v4 = `${(blocks[6] >> 8) & 0xff}.${blocks[6] & 0xff}.${(blocks[7] >> 8) & 0xff}.${blocks[7] & 0xff}`;
-      return isPrivateOrBlockedIp(v4);
-    }
-
-    // IPv4-compatible ::a.b.c.d (deprecated ::/96) - common SSRF bypass form
-    if (
-      blocks[0] === 0 &&
-      blocks[1] === 0 &&
-      blocks[2] === 0 &&
-      blocks[3] === 0 &&
-      blocks[4] === 0 &&
-      blocks[5] === 0
-    ) {
-      return true;
-    }
-
-    // IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0/96)
-    if (
-      blocks[0] === 0 &&
-      blocks[1] === 0 &&
-      blocks[2] === 0 &&
-      blocks[3] === 0 &&
-      blocks[4] === 0xffff &&
-      blocks[5] === 0
-    ) {
-      return true;
-    }
-
-    // NAT64 well-known prefix 64:ff9b::/96
-    if (
-      blocks[0] === 0x0064 &&
-      blocks[1] === 0xff9b &&
-      blocks[2] === 0 &&
-      blocks[3] === 0 &&
-      blocks[4] === 0 &&
-      blocks[5] === 0
-    ) {
-      return true;
-    }
-
-    // NAT64 local-use prefix 64:ff9b:1::/48
-    if (blocks[0] === 0x0064 && blocks[1] === 0xff9b && blocks[2] === 1) return true;
-
-    // Site-local unicast fec0::/10 (deprecated RFC 3879)
-    if ((blocks[0] & 0xffc0) === 0xfec0) return true;
-
-    // 6to4 encapsulation (2002::/16) - embeds IPv4 in blocks 1 and 2
-    if (blocks[0] === 0x2002) {
-      const v4 = `${(blocks[1] >> 8) & 0xff}.${blocks[1] & 0xff}.${(blocks[2] >> 8) & 0xff}.${blocks[2] & 0xff}`;
-      if (isPrivateOrBlockedIp(v4)) return true;
-    }
-
-    // Unique local address fc00::/7 (0xfc00 - 0xfdff)
-    if ((blocks[0] & 0xfe00) === 0xfc00) return true;
-
-    // Link-local unicast fe80::/10 (0xfe80 - 0xfebf)
-    if ((blocks[0] & 0xffc0) === 0xfe80) return true;
-
-    // Discard-only 100::/64 (RFC 6666)
-    if (blocks[0] === 0x0100 && blocks[1] === 0 && blocks[2] === 0 && blocks[3] === 0) return true;
-
-    // Teredo tunneling 2001:0::/32 (RFC 4380)
-    if (blocks[0] === 0x2001 && blocks[1] === 0x0000) return true;
-
-    // Documentation 2001:db8::/32 (RFC 3849)
-    if (blocks[0] === 0x2001 && blocks[1] === 0x0db8) return true;
-
-    // Multicast ff00::/8
-    if ((blocks[0] & 0xff00) === 0xff00) return true;
-
-    return false;
-  }
-
-  return false;
+export function isPrivateOrBlockedIp(
+  ip: string,
+  options?: { allowBenchmarkRange?: boolean },
+): boolean {
+  return isPrivateOrLoopbackIp(ip, options);
 }
 
 /**
@@ -231,8 +65,10 @@ export function assertSafeUrl(fileUrl: string): URL {
     cleanHost === 'localhost' ||
     cleanHost.endsWith('.localhost') ||
     cleanHost.endsWith('.local') ||
+    cleanHost.endsWith('.localdomain') ||
     cleanHost.endsWith('.internal') ||
-    cleanHost.endsWith('.localdomain')
+    cleanHost.endsWith('.lan') ||
+    cleanHost.endsWith('.home.arpa')
   ) {
     throw new Error(`SSRF Protection: Access to local domain '${hostname}' is forbidden.`);
   }
@@ -258,8 +94,11 @@ export async function assertSafeUrlAsync(fileUrl: string): Promise<URL> {
   if (!net.isIP(cleanHost)) {
     try {
       const addresses = await dns.promises.lookup(cleanHost, { all: true });
+      const allowBenchmarkRange = isPublicHostnameForFakeIp(cleanHost, {
+        strictBenchmarkIp: process.env.BROWSERPAW_STRICT_BENCHMARK_IP === '1',
+      });
       for (const record of addresses) {
-        if (isPrivateOrBlockedIp(record.address)) {
+        if (isPrivateOrBlockedIp(record.address, { allowBenchmarkRange })) {
           throw new Error(
             `SSRF Protection: Hostname '${cleanHost}' resolves to private/internal IP address '${record.address}'.`,
           );
@@ -281,36 +120,87 @@ export async function assertSafeUrlAsync(fileUrl: string): Promise<URL> {
  */
 export const MAX_DOWNLOAD_SIZE = 50 * 1024 * 1024;
 
-const SENSITIVE_PATH_PATTERN =
-  /([/\\])(\.ssh|\.aws|\.gnupg|\.config|\.chrome-mcp|\.browserpaw|\.env)(?:[/\\]|$|\.)/i;
+const SENSITIVE_PATH_ERROR = 'Access to sensitive directories is prohibited';
+const SYMLINK_PATH_ERROR = 'Access to symlinked paths is prohibited';
+const SENSITIVE_PATH_PATTERN = new RegExp(
+  [
+    String.raw`[/\\](?:\.ssh|\.aws|\.gnupg|\.config|\.chrome-mcp|\.browserpaw|\.kube|\.docker|\.env|\.npmrc|\.netrc|\.pypirc|\.git-credentials)(?:[/\\]|$|\.)`,
+    String.raw`[/\\]\.config[/\\]gcloud(?:[/\\]|$)`,
+    String.raw`[/\\]appdata[/\\]roaming[/\\]gcloud(?:[/\\]|$)`,
+    String.raw`[/\\]\.gcloud(?:[/\\]|$)`,
+    String.raw`[/\\]library[/\\]keychains[/\\]`,
+    String.raw`[/\\]library[/\\]application support[/\\]firefox[/\\]profiles[/\\]`,
+    String.raw`[/\\]appdata[/\\]roaming[/\\]mozilla[/\\]firefox[/\\]profiles[/\\]`,
+    String.raw`^\/etc\/shadow(?:\/|$)`,
+    String.raw`^\/proc\/[^/]+\/environ(?:\/|$)`,
+    String.raw`[/\\]snap[/\\]chromium[/\\]common[/\\]chromium[/\\]`,
+    String.raw`[/\\]\.var[/\\]app[/\\][^/\\]+[/\\]config[/\\]`,
+  ].join('|'),
+  'i',
+);
 const BROWSER_PROFILE_ROOT =
   /\/(?:appdata\/local\/(?:google\/chrome(?: beta| dev| sxs)?|chromium|microsoft\/edge(?: beta| dev| sxs)?|bravesoftware\/brave-browser(?:-beta|-nightly)?|vivaldi)\/user data|library\/application support\/(?:google\/chrome(?: beta| dev| canary)?|chromium|microsoft edge(?: beta| dev| canary)?|bravesoftware\/brave-browser(?:-beta|-nightly)?|vivaldi))\//i;
 const BROWSER_CREDENTIAL_FILE =
   /\/(?:local state|login data(?: for account)?|cookies|web data)(?:-(?:journal|wal|shm))?$/i;
 
+function sensitivePathVariants(candidatePath: string): string[] {
+  const normalized = path.posix.normalize(candidatePath.replace(/\\/g, '/'));
+  const variants = [normalized];
+  const withoutDrive = normalized.replace(/^[a-z]:\//i, '/');
+  if (withoutDrive !== normalized) variants.push(withoutDrive);
+  return variants;
+}
+
 export function isSensitivePath(candidatePath: string): boolean {
   if (!candidatePath) return false;
-  const normalized = path.posix.normalize(candidatePath.replace(/\\/g, '/'));
-  return (
-    SENSITIVE_PATH_PATTERN.test(normalized) ||
-    (BROWSER_PROFILE_ROOT.test(normalized) && BROWSER_CREDENTIAL_FILE.test(normalized))
+  return sensitivePathVariants(candidatePath).some(
+    (normalized) =>
+      SENSITIVE_PATH_PATTERN.test(normalized) ||
+      (BROWSER_PROFILE_ROOT.test(normalized) && BROWSER_CREDENTIAL_FILE.test(normalized)),
   );
+}
+
+function lstatIfExists(target: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw error;
+  }
 }
 
 export function assertNotSensitivePath(candidatePath: string): void {
   const resolved = path.resolve(candidatePath);
   if (isSensitivePath(resolved)) {
-    throw new Error('Access to sensitive directories is prohibited');
+    throw new Error(SENSITIVE_PATH_ERROR);
   }
 
-  let canonical: string | null = null;
-  try {
-    canonical = fs.realpathSync(resolved);
-  } catch {
-    // Best-effort resolution: missing or unreadable paths fall through to the caller's own checks
+  let existing = resolved;
+  let existingStats = lstatIfExists(existing);
+  if (existingStats?.isSymbolicLink()) {
+    throw new Error(SYMLINK_PATH_ERROR);
   }
-  if (canonical && isSensitivePath(canonical)) {
-    throw new Error('Access to sensitive directories is prohibited');
+
+  const nonExistentTail: string[] = [];
+  while (!existingStats) {
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    nonExistentTail.unshift(path.basename(existing));
+    existing = parent;
+    existingStats = lstatIfExists(existing);
+  }
+
+  let canonicalBase = existing;
+  try {
+    canonicalBase = fs.realpathSync(existing);
+  } catch {
+    // Best-effort resolution: unreadable paths fall through to the caller's own checks.
+  }
+  const canonicalResolved =
+    nonExistentTail.length > 0 ? path.join(canonicalBase, ...nonExistentTail) : canonicalBase;
+  if (isSensitivePath(canonicalResolved)) {
+    throw new Error(SENSITIVE_PATH_ERROR);
   }
 }
 
@@ -339,8 +229,10 @@ export function safeLookup(
     cleanHost === 'localhost' ||
     cleanHost.endsWith('.localhost') ||
     cleanHost.endsWith('.local') ||
+    cleanHost.endsWith('.localdomain') ||
     cleanHost.endsWith('.internal') ||
-    cleanHost.endsWith('.localdomain')
+    cleanHost.endsWith('.lan') ||
+    cleanHost.endsWith('.home.arpa')
   ) {
     cb(
       new Error(`SSRF Protection: Access to local domain '${hostname}' is forbidden.`),
@@ -372,9 +264,12 @@ export function safeLookup(
       cb(notFoundErr, '' as any, 4);
       return;
     }
+    const allowBenchmarkRange = isPublicHostnameForFakeIp(cleanHost, {
+      strictBenchmarkIp: process.env.BROWSERPAW_STRICT_BENCHMARK_IP === '1',
+    });
     for (const record of records) {
       const addr = typeof record === 'string' ? record : record?.address;
-      if (!addr || isPrivateOrBlockedIp(addr)) {
+      if (!addr || isPrivateOrBlockedIp(addr, { allowBenchmarkRange })) {
         cb(
           new Error(
             `SSRF Protection: Hostname '${hostname}' resolves to private/internal IP address '${addr || 'unknown'}'.`,

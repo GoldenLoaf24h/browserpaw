@@ -1,6 +1,6 @@
 # BrowserPaw Plugin for Hermes Agent
 
-Native Hermes Agent plugin for **BrowserPaw v5.1.1**. It bundles the read-only canonical BrowserPaw Agent Skill (`ctx.register_skill("browserpaw", ...)`) and exposes one unified `browserpaw` tool backed by the local `browserpaw` CLI — with zero MCP configuration, zero bridge tokens, and `MEDIA:<path>` screenshot output formatted for Hermes messaging gateways.
+Native Hermes Agent plugin for **BrowserPaw v5.2.0**. It bundles the read-only canonical BrowserPaw Agent Skill (`ctx.register_skill("browserpaw", ...)`) and exposes one unified `browserpaw` tool backed by the local `browserpaw` CLI — with zero MCP configuration, zero bridge tokens, and `MEDIA:<path>` screenshot output formatted for Hermes messaging gateways.
 
 ## Architecture & Separation
 

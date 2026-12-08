@@ -83,6 +83,16 @@ describe('BrowserPaw setup transaction', () => {
     );
   }
 
+  function useWin32() {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  }
+
+  function togglePathCase(value: string): string {
+    return value.replace(/[A-Za-z]/, (letter) =>
+      letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase(),
+    );
+  }
+
   beforeEach(() => {
     previousHome = process.env.BROWSERPAW_HOME;
     homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-setup-'));
@@ -525,6 +535,78 @@ describe('BrowserPaw setup transaction', () => {
     );
     const record = JSON.parse(fs.readFileSync(path.join(homeDir, 'installation.json'), 'utf8'));
     expect(record.browsers).toEqual([BrowserType.CHROME, BrowserType.CHROMIUM, BrowserType.EDGE]);
+  });
+
+  it('treats case variants as the same registration owner on win32 during setup', async () => {
+    useWin32();
+    await manageInstallation(
+      parseCommand(['setup', '--browser', 'chromium', '--no-skill']),
+      requestHost,
+    );
+    const manifestPath = path.join(homeDir, 'browsers', 'chromium.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { path: string };
+    expect(manifest.path.endsWith('run_host.bat')).toBe(true);
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({ ...manifest, path: togglePathCase(manifest.path) }),
+    );
+
+    await expect(
+      manageInstallation(
+        parseCommand(['setup', '--browser', 'chromium', '--no-skill']),
+        requestHost,
+      ),
+    ).resolves.toMatchObject({ installed: true });
+    expect(JSON.parse(fs.readFileSync(manifestPath, 'utf8')).path).toBe(manifest.path);
+  });
+
+  it('treats case variants as the same registration owner on win32 during uninstall', async () => {
+    useWin32();
+    await manageInstallation(
+      parseCommand(['setup', '--browser', 'chromium', '--no-skill']),
+      requestHost,
+    );
+    const manifestPath = path.join(homeDir, 'browsers', 'chromium.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { path: string };
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({ ...manifest, path: togglePathCase(manifest.path) }),
+    );
+
+    await manageInstallation(parseCommand(['uninstall']), requestHost);
+    expect(fs.existsSync(manifestPath)).toBe(false);
+  });
+
+  it('treats case variants as the same registration owner on win32 during doctor', async () => {
+    useWin32();
+    await manageInstallation(
+      parseCommand(['setup', '--browser', 'chromium', '--no-skill']),
+      requestHost,
+    );
+    const manifestPath = path.join(homeDir, 'browsers', 'chromium.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { path: string };
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({ ...manifest, path: togglePathCase(manifest.path) }),
+    );
+    mockRequestHost.mockResolvedValue(
+      Response.json({
+        connected: true,
+        extension: { manifestVersion: CURRENT_VERSION },
+      }),
+    );
+
+    const report = await manageInstallation(parseCommand(['doctor']), requestHost);
+    expect(report).toMatchObject({
+      registeredBrowsers: [
+        {
+          browser: BrowserType.CHROMIUM,
+          path: manifestPath,
+          registered: true,
+          errors: [],
+        },
+      ],
+    });
   });
 
   it('persists an Edge store extension ID across setup and doctor repairs', async () => {

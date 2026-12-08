@@ -28,6 +28,18 @@ describe('CdpExecuteTool (Industrial 1:1 Parity with Official CDP Engine)', () =
     expect((res.content[0] as any).text).toContain('method is required');
   });
 
+  it('blocks DOM.setFileInputFiles without a site policy and points to chrome_upload_file', async () => {
+    const res = await tool.execute({
+      tabId: 1,
+      method: 'DOM.setFileInputFiles',
+      params: { files: ['C:\\secret.txt'], nodeId: 1 },
+    });
+
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as any).text).toMatch(/chrome_upload_file.*browserpaw upload/i);
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+  });
+
   it('intercepts Target.getTargets and returns targetInfos directly from chrome.debugger', async () => {
     const res = await tool.execute({
       method: 'Target.getTargets',

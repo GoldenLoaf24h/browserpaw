@@ -127,6 +127,7 @@ export class Server {
   private stopping?: Promise<void>;
   private startAbort?: AbortController;
   private discoveryOwned = false;
+  private restarting = false;
   private buildFingerprint?: string;
   private extensionStatus?: ExtensionStatusProbe;
   private readonly requests = new Map<string, RequestState>();
@@ -282,6 +283,7 @@ export class Server {
       await run;
     } finally {
       if (this.stopping === run) this.stopping = undefined;
+      this.restarting = false;
     }
   }
 
@@ -403,7 +405,10 @@ export class Server {
     const allowedHosts = port === 80 ? ['127.0.0.1', '127.0.0.1:80'] : [`127.0.0.1:${port}`];
     if (!host || !allowedHosts.includes(host) || request.headers.origin)
       return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
-    if (request.method === 'GET' && request.url === '/ping')
+    if (request.method === 'GET' && request.url === '/ping') {
+      const fetchSite = request.headers['sec-fetch-site'];
+      if (fetchSite !== undefined && (Array.isArray(fetchSite) || fetchSite !== 'none'))
+        return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
       return send(reply, 200, {
         status: 'ok',
         service: 'browserpaw-native-host',
@@ -412,6 +417,7 @@ export class Server {
         instanceId: this.instanceId,
         pid: process.pid,
       });
+    }
     const token = request.headers['x-browserpaw-token'];
     if (typeof token !== 'string' || !isValidBridgeToken(token))
       return send(reply, 401, {
@@ -458,11 +464,17 @@ export class Server {
     }
     if (request.method !== 'POST') return send(reply, 404, { code: 'not_found' });
     if (request.url === '/v1/restart') {
+      if (this.restarting)
+        return send(reply, 409, {
+          code: 'restarting',
+          message: 'Native host is already restarting.',
+        });
       if (this.requests.size)
         return send(reply, 409, { message: 'Browser commands are in flight.' });
       const host = this.host;
       if (!host?.isConnected)
         return send(reply, 503, { message: 'Browser extension is disconnected.' });
+      this.restarting = true;
       reply.once('finish', () => {
         void host
           .sendRequestToExtensionAndWait({}, 'reload_extension', 2000)
@@ -477,6 +489,11 @@ export class Server {
     }
     if (request.url !== '/v1/run' && request.url !== '/v1/cancel')
       return send(reply, 404, { code: 'not_found' });
+    if (request.url === '/v1/run' && this.restarting)
+      return send(reply, 503, {
+        code: 'restarting',
+        message: 'Native host is restarting.',
+      });
     const { requestId, argv, input } = await readJsonBody(request);
     if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId))
       throw new CommandError('Expected a valid request ID.');

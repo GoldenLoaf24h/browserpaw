@@ -6,6 +6,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import {
   isCloudMetadataUrl,
   isPrivateOrLoopbackIp,
+  isPublicHostnameForFakeIp,
   isRestrictedChromeUrl,
   parseRetryAfterMs,
 } from 'chrome-mcp-shared';
@@ -27,12 +28,6 @@ export const CROSS_ORIGIN_ALLOWED_HEADERS = new Set([
   'cache-control',
   'pragma',
 ]);
-const LOCAL_HOSTNAME_SUFFIXES = ['.localhost', '.local', '.lan', '.internal', '.home.arpa'];
-
-function isPublicHostnameForFakeIp(hostname: string): boolean {
-  if (!hostname.includes('.')) return false;
-  return !LOCAL_HOSTNAME_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
-}
 
 export type WebfetchErrorCode =
   | 'INVALID_URL'
@@ -169,7 +164,9 @@ async function assertSafeUrl(
       'DNS_RESOLUTION',
     );
   }
-  const allowBenchmarkRange = isPublicHostnameForFakeIp(hostname);
+  const allowBenchmarkRange = isPublicHostnameForFakeIp(hostname, {
+    strictBenchmarkIp: process.env.BROWSERPAW_STRICT_BENCHMARK_IP === '1',
+  });
   for (const address of addresses) {
     if (isPrivateOrLoopbackIp(address.address, { allowBenchmarkRange })) {
       throw new WebfetchError(

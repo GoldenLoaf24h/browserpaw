@@ -1,6 +1,6 @@
 manifest_version: 1
 name: browserpaw
-version: '5.1.1'
+version: '5.2.0'
 description: 'BrowserPaw Chrome browser automation plugin for Hermes Agent, bundling the canonical Agent Skill and a unified browserpaw CLI tool with gateway media delivery.'
 author: GoldenLoaf24h
 license: AGPL-3.0-or-later

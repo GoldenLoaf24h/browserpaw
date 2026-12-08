@@ -4,13 +4,9 @@ import path from 'node:path';
 import type { NativePreferences } from 'chrome-mcp-shared';
 import { isPrivateOrBlockedIp } from './file-handler';
 import { browserPawHome } from './learned-recipes';
+import { ensureDirectory, atomicWrite } from './cli-files';
 
 const MAX_PREFERENCES_BYTES = 64 * 1024;
-
-const { ensureDirectory, atomicWrite } = require('./cli-files.cjs') as {
-  ensureDirectory(directory: string): void;
-  atomicWrite(target: string, data: string): void;
-};
 
 export const DEFAULT_NATIVE_PREFERENCES: NativePreferences = {
   pureCore: false,

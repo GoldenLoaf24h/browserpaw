@@ -10,7 +10,18 @@ const connectionSource = fs.readFileSync(
   path.resolve(popupDir, '../../common/connection-status.ts'),
   'utf8',
 );
-const optionsSource = fs.readFileSync(path.resolve(popupDir, '../options/App.vue'), 'utf8');
+const optionsDir = path.resolve(popupDir, '../options');
+const optionsSource = [
+  path.join(optionsDir, 'App.vue'),
+  path.join(optionsDir, 'composables/useOptionsCenter.ts'),
+  ...fs
+    .readdirSync(path.join(optionsDir, 'components'))
+    .filter((file) => file.endsWith('Tab.vue'))
+    .sort()
+    .map((file) => path.join(optionsDir, 'components', file)),
+]
+  .map((file) => fs.readFileSync(file, 'utf8'))
+  .join('\n');
 const i18nSource = fs.readFileSync(path.resolve(popupDir, '../../common/i18n.ts'), 'utf8');
 
 describe('Extension popup v5.1 contract', () => {

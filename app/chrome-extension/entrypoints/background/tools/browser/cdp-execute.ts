@@ -17,6 +17,12 @@ interface SpecificTargetLease {
 const specificTargetLeases = new Map<string, SpecificTargetLease>();
 const specificTargetQueues = new Map<string, Promise<void>>();
 
+interface CdpPolicyContext {
+  active: boolean;
+  sitePolicy?: AgentSitePolicy;
+  domainPolicy?: TaskDomainPolicy;
+}
+
 async function serializeSpecificTarget<T>(targetId: string, op: () => Promise<T>): Promise<T> {
   const previous = specificTargetQueues.get(targetId) || Promise.resolve();
   let release!: () => void;
@@ -42,9 +48,10 @@ async function isTargetManagedBySessionManager(targetId: string): Promise<boolea
   try {
     const targets = await chrome.debugger.getTargets();
     const match = Array.isArray(targets)
-      ? targets.find(
-          (entry) => (entry as any).id === targetId || (entry as any).targetId === targetId,
-        )
+      ? targets.find((entry) => {
+          const candidate = entry as chrome.debugger.TargetInfo & { targetId?: string };
+          return candidate.id === targetId || candidate.targetId === targetId;
+        })
       : undefined;
     return typeof match?.tabId === 'number' && cdpSessionManager.isAttached(match.tabId);
   } catch {
@@ -57,6 +64,7 @@ export const BLOCKED_CDP_METHODS = new Set([
   'Browser.crash',
   'Browser.crashGpuProcess',
   'Browser.setDownloadBehavior',
+  'DOM.setFileInputFiles',
   'Page.setDownloadBehavior',
   'Target.disposeBrowserContext',
 ]);
@@ -77,10 +85,12 @@ const POLICY_BLOCKED_METHOD_PATTERNS: RegExp[] = [
   /^IndexedDB\./,
   /^Storage\./,
   /^WebAuthn\./,
+  /^Fetch\./,
 ];
 
 const POLICY_BLOCKED_NETWORK_METHODS = new Set([
   'Network.getAllCookies',
+  'Network.getCookies',
   'Network.setCookie',
   'Network.setCookies',
   'Network.deleteCookies',
@@ -111,6 +121,9 @@ const POLICY_SCRIPT_INJECTION_METHODS = new Set([
   'Page.setDocumentContent',
   'Page.createIsolatedWorld',
   'Runtime.callFunctionOn',
+  'Runtime.evaluate',
+  'Runtime.runScript',
+  'Runtime.compileScript',
 ]);
 
 function isPolicyBlockedMethod(method: string): boolean {
@@ -123,10 +136,7 @@ function isPolicyBlockedMethod(method: string): boolean {
  * targets (workers, extensions, about: pages) have no verifiable site and are
  * dropped while a policy is active, preventing hidden-tab enumeration.
  */
-function targetAllowedByPolicy(
-  policy: { sitePolicy?: AgentSitePolicy; domainPolicy?: TaskDomainPolicy },
-  target: { url?: string },
-): boolean {
+function targetAllowedByPolicy(policy: CdpPolicyContext, target: { url?: string }): boolean {
   const url = target?.url;
   if (typeof url !== 'string') return false;
   let protocol: string;
@@ -145,7 +155,7 @@ function targetAllowedByPolicy(
   }
 }
 
-function hasUnverifiedExecutionContext(params: Record<string, any>): boolean {
+function hasUnverifiedExecutionContext(params: Record<string, unknown>): boolean {
   return (
     params.contextId !== undefined ||
     params.executionContextId !== undefined ||
@@ -163,9 +173,10 @@ export interface CdpExecuteParams {
   tabId?: number;
   target?: CdpExecuteTarget;
   method: string;
-  params?: Record<string, any>;
+  params?: Record<string, unknown>;
   timeoutMs?: number;
   preserveDebuggerOnTimeout?: boolean;
+  preserveDebugger?: boolean;
   sessionId?: string;
   sessionContext?: string;
 }
@@ -184,11 +195,7 @@ export interface CdpExecuteParams {
 export class CdpExecuteTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.CDP_EXECUTE;
 
-  private async resolvePolicyContext(context?: ToolCallContext): Promise<{
-    active: boolean;
-    sitePolicy?: AgentSitePolicy;
-    domainPolicy?: TaskDomainPolicy;
-  }> {
+  private async resolvePolicyContext(context?: ToolCallContext): Promise<CdpPolicyContext> {
     if (context?.agentSitePolicy || context?.taskExecutionGuard?.domainPolicy) {
       return {
         active: true,
@@ -196,22 +203,18 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
         domainPolicy: context.taskExecutionGuard?.domainPolicy,
       };
     }
-    try {
-      const control = await readAgentControl();
-      return { active: control.sitePolicy !== undefined, sitePolicy: control.sitePolicy };
-    } catch {
-      // The tool boundary fails closed on unreadable policy state. Direct tool
-      // execution (tests, internal callers) keeps the historical unrestricted
-      // behavior when no policy can be observed.
+    if (typeof chrome === 'undefined' || !chrome.storage) {
       return { active: false };
     }
+    const control = await readAgentControl();
+    return { active: control.sitePolicy !== undefined, sitePolicy: control.sitePolicy };
   }
 
   private enforcePolicy(
     method: string,
     args: CdpExecuteParams,
-    params: Record<string, any>,
-    policy: { sitePolicy?: AgentSitePolicy; domainPolicy?: TaskDomainPolicy },
+    params: Record<string, unknown>,
+    policy: CdpPolicyContext,
   ): ToolResult | null {
     if (isPolicyBlockedMethod(method)) {
       return createErrorResponse(
@@ -253,6 +256,28 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
         );
       }
     }
+    if ('urls' in params && params.urls !== undefined) {
+      if (!Array.isArray(params.urls)) {
+        return createErrorResponse(
+          'Security restriction: CDP command parameter "urls" must be an array of URLs',
+        );
+      }
+      for (const url of params.urls) {
+        if (typeof url !== 'string') {
+          return createErrorResponse(
+            'Security restriction: every CDP command parameter in "urls" must be a URL string',
+          );
+        }
+        try {
+          if (policy.sitePolicy) assertAgentSiteUrl(policy.sitePolicy, url);
+          if (policy.domainPolicy) assertTaskDomainUrl(policy.domainPolicy, url);
+        } catch {
+          return createErrorResponse(
+            'Security restriction: a CDP destination in "urls" cannot be verified against the BrowserPaw site policy',
+          );
+        }
+      }
+    }
     return null;
   }
 
@@ -265,12 +290,25 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
 
     const method = args.method.trim();
     if (BLOCKED_CDP_METHODS.has(method)) {
+      if (method === 'DOM.setFileInputFiles') {
+        return createErrorResponse(
+          'Security restriction: CDP command "DOM.setFileInputFiles" is blocked because it bypasses BrowserPaw local file path protection. Use chrome_upload_file (browserpaw upload), which enforces local path protection.',
+        );
+      }
       return createErrorResponse(
         `Security restriction: Execution of dangerous CDP command "${method}" is blocked`,
       );
     }
     const commandParams = args.params || {};
-    const policy = await this.resolvePolicyContext(context);
+    let policy: CdpPolicyContext;
+    try {
+      policy = await this.resolvePolicyContext(context);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return createErrorResponse(
+        `Unable to resolve BrowserPaw agent policy; refusing CDP execution: ${message}`,
+      );
+    }
     if (policy.active) {
       const policyError = this.enforcePolicy(method, args, commandParams, policy);
       if (policyError) return policyError;
@@ -348,18 +386,18 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
     }
 
     // Build execution target for chrome.debugger
-    const debuggee: chrome.debugger.Debuggee = {};
+    const debuggee: chrome.debugger.DebuggerSession = {};
     if (specificTargetId) {
       debuggee.targetId = specificTargetId;
     } else if (targetTabId !== undefined) {
       debuggee.tabId = targetTabId;
     }
     if (args.target?.sessionId) {
-      (debuggee as any).sessionId = args.target.sessionId;
+      debuggee.sessionId = args.target.sessionId;
     }
 
     // Execute with timeout and anti-hang guard
-    let timeoutTimer: any;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let isTimedOut = false;
     let specificTargetLeaseHeld = false;
     let standardTabOwner: string | undefined;
@@ -391,8 +429,8 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
           try {
             await chrome.debugger.attach({ targetId }, '1.3');
             attachedByUs = true;
-          } catch (attErr: any) {
-            const attMsg = String(attErr?.message || attErr).toLowerCase();
+          } catch (attErr) {
+            const attMsg = String(attErr instanceof Error ? attErr.message : attErr).toLowerCase();
             if (!attMsg.includes('already attached') && !attMsg.includes('another client')) {
               console.warn('[CdpExecuteTool] attach target warning:', attErr);
             }
@@ -441,7 +479,7 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
           try {
             await cdpSessionManager.attach(targetTabId, standardTabOwner);
             if (isTimedOut) return undefined;
-            return await cdpSessionManager.sendCommand(targetTabId, method, commandParams);
+            return await cdpSessionManager.sendCommand<unknown>(targetTabId, method, commandParams);
           } finally {
             await releaseStandardTabLease(false);
           }
@@ -472,7 +510,7 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
       });
 
       const result = await Promise.race([commandPromise, timeoutPromise]);
-      clearTimeout(timeoutTimer);
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
 
       // Post-close cleanup
       if (
@@ -513,7 +551,7 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
       if (specificTargetId && specificTargetLeaseHeld) {
         await releaseSpecificTargetLease(
           specificTargetId,
-          !isTimedOut && (args as any).preserveDebugger !== true,
+          !isTimedOut && args.preserveDebugger !== true,
         );
       }
       if (targetTabId !== undefined && standardTabLeaseHeld) {

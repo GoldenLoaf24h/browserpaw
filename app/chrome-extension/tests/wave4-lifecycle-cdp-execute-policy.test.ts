@@ -39,8 +39,10 @@ describe('Wave 4 lifecycle: chrome_cdp_execute site-policy enforcement', () => {
     ['Browser.getVersion', {}],
     ['Target.createTarget', { url: 'https://evil.example.net/' }],
     ['Network.getAllCookies', {}],
+    ['Network.getCookies', {}],
     ['Storage.getCookies', {}],
     ['SystemInfo.getInfo', {}],
+    ['Fetch.enable', {}],
   ])('blocks browser-wide command %s while a site policy is active', async (method, params) => {
     const res = await tool.execute({ method, params } as any, allowExample);
     expect(res.isError).toBe(true);
@@ -79,10 +81,82 @@ describe('Wave 4 lifecycle: chrome_cdp_execute site-policy enforcement', () => {
     ['Page.setDocumentContent'],
     ['Page.createIsolatedWorld'],
     ['Runtime.callFunctionOn'],
+    ['Runtime.evaluate'],
+    ['Runtime.runScript'],
+    ['Runtime.compileScript'],
   ])('blocks policy-bypass command %s while a site policy is active', async (method) => {
     const res = await tool.execute({ tabId: 1, method, params: {} } as any, allowExample);
     expect(res.isError).toBe(true);
     expect((res.content[0] as any).text).toMatch(/blocked|restriction/i);
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['non-array urls', { requestId: 'request-1', urls: 'https://example.com/' }],
+    ['non-string url item', { requestId: 'request-1', urls: ['https://example.com/', 42] }],
+    ['disallowed url item', { requestId: 'request-1', urls: ['https://evil.example.net/'] }],
+  ])('rejects %s under a site policy', async (_label, params) => {
+    const res = await tool.execute(
+      { tabId: 1, method: 'Network.getResponseBody', params } as any,
+      allowExample,
+    );
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as any).text).toMatch(/urls|destination|cannot be verified/i);
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('rejects a disallowed urls entry under a task domain policy', async () => {
+    const guard = {
+      taskExecutionGuard: {
+        tabId: 1,
+        documentId: 'doc-1',
+        browserInstanceId: 'browser-1',
+        domainPolicy: { allowDomains: ['good.example'], denyDomains: [] },
+      },
+    };
+    const res = await tool.execute(
+      {
+        tabId: 1,
+        method: 'Network.getResponseBody',
+        params: { requestId: 'request-1', urls: ['https://evil.example.net/'] },
+      } as any,
+      guard as any,
+    );
+    expect(res.isError).toBe(true);
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('allows policy-approved urls entries for a non-blocked CDP method', async () => {
+    vi.spyOn(cdpSessionManager, 'attach').mockResolvedValueOnce();
+    const send = vi
+      .spyOn(cdpSessionManager, 'sendCommand')
+      .mockResolvedValueOnce({ body: 'ok', base64Encoded: false });
+    vi.spyOn(cdpSessionManager, 'detach').mockResolvedValueOnce(undefined);
+
+    const params = { requestId: 'request-1', urls: ['https://example.com/page'] };
+    const res = await tool.execute(
+      { tabId: 1, method: 'Network.getResponseBody', params } as any,
+      allowExample,
+    );
+
+    expect(res.isError).toBe(false);
+    expect(send).toHaveBeenCalledWith(1, 'Network.getResponseBody', params);
+  });
+
+  it('fails closed when stored agent policy cannot be read', async () => {
+    vi.mocked(chrome.storage.local.get).mockRejectedValueOnce(
+      new Error('policy storage unavailable'),
+    );
+
+    const res = await tool.execute({
+      tabId: 1,
+      method: 'Page.navigate',
+      params: { url: 'https://example.com/next' },
+    });
+
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as any).text).toMatch(/resolve BrowserPaw agent policy/i);
+    expect((res.content[0] as any).text).toContain('policy storage unavailable');
     expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
   });
 

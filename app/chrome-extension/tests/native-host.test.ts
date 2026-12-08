@@ -181,4 +181,51 @@ describe('E-14: forward_to_native reports the real delivery outcome', () => {
       });
     });
   });
+
+  describe('native agent control', () => {
+    it('reports persistent pause state through get_agent_control', async () => {
+      vi.mocked(chrome.storage.local.get).mockResolvedValue({ agentPausePersistent: true });
+      vi.mocked(chrome.storage.session.get).mockResolvedValue({ agentControlEnabled: true });
+      const port = makePort();
+      await loadListener(port, true);
+      const onMessage = port.onMessage.addListener.mock.calls[0][0];
+
+      await onMessage({ type: 'get_agent_control', requestId: 'control-1' });
+
+      expect(port.postMessage).toHaveBeenCalledWith({
+        responseToRequestId: 'control-1',
+        payload: {
+          status: 'success',
+          agentControlEnabled: false,
+          persistentPaused: true,
+          sessionPaused: false,
+        },
+      });
+    });
+
+    it('rejects native-initiated unpause through set_agent_control', async () => {
+      const port = makePort();
+      await loadListener(port, true);
+      const onMessage = port.onMessage.addListener.mock.calls[0][0];
+      vi.mocked(chrome.storage.session.set).mockClear();
+
+      await onMessage({
+        type: 'set_agent_control',
+        requestId: 'control-2',
+        payload: { enabled: true },
+      });
+
+      expect(port.postMessage).toHaveBeenCalledWith({
+        responseToRequestId: 'control-2',
+        payload: expect.objectContaining({
+          status: 'error',
+          code: 'native_agent_control_forbidden',
+          error: expect.stringMatching(/cannot modify or resume agent control/i),
+        }),
+      });
+      expect(chrome.storage.session.set).not.toHaveBeenCalledWith({
+        agentControlEnabled: true,
+      });
+    });
+  });
 });

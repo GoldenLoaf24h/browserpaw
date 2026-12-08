@@ -4,12 +4,15 @@
   <p><strong>Deterministic AI agent control for your real Chrome session — strictly local, instant pause, granular site policy.</strong></p>
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Add%20to%20Chrome-007AFF?style=flat&logo=googlechrome&logoColor=white" alt="Add to Chrome on Chrome Web Store" /></a>
+    <a href="https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo"><img src="https://img.shields.io/badge/Edge%20Add--ons-Get%20for%20Edge-0078D7?style=flat&logo=microsoftedge&logoColor=white" alt="Get BrowserPaw on Microsoft Edge Add-ons" /></a>
     <a href="https://www.npmjs.com/package/browserpaw"><img src="https://img.shields.io/npm/v/browserpaw?style=flat&label=npm&color=1d1d1f" alt="npm version" /></a>
     <a href="INSTALL.md"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.6-3c873a?style=flat" alt="Node.js 22.6 or later" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-6e7681?style=flat" alt="AGPL-3.0 License" /></a>
   </p>
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac">Add to Chrome</a>
+    &nbsp;·&nbsp;
+    <a href="https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo">Add to Edge</a>
     &nbsp;·&nbsp;
     <a href="#quick-start">Quick Start</a>
     &nbsp;·&nbsp;
@@ -40,11 +43,11 @@ The Agent reads the standard BrowserPaw Agent Skill, runs compact `browserpaw` C
 
 ## Quick Start
 
-Requires **Node.js 22.6+** and desktop Chrome (or Chromium) on Windows, macOS, or Linux.
+Requires **Node.js 22.6+** and desktop Chrome, Microsoft Edge, or Chromium on Windows, macOS, or Linux.
 
-### 1. Install the Extension from Chrome Web Store
+### 1. Install the Extension from Chrome Web Store or Microsoft Edge Add-ons
 
-Install **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your Chrome toolbar. No Developer mode or manual folder loading is required.
+Install **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** or **[Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo)** and pin it to your toolbar. No Developer mode or manual folder loading is required.
 
 ### 2. Connect the Local Bridge (Choose One Track)
 
@@ -71,7 +74,7 @@ browserpaw setup
 browserpaw status
 ```
 
-`browserpaw@5.1.1` automatically registers the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) alongside the staged fallback directory (`~/.browserpaw/extension`) and supports Microsoft Edge via `--browser edge` and `--extension-id`.
+`browserpaw@5.2.0` automatically registers both the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) and the official Microsoft Edge Add-ons extension ID (`kicdjjpdheljnbcoepjpaaecjlinobfo`) alongside the staged fallback directory (`~/.browserpaw/extension`). Pass `--browser edge` (or `--browser all`) to register Microsoft Edge.
 
 ### 3. Finish First-Run Setup
 

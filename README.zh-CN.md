@@ -4,12 +4,15 @@
   <p><strong>本地优先、可随时暂停、支持细粒度站点围栏——让 AI Agent 确定地操控你正在使用的 Chrome。</strong></p>
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Add%20to%20Chrome-007AFF?style=flat&logo=googlechrome&logoColor=white" alt="前往 Chrome 应用商店安装" /></a>
+    <a href="https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo"><img src="https://img.shields.io/badge/Edge%20Add--ons-Get%20for%20Edge-0078D7?style=flat&logo=microsoftedge&logoColor=white" alt="前往 Microsoft Edge 加载项商店安装" /></a>
     <a href="https://www.npmjs.com/package/browserpaw"><img src="https://img.shields.io/npm/v/browserpaw?style=flat&label=npm&color=1d1d1f" alt="npm 版本" /></a>
     <a href="INSTALL.md"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.6-3c873a?style=flat" alt="Node.js 22.6 及以上" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-6e7681?style=flat" alt="AGPL-3.0 许可证" /></a>
   </p>
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac">Chrome 应用商店</a>
+    &nbsp;·&nbsp;
+    <a href="https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo">Edge 加载项商店</a>
     &nbsp;·&nbsp;
     <a href="#快速开始">快速开始</a>
     &nbsp;·&nbsp;
@@ -40,11 +43,11 @@ Agent 阅读标准 BrowserPaw Agent Skill 后，即可通过认证的本地回�
 
 ## 快速开始
 
-需要 **Node.js 22.6+** 以及 Windows、macOS 或 Linux 桌面版 Chrome（或 Chromium）。
+需要 **Node.js 22.6+** 以及 Windows、macOS 或 Linux 桌面版 Chrome、Microsoft Edge 或 Chromium。
 
-### 1. 从 Chrome 应用商店安装扩展
+### 1. 从 Chrome 应用商店或 Microsoft Edge 加载项商店安装扩展
 
-前往 **[Chrome 应用商店安装 BrowserPaw](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** 并将其固定到 Chrome 工具栏。无需开启开发者模式，也无需手动加载解压目录。
+前往 **[Chrome 应用商店](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** 或 **[Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo)** 安装 BrowserPaw 并固定到工具栏。无需开启开发者模式，也无需手动加载解压目录。
 
 ### 2. 连接本地桥接（双轨任选其一）
 
@@ -71,7 +74,7 @@ browserpaw setup
 browserpaw status
 ```
 
-`browserpaw@5.1.1` 会自动将 Chrome 应用商店扩展 ID（`kdghgnagnmhiajodpddfjelnfcdmdkac`）连同本地解压回退目录（`~/.browserpaw/extension`）一并注册到 Native Messaging 白名单，并支持通过 `--browser edge` 与 `--extension-id` 注册 Microsoft Edge。
+`browserpaw@5.2.0` 会自动将 Chrome 应用商店扩展 ID（`kdghgnagnmhiajodpddfjelnfcdmdkac`）与 Microsoft Edge 加载项商店扩展 ID（`kicdjjpdheljnbcoepjpaaecjlinobfo`）连同本地解压回退目录（`~/.browserpaw/extension`）一并注册到 Native Messaging 白名单；使用 Edge 时可执行 `browserpaw setup --browser edge`（或 `--browser all`）。
 
 ### 3. 完成首次引导
 

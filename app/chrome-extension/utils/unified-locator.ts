@@ -2,10 +2,11 @@ import type { UnifiedLocatorOptions, UnifiedLocatorResult } from 'chrome-mcp-sha
 import { snapshotCacheManager } from './snapshot-cache-manager';
 import { parseUnifiedCoordinate } from './coordinate-parser';
 import { TaskCancelledError } from './action-abort';
+import type { CdpDomGetBoxModelResult, CdpDomGetNodeForLocationResult } from './cdp-protocol-types';
 
 export function formatLocatorDiagnostics(
   loc?: UnifiedLocatorResult | BrowserLocatorResult | null,
-): Record<string, any> {
+): Record<string, unknown> {
   if (!loc) return {};
   return { resolutionPath: loc.resolutionPath };
 }
@@ -30,13 +31,68 @@ export type BrowserLocatorResult = Omit<UnifiedLocatorResult, 'resolutionPath'> 
   semanticRef?: string;
 };
 
+/**
+ * Result payload returned by in-page locator functions. Fields mirror
+ * `extractElementLocationDetails` plus the extra diagnostics added by
+ * `inPageGetElementCoordinates`.
+ */
+export interface InPageLocatorMatch {
+  success: boolean;
+  x: number;
+  y: number;
+  notFound?: boolean;
+  ambiguous?: boolean;
+  matchCount?: number;
+  matches?: unknown[];
+  error?: string;
+  width?: number;
+  height?: number;
+  visible?: boolean;
+  isVisible?: boolean;
+  index?: number;
+  tagName?: string;
+  inputType?: string;
+  text?: string;
+  value?: string;
+  role?: string;
+  isClickable?: boolean;
+  frameOffsetX?: number;
+  frameOffsetY?: number;
+  attributes?: Record<string, string>;
+  isComposer?: boolean;
+  isEditor?: boolean;
+  isSearch?: boolean;
+  isSelectOption?: boolean;
+  scopeHash?: string;
+  warning?: string;
+  semanticRef?: string;
+  disabled?: boolean;
+  ariaDisabled?: boolean;
+  validity?: { valid: boolean };
+  invalidReason?: string;
+  checked?: boolean;
+  selected?: boolean;
+}
+
+/** One frame result returned by `executeInPage`. */
+export interface InPageFrameExecutionResult {
+  frameId?: number;
+  documentId?: string;
+  result?: InPageLocatorMatch;
+  error?: string;
+}
+
 export type InPageLocatorExecutor = (
   target: { tabId: number; allFrames?: boolean; frameIds?: number[] },
   fnName: string,
-  args: any[],
-) => Promise<any[]>;
+  args: unknown[],
+) => Promise<InPageFrameExecutionResult[]>;
 
-export type CdpCommandSender = (tabId: number, method: string, params: any) => Promise<any>;
+export type CdpCommandSender = <T = unknown>(
+  tabId: number,
+  method: string,
+  params: object,
+) => Promise<T>;
 
 export interface UnifiedLocatorDependencies {
   executeInPage?: InPageLocatorExecutor;
@@ -56,9 +112,9 @@ async function executeBoundedInPage(
   executeInPage: InPageLocatorExecutor,
   target: { tabId: number; allFrames?: boolean; frameIds?: number[] },
   fnName: string,
-  args: any[],
+  args: unknown[],
   bounds?: { signal?: AbortSignal; deadlineAt?: number },
-): Promise<any[]> {
+): Promise<InPageFrameExecutionResult[]> {
   if (bounds?.signal?.aborted) {
     throw new TaskCancelledError('before in-page locator execution');
   }
@@ -72,7 +128,7 @@ async function executeBoundedInPage(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   try {
-    const racePromises: Array<Promise<any>> = [];
+    const racePromises: Array<Promise<InPageFrameExecutionResult[]>> = [];
 
     if (bounds.signal) {
       racePromises.push(
@@ -107,20 +163,20 @@ async function resolveAcrossFrames(
   executeInPage: InPageLocatorExecutor,
   tabId: number,
   fnName: string,
-  args: any[],
+  args: unknown[],
   locatorDesc: string,
   resolutionPath: 'ref' | 'selector' | 'text' | 'role' | 'label',
   frameId?: number,
   bounds?: { signal?: AbortSignal; deadlineAt?: number },
 ): Promise<
-  | { status: 'found'; match: any; frameId: number; documentId?: string }
+  | { status: 'found'; match: InPageLocatorMatch; frameId: number; documentId?: string }
   | { status: 'ambiguous'; error: string }
   | { status: 'error'; error: string }
   | { status: 'cancelled'; error: string }
   | { status: 'timeout'; error: string }
   | { status: 'none' }
 > {
-  let frameResults: any[];
+  let frameResults: InPageFrameExecutionResult[];
   try {
     frameResults = await executeBoundedInPage(
       executeInPage,
@@ -160,7 +216,11 @@ async function resolveAcrossFrames(
     return { status: 'error', error: 'Frame execution returned no results' };
   }
 
-  const eligible: Array<{ frameId: number; result: any; documentId?: string }> = [];
+  const eligible: Array<{
+    frameId: number;
+    result: InPageLocatorMatch;
+    documentId?: string;
+  }> = [];
 
   for (const entry of frameResults) {
     const resultFrameId = typeof entry?.frameId === 'number' ? entry.frameId : 0;
@@ -289,10 +349,10 @@ export async function resolveTargetLocation(
   const hasCoordinate = Boolean(
     parsedCoord ||
     (coordParam &&
-      typeof (coordParam as any).x === 'number' &&
-      typeof (coordParam as any).y === 'number' &&
-      Number.isFinite((coordParam as any).x) &&
-      Number.isFinite((coordParam as any).y)),
+      typeof coordParam.x === 'number' &&
+      typeof coordParam.y === 'number' &&
+      Number.isFinite(coordParam.x) &&
+      Number.isFinite(coordParam.y)),
   );
 
   const initialResolutionPath = hasRef
@@ -390,16 +450,15 @@ export async function resolveTargetLocation(
         const numericRef =
           typeof rawRef === 'number' ? rawRef : parseInt(String(rawRef).replace(/^#/, ''), 10);
         if (warningToReport && !isNaN(numericRef)) {
-          const currentScopeHash =
-            match.attributes?.['data-scope-hash'] || (match as any).scopeHash;
+          const currentScopeHash = match.attributes?.['data-scope-hash'] || match.scopeHash;
           if (snapshotCacheManager.isScopeValid(tabId, numericRef, currentScopeHash)) {
             warningToReport = undefined;
           }
         }
-        if ((match as any).warning) {
+        if (match.warning) {
           warningToReport = warningToReport
-            ? `${warningToReport}; ${(match as any).warning}`
-            : (match as any).warning;
+            ? `${warningToReport}; ${match.warning}`
+            : match.warning;
         }
 
         return {
@@ -418,11 +477,11 @@ export async function resolveTargetLocation(
           frameOffsetX: match.frameOffsetX,
           frameOffsetY: match.frameOffsetY,
           attributes: match.attributes,
-          isComposer: (match as any).isComposer,
-          isEditor: (match as any).isEditor,
-          isSearch: (match as any).isSearch,
-          isSelectOption: Boolean((match as any).isSelectOption || match.tagName === 'option'),
-          scopeHash: (match as any).scopeHash,
+          isComposer: match.isComposer,
+          isEditor: match.isEditor,
+          isSearch: match.isSearch,
+          isSelectOption: Boolean(match.isSelectOption || match.tagName === 'option'),
+          scopeHash: match.scopeHash,
           warning: warningToReport,
           ...(match.semanticRef ? { semanticRef: match.semanticRef } : {}),
         };
@@ -492,9 +551,9 @@ export async function resolveTargetLocation(
           frameOffsetX: match.frameOffsetX,
           frameOffsetY: match.frameOffsetY,
           attributes: match.attributes,
-          isComposer: (match as any).isComposer,
-          isEditor: (match as any).isEditor,
-          isSearch: (match as any).isSearch,
+          isComposer: match.isComposer,
+          isEditor: match.isEditor,
+          isSearch: match.isSearch,
         };
       }
     } catch (e) {
@@ -580,9 +639,9 @@ export async function resolveTargetLocation(
           frameOffsetX: match.frameOffsetX,
           frameOffsetY: match.frameOffsetY,
           attributes: match.attributes,
-          isComposer: (match as any).isComposer,
-          isEditor: (match as any).isEditor,
-          isSearch: (match as any).isSearch,
+          isComposer: match.isComposer,
+          isEditor: match.isEditor,
+          isSearch: match.isSearch,
         };
       }
       textOrRoleMissed = outcome.status === 'none';
@@ -635,8 +694,8 @@ export async function resolveTargetLocation(
       }
     }
 
-    const rawX = parsedCoord ? parsedCoord.x : Number((coordParam as any)?.x ?? 0);
-    const rawY = parsedCoord ? parsedCoord.y : Number((coordParam as any)?.y ?? 0);
+    const rawX = parsedCoord ? parsedCoord.x : Number(coordParam?.x ?? 0);
+    const rawY = parsedCoord ? parsedCoord.y : Number(coordParam?.y ?? 0);
 
     let targetX = Math.round(rawX);
     let targetY = Math.round(rawY);
@@ -645,10 +704,10 @@ export async function resolveTargetLocation(
       deps.coordinateScaler &&
       wantsScreenshotSpace &&
       !parsedCoord &&
-      typeof (coordParam as any)?.x === 'number' &&
-      typeof (coordParam as any)?.y === 'number'
+      typeof coordParam?.x === 'number' &&
+      typeof coordParam?.y === 'number'
     ) {
-      const scaled = deps.coordinateScaler(tabId, (coordParam as any).x, (coordParam as any).y);
+      const scaled = deps.coordinateScaler(tabId, coordParam.x, coordParam.y);
       targetX = scaled.x;
       targetY = scaled.y;
     }
@@ -657,16 +716,20 @@ export async function resolveTargetLocation(
 
     if (deps.sendCdpCommand) {
       try {
-        const locRes: any = await deps.sendCdpCommand(tabId, 'DOM.getNodeForLocation', {
-          x: targetX,
-          y: targetY,
-          includeUserAgentShadowDOM: true,
-          ignorePointerEventsNone: false,
-        });
+        const locRes = await deps.sendCdpCommand<CdpDomGetNodeForLocationResult>(
+          tabId,
+          'DOM.getNodeForLocation',
+          {
+            x: targetX,
+            y: targetY,
+            includeUserAgentShadowDOM: true,
+            ignorePointerEventsNone: false,
+          },
+        );
 
         if (locRes && locRes.backendNodeId) {
-          const boxRes: any = await deps
-            .sendCdpCommand(tabId, 'DOM.getBoxModel', {
+          const boxRes = await deps
+            .sendCdpCommand<CdpDomGetBoxModelResult>(tabId, 'DOM.getBoxModel', {
               backendNodeId: locRes.backendNodeId,
             })
             .catch(() => null);

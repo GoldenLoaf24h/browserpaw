@@ -23,6 +23,7 @@ import {
 } from 'chrome-mcp-shared';
 import type { Server } from './server';
 import type { NativeMessagingHost } from './native-messaging-host';
+import { ensureDirectory, atomicWrite } from './cli-files';
 import {
   addLearningClick,
   clearLearning,
@@ -75,10 +76,6 @@ const CATALOG_CATEGORIES = new Set<MarketplaceCategory>([
   'research',
 ]);
 
-const { ensureDirectory, atomicWrite } = require('./cli-files.cjs') as {
-  ensureDirectory(directory: string): void;
-  atomicWrite(target: string, data: string): void;
-};
 const bundledCatalog = require('../../../skills/browserpaw/assets/marketplace/catalog.json') as {
   version: number;
   appVersion: string;

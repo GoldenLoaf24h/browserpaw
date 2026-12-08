@@ -1,8 +1,6 @@
 <script setup lang="ts" generic="T extends string">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-
-export type SelectSwatch =
-  'auto' | 'light' | 'dark' | 'blocklist' | 'allowlist' | 'lang-auto' | 'lang-zh' | 'lang-en';
+import type { SelectSwatch } from './select-types';
 
 const props = defineProps<{
   id: string;

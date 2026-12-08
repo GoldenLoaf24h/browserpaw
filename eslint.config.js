@@ -43,16 +43,11 @@ export default tseslint.config(
       'test/**/*.mjs',
       'app/native-server/scripts/*.cjs',
       'plugins/**/*.{js,mjs,cjs}',
-      'app/native-server/src/cli-*.cjs',
     ],
     languageOptions: { globals: globals.node },
   },
   {
-    files: [
-      'scripts/**/*.cjs',
-      'app/native-server/scripts/*.cjs',
-      'app/native-server/src/cli-*.cjs',
-    ],
+    files: ['scripts/**/*.cjs', 'app/native-server/scripts/*.cjs'],
     rules: { '@typescript-eslint/no-require-imports': 'off' },
   },
   // Global rule adjustments
@@ -88,6 +83,22 @@ export default tseslint.config(
     rules: {
       '@typescript-eslint/no-explicit-any': 'off',
       '@typescript-eslint/no-unused-vars': 'off',
+    },
+  },
+  {
+    files: [
+      'app/native-server/src/cli-files.ts',
+      'app/chrome-extension/utils/cdp-protocol-types.ts',
+      'app/chrome-extension/utils/unified-locator.ts',
+      'app/chrome-extension/entrypoints/background/tools/browser/batch-actions.ts',
+      'app/chrome-extension/entrypoints/background/tools/browser/cdp-execute.ts',
+      'app/chrome-extension/entrypoints/background/tools/browser/screenshot.ts',
+      'app/chrome-extension/entrypoints/background/tools/browser/unified-locator.ts',
+      'app/chrome-extension/entrypoints/background/tools/browser/dom-indexer/element-location.ts',
+      'app/chrome-extension/entrypoints/background/tools/browser/dom-indexer/inpage-interactions.ts',
+    ],
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'error',
     },
   },
   ...pluginVue.configs['flat/essential'],

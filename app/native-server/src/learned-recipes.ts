@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseCommand } from 'chrome-mcp-shared';
+import { COMMANDS, commandContext, parseCommand, type CommandSpec } from 'chrome-mcp-shared';
 import { BUNDLED_RECIPE_ROUTES } from './bundled-recipe-routes';
 import { assertBatchStep, CommandError } from './command-utils';
 import {
@@ -12,6 +12,7 @@ import {
 import { syncInstalledSkillRouting } from './skill-install';
 import { readNativePreferences } from './preferences';
 import { assertNoPersistedSecrets } from './secret-scan';
+import { acquireLock, assertNoLinks, atomicWrite, ensureDirectory, readJson } from './cli-files';
 
 export type RecipeInputType = 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -80,6 +81,10 @@ export interface RoutingSyncResult {
 const RECIPE_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
 const PLACEHOLDER_PATTERN = /\{\{([a-zA-Z0-9_-]+)\}\}/g;
+const PLACEHOLDER_TOKEN = '__bp_placeholder__';
+const STANDALONE_PLACEHOLDER_PATTERN = /^\{\{[a-zA-Z0-9_-]+\}\}$/;
+const ANY_PLACEHOLDER_PATTERN = /\{\{[a-zA-Z0-9_-]+\}\}/;
+const MAX_INPUT_PATTERN_LENGTH = 256;
 const INPUT_TYPES = new Set<RecipeInputType>([
   'string',
   'integer',
@@ -203,7 +208,6 @@ export const RECIPE_MAX_BYTES = 256 * 1024;
 
 export function withRecipeLock<T>(id: string, homeDir: string, run: () => T): T {
   const activePath = savedRecipeFilePath(id, homeDir);
-  const { acquireLock, ensureDirectory } = require('./cli-files.cjs');
   ensureDirectory(recipesDirectory(homeDir));
   const release = acquireLock(`${activePath}.lock`, { verifyProcessIdentity: true });
   try {
@@ -218,7 +222,6 @@ function previousRecipeFilePath(id: string, homeDir: string): string {
 }
 
 export function readRecipeDefinition(file: string): unknown {
-  const { assertNoLinks } = require('./cli-files.cjs');
   assertNoLinks(file);
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.size > RECIPE_MAX_BYTES) {
@@ -258,7 +261,6 @@ export function saveRecipeCandidate(
         'recipe_id_conflict',
       );
     }
-    const { atomicWrite } = require('./cli-files.cjs');
     atomicWrite(file, serialized);
     return { recipe, file };
   });
@@ -278,7 +280,6 @@ export function activateRecipeCandidate(definition: SavedRecipe, homeDir: string
 
     const activeFile = savedRecipeFilePath(definition.id, homeDir);
     const replacement = serializeSavedRecipe({ ...definition, status: 'active' });
-    const { atomicWrite, assertNoLinks } = require('./cli-files.cjs');
     assertNoLinks(candidateFile);
     assertNoLinks(activeFile);
     if (fs.existsSync(activeFile)) {
@@ -310,7 +311,6 @@ export function rollbackSavedRecipe(id: string, homeDir = browserPawHome()) {
     if (previous.id !== id || previous.status === 'candidate') {
       throw new Error('Previous recipe file does not contain the expected active revision.');
     }
-    const { atomicWrite } = require('./cli-files.cjs');
     atomicWrite(activeFile, serializeSavedRecipe({ ...previous, status: 'active' }));
     return activeFile;
   });
@@ -318,7 +318,6 @@ export function rollbackSavedRecipe(id: string, homeDir = browserPawHome()) {
 
 export function removeSavedRecipe(id: string, homeDir: string, candidateOnly = false): void {
   withRecipeLock(id, homeDir, () => {
-    const { assertNoLinks } = require('./cli-files.cjs');
     const files = [candidateRecipeFilePath(id, homeDir)];
     if (!candidateOnly)
       files.push(savedRecipeFilePath(id, homeDir), previousRecipeFilePath(id, homeDir));
@@ -370,6 +369,492 @@ function extractPlaceholders(steps: string[][]): string[] {
     }
   }
   return [...keys];
+}
+
+type TemplatePartRole = 'command' | 'operand' | 'option' | 'option-value' | 'option-inline';
+
+function templatePartRoles(
+  parsed: ReturnType<typeof parseCommand>,
+  args: string[],
+): TemplatePartRole[] {
+  const roles: TemplatePartRole[] = args.map(() => 'command');
+  const spec = Object.prototype.hasOwnProperty.call(COMMANDS, parsed.name)
+    ? (COMMANDS[parsed.name] as CommandSpec)
+    : undefined;
+  const valueOptions = new Set<string>();
+  for (const option of spec?.options ?? []) {
+    if (option.takesValue) valueOptions.add(option.name);
+  }
+  const context = spec ? commandContext(parsed.name) : {};
+  if (context.task) valueOptions.add('task');
+  if (context.tab) valueOptions.add('tab');
+  if (context.frame) valueOptions.add('frame');
+
+  let index = parsed.name.split(' ').length;
+  let afterTerminator = false;
+  while (index < args.length) {
+    const token = args[index];
+    if (token === '--') {
+      afterTerminator = true;
+      roles[index] = 'operand';
+      index++;
+      continue;
+    }
+    if (!afterTerminator && token.startsWith('--')) {
+      const separator = token.indexOf('=');
+      const key = token.slice(2, separator === -1 ? undefined : separator);
+      if (separator !== -1) {
+        roles[index] = 'option-inline';
+      } else if (valueOptions.has(key) && index + 1 < args.length) {
+        roles[index] = 'option';
+        roles[index + 1] = 'option-value';
+        index += 2;
+        continue;
+      } else {
+        roles[index] = 'option';
+      }
+      index++;
+      continue;
+    }
+    roles[index] = 'operand';
+    index++;
+  }
+  return roles;
+}
+
+function splitTopLevelAlternatives(source: string): string[] {
+  const alternatives: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let inClass = false;
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index];
+    if (char === '\\') {
+      index++;
+      continue;
+    }
+    if (inClass) {
+      if (char === ']') inClass = false;
+      continue;
+    }
+    if (char === '[') {
+      inClass = true;
+      continue;
+    }
+    if (char === '(') {
+      depth++;
+      continue;
+    }
+    if (char === ')') {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (char === '|' && depth === 0) {
+      alternatives.push(source.slice(start, index));
+      start = index + 1;
+    }
+  }
+  alternatives.push(source.slice(start));
+  return alternatives;
+}
+
+function findGroupEnd(source: string, start: number): number {
+  let depth = 0;
+  let inClass = false;
+  for (let index = start; index < source.length; index++) {
+    const char = source[index];
+    if (char === '\\') {
+      index++;
+      continue;
+    }
+    if (inClass) {
+      if (char === ']') inClass = false;
+      continue;
+    }
+    if (char === '[') {
+      inClass = true;
+      continue;
+    }
+    if (char === '(') {
+      depth++;
+      continue;
+    }
+    if (char === ')' && --depth === 0) return index;
+  }
+  return -1;
+}
+
+function readQuantifier(source: string, index: number): { text: string; end: number } | undefined {
+  const char = source[index];
+  if (char === '*' || char === '+' || char === '?') {
+    return { text: char, end: index + 1 };
+  }
+  if (char !== '{') return undefined;
+  const match = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(index));
+  if (!match) return undefined;
+  return { text: match[0], end: index + match[0].length };
+}
+
+function quantifierRepeats(text: string): boolean {
+  if (text === '*' || text === '+') return true;
+  if (text === '?') return false;
+  const match = /^\{(\d+)(?:,(\d*))?\}$/.exec(text);
+  if (!match) return false;
+  if (match[2] === undefined) return Number(match[1]) > 1;
+  if (match[2] === '') return Number(match[1]) >= 1;
+  return Number(match[2]) > 1;
+}
+
+function hasBackreference(source: string): boolean {
+  for (let index = 0; index < source.length; index++) {
+    if (source[index] === '\\') {
+      const next = source[index + 1];
+      if (next && (/[1-9]/.test(next) || next === 'k')) return true;
+      index++;
+    }
+  }
+  return false;
+}
+
+type CharRange = [number, number];
+interface CharSet {
+  negated: boolean;
+  ranges: CharRange[];
+}
+
+const DIGIT_RANGES: CharRange[] = [[48, 57]];
+const WORD_RANGES: CharRange[] = [
+  [48, 57],
+  [65, 90],
+  [95, 95],
+  [97, 122],
+];
+const SPACE_RANGES: CharRange[] = [
+  [9, 13],
+  [32, 32],
+  [160, 160],
+  [0x1680, 0x1680],
+  [0x2000, 0x200a],
+  [0x2028, 0x2029],
+  [0x202f, 0x202f],
+  [0x205f, 0x205f],
+  [0x3000, 0x3000],
+];
+
+function rangesIntersect(left: CharRange[], right: CharRange[]): boolean {
+  return left.some(([leftStart, leftEnd]) =>
+    right.some(([rightStart, rightEnd]) => leftStart <= rightEnd && rightStart <= leftEnd),
+  );
+}
+
+function rangesContained(inner: CharRange[], outer: CharRange[]): boolean {
+  return inner.every(([start, end]) =>
+    outer.some(([outerStart, outerEnd]) => outerStart <= start && end <= outerEnd),
+  );
+}
+
+function rangesCoverAll(ranges: CharRange[]): boolean {
+  const sorted = [...ranges].sort((left, right) => left[0] - right[0]);
+  let cursor = 0;
+  for (const [start, end] of sorted) {
+    if (start > cursor) return false;
+    cursor = Math.max(cursor, end + 1);
+  }
+  return cursor > 0x10ffff;
+}
+
+function setsOverlap(left: CharSet, right: CharSet): boolean {
+  if (!left.negated && !right.negated) return rangesIntersect(left.ranges, right.ranges);
+  if (left.negated && right.negated) return !rangesCoverAll([...left.ranges, ...right.ranges]);
+  if (left.negated) return !rangesContained(right.ranges, left.ranges);
+  return !rangesContained(left.ranges, right.ranges);
+}
+
+function escapeCharRanges(escape: string): CharSet | undefined {
+  if (escape === '\\d') return { negated: false, ranges: DIGIT_RANGES };
+  if (escape === '\\D') return { negated: true, ranges: DIGIT_RANGES };
+  if (escape === '\\w') return { negated: false, ranges: WORD_RANGES };
+  if (escape === '\\W') return { negated: true, ranges: WORD_RANGES };
+  if (escape === '\\s') return { negated: false, ranges: SPACE_RANGES };
+  if (escape === '\\S') return { negated: true, ranges: SPACE_RANGES };
+  if (escape === 'any') return { negated: true, ranges: [] };
+  return undefined;
+}
+
+function parseClassSet(signature: string): CharSet | undefined {
+  if (!signature.startsWith('class:[') || !signature.endsWith(']')) return undefined;
+  const body = signature.slice('class:['.length, -1);
+  const negated = body.startsWith('^');
+  const ranges: CharRange[] = [];
+  let index = negated ? 1 : 0;
+  while (index < body.length) {
+    let start = body.charCodeAt(index);
+    let next = index + 1;
+    if (body[index] === '\\') {
+      const escaped = body[index + 1];
+      if (!escaped) return undefined;
+      const set = escapeCharRanges(`\\${escaped}`);
+      if (set) {
+        if (set.negated || set.ranges.length === 0) return undefined;
+        ranges.push(...set.ranges);
+        index += 2;
+        continue;
+      }
+      start =
+        escaped === 't'
+          ? 9
+          : escaped === 'n'
+            ? 10
+            : escaped === 'v'
+              ? 11
+              : escaped === 'f'
+                ? 12
+                : escaped === 'r'
+                  ? 13
+                  : escaped.charCodeAt(0);
+      next = index + 2;
+    }
+    let end = start;
+    if (body[next] === '-' && next + 1 < body.length) {
+      let rangeEnd = body.charCodeAt(next + 1);
+      let rangeNext = next + 2;
+      if (body[next + 1] === '\\') {
+        const escaped = body[next + 2];
+        if (!escaped) return undefined;
+        const set = escapeCharRanges(`\\${escaped}`);
+        if (set) {
+          if (set.negated || set.ranges.length !== 1) return undefined;
+          rangeEnd = set.ranges[0][1];
+          rangeNext = next + 3;
+        } else {
+          rangeEnd = escaped.charCodeAt(0);
+          rangeNext = next + 3;
+        }
+      }
+      end = rangeEnd;
+      next = rangeNext;
+    }
+    ranges.push([Math.min(start, end), Math.max(start, end)]);
+    index = next;
+  }
+  return { negated, ranges };
+}
+
+function signatureSet(signature: string): CharSet | undefined {
+  if (signature.startsWith('class:')) return parseClassSet(signature);
+  if (signature.startsWith('lit:') && signature.length >= 5) {
+    const code = signature.charCodeAt(4);
+    return { negated: false, ranges: [[code, code]] };
+  }
+  return escapeCharRanges(signature);
+}
+
+function firstAtom(source: string): {
+  signature: string;
+  quantified: boolean;
+  canBeEmpty: boolean;
+} {
+  let index = 0;
+  while (index < source.length) {
+    const char = source[index];
+    if (char === '^' || char === '$') {
+      index++;
+      continue;
+    }
+    if (char === '\\') {
+      const next = source[index + 1];
+      if (!next) return { signature: 'escape', quantified: false, canBeEmpty: true };
+      if (next === 'b' || next === 'B') {
+        index += 2;
+        continue;
+      }
+      const signature =
+        next === 'w' || next === 'W' || next === 'd' || next === 'D' || next === 's' || next === 'S'
+          ? `\\${next}`
+          : next === '1' || (next >= '1' && next <= '9') || next === 'k'
+            ? 'backreference'
+            : `lit:${next}`;
+      const quantifier = readQuantifier(source, index + 2);
+      return {
+        signature,
+        quantified: Boolean(quantifier && quantifierRepeats(quantifier.text)),
+        canBeEmpty: Boolean(
+          quantifier &&
+          (quantifier.text === '*' ||
+            quantifier.text === '?' ||
+            /^\{0(?:,|$)/.test(quantifier.text)),
+        ),
+      };
+    }
+    if (char === '[') {
+      let end = index + 1;
+      while (end < source.length) {
+        if (source[end] === '\\') {
+          end += 2;
+          continue;
+        }
+        if (source[end] === ']') break;
+        end++;
+      }
+      const quantifier = readQuantifier(source, end + 1);
+      return {
+        signature: `class:${source.slice(index, Math.min(end + 1, source.length))}`,
+        quantified: Boolean(quantifier && quantifierRepeats(quantifier.text)),
+        canBeEmpty: Boolean(
+          quantifier &&
+          (quantifier.text === '*' ||
+            quantifier.text === '?' ||
+            /^\{0(?:,|$)/.test(quantifier.text)),
+        ),
+      };
+    }
+    if (char === '(') {
+      const end = findGroupEnd(source, index);
+      if (end === -1) return { signature: 'group', quantified: false, canBeEmpty: true };
+      let contentStart = index + 1;
+      if (source.startsWith('?:', contentStart)) contentStart += 2;
+      else if (source.startsWith('?=', contentStart) || source.startsWith('?!', contentStart))
+        contentStart += 2;
+      else if (source.startsWith('?<=', contentStart) || source.startsWith('?<!', contentStart))
+        contentStart += 3;
+      else if (source[contentStart] === '?') {
+        const named = /^\?<[^>]+>/.exec(source.slice(contentStart));
+        if (named) contentStart += named[0].length;
+      }
+      const inner = source.slice(contentStart, end);
+      const innerAlternatives = splitTopLevelAlternatives(inner);
+      const innerFirst = innerAlternatives.map(firstAtom);
+      const quantifier = readQuantifier(source, end + 1);
+      return {
+        signature: 'group',
+        quantified:
+          Boolean(quantifier && quantifierRepeats(quantifier.text)) ||
+          innerFirst.some((atom) => atom.quantified),
+        canBeEmpty:
+          innerAlternatives.some((alternative) => alternative.length === 0) ||
+          innerFirst.every((atom) => atom.canBeEmpty),
+      };
+    }
+    const quantifier = readQuantifier(source, index + 1);
+    return {
+      signature: char === '.' ? 'any' : `lit:${char}`,
+      quantified: Boolean(quantifier && quantifierRepeats(quantifier.text)),
+      canBeEmpty: Boolean(
+        quantifier &&
+        (quantifier.text === '*' || quantifier.text === '?' || /^\{0(?:,|$)/.test(quantifier.text)),
+      ),
+    };
+  }
+  return { signature: 'empty', quantified: false, canBeEmpty: true };
+}
+
+function alternativePrefix(source: string): string {
+  let prefix = '';
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index];
+    if (
+      char === '\\' ||
+      char === '[' ||
+      char === '(' ||
+      char === '.' ||
+      char === '^' ||
+      char === '$'
+    )
+      break;
+    if ('*+?{'.includes(char)) break;
+    prefix += char;
+  }
+  return prefix;
+}
+
+function alternativesOverlap(left: string, right: string): boolean {
+  const leftPrefix = alternativePrefix(left);
+  const rightPrefix = alternativePrefix(right);
+  const leftAtom = firstAtom(left);
+  const rightAtom = firstAtom(right);
+  if (leftAtom.quantified || rightAtom.quantified) return true;
+  if (leftPrefix && rightPrefix) {
+    return leftPrefix.startsWith(rightPrefix) || rightPrefix.startsWith(leftPrefix);
+  }
+  const leftSet = signatureSet(leftAtom.signature);
+  const rightSet = signatureSet(rightAtom.signature);
+  if (leftSet && rightSet) return setsOverlap(leftSet, rightSet);
+  return true;
+}
+
+function quantifiedGroupRisk(content: string): string | undefined {
+  if (hasBackreference(content)) return 'backreference inside a quantified group';
+  const alternatives = splitTopLevelAlternatives(content);
+  const atoms = alternatives.map(firstAtom);
+  if (atoms.some((atom) => atom.canBeEmpty)) return 'empty alternative inside a quantified group';
+  if (atoms.some((atom) => atom.quantified)) return 'nested quantifier inside a quantified group';
+  for (let left = 0; left < alternatives.length; left++) {
+    for (let right = left + 1; right < alternatives.length; right++) {
+      if (alternativesOverlap(alternatives[left], alternatives[right]))
+        return 'ambiguous repeated alternation';
+    }
+  }
+  return undefined;
+}
+
+export function assertSafeRegexPattern(pattern: string): void {
+  for (let index = 0; index < pattern.length; index++) {
+    const char = pattern[index];
+    if (char === '\\') {
+      index++;
+      continue;
+    }
+    if (char === '[') {
+      while (++index < pattern.length) {
+        if (pattern[index] === '\\') {
+          index++;
+          continue;
+        }
+        if (pattern[index] === ']') break;
+      }
+      continue;
+    }
+    if (char !== '(') continue;
+    const end = findGroupEnd(pattern, index);
+    if (end === -1) continue;
+    let contentStart = index + 1;
+    if (pattern.startsWith('?:', contentStart)) contentStart += 2;
+    else if (pattern.startsWith('?=', contentStart) || pattern.startsWith('?!', contentStart))
+      contentStart += 2;
+    else if (pattern.startsWith('?<=', contentStart) || pattern.startsWith('?<!', contentStart))
+      contentStart += 3;
+    else if (pattern[contentStart] === '?') {
+      const named = /^\?<[^>]+>/.exec(pattern.slice(contentStart));
+      if (named) contentStart += named[0].length;
+    }
+    const content = pattern.slice(contentStart, end);
+    const quantifier = readQuantifier(pattern, end + 1);
+    if (quantifier && quantifierRepeats(quantifier.text)) {
+      const risk = quantifiedGroupRisk(content);
+      if (risk) throw new Error(`Unsafe regular expression pattern: ${risk}.`);
+    }
+    assertSafeRegexPattern(content);
+    index = end;
+  }
+  for (let index = 0; index < pattern.length; index++) {
+    if (pattern[index] === '\\') {
+      const next = pattern[index + 1];
+      if (next && /[1-9]/.test(next)) {
+        const quantifier = readQuantifier(pattern, index + 2);
+        if (quantifier && quantifierRepeats(quantifier.text))
+          throw new Error('Unsafe regular expression pattern: quantified backreference.');
+      }
+      if (next === 'k') {
+        const named = /^\\k<[^>]+>/.exec(pattern.slice(index));
+        if (named) {
+          const quantifier = readQuantifier(pattern, index + named[0].length);
+          if (quantifier && quantifierRepeats(quantifier.text))
+            throw new Error('Unsafe regular expression pattern: quantified backreference.');
+        }
+      }
+      index++;
+    }
+  }
 }
 
 function inferDomainsFromSteps(steps: string[][]): string[] {
@@ -527,7 +1012,15 @@ export function validateSavedRecipe(input: unknown): SavedRecipe {
       if (typeof spec.maxLength === 'number' && Number.isFinite(spec.maxLength)) {
         out.maxLength = spec.maxLength;
       }
-      if (typeof spec.pattern === 'string') out.pattern = spec.pattern;
+      if (typeof spec.pattern === 'string') {
+        if (spec.pattern.length > MAX_INPUT_PATTERN_LENGTH) {
+          throw new Error(
+            `Recipe input ${key} pattern must be at most ${MAX_INPUT_PATTERN_LENGTH} characters.`,
+          );
+        }
+        assertSafeRegexPattern(spec.pattern);
+        out.pattern = spec.pattern;
+      }
       if (Array.isArray(spec.enum) && spec.enum.length > 0) out.enum = [...spec.enum];
       validatedInputs[key] = out;
     }
@@ -1179,6 +1672,15 @@ export function coerceWorkflowInputs(
   const result: Record<string, unknown> = Object.create(null);
   const rejectsUndeclared = Object.keys(specs).length > 0;
   for (const [key, spec] of Object.entries(specs)) {
+    if (typeof spec.pattern !== 'string') continue;
+    if (spec.pattern.length > MAX_INPUT_PATTERN_LENGTH) {
+      throw new Error(
+        `Recipe input ${key} pattern must be at most ${MAX_INPUT_PATTERN_LENGTH} characters.`,
+      );
+    }
+    assertSafeRegexPattern(spec.pattern);
+  }
+  for (const [key, spec] of Object.entries(specs)) {
     if (!Object.prototype.hasOwnProperty.call(raw, key) && spec.default !== undefined) {
       result[key] = spec.default;
     }
@@ -1276,11 +1778,97 @@ export function coerceWorkflowInputs(
   return result;
 }
 
+function assertExpandedStepSafe(templateStep: string[], expandedStep: string[], stepIndex: number) {
+  const templateArgs = templateStep.map((part) =>
+    part.replace(PLACEHOLDER_PATTERN, PLACEHOLDER_TOKEN),
+  );
+  let templateParsed: ReturnType<typeof parseCommand>;
+  let expandedParsed: ReturnType<typeof parseCommand>;
+  try {
+    templateParsed = parseCommand(templateArgs);
+  } catch (error) {
+    throw new Error(
+      `Recipe step ${stepIndex + 1} cannot be validated: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  try {
+    expandedParsed = parseCommand(expandedStep);
+  } catch (error) {
+    throw new Error(
+      `Recipe step ${stepIndex + 1} is invalid after input expansion: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  if (expandedParsed.name !== templateParsed.name) {
+    throw new Error(
+      `Recipe step ${stepIndex + 1} changed command from ${templateParsed.name} to ${expandedParsed.name}.`,
+    );
+  }
+  const templateOptions = new Set(Object.keys(templateParsed.options));
+  for (const key of Object.keys(expandedParsed.options)) {
+    if (!templateOptions.has(key)) {
+      throw new Error(
+        `Recipe step ${stepIndex + 1} ${templateParsed.name} input introduced CLI option --${key}, which is not declared by the step template.`,
+      );
+    }
+  }
+
+  const roles = templatePartRoles(templateParsed, templateArgs);
+  const terminatorIndex = templateArgs.indexOf('--');
+  for (let index = 0; index < templateStep.length; index++) {
+    const templatePart = templateStep[index];
+    if (!ANY_PLACEHOLDER_PATTERN.test(templatePart)) continue;
+    const expandedPart = expandedStep[index];
+    const role = roles[index];
+    const escapedByTerminator = terminatorIndex !== -1 && index > terminatorIndex;
+    const optionValueSlot = role === 'option-value' || role === 'option-inline';
+    if (optionValueSlot || escapedByTerminator) continue;
+    if (expandedPart === '--' && templatePart !== '--') {
+      throw new Error(`Recipe step ${stepIndex + 1} input introduced the -- option terminator.`);
+    }
+    if (expandedPart.startsWith('--')) {
+      throw new Error(
+        `Recipe step ${stepIndex + 1} input introduced undeclared CLI option ${expandedPart.split('=')[0]}.`,
+      );
+    }
+    if (/^-[A-Za-z]/.test(expandedPart)) {
+      throw new Error(
+        `Recipe step ${stepIndex + 1} input introduced undeclared CLI option ${expandedPart[0]}${expandedPart[1]}.`,
+      );
+    }
+  }
+
+  if (templateParsed.name !== 'open' && templateParsed.name !== 'nav') return;
+  const urlIndex = roles.findIndex(
+    (role, index) => index >= templateParsed.name.split(' ').length && role === 'operand',
+  );
+  if (urlIndex === -1) return;
+  const templateUrlPart = templateStep[urlIndex];
+  if (!STANDALONE_PLACEHOLDER_PATTERN.test(templateUrlPart.trim())) return;
+  const value = expandedStep[urlIndex].trim();
+  let protocol: string | undefined;
+  try {
+    protocol = new URL(value).protocol;
+  } catch {
+    throw new Error(
+      `Recipe step ${stepIndex + 1} ${templateParsed.name} URL must be an absolute HTTP(S) URL.`,
+    );
+  }
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    throw new Error(
+      `Recipe step ${stepIndex + 1} ${templateParsed.name} URL protocol ${protocol} is not allowed; use http: or https:.`,
+    );
+  }
+}
+
 export function expandRecipeSteps(steps: string[][], inputs: Record<string, unknown>): string[][] {
-  return steps.map((step) =>
-    step.map((part) => {
+  return steps.map((step, stepIndex) => {
+    const expanded = step.map((part) => {
       const embeddedInUrl =
-        /^https?:\/\//i.test(part) && !/^\{\{[a-zA-Z0-9_-]+\}\}$/.test(part.trim());
+        /^https?:\/\//i.test(part) && !STANDALONE_PLACEHOLDER_PATTERN.test(part.trim());
       return part.replace(PLACEHOLDER_PATTERN, (_match, key: string) => {
         if (!Object.prototype.hasOwnProperty.call(inputs, key) || inputs[key] === undefined) {
           throw new Error(`Missing recipe input ${key}.`);
@@ -1289,8 +1877,10 @@ export function expandRecipeSteps(steps: string[][], inputs: Record<string, unkn
           typeof inputs[key] === 'string' ? (inputs[key] as string) : JSON.stringify(inputs[key]);
         return embeddedInUrl ? encodeURIComponent(text) : text;
       });
-    }),
-  );
+    });
+    assertExpandedStepSafe(step, expanded, stepIndex);
+    return expanded;
+  });
 }
 
 export function inspectLearnedWorkflow(
@@ -1394,7 +1984,6 @@ export function patchSavedRecipe(
     );
     const patched = validateSavedRecipe({ ...recipe, status: 'candidate', steps });
     const serialized = serializeSavedRecipe(patched);
-    const { ensureDirectory, atomicWrite } = require('./cli-files.cjs');
     ensureDirectory(recipesDirectory(homeDir));
     atomicWrite(candidatePath, serialized);
     return patched;
@@ -1416,7 +2005,6 @@ export function syncLearnedRouting(
   homeDir = browserPawHome(),
   extraSkillPaths: readonly string[] = [],
 ): RoutingSyncResult {
-  const { ensureDirectory, atomicWrite, readJson } = require('./cli-files.cjs');
   const pureCore = readNativePreferences(homeDir).pureCore;
   const activeWorkflows = loadLearnedWorkflows(homeDir, {
     includeCandidates: false,

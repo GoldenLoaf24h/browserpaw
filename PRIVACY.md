@@ -1,6 +1,6 @@
 # Privacy Policy for BrowserPaw
 
-**Last Updated**: December 3, 2026 (`v5.1.0`)
+**Last Updated**: December 8, 2026 (`v5.2.0`)
 
 BrowserPaw is an open-source browser automation bridge connecting local AI Agents to Chrome via the `browserpaw` CLI, a local Native Messaging host (`com.browserpaw.nativehost`), and a Chrome Manifest V3 extension. BrowserPaw executes locally and does not collect remote telemetry, operate user accounts, or run cloud inference services.
 

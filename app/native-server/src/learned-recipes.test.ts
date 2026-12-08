@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { parseCommand, type CallToolResult } from 'chrome-mcp-shared';
 import { installSkill } from './skill-install';
 import {
+  assertSafeRegexPattern,
   coerceWorkflowInputs,
   expandRecipeSteps,
   findLearnedWorkflows,
@@ -188,6 +189,120 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
       ['fill', 'css:input', 'AI agent'],
       ['open', 'https://example.com/a?b=1'],
     ]);
+  });
+
+  it('rejects recipe inputs that inject CLI options or the option terminator', () => {
+    for (const [target, value] of [
+      ['--out', 'escape.png'],
+      ['--tab', '12'],
+      ['--full', 'ignored'],
+    ]) {
+      expect(() =>
+        expandRecipeSteps([['screenshot', '{{target}}', '{{value}}']], { target, value }),
+      ).toThrow(/introduced (?:undeclared )?CLI option --(?:out|tab|full)/i);
+    }
+    expect(() =>
+      expandRecipeSteps([['open', 'https://example.com', '{{flag}}']], {
+        flag: '--foreground',
+      }),
+    ).toThrow(/introduced (?:undeclared )?CLI option --foreground/i);
+    expect(() =>
+      expandRecipeSteps([['screenshot', '{{target}}', '--full']], { target: '--' }),
+    ).toThrow(/option terminator/i);
+  });
+
+  it('does not reject option values, negative numbers, or hyphenated text', () => {
+    expect(expandRecipeSteps([['screenshot', '--out', '{{file}}']], { file: '-f' })).toEqual([
+      ['screenshot', '--out', '-f'],
+    ]);
+    expect(
+      expandRecipeSteps([['fill', 'css:input', '{{text}}']], { text: '-123 well-known' }),
+    ).toEqual([['fill', 'css:input', '-123 well-known']]);
+  });
+
+  it('rejects non-HTTP(S) URLs in full-placeholder open and nav steps', () => {
+    for (const command of ['open', 'nav']) {
+      for (const url of [
+        'javascript:alert(1)',
+        'file:///etc/passwd',
+        'data:text/html,hello',
+        'chrome://settings',
+      ]) {
+        expect(() => expandRecipeSteps([[command, '{{url}}']], { url })).toThrow(
+          /protocol|absolute HTTP\(S\) URL/i,
+        );
+      }
+      expect(
+        expandRecipeSteps([[command, '{{url}}']], { url: 'https://example.com/path' }),
+      ).toEqual([[command, 'https://example.com/path']]);
+    }
+  });
+
+  it('rejects catastrophic backtracking patterns but allows normal validation regexes', () => {
+    const unsafe = [
+      '(a+)+',
+      '(.*)*',
+      '(\\w+){2,}',
+      '([a-z]+)*',
+      '(a?)+',
+      '(a|b+)+',
+      '(a|a)+',
+      '(ab|a)+',
+      '(\\w|\\d)+',
+      '([a-z]|[a-m])+',
+      '(.*|a)+',
+      '(\\w+)\\1+',
+    ];
+    for (const pattern of unsafe) {
+      expect(() => assertSafeRegexPattern(pattern)).toThrow(/unsafe regular expression/i);
+      expect(() =>
+        coerceWorkflowInputs({ value: 'aaaa' }, { value: { type: 'string', pattern } }),
+      ).toThrow(/unsafe regular expression/i);
+      expect(() =>
+        validateSavedRecipe({
+          id: 'unsafe-pattern',
+          inputs: { value: { type: 'string', pattern } },
+          steps: [['fill', 'css:input', '{{value}}']],
+        }),
+      ).toThrow(/unsafe regular expression/i);
+    }
+
+    const safe = [
+      { pattern: '^[a-zA-Z0-9._-]+$', value: 'safe-value' },
+      { pattern: '^\\d{4}-\\d{2}-\\d{2}$', value: '2026-12-08' },
+      { pattern: '^https?://.+', value: 'https://example.com' },
+      { pattern: '^[a-z]+(\\.[a-z]+)*$', value: 'example.com' },
+      { pattern: '^(a|b)+$', value: 'abba' },
+      { pattern: '^(\\w|\\W)+$', value: 'a-_' },
+      { pattern: '^([a-z]|[0-9])+$', value: 'a1b2' },
+    ];
+    for (const { pattern, value } of safe) {
+      expect(() => assertSafeRegexPattern(pattern)).not.toThrow();
+      expect(() =>
+        coerceWorkflowInputs({ value }, { value: { type: 'string', pattern } }),
+      ).not.toThrow();
+      expect(() =>
+        validateSavedRecipe({
+          id: 'safe-pattern',
+          inputs: { value: { type: 'string', pattern } },
+          steps: [['fill', 'css:input', '{{value}}']],
+        }),
+      ).not.toThrow();
+    }
+  });
+
+  it('rejects input patterns longer than 256 characters', () => {
+    const pattern = `^${'a'.repeat(256)}$`;
+    expect(() =>
+      coerceWorkflowInputs({ value: 'a' }, { value: { type: 'string', pattern } }),
+    ).toThrow(/at most 256 characters/i);
+    expect(() =>
+      validateSavedRecipe({
+        id: 'oversized-pattern',
+        inputs: { value: { type: 'string', pattern } },
+        steps: [['fill', 'css:input', '{{value}}']],
+      }),
+    ).toThrow(/at most 256 characters/i);
   });
 
   it('rejects volatile targeting options and observed element refs in saved recipes', () => {

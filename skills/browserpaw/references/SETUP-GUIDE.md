@@ -33,17 +33,17 @@ If the host plugin bundles its own `browserpaw` binary, install or update that p
 browserpaw setup
 ```
 
-Add `--no-skill` when the host plugin already ships the base skill. Use `--browser chromium` for Chromium, or `--browser auto` to detect supported browsers. Wait for exit code 0 and keep the output.
+Add `--no-skill` when the host plugin already ships the base skill. Use `--browser edge` for Microsoft Edge, `--browser chromium` for Chromium, or `--browser auto` to detect supported browsers. Wait for exit code 0 and keep the output.
 
-Setup registers `com.browserpaw.nativehost` for both the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) and the staged local fallback in `~/.browserpaw/extension` (`%USERPROFILE%\.browserpaw\extension` on Windows). No manual Native Messaging manifest edits are needed.
+Setup registers `com.browserpaw.nativehost` for the official Chrome Web Store (`kdghgnagnmhiajodpddfjelnfcdmdkac`) and Microsoft Edge Add-ons (`kicdjjpdheljnbcoepjpaaecjlinobfo`) extension IDs alongside the staged local fallback in `~/.browserpaw/extension` (`%USERPROFILE%\.browserpaw\extension` on Windows). No manual Native Messaging manifest edits are needed.
 
-### 4. Give the human one line (Chrome Web Store)
+### 4. Give the human one line (Chrome Web Store or Edge Add-ons)
 
 Send exactly one short instruction, then wait for confirmation:
 
-> Open the [BrowserPaw Chrome Web Store page](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac), click **Add to Chrome**, and pin BrowserPaw to the toolbar.
+> Open the [BrowserPaw Chrome Web Store page](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) (or [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo)), install BrowserPaw, and pin it to the toolbar.
 
-Do not ask Chrome users to enable Developer mode, copy folders, or run terminal commands. Do not claim success until the bridge reports a connected extension.
+Do not ask Chrome or Edge users to enable Developer mode, copy folders, or run terminal commands. Do not claim success until the bridge reports a connected extension.
 
 ### 5. Poll until connected and verified
 
@@ -51,7 +51,7 @@ Do not ask Chrome users to enable Developer mode, copy folders, or run terminal 
 browserpaw status --json
 ```
 
-The response is healthy when `data.connected` is `true`. For Chrome Web Store installs, `data.extension.extensionId` equals `kdghgnagnmhiajodpddfjelnfcdmdkac` and `data.buildComparison` reports `"store"`.
+The response is healthy when `data.connected` is `true`. For store installs, `data.extension.extensionId` equals `kdghgnagnmhiajodpddfjelnfcdmdkac` (Chrome) or `kicdjjpdheljnbcoepjpaaecjlinobfo` (Edge) and `data.buildComparison` reports `"store"`.
 
 ```powershell
 # Windows: poll for up to three minutes

@@ -506,6 +506,100 @@ describe('CLI host transport', () => {
     }
   });
 
+  it('latches restarting state and rejects run and restart requests while draining', async () => {
+    const holder = new Server();
+    let releaseReload!: () => void;
+    const reloadGate = new Promise<void>((resolve) => {
+      releaseReload = resolve;
+    });
+    const sendRequestToExtensionAndWait = jest.fn(async () => {
+      await reloadGate;
+      return { status: 'success' };
+    });
+    const holderHost = {
+      isConnected: true,
+      sendRequestToExtensionAndWait,
+    } as unknown as NativeMessagingHost;
+    await holder.start(0, holderHost);
+    const base = `http://127.0.0.1:${holder.port}`;
+    try {
+      const first = await fetch(`${base}/v1/restart`, {
+        method: 'POST',
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      });
+      expect(first.status).toBe(202);
+
+      const second = await fetch(`${base}/v1/restart`, {
+        method: 'POST',
+        headers: { 'x-browserpaw-token': getBridgeToken() },
+      });
+      expect(second.status).toBe(409);
+      expect(await second.json()).toMatchObject({
+        code: 'restarting',
+        message: 'Native host is already restarting.',
+      });
+
+      const run = await fetch(`${base}/v1/run`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-browserpaw-token': getBridgeToken(),
+        },
+        body: JSON.stringify({ requestId: randomUUID(), argv: ['tabs'] }),
+      });
+      expect(run.status).toBe(503);
+      expect(await run.json()).toMatchObject({
+        code: 'restarting',
+        message: 'Native host is restarting.',
+      });
+      expect(sendRequestToExtensionAndWait).toHaveBeenCalledWith({}, 'reload_extension', 2000);
+    } finally {
+      releaseReload();
+      await holder.stop();
+    }
+  });
+
+  it('rejects browser-originated ping requests while allowing CLI and extension probes', async () => {
+    const ping = (secFetchSite?: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: server.port,
+            path: '/ping',
+            method: 'GET',
+            headers: {
+              host: `127.0.0.1:${server.port}`,
+              ...(secFetchSite ? { 'sec-fetch-site': secFetchSite } : {}),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    expect((await ping()).status).toBe(200);
+    expect((await ping('none')).status).toBe(200);
+    for (const value of ['cross-site', 'same-site', 'same-origin']) {
+      const response = await ping(value);
+      expect(response.status).toBe(403);
+      expect(JSON.parse(response.body)).toMatchObject({
+        code: 'forbidden',
+        message: 'Use the local BrowserPaw CLI.',
+      });
+    }
+  });
+
   it('does not delete a host.json that a newer instance has replaced', async () => {
     const holder = new Server();
     await holder.start(0, host);

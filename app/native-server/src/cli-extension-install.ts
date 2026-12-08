@@ -13,9 +13,9 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isNewerVersion, parseSemver } from 'chrome-mcp-shared';
+import { assertNoLinks } from './cli-files';
 
 const provenanceName = 'browserpaw-build.json';
-const { assertNoLinks } = require('./cli-files.cjs') as { assertNoLinks(path: string): void };
 
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');

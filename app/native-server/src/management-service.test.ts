@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import * as dns from 'dns';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import https from 'node:https';
@@ -29,6 +30,11 @@ jest.mock('./scripts/browser-config', () => {
     getBrowserConfig: jest.fn(),
     detectInstalledBrowsers: jest.fn(),
   };
+});
+
+jest.mock('dns', () => {
+  const actual = jest.requireActual<typeof import('dns')>('dns');
+  return { ...actual, lookup: jest.fn(actual.lookup) };
 });
 
 const mockedGetBrowserConfig = jest.mocked(getBrowserConfig);
@@ -444,6 +450,63 @@ describe('Native management backend', () => {
       expect(response.data).toMatchObject({ installSource: 'mirror' });
     });
 
+    it('downloads through a public mirror hostname resolved to Clash TUN 198.18.x.x', async () => {
+      const body = JSON.stringify(definition);
+      writeNativePreferences(homeDir, {
+        mirrorEnabled: true,
+        customMirrorBase: 'https://mirror.example.com/',
+      });
+      writeCatalog(path.join(homeDir, 'host', 'marketplace'), [
+        { id: 'demo-skill', sha256: sha256(body) },
+      ]);
+
+      const dnsLookup = jest.mocked(dns.lookup);
+      dnsLookup.mockImplementationOnce(((_hostname: unknown, _opts: unknown, cb: any) => {
+        const callback = typeof _opts === 'function' ? _opts : cb;
+        callback(null, [{ address: '198.18.0.42', family: 4 }], 4);
+      }) as unknown as typeof dns.lookup);
+
+      let usedSafeLookup = false;
+      jest.spyOn(https, 'request').mockImplementation(((url: any, options: any, callback: any) => {
+        const request = new EventEmitter() as any;
+        request.destroy = (error?: Error) => {
+          if (error) request.emit('error', error);
+        };
+        request.end = () => {
+          const lookup = options?.lookup;
+          if (typeof lookup !== 'function') {
+            request.emit('error', new Error('missing safe lookup'));
+            return;
+          }
+          lookup(new URL(String(url)).hostname, {}, (error: Error | null) => {
+            if (error) {
+              request.emit('error', error);
+              return;
+            }
+            usedSafeLookup = true;
+            setImmediate(() => {
+              const response = new EventEmitter() as any;
+              response.statusCode = 200;
+              response.resume = () => {};
+              callback(response);
+              response.emit('data', Buffer.from(body));
+              response.emit('end');
+            });
+          });
+        };
+        return request;
+      }) as never);
+
+      const response = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'demo-skill' } },
+        context(),
+      );
+      expect(response.ok).toBe(true);
+      expect(response.data).toMatchObject({ installSource: 'mirror' });
+      expect(usedSafeLookup).toBe(true);
+      expect(dnsLookup).toHaveBeenCalled();
+    });
+
     it('refuses unknown plugin ids', async () => {
       const response = await handleManagementOperation(
         { action: 'marketplace_install', params: { id: 'unknown-skill' } },
@@ -539,6 +602,7 @@ describe('Native management backend', () => {
         mirrorEnabled: true,
         customMirrorBase: 'https://mirror.example.com/',
       });
+      mockMirror('unavailable', 503);
       await handleManagementOperation(
         { action: 'marketplace_install', params: { id: 'demo-skill' } },
         { homeDir, catalogPath, bundledDir },

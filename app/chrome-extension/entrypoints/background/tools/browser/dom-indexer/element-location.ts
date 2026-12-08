@@ -14,6 +14,30 @@ import { probeElementPointerReachability, probeTargetPoint } from './pointer-rea
 import { computeElementScopeHash } from './scope-identity';
 import { isClippedOutOfView } from './viewport-clipping';
 
+export const INSTANT_SCROLL_BEHAVIOR = 'instant' as ScrollBehavior;
+
+/**
+ * Structural view of element state properties that exist on only some element
+ * interfaces (inputs, controls) but are still safe to probe on any Element.
+ */
+export interface ElementStateProbe {
+  disabled?: boolean;
+  readOnly?: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  value?: unknown;
+  validity?: { valid?: boolean } | null;
+  validationMessage?: string;
+  onclick?: unknown;
+  inert?: boolean;
+  hidden?: boolean;
+  ownerSVGElement?: Element | null;
+}
+
+export function elementStateProbe(el: Element): Element & ElementStateProbe {
+  return el as Element & ElementStateProbe;
+}
+
 export function actionPointForElement(
   target: Element,
   view: Window = window,
@@ -243,7 +267,7 @@ export function extractElementLocationDetails(
                 ancestor.scrollBy({
                   left: scrollReq.deltaX,
                   top: scrollReq.deltaY,
-                  behavior: 'instant' as any,
+                  behavior: INSTANT_SCROLL_BEHAVIOR,
                 });
                 scrolled = true;
               }
@@ -251,8 +275,12 @@ export function extractElementLocationDetails(
             ancestor = composedParent(ancestor);
           }
         }
-        if (!scrolled && typeof (el as any).scrollIntoView === 'function') {
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as any });
+        if (!scrolled && typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({
+            block: 'center',
+            inline: 'center',
+            behavior: INSTANT_SCROLL_BEHAVIOR,
+          });
         }
       } catch {}
     }
@@ -271,7 +299,7 @@ export function extractElementLocationDetails(
             if (plan.container === root) {
               try {
                 if (typeof win.scrollBy === 'function') {
-                  win.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
+                  win.scrollBy({ top: plan.deltaY, behavior: INSTANT_SCROLL_BEHAVIOR });
                 } else {
                   plan.container.scrollTop += plan.deltaY;
                 }
@@ -281,7 +309,7 @@ export function extractElementLocationDetails(
             } else {
               try {
                 if (typeof plan.container.scrollBy === 'function') {
-                  plan.container.scrollBy({ top: plan.deltaY, behavior: 'instant' as any });
+                  plan.container.scrollBy({ top: plan.deltaY, behavior: INSTANT_SCROLL_BEHAVIOR });
                 } else {
                   plan.container.scrollTop += plan.deltaY;
                 }
@@ -355,47 +383,43 @@ export function extractElementLocationDetails(
   }
 
   const semantics = detectEditorSemantics(el);
+  const state = elementStateProbe(el);
 
   const disabled = Boolean(
-    (el as any).disabled === true ||
-    (typeof (el as any).hasAttribute === 'function' && el.hasAttribute('disabled')),
+    state.disabled === true ||
+    (typeof state.hasAttribute === 'function' && el.hasAttribute('disabled')),
   );
   const ariaDisabled =
-    typeof (el as any).getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true';
+    typeof state.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true';
   const isAriaInvalid =
-    typeof (el as any).getAttribute === 'function' && el.getAttribute('aria-invalid') === 'true';
+    typeof state.getAttribute === 'function' && el.getAttribute('aria-invalid') === 'true';
   const valObj =
-    typeof (el as any).validity === 'object' && (el as any).validity !== null
-      ? (el as any).validity
-      : undefined;
+    typeof state.validity === 'object' && state.validity !== null ? state.validity : undefined;
   const validity = valObj
     ? { valid: isAriaInvalid ? false : Boolean(valObj.valid) }
     : isAriaInvalid
       ? { valid: false }
       : undefined;
   const invalidReason =
-    typeof (el as any).validationMessage === 'string' && (el as any).validationMessage
-      ? (el as any).validationMessage
+    typeof state.validationMessage === 'string' && state.validationMessage
+      ? state.validationMessage
       : isAriaInvalid
         ? 'aria-invalid'
         : undefined;
   const checked =
-    typeof (el as any).checked === 'boolean'
-      ? (el as any).checked
-      : typeof (el as any).getAttribute === 'function' && el.getAttribute('aria-checked') === 'true'
+    typeof state.checked === 'boolean'
+      ? state.checked
+      : typeof state.getAttribute === 'function' && el.getAttribute('aria-checked') === 'true'
         ? true
-        : typeof (el as any).getAttribute === 'function' &&
-            el.getAttribute('aria-checked') === 'false'
+        : typeof state.getAttribute === 'function' && el.getAttribute('aria-checked') === 'false'
           ? false
           : undefined;
   const selected =
-    typeof (el as any).selected === 'boolean'
-      ? (el as any).selected
-      : typeof (el as any).getAttribute === 'function' &&
-          el.getAttribute('aria-selected') === 'true'
+    typeof state.selected === 'boolean'
+      ? state.selected
+      : typeof state.getAttribute === 'function' && el.getAttribute('aria-selected') === 'true'
         ? true
-        : typeof (el as any).getAttribute === 'function' &&
-            el.getAttribute('aria-selected') === 'false'
+        : typeof state.getAttribute === 'function' && el.getAttribute('aria-selected') === 'false'
           ? false
           : undefined;
 
@@ -443,7 +467,7 @@ export function extractElementLocationDetails(
     elRole === 'button' ||
     (el as HTMLInputElement).type === 'submit' ||
     (el as HTMLInputElement).type === 'button' ||
-    typeof (el as any).onclick === 'function' ||
+    typeof state.onclick === 'function' ||
     (typeof window !== 'undefined' &&
       window.getComputedStyle &&
       window.getComputedStyle(el).cursor === 'pointer'),
@@ -463,18 +487,18 @@ export function extractElementLocationDetails(
         : undefined,
     text,
     value:
-      typeof (globalThis as any).HTMLInputElement !== 'undefined' &&
+      typeof HTMLInputElement !== 'undefined' &&
       (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)
-        ? String((el as any).value ?? '')
-        : typeof (el as any)?.value === 'string'
-          ? (el as any).value
+        ? String(state.value ?? '')
+        : typeof state.value === 'string'
+          ? state.value
           : undefined,
     role: elRole,
     isClickable,
     frameOffsetX,
     frameOffsetY,
     attributes:
-      typeof (el as any).attributes !== 'undefined'
+      typeof el.attributes !== 'undefined'
         ? Object.fromEntries(
             Array.from((el as Element).attributes || []).map((a) => [a.name, a.value]),
           )

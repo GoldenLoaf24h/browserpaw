@@ -16,6 +16,14 @@ import { gunzipSync } from 'node:zlib';
 import { CURRENT_VERSION, GITHUB_REPO_URL, isNewerVersion } from 'chrome-mcp-shared';
 import { syncInstalledHostFromDist } from './cli-setup';
 import { browserPawHome } from './learned-recipes';
+import {
+  acquireLock,
+  assertNoLinks,
+  atomicWrite,
+  ensureDirectory,
+  readJson,
+  renameWithRetry,
+} from './cli-files';
 
 const DEFAULT_REGISTRY_URL = 'https://registry.npmjs.org/browserpaw/latest';
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -203,7 +211,6 @@ export function extractVerifiedPackageTgz(
   }
 
   const tar = gunzipSync(tgzBytes, { maxOutputLength: MAX_EXTRACTED_BYTES });
-  const { assertNoLinks } = require('./cli-files.cjs');
   assertNoLinks(destinationDir);
   const rootAbs = resolve(destinationDir);
 
@@ -302,7 +309,6 @@ function assertNoSymlinksInTree(rootDir: string): void {
 }
 
 function verifyExtractedRelease(packageDir: string, expectedVersion: string): ManagedCliInstall {
-  const { assertNoLinks } = require('./cli-files.cjs');
   assertNoLinks(packageDir);
   assertNoSymlinksInTree(packageDir);
 
@@ -362,7 +368,6 @@ function validateManagedInstallDir(
   if (!STABLE_VERSION.test(version)) return undefined;
   const packageDir = join(versionsRoot(homeDir), version);
   try {
-    const { assertNoLinks } = require('./cli-files.cjs');
     assertNoLinks(packageDir);
     const pkgStat = lstatSync(packageDir, { throwIfNoEntry: false });
     if (!pkgStat || pkgStat.isSymbolicLink() || !pkgStat.isDirectory()) return undefined;
@@ -390,8 +395,7 @@ export function resolveActiveManagedCli(
   currentVersion = CURRENT_VERSION,
 ): ManagedCliInstall | undefined {
   try {
-    const { readJson } = require('./cli-files.cjs');
-    const state = readJson(join(homeDir, 'cli-update.json')) as UpdateState | undefined;
+    const state = readJson<UpdateState>(join(homeDir, 'cli-update.json'));
     const activeVersion = state?.activeVersion;
     if (typeof activeVersion !== 'string' || !STABLE_VERSION.test(activeVersion)) return undefined;
     if (!isNewerVersion(activeVersion, currentVersion)) return undefined;
@@ -402,9 +406,8 @@ export function resolveActiveManagedCli(
 }
 
 function readStateWithCorruptRecovery(statePath: string): UpdateState | undefined {
-  const { readJson, renameWithRetry } = require('./cli-files.cjs');
   try {
-    return readJson(statePath) as UpdateState | undefined;
+    return readJson<UpdateState>(statePath);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     const backup = `${statePath}.corrupt.${Date.now()}-${process.pid}`;
@@ -539,7 +542,6 @@ async function installManagedRelease(
   homeDir: string,
   manifest: Required<RegistryManifest>,
 ): Promise<ManagedCliInstall> {
-  const { ensureDirectory, renameWithRetry } = require('./cli-files.cjs');
   const root = versionsRoot(homeDir);
   ensureDirectory(root);
   const staging = join(root, `.staging-${randomUUID()}`);
@@ -599,7 +601,6 @@ export async function ensureOnDemandCliUpdate(
     return { activeVersion: existingActive, updated: false };
   }
   const statePath = join(root, 'cli-update.json');
-  const { ensureDirectory, acquireLock, atomicWrite } = require('./cli-files.cjs');
   try {
     ensureDirectory(root);
     const unlock = acquireLock(join(root, '.cli-update.lock'));
@@ -700,7 +701,6 @@ export async function checkForCliUpdate(options?: {
   const root = browserPawHome();
   const statePath = join(root, 'cli-update.json');
   if (!allowNetwork && !existsSync(statePath)) return undefined;
-  const { ensureDirectory, acquireLock, atomicWrite } = require('./cli-files.cjs');
   try {
     ensureDirectory(root);
     const unlock = acquireLock(join(root, '.cli-update.lock'));

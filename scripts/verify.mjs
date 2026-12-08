@@ -187,7 +187,6 @@ export function findScriptsForSyntaxCheck(root = repoRoot) {
   for (const relative of [
     'app/native-server/scripts/bundled-recipes.cjs',
     'app/native-server/scripts/pack-assets.cjs',
-    'app/native-server/src/cli-files.cjs',
     'test/package-smoke.mjs',
     'test/live/chrome-cli.mjs',
   ]) {

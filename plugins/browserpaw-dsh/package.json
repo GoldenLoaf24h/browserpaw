@@ -1,6 +1,6 @@
 {
   "name": "dsh-browserpaw",
-  "version": "5.1.1",
+  "version": "5.2.0",
   "description": "DeepSeek Harness bundle for BrowserPaw: installs the browserpaw CLI and registers the canonical BrowserPaw Agent Skill.",
   "type": "module",
   "main": "index.js",
@@ -43,7 +43,7 @@
     "!**/*.test.*"
   ],
   "dependencies": {
-    "browserpaw": "^5.1.1"
+    "browserpaw": "^5.2.0"
   },
   "engines": {
     "dsh": ">=0.2.0-rc.1 <0.3.0-0",

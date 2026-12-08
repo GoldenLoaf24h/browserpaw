@@ -1,14 +1,16 @@
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { assertNoLinks, readJson } from './cli-files';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const managedFile = /^(?:result\.json|bookmarks|item-[1-9]\d*\.(?:bin|jpg|png|txt|webp))$/;
 const day = 24 * 60 * 60 * 1000;
 
 export async function pruneOutput(root: string, current: string, now = Date.now()) {
-  const { assertNoLinks, readJson } = require('./cli-files.cjs');
   assertNoLinks(root);
-  const ledger = readJson(join(dirname(root), 'tasks.json'));
+  const ledger = readJson<{ tasks?: Record<string, { status?: string }> }>(
+    join(dirname(root), 'tasks.json'),
+  );
   const active = ledger?.tasks ?? {};
   const requests: { bucket: string; path: string; mtimeMs: number }[] = [];
   for (const bucket of await readdir(root, { withFileTypes: true })) {

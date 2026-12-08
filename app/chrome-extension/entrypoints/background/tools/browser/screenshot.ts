@@ -42,6 +42,10 @@ import {
   hasBlackBars,
   normalizeImageToCssDimensions,
 } from './screenshot-image';
+import type {
+  CdpPageCaptureScreenshotResult,
+  CdpPageLayoutMetricsResult,
+} from '@/utils/cdp-protocol-types';
 
 export {
   DEFAULT_SCREENSHOT_MAX_DIMENSION,
@@ -66,6 +70,46 @@ const BACKGROUND_SCREENCAST_WAKEUP_PARAMS = {
   maxHeight: 16,
   everyNthFrame: 1,
 } as const;
+
+interface NativeFileOperationPayload {
+  success?: boolean;
+  filePath?: string;
+  error?: string;
+}
+
+interface NativeFileOperationMessage {
+  payload?: NativeFileOperationPayload;
+}
+
+interface ScreenshotCaptureResults {
+  base64?: string | null;
+  fileSaved: boolean;
+  assetKind?: string;
+  assetSrc?: string;
+  assetSource?: string;
+  assetFallbackReason?: string;
+  roi?: { x0: number; y0: number; x1: number; y1: number; width: number; height: number };
+  cdpCaptureWarmupRetry?: boolean;
+  cdpCaptureWarning?: string;
+  pageRestoreError?: string;
+  filename?: string;
+  fullPath?: string;
+  savedTo?: string;
+  savedMimeType?: string;
+  downloadId?: number;
+  saveError?: string;
+}
+
+interface ScreenshotHelperMessage {
+  action: string;
+  [key: string]: unknown;
+}
+
+interface ScreenshotHelperResponse {
+  success?: boolean;
+  error?: string;
+  [key: string]: unknown;
+}
 
 class ScreenshotDomChangedError extends Error {
   constructor(
@@ -97,7 +141,7 @@ async function saveScreenshotToNativeTemp(
     const requestId = `screenshot-temp-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     // Full-page PNGs can be tens of megabytes; Native messaging is chunked.
     const timeoutMs = 60000;
-    const resp = await new Promise<any>((resolve, reject) => {
+    const resp = await new Promise<NativeFileOperationPayload | undefined>((resolve, reject) => {
       const timer = setTimeout(() => {
         cancelFileOperation(requestId);
         reject(new Error('Native temp save timed out'));
@@ -113,7 +157,7 @@ async function saveScreenshotToNativeTemp(
             fileName: filename,
           },
         },
-        (message: any) => {
+        (message: NativeFileOperationMessage) => {
           clearTimeout(timer);
           resolve(message?.payload);
         },
@@ -173,14 +217,11 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     const targetIndex =
       typeof rawArgs.targetIndex === 'number'
         ? rawArgs.targetIndex
-        : typeof (rawArgs as any).index === 'number'
-          ? (rawArgs as any).index
+        : typeof rawArgs.index === 'number'
+          ? rawArgs.index
           : undefined;
-    const grid = rawArgs.grid ?? (rawArgs as any).enableGrid;
-    const som =
-      rawArgs.som === true ||
-      (rawArgs as any).highlight === true ||
-      (rawArgs as any).setOfMark === true;
+    const grid = rawArgs.grid ?? rawArgs.enableGrid;
+    const som = rawArgs.som === true || rawArgs.highlight === true || rawArgs.setOfMark === true;
     const args: ScreenshotToolParams = {
       ...rawArgs,
       targetIndex,
@@ -200,9 +241,9 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     const format: 'png' | 'jpeg' = args.format === 'png' ? 'png' : 'jpeg';
     args.format = format;
     const saveRequested =
-      (savePng === true || saveToDisk === true || (args as any).saveToDisk === true) &&
+      (savePng === true || saveToDisk === true || args.saveToDisk === true) &&
       args.savePng !== false &&
-      (args as any).saveToDisk !== false;
+      args.saveToDisk !== false;
 
     console.log(`Starting screenshot with options:`, args);
 
@@ -232,7 +273,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     let fullResolutionPngDataUrl: string | undefined;
     let finalImageWidthCss: number | undefined;
     let finalImageHeightCss: number | undefined;
-    const results: any = { base64: null, fileSaved: false };
+    const results: ScreenshotCaptureResults = { base64: null, fileSaved: false };
     let originalScroll: { x: number; y: number } | null = null;
     let didPreparePage = false;
     const restorePreparedPage = async () => {
@@ -278,7 +319,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       | undefined;
 
     let elementCropOrigin: { x: number; y: number } | undefined;
-    let elementOriginalCrop: { width: number; height: number } | undefined;
+    let elementOriginalCrop: { width?: number; height?: number } | undefined;
     const qualityFraction =
       typeof args.quality === 'number' ? Math.max(0, Math.min(1, args.quality / 100)) : 0.85;
 
@@ -382,7 +423,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
               qualityFraction,
             );
           } finally {
-            if (typeof (img as any).close === 'function') (img as any).close();
+            if (typeof img.close === 'function') img.close();
           }
           assetHandled = true;
           results.assetKind = asset.kind;
@@ -463,11 +504,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             cropW,
             cropH,
           );
-          finalImageDataUrl = await canvasToDataURL(
-            cropped,
-            targetMimeType as any,
-            qualityFraction,
-          );
+          finalImageDataUrl = await canvasToDataURL(cropped, targetMimeType, qualityFraction);
           if (saveRequested) {
             const fullCrop = clampCanvasDimensions(sourceCrop.width, sourceCrop.height);
             const fullCanvas = new OffscreenCanvas(fullCrop.width, fullCrop.height);
@@ -487,7 +524,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
               fullResolutionPngDataUrl = await canvasToDataURL(fullCanvas, 'image/png');
             }
           }
-          if (typeof (raw as any).close === 'function') (raw as any).close();
+          if (typeof raw.close === 'function') raw.close();
           finalImageWidthCss = cropW;
           finalImageHeightCss = cropH;
           elementCropOrigin = {
@@ -507,7 +544,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       }
 
       // === Path -1: Sub-region ROI crop (lossless zoom / crop) ===
-      const roiInput = args.region || (args as any).crop;
+      const roiInput = args.region || args.crop;
       if (!assetHandled && roiInput) {
         const tabId = tab.id!;
         const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
@@ -535,10 +572,14 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
                 scale: 1,
               },
             };
-            const shot: any =
+            const shot: CdpPageCaptureScreenshotResult =
               tab.active === false
                 ? await this.sendBoundedCaptureScreenshot(tabId, roiParams)
-                : await cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', roiParams);
+                : await cdpSessionManager.sendCommand<CdpPageCaptureScreenshotResult>(
+                    tabId,
+                    'Page.captureScreenshot',
+                    roiParams,
+                  );
             if (!shot?.data) throw new Error('ROI capture returned empty data');
             const rawDataUrl = `data:${shot.mimeType || targetMimeType};base64,${shot.data}`;
             if (saveRequested) {
@@ -599,7 +640,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             } catch (rafErr) {
               console.warn('rAF settle wait failed (capturing anyway):', rafErr);
             }
-            const metrics: any = await cdpSessionManager.sendCommand(
+            const metrics = await cdpSessionManager.sendCommand<CdpPageLayoutMetricsResult>(
               tabId,
               'Page.getLayoutMetrics',
               {},
@@ -644,14 +685,14 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
                 scale: 1,
               },
             };
-            const shot: any =
+            const shot: CdpPageCaptureScreenshotResult =
               tab.active === false
                 ? await this.withBackgroundCompositorWakeup(tabId, () =>
                     this.sendBoundedCaptureScreenshot(tabId, captureParams, () => {
                       results.cdpCaptureWarmupRetry = true;
                     }),
                   )
-                : await cdpSessionManager.sendCommand(
+                : await cdpSessionManager.sendCommand<CdpPageCaptureScreenshotResult>(
                     tabId,
                     'Page.captureScreenshot',
                     captureParams,
@@ -693,22 +734,26 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
                   await Promise.race([frames, new Promise((r) => setTimeout(r, 300))]);
                 }
               } catch {}
-              const retryCapture = cdpSessionManager.sendCommand(tabId, 'Page.captureScreenshot', {
-                format: cdpFormat,
-                quality: cdpQuality,
-                captureBeyondViewport: false,
-                fromSurface: true,
-                clip: {
-                  x: viewport.pageX || 0,
-                  y: viewport.pageY || 0,
-                  width: clientWidth,
-                  height: clientHeight,
-                  scale: 1,
+              const retryCapture = cdpSessionManager.sendCommand<CdpPageCaptureScreenshotResult>(
+                tabId,
+                'Page.captureScreenshot',
+                {
+                  format: cdpFormat,
+                  quality: cdpQuality,
+                  captureBeyondViewport: false,
+                  fromSurface: true,
+                  clip: {
+                    x: viewport.pageX || 0,
+                    y: viewport.pageY || 0,
+                    width: clientWidth,
+                    height: clientHeight,
+                    scale: 1,
+                  },
                 },
-              });
+              );
               // Keep the first capture if an optional compositor retry stops acknowledging.
               let retryTimer: ReturnType<typeof setTimeout> | undefined;
-              let retry: any;
+              let retry: CdpPageCaptureScreenshotResult | null | undefined;
               try {
                 retry = await Promise.race([
                   retryCapture,
@@ -725,7 +770,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
               const retryData = typeof retry?.data === 'string' ? retry.data : '';
               if (retryData) {
                 finalImageDataUrl = await normalizeImageToCssDimensions(
-                  `data:${retry.mimeType || targetMimeType};base64,${retryData}`,
+                  `data:${retry?.mimeType || targetMimeType};base64,${retryData}`,
                   previewSize.width,
                   previewSize.height,
                   targetMimeType,
@@ -819,8 +864,8 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           finalImageHeightCss = elementCapture.heightCss;
           elementCropOrigin = { x: elementCapture.originX, y: elementCapture.originY };
           elementOriginalCrop = {
-            width: (elementCapture as any).originalCropWidth,
-            height: (elementCapture as any).originalCropHeight,
+            width: elementCapture.originalCropWidth,
+            height: elementCapture.originalCropHeight,
           };
           fullResolutionPngDataUrl = elementCapture.fullResolutionDataUrl;
         } else {
@@ -882,7 +927,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       // 1.5. Coordinate reference grid overlay
       if ((args.grid === true || typeof args.grid === 'string') && finalImageDataUrl) {
         try {
-          const gridStyle = typeof args.grid === 'string' ? (args.grid as any) : 'ruler';
+          const gridStyle = typeof args.grid === 'string' ? args.grid : 'ruler';
           // Output canvas is 1:1 normalized to CSS pixels, so effective DPR is 1
           finalImageDataUrl = await overlayCoordinateGrid(
             finalImageDataUrl,
@@ -1118,7 +1163,12 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             fullPage && !results.roi ? Boolean(args.allowDimensionScaling) : !isHighClarity,
         });
         finalBase64 = compressed.dataUrl.replace(/^data:[^;]+;base64,/, '');
-        finalMime = compressed.mimeType as any;
+        finalMime =
+          compressed.mimeType === 'image/png'
+            ? 'image/png'
+            : compressed.mimeType === 'image/jpeg'
+              ? 'image/jpeg'
+              : finalMime;
         if (compressed.wasDownscaled) {
           isThumbnailFinal = true;
           finalImageWidthCss = compressed.width;
@@ -1205,7 +1255,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     delete results.base64;
     const base64Data = finalBase64;
 
-    const returnContent: any[] = [
+    const returnContent: ToolResult['content'] = [
       {
         type: 'text',
         text: JSON.stringify({
@@ -1287,20 +1337,24 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
    * helper once and retry (stale isolated-world listener after extension
    * reload is the common case).
    */
-  private async sendToHelperWithRetry(tabId: number, message: any): Promise<any> {
+  private async sendToHelperWithRetry(
+    tabId: number,
+    message: object,
+  ): Promise<ScreenshotHelperResponse> {
+    const helperMessage = message as ScreenshotHelperMessage;
     const allFrames =
-      message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE ||
-      message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE ||
-      message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE;
+      helperMessage.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_PAGE_FOR_CAPTURE ||
+      helperMessage.action === TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE ||
+      helperMessage.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE;
     const frames = allFrames ? await this.getScreenshotFrames(tabId) : [{ frameId: 0 }];
     const send = async () => {
       const settled = await Promise.allSettled(
         frames.map((frame) =>
           this.sendMessageToTab(
             tabId,
-            message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE &&
+            helperMessage.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE &&
               frame.frameId !== 0
-              ? { action: message.action }
+              ? { action: helperMessage.action }
               : message,
             frame.frameId,
           ),
@@ -1313,23 +1367,27 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       if (failed) throw failed.reason;
       return (
         settled[frames.findIndex((frame) => frame.frameId === 0)] as
-          PromiseFulfilledResult<any> | undefined
+          PromiseFulfilledResult<ScreenshotHelperResponse> | undefined
       )?.value;
     };
     try {
       const firstResult = await send();
       if (firstResult === undefined) {
-        throw new Error(`screenshot helper returned no response for ${message?.action}`);
+        throw new Error(`screenshot helper returned no response for ${helperMessage.action}`);
       }
       return firstResult;
     } catch (firstErr) {
       console.warn(
-        `screenshot helper no answer for ${message?.action}; re-injecting once`,
+        `screenshot helper no answer for ${helperMessage.action}; re-injecting once`,
         firstErr instanceof Error ? firstErr.message : firstErr,
       );
       await this.injectScreenshotHelper(tabId, true);
       await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
-      return send();
+      const retriedResult = await send();
+      if (retriedResult === undefined) {
+        throw new Error(`screenshot helper returned no response for ${helperMessage.action}`);
+      }
+      return retriedResult;
     }
   }
 
@@ -1455,7 +1513,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       return this.sendBoundedCaptureScreenshot(tabId, params);
     };
 
-    const shot: any = this.activeBackgroundCaptureCounts.has(tabId)
+    const shot: CdpPageCaptureScreenshotResult = this.activeBackgroundCaptureCounts.has(tabId)
       ? await runCapture()
       : await cdpSessionManager.withSession(tabId, 'screenshot-fullpage-cdp', () =>
           isBackground ? this.withBackgroundCompositorWakeup(tabId, runCapture) : runCapture(),
@@ -1471,10 +1529,10 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
     tabId: number,
     params: Record<string, unknown>,
     onWarmupTimeout?: () => void,
-  ): Promise<any> {
+  ): Promise<CdpPageCaptureScreenshotResult> {
     const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
     try {
-      return await cdpSessionManager.sendDebuggerCommand(
+      return await cdpSessionManager.sendDebuggerCommand<CdpPageCaptureScreenshotResult>(
         tabId,
         'Page.captureScreenshot',
         params,
@@ -1484,7 +1542,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       const message = warmupError instanceof Error ? warmupError.message : String(warmupError);
       if (!message.includes('CDP_SEND_TIMEOUT')) throw warmupError;
       onWarmupTimeout?.();
-      return await cdpSessionManager.sendDebuggerCommand(
+      return await cdpSessionManager.sendDebuggerCommand<CdpPageCaptureScreenshotResult>(
         tabId,
         'Page.captureScreenshot',
         params,
@@ -1496,11 +1554,20 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
   private async readCdpViewportClip(tabId: number, bounded = true) {
     const { cdpSessionManager } = await import('@/utils/cdp-session-manager');
     const metrics = bounded
-      ? await cdpSessionManager.sendDebuggerCommand(tabId, 'Page.getLayoutMetrics', {}, 1000)
-      : await cdpSessionManager.sendCommand(tabId, 'Page.getLayoutMetrics', {});
+      ? await cdpSessionManager.sendDebuggerCommand<CdpPageLayoutMetricsResult>(
+          tabId,
+          'Page.getLayoutMetrics',
+          {},
+          1000,
+        )
+      : await cdpSessionManager.sendCommand<CdpPageLayoutMetricsResult>(
+          tabId,
+          'Page.getLayoutMetrics',
+          {},
+        );
     const viewport = metrics?.cssVisualViewport ?? metrics?.cssLayoutViewport;
-    const width = Math.round(viewport?.clientWidth);
-    const height = Math.round(viewport?.clientHeight);
+    const width = Math.round(viewport?.clientWidth ?? 0);
+    const height = Math.round(viewport?.clientHeight ?? 0);
     const x = Number(viewport?.pageX);
     const y = Number(viewport?.pageY);
     if (![width, height, x, y].every(Number.isFinite) || width <= 0 || height <= 0) {
@@ -1534,7 +1601,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
           clip,
         });
       };
-      const shot: any = this.activeBackgroundCaptureCounts.has(tabId)
+      const shot: CdpPageCaptureScreenshotResult = this.activeBackgroundCaptureCounts.has(tabId)
         ? await captureSlice()
         : await cdpSessionManager.withSession(tabId, 'screenshot-bg', () =>
             this.withBackgroundCompositorWakeup(tabId, captureSlice),
@@ -1609,13 +1676,19 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
       try {
         return await this.captureTabPng(tab);
       } catch (err) {
+        const errorMessage =
+          err instanceof Error
+            ? err.message
+            : err &&
+                typeof err === 'object' &&
+                typeof (err as { message?: unknown }).message === 'string'
+              ? String((err as { message?: string }).message)
+              : '';
         const isQuota =
-          err &&
-          typeof err === 'object' &&
-          typeof (err as any).message === 'string' &&
-          ((err as any).message.includes('MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND') ||
-            (err as any).message.includes('quota') ||
-            (err as any).message.includes('Quota'));
+          errorMessage.length > 0 &&
+          (errorMessage.includes('MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND') ||
+            errorMessage.includes('quota') ||
+            errorMessage.includes('Quota'));
         if (isQuota && attempt < maxRetries) {
           this.logInfo(
             `captureVisibleTab quota limit hit (attempt ${attempt + 1}/${maxRetries}), backing off ${delay}ms`,

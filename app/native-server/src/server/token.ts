@@ -2,6 +2,7 @@ import * as os from 'node:os';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import { assertNoLinks } from '../cli-files';
 
 export const TOKEN_DIR = path.resolve(
   process.env.BROWSERPAW_HOME || path.join(os.homedir(), '.browserpaw'),
@@ -12,9 +13,6 @@ const TOKEN_PATTERN = /^[0-9a-fA-F]{48}$|^[0-9a-fA-F]{64}$/;
 const TOKEN_READ_LIMIT = 128;
 const TOKEN_READ_FLAGS =
   fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
-const { assertNoLinks } = require('../cli-files.cjs') as {
-  assertNoLinks(target: string): void;
-};
 
 const TOKEN_RETRY_DELAY_MS = 20;
 const TOKEN_READ_RETRIES = 5;

@@ -1,6 +1,6 @@
 # BrowserPaw Bundle for DeepSeek Harness (`dsh-browserpaw`)
 
-DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.1**. One install brings in both the `browserpaw` npm CLI package (`dependencies.browserpaw`) and the read-only canonical `browserpaw` Agent Skill inside the DeepSeek Harness profile directory.
+DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.2.0**. One install brings in both the `browserpaw` npm CLI package (`dependencies.browserpaw`) and the read-only canonical `browserpaw` Agent Skill inside the DeepSeek Harness profile directory.
 
 ## Why This Layout Works Cleanly
 
@@ -35,14 +35,14 @@ DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.1**. One install br
 
    Running through `dsh plugin --profile web exec` uses the v5 `browserpaw` binary installed inside the DSH profile instead of any stale global `PATH` binary. The registered skill also prints the exact bundled `node "<path>"` entry point.
 
-3. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your toolbar. For Chromium, Microsoft Edge, or offline setups, open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension` (for an Edge Add-ons store install, pass `--extension-id <EDGE_EXTENSION_ID>` to `browserpaw setup --browser edge`).
+3. Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** or **[Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo)** and pin it to your toolbar (`browserpaw setup --browser edge` automatically registers the official Edge Add-ons ID). For Chromium or offline setups, open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `~/.browserpaw/extension`.
 
 4. Restart the DSH profile so the new bundle activates, then verify with `dsh plugin --profile web exec browserpaw status`.
 
 ## Bundle Manifest Declarations
 
 - **`dsh.bundle.patch`** points to `./cordis.patch.yml`, inserting `browserpaw-skill` as a profile bundle layer.
-- **`dependencies.browserpaw`** declares `^5.1.1` so DSH installs a compatible CLI alongside the plugin.
+- **`dependencies.browserpaw`** declares `^5.2.0` so DSH installs a compatible CLI alongside the plugin.
 - **`engines.dsh`** declares `>=0.2.0-rc.1 <0.3.0-0` (no in-box `@deepseek-ai/*` package is listed in `dependencies`, avoiding duplicate Cordis symbol registration).
 
 ## Upgrading from v4 (`dsh-browserpaw` 4.x)

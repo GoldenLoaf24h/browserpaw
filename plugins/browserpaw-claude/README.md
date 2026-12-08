@@ -1,6 +1,6 @@
 # BrowserPaw for Claude Code
 
-Official BrowserPaw plugin for **Claude Code** (**v5.1.1**). It bundles the read-only canonical BrowserPaw Agent Skill (`skills/browserpaw/`) and a lightweight `SessionStart` hook (`hooks/hooks.json` -> `scripts/session-start.mjs`) that checks local `browserpaw` CLI availability and injects active learned workflows from `~/.browserpaw/learned-index.json` into session context.
+Official BrowserPaw plugin for **Claude Code** (**v5.2.0**). It bundles the read-only canonical BrowserPaw Agent Skill (`skills/browserpaw/`) and a lightweight `SessionStart` hook (`hooks/hooks.json` -> `scripts/session-start.mjs`) that checks local `browserpaw` CLI availability and injects active learned workflows from `~/.browserpaw/learned-index.json` into session context.
 
 ## Packaging Capabilities & Boundaries
 

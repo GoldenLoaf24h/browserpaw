@@ -6,10 +6,18 @@ import { formatDuration, resolveUiLanguage, translateMessage } from '../common/i
 import { callManagement } from '../common/management-client';
 
 const extensionRoot = path.resolve(__dirname, '..');
-const optionsSource = fs.readFileSync(
-  path.join(extensionRoot, 'entrypoints/options/App.vue'),
-  'utf8',
-);
+const optionsRoot = path.join(extensionRoot, 'entrypoints/options');
+const optionsSource = [
+  path.join(optionsRoot, 'App.vue'),
+  path.join(optionsRoot, 'composables/useOptionsCenter.ts'),
+  ...fs
+    .readdirSync(path.join(optionsRoot, 'components'))
+    .filter((file) => file.endsWith('Tab.vue'))
+    .sort()
+    .map((file) => path.join(optionsRoot, 'components', file)),
+]
+  .map((file) => fs.readFileSync(file, 'utf8'))
+  .join('\n');
 const chartsSource = fs.readFileSync(
   path.join(extensionRoot, 'entrypoints/options/components/InsightCharts.vue'),
   'utf8',

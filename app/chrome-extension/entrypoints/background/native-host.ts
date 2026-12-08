@@ -11,6 +11,7 @@ import {
   type NativeConnectionIssue,
   type NativeConnectionStatus,
 } from '@/common/message-types';
+import { readAgentControl } from '@/common/agent-policy';
 import { NATIVE_HOST, STORAGE_KEYS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '@/common/constants';
 import { handleCallTool } from './tools';
 import { acquireKeepalive } from './keepalive-manager';
@@ -1011,23 +1012,42 @@ export function connectNativeHost(
               payload: { status: 'success' },
             });
         } else if (message.type === 'set_agent_control') {
-          const raw = message.payload?.enabled;
-          const enabled = raw === true || raw === 'true' || raw === 1 || raw === '1';
-          await chrome.storage.session.set({ agentControlEnabled: enabled });
           if (message.requestId && isCurrentPort()) {
             safePostMessage(connectedPort, {
               responseToRequestId: message.requestId,
-              payload: { status: 'success', agentControlEnabled: enabled },
+              payload: {
+                status: 'error',
+                code: 'native_agent_control_forbidden',
+                error:
+                  'The BrowserPaw Native Host cannot modify or resume agent control. Use the BrowserPaw extension settings to pause or resume agent control.',
+              },
             });
           }
         } else if (message.type === 'get_agent_control') {
-          const session = await chrome.storage.session.get('agentControlEnabled');
-          const enabled = session.agentControlEnabled !== false;
-          if (message.requestId && isCurrentPort()) {
-            safePostMessage(connectedPort, {
-              responseToRequestId: message.requestId,
-              payload: { status: 'success', agentControlEnabled: enabled },
-            });
+          try {
+            const control = await readAgentControl();
+            if (message.requestId && isCurrentPort()) {
+              safePostMessage(connectedPort, {
+                responseToRequestId: message.requestId,
+                payload: {
+                  status: 'success',
+                  agentControlEnabled: !control.persistentPaused && !control.sessionPaused,
+                  persistentPaused: control.persistentPaused,
+                  sessionPaused: control.sessionPaused,
+                },
+              });
+            }
+          } catch (error) {
+            if (message.requestId && isCurrentPort()) {
+              safePostMessage(connectedPort, {
+                responseToRequestId: message.requestId,
+                payload: {
+                  status: 'error',
+                  code: 'agent_control_unavailable',
+                  error: formatErrorForAgent(error),
+                },
+              });
+            }
           }
         } else if (message.type === 'reload_extension') {
           if (message.requestId && isCurrentPort()) {

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { EventEmitter } from 'node:events';
 import * as dns from 'dns';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as http from 'http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,8 @@ import {
   MAX_DOWNLOAD_SIZE,
   assertNotSensitivePath,
   assertSafeUrl,
+  assertSafeUrlAsync,
+  isSensitivePath,
   isPrivateOrBlockedIp,
   safeLookup,
 } from './file-handler';
@@ -55,6 +57,24 @@ describe('sensitive upload paths', () => {
     'C:\\Users\\Alice\\AppData\\Local\\Microsoft\\Edge\\User Data\\Local State',
     '/Users/alice/Library/Application Support/Google/Chrome/Default/Login Data',
     '/home/alice/.config/chromium/Default/Network/Cookies',
+    '~/.kube/config',
+    '/home/alice/.kube/config',
+    '~/.docker/config.json',
+    'C:\\Users\\Alice\\.npmrc',
+    'C:\\Users\\Alice\\.netrc',
+    'C:\\Users\\Alice\\.pypirc',
+    'C:\\Users\\Alice\\.git-credentials',
+    '~/.config/gcloud/credentials.db',
+    'C:\\Users\\Alice\\AppData\\Roaming\\gcloud\\credentials.db',
+    '~/.gcloud/credentials.db',
+    '~/Library/Keychains/login.keychain-db',
+    '~/Library/Application Support/Firefox/Profiles/abc.default/logins.json',
+    'C:\\Users\\Alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\abc.default\\logins.json',
+    '/etc/shadow',
+    '/proc/self/environ',
+    '/proc/1234/environ',
+    '~/snap/chromium/common/chromium/Default/Cookies',
+    '~/.var/app/org.chromium.Chromium/config/chromium/Default/Cookies',
   ])('blocks %s', (candidate) => {
     expect(() => assertNotSensitivePath(candidate)).toThrow(
       'Access to sensitive directories is prohibited',
@@ -67,6 +87,49 @@ describe('sensitive upload paths', () => {
     writeFileSync(filePath, 'safe');
     expect(() => assertNotSensitivePath(filePath)).not.toThrow();
     expect(() => assertNotSensitivePath(join(directory, 'Cookies'))).not.toThrow();
+  });
+
+  it('does not false-positive on ordinary project directories containing gcloud', () => {
+    expect(isSensitivePath('/tmp/foo/gcloud-demo/file.txt')).toBe(false);
+    const directory = temporaryDirectory('browserpaw-gcloud-demo-');
+    mkdirSync(join(directory, 'gcloud-demo'));
+    const filePath = join(directory, 'gcloud-demo', 'file.txt');
+    writeFileSync(filePath, 'safe');
+    expect(() => assertNotSensitivePath(filePath)).not.toThrow();
+  });
+
+  it('rejects symlinks into sensitive directories and symlinked files', () => {
+    const root = temporaryDirectory('browserpaw-symlink-');
+    const sshDirectory = join(root, '.ssh');
+    mkdirSync(sshDirectory);
+    const privateKey = join(sshDirectory, 'id_rsa');
+    writeFileSync(privateKey, 'secret');
+
+    const directoryLink = join(root, 'innocent-directory');
+    symlinkSync(sshDirectory, directoryLink, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => assertNotSensitivePath(directoryLink)).toThrow(/symlink/i);
+    expect(() => assertNotSensitivePath(join(directoryLink, 'id_rsa'))).toThrow(
+      'Access to sensitive directories is prohibited',
+    );
+
+    const fileLink = join(root, 'innocent-file.txt');
+    try {
+      symlinkSync(privateKey, fileLink, 'file');
+      expect(() => assertNotSensitivePath(fileLink)).toThrow(/symlink/i);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EPERM' && code !== 'EACCES') throw error;
+    }
+  });
+
+  it('allows normal files through non-sensitive symlinked ancestors', () => {
+    const root = temporaryDirectory('browserpaw-symlink-safe-');
+    const realDirectory = join(root, 'real-directory');
+    mkdirSync(realDirectory);
+    writeFileSync(join(realDirectory, 'document.txt'), 'safe');
+    const directoryLink = join(root, 'linked-directory');
+    symlinkSync(realDirectory, directoryLink, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => assertNotSensitivePath(join(directoryLink, 'document.txt'))).not.toThrow();
   });
 
   it('rejects sensitive filePath and filePaths before dispatching chrome_upload_file', async () => {
@@ -203,6 +266,65 @@ describe('bounded URL downloads', () => {
     mockedLookup.mockReset();
   });
 
+  it('allows Clash TUN Fake-IP only for public hostnames in safeLookup', async () => {
+    const mockedLookup = jest.mocked(dns.lookup);
+    const resolveWith = (addresses: Array<{ address: string; family: number }>) =>
+      mockedLookup.mockImplementation(((_hostname: unknown, _opts: unknown, cb: any) => {
+        const callback = typeof _opts === 'function' ? _opts : cb;
+        callback(null, addresses);
+      }) as unknown as typeof dns.lookup);
+    const runLookup = (hostname: string) =>
+      new Promise<{ err: Error | null; address?: string }>((resolve) => {
+        safeLookup(hostname, {}, (err, address) => resolve({ err, address }));
+      });
+
+    resolveWith([{ address: '198.18.0.10', family: 4 }]);
+    const allowed = await runLookup('mirror.example.com');
+    expect(allowed.err).toBeNull();
+    expect(allowed.address).toBe('198.18.0.10');
+
+    const literal = await runLookup('198.18.0.1');
+    expect(literal.err?.message).toMatch(/SSRF Protection/);
+
+    const local = await runLookup('router.local');
+    expect(local.err?.message).toMatch(/SSRF Protection/);
+
+    const previous = process.env.BROWSERPAW_STRICT_BENCHMARK_IP;
+    process.env.BROWSERPAW_STRICT_BENCHMARK_IP = '1';
+    try {
+      const strict = await runLookup('mirror.example.com');
+      expect(strict.err?.message).toMatch(/SSRF Protection/);
+    } finally {
+      if (previous === undefined) delete process.env.BROWSERPAW_STRICT_BENCHMARK_IP;
+      else process.env.BROWSERPAW_STRICT_BENCHMARK_IP = previous;
+    }
+    mockedLookup.mockReset();
+  });
+
+  it('applies the same Fake-IP policy in assertSafeUrlAsync', async () => {
+    const lookup = jest
+      .spyOn(dns.promises, 'lookup')
+      .mockImplementation((async () => [{ address: '198.18.0.10', family: 4 }]) as never);
+
+    await expect(assertSafeUrlAsync('https://mirror.example.com/file')).resolves.toBeInstanceOf(
+      URL,
+    );
+    await expect(assertSafeUrlAsync('http://198.18.0.1/file')).rejects.toThrow(/SSRF Protection/);
+    await expect(assertSafeUrlAsync('http://router.local/file')).rejects.toThrow(/local domain/);
+
+    const previous = process.env.BROWSERPAW_STRICT_BENCHMARK_IP;
+    process.env.BROWSERPAW_STRICT_BENCHMARK_IP = '1';
+    try {
+      await expect(assertSafeUrlAsync('https://mirror.example.com/file')).rejects.toThrow(
+        /SSRF Protection/,
+      );
+    } finally {
+      if (previous === undefined) delete process.env.BROWSERPAW_STRICT_BENCHMARK_IP;
+      else process.env.BROWSERPAW_STRICT_BENCHMARK_IP = previous;
+    }
+    lookup.mockRestore();
+  });
+
   it('re-validates redirects per hop and caps redirect depth at 5', async () => {
     const directory = temporaryDirectory('browserpaw-redirect-');
     const handler = new FileHandler({ tempDir: directory, downloadTimeoutMs: 500 });
@@ -276,6 +398,13 @@ describe('bounded URL downloads', () => {
 });
 
 describe('IPv6 SSRF blocking', () => {
+  it.each(['192.0.0.1', '192.0.2.1', '198.51.100.1', '203.0.113.1'])(
+    'blocks reserved IPv4 address %s',
+    (address) => {
+      expect(isPrivateOrBlockedIp(address)).toBe(true);
+    },
+  );
+
   it.each([
     '::8.8.8.8',
     '::127.0.0.1',
@@ -286,6 +415,9 @@ describe('IPv6 SSRF blocking', () => {
     '64:ff9b:1::8.8.8.8',
     'fec0::1',
     'fec0:ffff::1',
+    '64:ff9b:1::1',
+    '100::1',
+    '2001:db8::1',
     '::ffff:127.0.0.1',
     '2001:0::1',
     '2001:0:4136:e378:8000:63bf:3fff:fdd2',

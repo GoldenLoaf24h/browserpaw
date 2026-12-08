@@ -133,6 +133,26 @@ describe('webfetch security and transport', () => {
     ).rejects.toMatchObject({ code: 'PRIVATE_NETWORK' });
   });
 
+  it('rejects Fake-IP DNS results for public hostnames in strict benchmark mode', async () => {
+    const previous = process.env.BROWSERPAW_STRICT_BENCHMARK_IP;
+    process.env.BROWSERPAW_STRICT_BENCHMARK_IP = '1';
+    try {
+      await expect(
+        fetchWebPage(
+          'https://example.com/article',
+          {},
+          {
+            fetchImpl: fetchMock(async () => textResponse('should not be fetched')),
+            lookupImpl: async () => [{ address: '198.18.0.10', family: 4 }],
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'PRIVATE_NETWORK' });
+    } finally {
+      if (previous === undefined) delete process.env.BROWSERPAW_STRICT_BENCHMARK_IP;
+      else process.env.BROWSERPAW_STRICT_BENCHMARK_IP = previous;
+    }
+  });
+
   it('rejects every redirect hop that targets a private address', async () => {
     const fetchImpl = fetchMock(
       async () =>

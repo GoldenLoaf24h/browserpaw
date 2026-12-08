@@ -19,7 +19,7 @@ import {
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import {
   HOST_NAME,
   CHROME_WEB_STORE_EXTENSION_ID,
@@ -47,19 +47,12 @@ import { installSkill, upgradeInstalledSkill, type InstalledSkillScope } from '.
 import { loadLearnedWorkflows, syncLearnedRouting } from './learned-recipes';
 import { ensureInitialPreferences } from './preferences';
 import type { requestHost as hostRequest } from './command-client';
+import { acquireLock, assertNoLinks, atomicWrite, readJson, renameWithRetry } from './cli-files';
 
 const installationRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'));
 export { CHROME_WEB_STORE_EXTENSION_ID, EDGE_ADDONS_EXTENSION_ID };
 const files = ['host.cjs', 'run_host.bat', 'run_host.sh'];
-const { acquireLock, assertNoLinks, atomicWrite, readJson, renameWithRetry } =
-  require('./cli-files.cjs') as {
-    acquireLock(path: string): () => void;
-    assertNoLinks(path: string): void;
-    atomicWrite(path: string, data: string | Buffer): void;
-    readJson(path: string): any;
-    renameWithRetry(from: string, to: string): void;
-  };
 type SkillMode = 'managed' | 'disabled' | 'plugin';
 
 interface Installation {
@@ -278,6 +271,17 @@ function registrationLocation(browser: BrowserType, system?: boolean) {
     : { path: config.userManifestPath, key: config.registryKey };
 }
 
+function samePath(
+  left: string | undefined,
+  right: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (typeof left !== 'string' || typeof right !== 'string' || !left || !right) return false;
+  if (platform === 'win32')
+    return win32.resolve(left).toLowerCase() === win32.resolve(right).toLowerCase();
+  return resolve(left) === resolve(right);
+}
+
 function registryPath(key: string | undefined): string | undefined {
   if (!key) return undefined;
   try {
@@ -302,9 +306,12 @@ function assertRegistrationOwner(
 ) {
   const location = registrationLocation(browser, system);
   const manifest = manifestFor(root, extensionId, extraExtensionIds);
-  const existing = readJson(location.path);
+  const existing = readJson<{ path?: string }>(location.path);
   const registered = registryPath(location.key);
-  if ((existing && existing.path !== manifest.path) || (registered && registered !== location.path))
+  if (
+    (existing && !samePath(existing.path, manifest.path)) ||
+    (registered && !samePath(registered, location.path))
+  )
     throw new Error(`BrowserPaw is already registered from another installation: ${location.path}`);
   return { location, manifest };
 }
@@ -343,9 +350,10 @@ function unregister(
   extraExtensionIds: readonly string[] = [],
 ) {
   const location = registrationLocation(browser, system);
-  const manifest = readJson(location.path);
-  if (!manifest || manifest.path !== manifestFor(root, extensionId, extraExtensionIds).path) return;
-  if (location.key && registryPath(location.key) === location.path)
+  const manifest = readJson<{ path?: string }>(location.path);
+  if (!manifest || !samePath(manifest.path, manifestFor(root, extensionId, extraExtensionIds).path))
+    return;
+  if (location.key && samePath(registryPath(location.key), location.path))
     execFileSync('reg.exe', ['delete', location.key, '/ve', '/f'], { windowsHide: true });
   rmSync(location.path);
 }
@@ -540,7 +548,7 @@ export async function manageInstallation(
         ...(previous.skillPath ? [previous.skillPath] : []),
       ]);
       for (const candidate of managedSkills) {
-        const marker = readJson(join(candidate, '.browserpaw-skill.json'));
+        const marker = readJson<{ name?: string }>(join(candidate, '.browserpaw-skill.json'));
         if (marker?.name === 'browserpaw') rmSync(candidate, { recursive: true, force: true });
       }
       const hostDir = join(root, 'host');
@@ -700,7 +708,9 @@ export async function manageInstallation(
       );
     else if (!isStoreExtension && installedExtension?.version === onlineVersion && onlineVersion) {
       try {
-        const stagedBuildId = readJson(join(extension, 'browserpaw-build.json'))?.buildId;
+        const stagedBuildId = readJson<{ buildId?: string }>(
+          join(extension, 'browserpaw-build.json'),
+        )?.buildId;
         if (stagedBuildId && host.extension.buildId !== stagedBuildId)
           addIssue(
             'extension_build_mismatch',
@@ -719,11 +729,16 @@ export async function manageInstallation(
         const expected = manifestFor(root, previous.extensionId, previous.extraExtensionIds ?? []);
         const errors: string[] = [];
         try {
-          const manifest = readJson(path);
+          const manifest = readJson<{
+            name?: string;
+            path?: string;
+            type?: string;
+            allowed_origins?: unknown[];
+          }>(path);
           if (!manifest) errors.push('missing_manifest');
           else {
             if (manifest.name !== HOST_NAME) errors.push('manifest_name');
-            if (manifest.path !== expected.path || !existsSync(expected.path))
+            if (!samePath(manifest.path, expected.path) || !existsSync(expected.path))
               errors.push('host_path');
             if (manifest.type !== 'stdio') errors.push('manifest_type');
             if (
@@ -738,7 +753,7 @@ export async function manageInstallation(
         } catch {
           errors.push('invalid_manifest');
         }
-        if (key && registryPath(key) !== path) errors.push('registry_path');
+        if (key && !samePath(registryPath(key), path)) errors.push('registry_path');
         return { browser, path, registered: errors.length === 0, errors };
       }) ?? [];
     if (registeredBrowsers.some(({ registered }) => !registered))
@@ -837,7 +852,7 @@ export async function manageInstallation(
       const directory = join(root, name);
       if (name === 'host') return files.some((file) => existsSync(join(directory, file)));
       try {
-        return readJson(join(directory, 'manifest.json'))?.name === 'browserpaw';
+        return readJson<{ name?: string }>(join(directory, 'manifest.json'))?.name === 'browserpaw';
       } catch {
         return false;
       }

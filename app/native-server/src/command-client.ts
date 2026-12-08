@@ -34,6 +34,7 @@ import {
   redactDiagnosticText,
 } from './diagnostic-redaction';
 import { appendEventLog } from './event-log';
+import { assertNoLinks, atomicWrite, ensureDirectory } from './cli-files';
 import type { CallToolResult } from 'chrome-mcp-shared';
 
 export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
@@ -159,7 +160,6 @@ function buildId(value: unknown): string | undefined {
 async function readBuildMetadata(path: string): Promise<Fields | undefined> {
   if (process.platform === 'win32' && path.startsWith('\\\\') && !/^\\\\\?\\[a-z]:\\/i.test(path))
     throw new Error('Build metadata must be stored on a local drive.');
-  const { assertNoLinks } = require('./cli-files.cjs');
   assertNoLinks(path);
   const metadata = lstatSync(path, { throwIfNoEntry: false });
   if (!metadata) return undefined;
@@ -590,7 +590,6 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
   const data = resultData(result);
   const failedReceipt = result.isError === true || isFailureData(data);
   const directory = receiptDirectory(command, requestId);
-  const { ensureDirectory, atomicWrite, assertNoLinks } = require('./cli-files.cjs');
   const rawPath = join(directory, 'result.json');
   const raw = JSON.stringify(result) + '\n';
   const saveRaw = () => {
