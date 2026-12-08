@@ -11,15 +11,17 @@
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac">Add to Chrome</a>
     &nbsp;·&nbsp;
+    <a href="#why-browserpaw">Why BrowserPaw</a>
+    &nbsp;·&nbsp;
     <a href="#quick-start">Quick Start</a>
+    &nbsp;·&nbsp;
+    <a href="#workflows--cli">Workflows</a>
     &nbsp;·&nbsp;
     <a href="#interface">Interface</a>
     &nbsp;·&nbsp;
     <a href="#client-plugins">Client Plugins</a>
     &nbsp;·&nbsp;
     <a href="INSTALL.md">Install Guide</a>
-    &nbsp;·&nbsp;
-    <a href="docs/COMMANDS.md">Commands</a>
     &nbsp;·&nbsp;
     <a href="README.zh-CN.md">Simplified Chinese</a>
   </p>
@@ -29,63 +31,106 @@
     <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
     <img src="docs/images/readme/overview.png" alt="BrowserPaw Settings Center showing an activity comparison chart and an eight-week heatmap" width="100%" />
   </picture>
-  <p><sub>Local-first Chrome bridge over Native Messaging · Zero cloud relay · <em>Screenshots show illustrative demo metrics.</em></sub></p>
+  <p><sub>Local-first Chrome &amp; Edge bridge over Native Messaging · Zero cloud relay · <em>Screenshots show illustrative demo metrics.</em></sub></p>
 </div>
 
-BrowserPaw gives any shell-capable AI Agent fast, deterministic command-line control of your everyday desktop Chrome or Chromium profile — reusing your active logins, cookies, and extensions without starting a separate headless browser or bloating Agent context with dozens of MCP schemas.
+BrowserPaw gives any shell-capable AI Agent fast, deterministic command-line control of your everyday desktop browser — reusing your active logins, cookies, and extensions without launching a separate headless browser or bloating Agent context with dozens of MCP schemas.
 
-The Agent reads the standard BrowserPaw Agent Skill, runs compact `browserpaw` CLI commands over an authenticated local loopback bridge (`com.browserpaw.nativehost`), and receives concise JSON/text receipts or local file paths for screenshots, traces, and exports.
+## Why BrowserPaw
 
-> **Upgrading from v4.x?** BrowserPaw v5 replaces the legacy MCP server, REPL, and Jev service with the unified `browserpaw` CLI, standard Agent Skill, and Chrome Web Store extension. Read the [Migration Guide](docs/MIGRATION.md) ([Simplified Chinese](docs/MIGRATION.zh-CN.md)), or ask your Agent to follow it end to end.
+| Dimension | BrowserPaw (v5 CLI + Skill) | Typical Browser MCP | Headless (Playwright / Puppeteer) |
+| :--- | :--- | :--- | :--- |
+| **Real Session & Logins** | Reuses your daily Chrome / Edge logins, cookies, and extensions | Varies by server | Requires re-login or separate profiles |
+| **Context Footprint** | Loads one compact Agent Skill; returns concise JSON receipts or file paths | Injects dozens of tool schemas into every turn | Requires writing or wrapping automation scripts |
+| **Human Control** | Instant toolbar pause, persistent pause across restarts, 64-host allowlist/blocklist | Rarely includes browser-side kill switches | Runs out of sight; harder to intervene live |
+| **Privacy & Safety** | Strictly local Native Messaging loopback; diagnostic logs redacted by default | Often depends on extra relays or unredacted logs | Local, but frequently hits anti-bot checks |
+
+```text
+AI Agent (reads SKILL.md)
+   │
+   ▼
+browserpaw CLI  ──(loopback HTTP + bearer token)──▶  Local Native Host (com.browserpaw.nativehost)
+                                                            │
+                                               (Browser Native Messaging)
+                                                            ▼
+                                           Chrome / Edge Extension (MV3)  ──▶  Your Real Browser Tabs
+```
+
+- **Strict local guardrails**: Pause automation anytime from the toolbar Popup, lock pause across restarts, and enforce up to 64 allowlisted or blocklisted hostnames while normal browsing stays untouched.
+- **Default diagnostic redaction**: `network list` masks query values and URL credentials by default (`--reveal` affects direct terminal output only; saved receipts always remain redacted).
+- **Self-learning local workflows**: Curated read-only recipes and recorded site workflows live under `~/.browserpaw` (`skills/`, `recipes/`, and `learned-index.json`), completely decoupled from read-only client plugin bundles.
 
 ## Quick Start
 
-Requires **Node.js 22.6+** and desktop Chrome (or Chromium) on Windows, macOS, or Linux.
+Requires **Node.js 22.6+** and desktop **Google Chrome**, **Microsoft Edge**, or **Chromium** on Windows, macOS, or Linux.
 
-### 1. Install the Extension from Chrome Web Store
+### 1. Install the Browser Extension
 
-Install **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your Chrome toolbar. No Developer mode or manual folder loading is required.
+- **Google Chrome (Recommended):** Install **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your toolbar. No Developer mode or manual folder loading is required.
+- **Microsoft Edge / Chromium:** Microsoft Edge Add-ons store listing is coming soon (the CLI already includes built-in registration for the official Edge Add-ons ID `kicdjjpdheljnbcoepjpaaecjlinobfo`). In the meantime, Edge and Chromium users can load the staged unpacked extension via `browserpaw setup --browser edge` or `--browser chromium` — see [Unpacked, Edge & Chromium setup](INSTALL.md#advanced-unpacked-chromium-offline--source-builds).
 
 ### 2. Connect the Local Bridge (Choose One Track)
 
 #### Track A: Copy the Prompt to Your AI Agent (Recommended)
 
-Paste this prompt into your AI Agent. It follows the [Agent-led setup guide](skills/browserpaw/references/SETUP-GUIDE.md) and verifies the live bridge automatically.
+Paste this self-contained prompt into your AI Agent (Codex, Claude Code, Cursor, Windsurf, Hermes, DSH, etc.). It points the Agent directly to this repository and verifies the live bridge automatically:
 
 ```text
-Install BrowserPaw on this computer. Follow the Agent-led setup guide at skills/browserpaw/references/SETUP-GUIDE.md end to end:
-1. Confirm Node.js is >= 22.6.0.
-2. Install browserpaw@latest globally, or use the CLI bundled with my host plugin.
-3. Run browserpaw setup so com.browserpaw.nativehost is registered for the Chrome Web Store extension ID.
-4. Give me the Chrome Web Store install link if I have not added BrowserPaw yet, and wait for me to confirm.
-5. Poll browserpaw status --json until data.connected is true and run browserpaw doctor to confirm zero issues.
-6. Remind me to pin BrowserPaw in the Chrome toolbar and finish the Welcome Setup Assistant.
-Do not ask me to run terminal commands.
+Install and verify BrowserPaw (https://github.com/GoldenLoaf24h/browserpaw) on this computer without asking me to run terminal commands. Reference guide if needed: https://github.com/GoldenLoaf24h/browserpaw/blob/main/skills/browserpaw/references/SETUP-GUIDE.md
+
+Steps:
+1. Confirm Node.js is >= 22.6.0 (`node -v`). Stop and tell me if an upgrade is needed.
+2. Install `browserpaw@latest` globally via npm, or use the CLI bundled with my host plugin.
+3. Run `browserpaw setup` to register `com.browserpaw.nativehost` (add `--browser edge` for Microsoft Edge, `--browser chromium` for Chromium, or `--browser all` for multiple browsers).
+4. If I have not installed the Chrome extension yet, give me the Chrome Web Store link (https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) and wait for me to confirm.
+5. Poll `browserpaw status --json` until `data.connected` is `true`, then run `browserpaw doctor` to confirm zero issues.
+6. Remind me to pin BrowserPaw in the browser toolbar and complete the Welcome Setup Assistant.
 ```
 
 #### Track B: Manual Terminal
 
 ```sh
 npm install -g browserpaw@latest
-browserpaw setup
+browserpaw setup            # Edge: --browser edge | Chromium: --browser chromium | All: --browser all
 browserpaw status
 ```
 
-`browserpaw@5.1.1` automatically registers the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) alongside the staged fallback directory (`~/.browserpaw/extension`) and supports Microsoft Edge via `--browser edge` and `--extension-id`.
-
 ### 3. Finish First-Run Setup
 
-Complete the **Welcome Setup Assistant** inside the extension to confirm bridge connectivity, toolbar pinning, and your starting workflow preferences (including the optional mirror accelerator for the built-in read-only marketplace).
+Complete the **Welcome Setup Assistant** inside the extension to confirm bridge connectivity, toolbar pinning, and starter workflow preferences (including the optional mirror accelerator for the built-in read-only marketplace).
 
-| Install Option                    | Best For                                                                     | Entry Point                                                                            |
-| :-------------------------------- | :--------------------------------------------------------------------------- | :------------------------------------------------------------------------------------- |
-| **Chrome Web Store + Global CLI** | Everyday Chrome setup across Codex, Claude Code, Cursor, Windsurf, and DSH   | Store + `npm install -g browserpaw@latest && browserpaw setup`                         |
-| **`npx` or Project-Scoped Skill** | No global install, or workspace-scoped Skill (`./.agents/skills/browserpaw`) | Store + `npx browserpaw@latest setup --skill-scope project`                            |
-| **Official Client Plugin**        | Host-native plugin/marketplace installation                                  | See [Client Plugins](#client-plugins) below                                            |
-| **Chromium / Offline / Source**   | Unpacked extension loading, local tarballs, or contributor builds            | See [Installation Guide](INSTALL.md#advanced-unpacked-chromium-offline--source-builds) |
+- **Need `npx`, project-scoped skills, Edge/Chromium, offline tarballs, or upgrade steps?** See the full **[Installation Guide](INSTALL.md)** ([Upgrades & Store Migration](INSTALL.md#upgrade-an-existing-v5-installation) · [Unpacked, Chromium, Offline & Source](INSTALL.md#advanced-unpacked-chromium-offline--source-builds)).
+- **Upgrading from v4.x?** BrowserPaw v5 replaces the retired MCP server, REPL, and Jev service with the unified `browserpaw` CLI and Agent Skill. Read the [Migration Guide](docs/MIGRATION.md) ([Simplified Chinese](docs/MIGRATION.zh-CN.md)) or ask your Agent to follow it.
 
-- **Setup flags:** `--skill-scope user` (default), `--skill-scope project`, `--skill-dir DIR`, `--no-skill`, and `--browser chromium`.
-- **Upgrades:** Chrome Web Store installs update automatically. On demand (with no background daemon), `browserpaw` checks npm at most once every 24 hours, verifies SHA-512 integrity and extraction guards, and refreshes the staged Native Host, bundled recipes, and managed Skill (`BROWSERPAW_NO_AUTO_UPDATE=1` / `BROWSERPAW_NO_UPDATE_CHECK=1` to opt out). Moving from an older unpacked build to the Chrome Web Store build is covered in the [Upgrade guide](INSTALL.md#upgrade-an-existing-v5-installation).
+## Workflows & CLI
+
+```sh
+# 1. Start a bounded task (default max 8 pages, dual domain guardrails)
+browserpaw task start research --max-pages 8 --json
+
+# 2. Navigate, inspect semantic refs, extract text, or capture screenshots
+browserpaw open https://example.com --task TASK_ID
+browserpaw observe --task TASK_ID
+browserpaw text --task TASK_ID
+browserpaw screenshot --task TASK_ID --out page.png
+browserpaw task finish --task TASK_ID
+
+# 3. Run curated read-only recipes or record your own reusable workflows
+browserpaw recipe find "github"
+browserpaw recipe run RECIPE_ID key=value
+```
+
+Use `browserpaw help` for all commands, `browserpaw help data` for history, bookmarks, downloads, storage, and cookies, and `browserpaw help debug` for network capture, console, performance, device emulation, PDF, and CDP. See the full [Command Reference](docs/COMMANDS.md) and [Agent Skill](skills/browserpaw/SKILL.md).
+
+<details>
+<summary><strong>Tasks, Recipes, Diagnostics & Maintenance Details</strong></summary>
+
+- **Task budgets & dual domain guardrails**: Use `task start --max-pages N` (`1..32`, default `8`). `task status` reports `data.task.maxPages` and `data.task.domainPolicy`. Every task command must satisfy both the extension Site Policy and the task domain rules.
+- **Heartbeats & local receipts**: Long-running commands print a request-stage heartbeat to `stderr` after 5s (`--progress` starts at 1s; `--quiet` suppresses it) while keeping `stdout` valid JSON under `--json`. Failed, blocked, unknown, and cancelled receipts always include a `resultPath`.
+- **Interactive recipe recording**: Capture repeatable workflows with `recipe record`, save/patch candidates with `recipe save` / `recipe patch`, and validate read-only candidates with `recipe validate ID`. See [recording and replay](skills/browserpaw/references/recipe-contract.md#record-check-and-share).
+- **Diagnostics & clean uninstall**: Run `browserpaw doctor` to inspect connectivity and `browserpaw doctor --fix` to repair `com.browserpaw.nativehost`. Run `browserpaw uninstall` to remove host registration while keeping `~/.browserpaw` workflows (add `--purge` to delete local data too).
+
+</details>
 
 ## Interface
 
@@ -109,67 +154,23 @@ BrowserPaw ships a local Settings Center and compact toolbar Popup built with na
 </p>
 </details>
 
-## Why BrowserPaw
-
-```text
-AI Agent (reads SKILL.md)
-   │
-   ▼
-browserpaw CLI  ──(loopback HTTP + bearer token)──▶  Local Native Host (com.browserpaw.nativehost)
-                                                            │
-                                               (Chrome Native Messaging)
-                                                            ▼
-                                                Chrome Extension (MV3)  ──▶  Your Real Chrome Tabs
-```
-
-- **Real browser sessions, zero context bloat**: Reuse your active logins, cookies, and extensions through concise CLI commands and compact JSON/text receipts instead of injecting dozens of MCP tool schemas.
-- **Strict local control and guardrails**: Pause automation immediately from the toolbar Popup or lock pause across restarts; bound automation with up to 64 allowlisted or blocklisted hostnames while regular browsing stays untouched.
-- **Default diagnostic redaction**: `network list` masks query values and URL credentials by default (`--reveal` affects direct terminal output only; saved receipts always remain redacted).
-- **Self-learning local workflows**: Verified read-only recipes and custom site workflows live under `~/.browserpaw` (`skills/`, `recipes/`, and `learned-index.json`), independent from read-only plugin bundles.
-
 ## Client Plugins
 
-All four official client plugins stay synchronized with the canonical `skills/browserpaw/` base skill and v5 CLI. Install the Chrome Web Store extension once, then pick your preferred host integration:
+All four official client plugins stay synchronized with the canonical `skills/browserpaw/` base skill and v5 CLI. Install the browser extension once, then pick your host integration (full step-by-step instructions live in [INSTALL.md](INSTALL.md#official-client-plugins)):
 
-| Client               | Package                                                          | Included Capabilities                                                                                | Install                                                                                                                                                               |
-| :------------------- | :--------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **DeepSeek Harness** | [plugins/browserpaw-dsh](plugins/browserpaw-dsh/README.md)       | Bundles `browserpaw` npm package + read-only base skill + `~/.browserpaw` learned-workflow table     | `dsh plugin --profile web add dsh-browserpaw` then `dsh plugin --profile web exec browserpaw setup --no-skill`                                                        |
-| **Hermes Agent**     | [plugins/browserpaw-hermes](plugins/browserpaw-hermes/README.md) | Read-only `browserpaw:browserpaw` skill + unified `browserpaw` CLI tool + `MEDIA:` screenshot output | `npm i -g browserpaw@latest && browserpaw setup --no-skill` + `hermes plugins install GoldenLoaf24h/browserpaw#plugins/browserpaw-hermes`                             |
-| **Claude Code**      | [plugins/browserpaw-claude](plugins/browserpaw-claude/README.md) | Read-only base skill + `SessionStart` hook (CLI check + `~/.browserpaw` learned-workflow context)    | `npm i -g browserpaw@latest && browserpaw setup --no-skill` + `claude plugin marketplace add GoldenLoaf24h/browserpaw && claude plugin install browserpaw@browserpaw` |
-| **ChatGPT / Codex**  | [plugins/browserpaw](plugins/browserpaw/README.md)               | Portable Agent Plugins v1.0.0 base skill + icons (no hooks)                                          | `npm i -g browserpaw@latest && browserpaw setup --no-skill` + `codex plugin marketplace add GoldenLoaf24h/browserpaw && codex plugin add browserpaw@browserpaw`       |
+| Client | Package | Included Capabilities | Setup Guide |
+| :--- | :--- | :--- | :--- |
+| **DeepSeek Harness** | [plugins/browserpaw-dsh](plugins/browserpaw-dsh/README.md) | Bundles `browserpaw` npm CLI + read-only base skill + `~/.browserpaw` learned-workflow table | [DSH Setup](INSTALL.md#deepseek-harness) |
+| **Hermes Agent** | [plugins/browserpaw-hermes](plugins/browserpaw-hermes/README.md) | Read-only `browserpaw:browserpaw` skill + unified `browserpaw` CLI tool + `MEDIA:` screenshot output | [Hermes Setup](INSTALL.md#hermes-agent) |
+| **Claude Code** | [plugins/browserpaw-claude](plugins/browserpaw-claude/README.md) | Read-only base skill + `SessionStart` hook (CLI check + `~/.browserpaw` learned-workflow context) | [Claude Code Setup](INSTALL.md#claude-code) |
+| **ChatGPT / Codex** | [plugins/browserpaw](plugins/browserpaw/README.md) | Portable Agent Plugins v1.0.0 base skill + icons (no hooks) | [Codex Setup](INSTALL.md#chatgpt--codex-portable-agent-plugins-v1) |
 
-See [Plugin Compatibility & Spec Boundaries](docs/development/PLUGIN_COMPATIBILITY.md) for why npm auto-installation and hooks differ across host specifications.
-
-## Workflows & CLI
-
-```text
-browserpaw status
-browserpaw help
-browserpaw search "network"
-browserpaw task start research --json
-browserpaw open https://example.com --task TASK_ID
-browserpaw observe --task TASK_ID
-browserpaw text --task TASK_ID
-browserpaw screenshot --task TASK_ID --out page.png
-browserpaw task finish --task TASK_ID
-```
-
-Use `browserpaw help data` for history, bookmarks, downloads, storage, and cookies; use `browserpaw help debug` for network capture, console, performance, device emulation, PDF, and CDP. See the full [Command Reference](docs/COMMANDS.md) and [Agent Skill](skills/browserpaw/SKILL.md).
-
-<details>
-<summary><strong>Tasks, Recipes, Redaction & Maintenance Details</strong></summary>
-
-- **Task budgets & dual domain guardrails**: Use `task start --max-pages N` (`1..32`, default `8`). `task status` reports `data.task.maxPages` and `data.task.domainPolicy`. Every task command must satisfy both the extension Site Policy and the task domain rules.
-- **Heartbeats & local receipts**: Long-running commands print a request-stage heartbeat to `stderr` after 5s (`--progress` starts at 1s; `--quiet` suppresses it) while keeping `stdout` valid JSON under `--json`. Failed, blocked, unknown, and cancelled receipts always include a `resultPath`.
-- **Recipes & interactive recording**: Discover trusted bundled read-only recipes via `browserpaw recipe find <query>` or `browserpaw recipe list`, and run them with `browserpaw recipe run ID key=value...`. Capture new workflows with `recipe record`, save/patch candidates with `recipe save` / `recipe patch`, and validate read-only candidates with `recipe validate ID`. See [recording and replay](skills/browserpaw/references/recipe-contract.md#record-check-and-share).
-- **Diagnostics & clean uninstall**: Run `browserpaw doctor` to inspect connectivity and `browserpaw doctor --fix` to repair `com.browserpaw.nativehost`. For unpacked fallback builds, verify exact build parity with `browserpaw status --extension-dir DIR --strict-build`. Run `browserpaw uninstall` to remove the managed host registration while preserving `~/.browserpaw` workflows (pass `--purge` to remove local data too, and remove the extension from `chrome://extensions`).
-
-</details>
+See [Plugin Compatibility & Spec Boundaries](docs/development/PLUGIN_COMPATIBILITY.md) for why npm bundling and hooks differ across host specifications.
 
 ## Security, Privacy & Documentation
 
 - [Security Policy](SECURITY.md) — supported versions, loopback auth, SSRF/path guards, and vulnerability reporting
-- [Privacy Policy](PRIVACY.md) — local-first boundaries, update checks, and Chrome permissions
+- [Privacy Policy](PRIVACY.md) — local-first boundaries, update checks, and browser permissions
 - [Installation Guide](INSTALL.md) · [Migration Guide](docs/MIGRATION.md) · [Command Reference](docs/COMMANDS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Plugin Compatibility](docs/development/PLUGIN_COMPATIBILITY.md) · [Release History](docs/releases/README.md)
 
 ## License
