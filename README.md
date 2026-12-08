@@ -1,16 +1,18 @@
 <div align="center">
   <img src="docs/images/logo.png" alt="BrowserPaw" width="88" height="88" />
   <h1>BrowserPaw</h1>
-  <p><strong>Deterministic AI agent control for your real Chrome session — strictly local, instant pause, granular site policy.</strong></p>
+  <p><strong>Deterministic AI agent control for your real Chrome &amp; Edge session — strictly local, instant pause, granular site policy.</strong></p>
   <p>
-    <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Add%20to%20Chrome-007AFF?style=flat&logo=googlechrome&logoColor=white" alt="Add to Chrome on Chrome Web Store" /></a>
+    <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="docs/images/readme/badge-chrome-web-store.svg" alt="Available in the Chrome Web Store" height="48" /></a>
+    &nbsp;&nbsp;
+    <a href="https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo"><img src="docs/images/readme/badge-edge-addons.svg" alt="Get it for Microsoft Edge" height="48" /></a>
+  </p>
+  <p>
     <a href="https://www.npmjs.com/package/browserpaw"><img src="https://img.shields.io/npm/v/browserpaw?style=flat&label=npm&color=1d1d1f" alt="npm version" /></a>
     <a href="INSTALL.md"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.6-3c873a?style=flat" alt="Node.js 22.6 or later" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-6e7681?style=flat" alt="AGPL-3.0 License" /></a>
   </p>
   <p>
-    <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac">Add to Chrome</a>
-    &nbsp;·&nbsp;
     <a href="#why-browserpaw">Why BrowserPaw</a>
     &nbsp;·&nbsp;
     <a href="#quick-start">Quick Start</a>
@@ -66,8 +68,7 @@ Requires **Node.js 22.6+** and desktop **Google Chrome**, **Microsoft Edge**, or
 
 ### 1. Install the Browser Extension
 
-- **Google Chrome (Recommended):** Install **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** and pin it to your toolbar. No Developer mode or manual folder loading is required.
-- **Microsoft Edge / Chromium:** Microsoft Edge Add-ons store listing is coming soon (the CLI already includes built-in registration for the official Edge Add-ons ID `kicdjjpdheljnbcoepjpaaecjlinobfo`). In the meantime, Edge and Chromium users can load the staged unpacked extension via `browserpaw setup --browser edge` or `--browser chromium` — see [Unpacked, Edge & Chromium setup](INSTALL.md#advanced-unpacked-chromium-offline--source-builds).
+Click the **Chrome Web Store** or **Microsoft Edge** badge at the top of this page to install BrowserPaw and pin it to your browser toolbar — no Developer mode or manual folder loading required. (For Chromium or offline unpacked loading, see [Advanced Builds](INSTALL.md#advanced-unpacked-chromium-offline--source-builds).)
 
 ### 2. Connect the Local Bridge (Choose One Track)
 
@@ -81,8 +82,8 @@ Install and verify BrowserPaw (https://github.com/GoldenLoaf24h/browserpaw) on t
 Steps:
 1. Confirm Node.js is >= 22.6.0 (`node -v`). Stop and tell me if an upgrade is needed.
 2. Install `browserpaw@latest` globally via npm, or use the CLI bundled with my host plugin.
-3. Run `browserpaw setup` to register `com.browserpaw.nativehost` (add `--browser edge` for Microsoft Edge, `--browser chromium` for Chromium, or `--browser all` for multiple browsers).
-4. If I have not installed the Chrome extension yet, give me the Chrome Web Store link (https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) and wait for me to confirm.
+3. Run `browserpaw setup` to register `com.browserpaw.nativehost` (add `--browser edge` for Microsoft Edge, `--browser chromium` for Chromium, or `--browser all` for multiple browsers). Both Chrome Web Store and Microsoft Edge Add-ons extension IDs are registered automatically.
+4. If I have not installed the browser extension yet, give me the matching store link — Chrome Web Store (https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) or Microsoft Edge Add-ons (https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo) — and wait for me to confirm.
 5. Poll `browserpaw status --json` until `data.connected` is `true`, then run `browserpaw doctor` to confirm zero issues.
 6. Remind me to pin BrowserPaw in the browser toolbar and complete the Welcome Setup Assistant.
 ```

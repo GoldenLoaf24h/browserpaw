@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="228" height="56" viewBox="0 0 228 56" role="img" aria-label="Get it for Microsoft Edge">
+  <defs>
+    <linearGradient id="edge-top" x1="18" y1="14" x2="47" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#35C1F1"/>
+      <stop offset="55%" stop-color="#0078D4"/>
+      <stop offset="100%" stop-color="#0C59A4"/>
+    </linearGradient>
+    <linearGradient id="edge-wave" x1="18" y1="22" x2="44" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#54DA82"/>
+      <stop offset="55%" stop-color="#19B5FE"/>
+      <stop offset="100%" stop-color="#0078D4"/>
+    </linearGradient>
+    <clipPath id="edge-clip">
+      <circle cx="33" cy="28" r="15"/>
+    </clipPath>
+  </defs>
+  <rect x="0.75" y="0.75" width="226.5" height="54.5" rx="11" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <g clip-path="url(#edge-clip)">
+    <circle cx="33" cy="28" r="15" fill="url(#edge-top)"/>
+    <path d="M17 31 C20 20, 31 15, 42 18 C36 16, 27 21, 27 28 C27 33, 31 37, 37 37 C41 37, 44 35, 47 33 C45 40, 39 44, 32 44 C23 44, 16 38, 17 31 Z" fill="url(#edge-wave)"/>
+    <circle cx="35.5" cy="28.5" r="5.2" fill="#161b22"/>
+    <path d="M35.5 23.3 C39.5 23.3, 42.2 26.2, 41.2 29.5 L48 29.5 C48.2 22, 41.8 16, 34 16 C28.5 16, 24 19.2, 22.2 23.5 C25 20.5, 30.8 23.3, 35.5 23.3 Z" fill="#35C1F1" opacity="0.9"/>
+  </g>
+  <text x="60" y="21.5" fill="#9ca3af" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" letter-spacing="0.6">GET IT FOR</text>
+  <text x="60" y="40" fill="#f9fafb" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5" font-weight="600">Microsoft Edge</text>
+</svg>

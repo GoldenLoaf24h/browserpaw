@@ -10,8 +10,8 @@ Complete setup, client plugin, upgrade, and troubleshooting reference for Browse
 
 - **Node.js `>= 22.6.0`** (`node -v`) and `npm`
 - **Supported Desktop Browsers:**
-  - **Google Chrome** — install directly from the [Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) (Extension ID `kdghgnagnmhiajodpddfjelnfcdmdkac`).
-  - **Microsoft Edge** — the CLI already includes built-in Native Messaging registration for the official Microsoft Edge Add-ons ID (`kicdjjpdheljnbcoepjpaaecjlinobfo`). While the Edge Add-ons store listing is pending publication, use `browserpaw setup --browser edge` with the staged unpacked extension below.
+  - **Google Chrome** — install from the [Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) (Extension ID `kdghgnagnmhiajodpddfjelnfcdmdkac`).
+  - **Microsoft Edge** — install from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo) (Extension ID `kicdjjpdheljnbcoepjpaaecjlinobfo`, automatically registered by `browserpaw setup --browser edge` or `--browser all`).
   - **Chromium** — use `browserpaw setup --browser chromium` with the staged unpacked extension below.
 - **Optional:** `pnpm` (`12.6.0`) only if building from source or installing `dsh-browserpaw` via the `dsh` CLI (DeepSeek Harness Desktop manages plugin installs independently).
 
@@ -29,11 +29,11 @@ Pick the single path that matches your setup:
 
 | Scenario | Recommended Route | Entry Point |
 | :--- | :--- | :--- |
-| **Everyday Chrome (Agent-led)** | Copy the self-contained prompt to your AI Agent | [Track A: AI Agent Prompt](#track-a-copy-the-prompt-to-your-ai-agent-recommended) |
-| **Everyday Chrome (Manual)** | Chrome Web Store + global `browserpaw` CLI | [Track B: Manual Terminal](#track-b-manual-terminal) |
+| **Everyday Chrome / Edge (Agent-led)** | Copy the self-contained prompt to your AI Agent | [Track A: AI Agent Prompt](#track-a-copy-the-prompt-to-your-ai-agent-recommended) |
+| **Everyday Chrome / Edge (Manual)** | Official Store + global `browserpaw` CLI | [Track B: Manual Terminal](#track-b-manual-terminal) |
 | **No global install / Project-scoped Skill** | Run via `npx` or keep Skill inside `./.agents/skills/browserpaw` | `npx browserpaw@latest setup --skill-scope project` |
 | **Official Client Plugin** | Native plugin manager for DSH, Hermes, Claude Code, or Codex | [Official Client Plugins](#official-client-plugins) |
-| **Microsoft Edge / Chromium / Offline / Source** | Load unpacked fallback, offline `.tgz`, or contributor build | [Advanced Builds](#advanced-unpacked-chromium-offline--source-builds) |
+| **Chromium / Offline / Source** | Load unpacked fallback, offline `.tgz`, or contributor build | [Advanced Builds](#advanced-unpacked-chromium-offline--source-builds) |
 
 ## Standard Setup (Recommended)
 
@@ -41,8 +41,9 @@ This single setup works out of the box across Codex, Claude Code, Cursor, Windsu
 
 ### 1. Install the Browser Extension
 
-- **Google Chrome:** Open **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)**, click **Add to Chrome**, and pin BrowserPaw to the toolbar. No Developer mode or manual manifest edits are needed.
-- **Microsoft Edge / Chromium:** Run Step 2 first with `--browser edge` or `--browser chromium`, then load the staged unpacked folder in [Unpacked Extension, Edge & Chromium](#unpacked-extension-edge--chromium).
+- **Google Chrome:** Open **[BrowserPaw on the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)**, click **Add to Chrome**, and pin BrowserPaw to the toolbar.
+- **Microsoft Edge:** Open **[BrowserPaw on Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo)**, click **Get**, and pin BrowserPaw to the toolbar.
+- **Chromium:** Run Step 2 first with `--browser chromium`, then load the staged unpacked folder in [Unpacked Extension & Chromium](#unpacked-extension--chromium).
 
 ### 2. Connect the Local Bridge
 
@@ -56,8 +57,8 @@ Install and verify BrowserPaw (https://github.com/GoldenLoaf24h/browserpaw) on t
 Steps:
 1. Confirm Node.js is >= 22.6.0 (`node -v`). Stop and tell me if an upgrade is needed.
 2. Install `browserpaw@latest` globally via npm, or use the CLI bundled with my host plugin.
-3. Run `browserpaw setup` to register `com.browserpaw.nativehost` (add `--browser edge` for Microsoft Edge, `--browser chromium` for Chromium, or `--browser all` for multiple browsers).
-4. If I have not installed the Chrome extension yet, give me the Chrome Web Store link (https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) and wait for me to confirm.
+3. Run `browserpaw setup` to register `com.browserpaw.nativehost` (add `--browser edge` for Microsoft Edge, `--browser chromium` for Chromium, or `--browser all` for multiple browsers). Both Chrome Web Store and Microsoft Edge Add-ons extension IDs are registered automatically.
+4. If I have not installed the browser extension yet, give me the matching store link — Chrome Web Store (https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac) or Microsoft Edge Add-ons (https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo) — and wait for me to confirm.
 5. Poll `browserpaw status --json` until `data.connected` is `true`, then run `browserpaw doctor` to confirm zero issues.
 6. Remind me to pin BrowserPaw in the browser toolbar and complete the Welcome Setup Assistant.
 ```
@@ -67,7 +68,7 @@ Steps:
 ```sh
 node -v   # must be 22.6.0 or newer
 npm install -g browserpaw@latest
-browserpaw setup
+browserpaw setup            # Edge: --browser edge | Chromium: --browser chromium | All: --browser all
 ```
 
 Alternative without a global install (prefix later commands with `npx --yes browserpaw@latest`):
@@ -76,7 +77,7 @@ Alternative without a global install (prefix later commands with `npx --yes brow
 npx browserpaw@latest setup
 ```
 
-`browserpaw setup` stages the Native Host outside npm's cache, automatically registers `com.browserpaw.nativehost` for the Chrome Web Store ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`), the built-in Microsoft Edge Add-ons ID (`kicdjjpdheljnbcoepjpaaecjlinobfo`), and the staged unpacked fallback (`~/.browserpaw/extension`), and installs the base Agent Skill.
+`browserpaw setup` stages the Native Host outside npm's cache, automatically registers `com.browserpaw.nativehost` for the Chrome Web Store ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`), the Microsoft Edge Add-ons ID (`kicdjjpdheljnbcoepjpaaecjlinobfo`), and the staged unpacked fallback (`~/.browserpaw/extension`), and installs the base Agent Skill.
 
 #### Common `browserpaw setup` Flags
 
@@ -97,11 +98,11 @@ browserpaw status --json
 browserpaw doctor
 ```
 
-A healthy Chrome Web Store connection reports `"connected": true` and `"buildComparison": "store"`, and `browserpaw doctor` reports zero blocking issues. Click the BrowserPaw toolbar icon to confirm **Connected** and complete the **Welcome Setup Assistant**.
+A healthy store connection reports `"connected": true` and `"buildComparison": "store"`, and `browserpaw doctor` reports zero blocking issues. Click the BrowserPaw toolbar icon to confirm **Connected** and complete the **Welcome Setup Assistant**.
 
 ## Official Client Plugins
 
-Install the browser extension once, then follow your host section below. All four plugins ship the exact same canonical `skills/browserpaw/` base skill while leaving `~/.browserpaw` free for self-learned workflows.
+Install the browser extension once (from Chrome Web Store or Microsoft Edge Add-ons), then follow your host section below. All four plugins ship the exact same canonical `skills/browserpaw/` base skill while leaving `~/.browserpaw` free for self-learned workflows.
 
 > **CLI bundling note:** Only **DeepSeek Harness (`dsh-browserpaw`)** bundles the `browserpaw` npm package automatically. **Hermes Agent**, **Claude Code**, and **ChatGPT / Codex** require installing `browserpaw@latest` globally via npm and running `browserpaw setup --no-skill` first (see [PLUGIN_COMPATIBILITY.md](docs/development/PLUGIN_COMPATIBILITY.md)).
 
@@ -155,16 +156,15 @@ To refresh an existing marketplace checkout later, run `codex plugin marketplace
 
 ## Advanced: Unpacked, Chromium, Offline & Source Builds
 
-Use this section for **Microsoft Edge** (until Edge Add-ons store listing is live), **Chromium**, offline tarballs, or contributor source builds.
+Use this section for **Chromium** without store access, offline tarballs, or contributor source builds.
 
-### Unpacked Extension, Edge & Chromium
+### Unpacked Extension & Chromium
 
 `browserpaw setup` always stages the bundled unpacked MV3 extension at `~/.browserpaw/extension` (`$env:USERPROFILE\.browserpaw\extension` on Windows).
 
 1. Register Native Messaging for your target browser:
 
 ```sh
-browserpaw setup --browser edge       # Microsoft Edge
 browserpaw setup --browser chromium   # Chromium
 browserpaw setup --browser all        # Chrome + Edge + Chromium
 ```
@@ -182,7 +182,7 @@ printf '%s' "$HOME/.browserpaw/extension" | pbcopy
 printf '%s' "$HOME/.browserpaw/extension" | xclip -selection clipboard
 ```
 
-3. Open `edge://extensions`, `chrome://extensions`, or `chromium://extensions`, enable **Developer mode**, click **Load unpacked**, and select the staged folder.
+3. Open `chromium://extensions` (or `chrome://extensions` / `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select the staged folder.
 4. Verify exact build identity against `browserpaw-build.json`:
 
 ```sh
@@ -218,10 +218,10 @@ When invoked on demand (with no background daemon), the CLI checks npm's stable 
 | `BROWSERPAW_NO_UPDATE_CHECK=1` | Disables all npm update checks (recommended for offline or CI environments) |
 
 1. **Manual CLI upgrade:** Finish active browser tasks and run `npm install -g browserpaw@latest && browserpaw setup` (or `npx browserpaw@latest setup`). For client plugin installs, run `browserpaw setup --no-skill` and update the plugin through its host manager.
-2. **Migrating from an unpacked v5 build to the Chrome Web Store:**
-   - Upgrade to `browserpaw@latest` and run `browserpaw setup` so the store extension ID is registered in `allowed_origins`.
-   - Open `chrome://extensions` and **remove or disable** the older unpacked BrowserPaw entry so two copies do not compete for the Native Host.
-   - Install **[BrowserPaw from the Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** — future extension updates arrive automatically.
+2. **Migrating from an unpacked v5 build to Chrome Web Store or Microsoft Edge Add-ons:**
+   - Upgrade to `browserpaw@latest` and run `browserpaw setup` (add `--browser edge` for Edge) so the official store extension ID is registered in `allowed_origins`.
+   - Open `chrome://extensions` or `edge://extensions` and **remove or disable** the older unpacked BrowserPaw entry so two copies do not compete for the Native Host.
+   - Install BrowserPaw from the **[Chrome Web Store](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** or **[Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo)** — future extension updates arrive automatically.
 3. **Staying on an unpacked build:** Finish active browser tasks and click **Reload** on the unpacked extension card in `chrome://extensions` (or `edge://extensions`). For a separately managed directory, extract `browserpaw-extension.zip` from the matching [GitHub release](https://github.com/GoldenLoaf24h/browserpaw/releases) and verify with `browserpaw status --extension-dir DIR --strict-build`.
 
 ## Uninstall
@@ -237,7 +237,7 @@ By default, `browserpaw uninstall` removes the managed Native Host registration,
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
 | `connected: false` or Native Host blocked | Missing/stale `com.browserpaw.nativehost` manifest or browser blocked host access | Run `browserpaw doctor --fix`, then reload BrowserPaw once in `chrome://extensions` or `edge://extensions` |
-| Intermittent disconnects after switching to Store | Both unpacked and Store copies of BrowserPaw are enabled in the same profile | Disable or remove the older unpacked copy in `chrome://extensions` |
+| Intermittent disconnects after switching to Store | Both unpacked and Store copies of BrowserPaw are enabled in the same profile | Disable or remove the older unpacked copy in `chrome://extensions` or `edge://extensions` |
 | Connected to wrong host / port `12306` | Stale BrowserPaw v4 extension (`com.chromemcp.nativehost`) is still active | Remove the v4 extension and follow [Migration Guide](docs/MIGRATION.md) (v5 uses `com.browserpaw.nativehost` on `127.0.0.1:12307`) |
 | Commands rejected on specific domains | Extension paused (persistent pause) or blocked by Site Policy / task domain rules | Check the BrowserPaw toolbar Popup and Options **Control** tab; commands must satisfy both extension and task policies |
 | Unpacked build mismatch | Browser loaded an older extension directory | Reload `~/.browserpaw/extension` and verify with `browserpaw status --extension-dir ~/.browserpaw/extension --strict-build` |
