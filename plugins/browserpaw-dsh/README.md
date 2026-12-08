@@ -1,6 +1,6 @@
 # BrowserPaw Bundle for DeepSeek Harness (`dsh-browserpaw`)
 
-DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.0**. One install brings in both the `browserpaw` npm CLI package (`dependencies.browserpaw`) and the read-only canonical `browserpaw` Agent Skill inside the DeepSeek Harness profile directory.
+DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.1**. One install brings in both the `browserpaw` npm CLI package (`dependencies.browserpaw`) and the read-only canonical `browserpaw` Agent Skill inside the DeepSeek Harness profile directory.
 
 ## Why This Layout Works Cleanly
 
@@ -42,7 +42,7 @@ DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.1.0**. One install br
 ## Bundle Manifest Declarations
 
 - **`dsh.bundle.patch`** points to `./cordis.patch.yml`, inserting `browserpaw-skill` as a profile bundle layer.
-- **`dependencies.browserpaw`** declares `^5.1.0` so DSH installs a compatible CLI alongside the plugin.
+- **`dependencies.browserpaw`** declares `^5.1.1` so DSH installs a compatible CLI alongside the plugin.
 - **`engines.dsh`** declares `>=0.2.0-rc.1 <0.3.0-0` (no in-box `@deepseek-ai/*` package is listed in `dependencies`, avoiding duplicate Cordis symbol registration).
 
 ## Upgrading from v4 (`dsh-browserpaw` 4.x)

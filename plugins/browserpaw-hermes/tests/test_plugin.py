@@ -228,7 +228,7 @@ def test_windows_npm_shim_executes_node_and_reports_version_mismatch_once(monkey
     args = ["eval", "'Ampersand & and pipe |'"]
     first = json.loads(handler({"args": args}))
     assert first["ok"]
-    assert "5.0.0 differs from plugin version 5.1.0" in first["versionWarning"]
+    assert "5.0.0 differs from plugin version 5.1.1" in first["versionWarning"]
     assert called == [[str(node), str(cli), *args]]
     assert "versionWarning" not in json.loads(handler({"args": ["status"]}))
 

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "appVersion": "5.1.0",
+  "appVersion": "5.1.1",
   "plugins": [
     {
       "id": "x-search-thread",
@@ -14,7 +14,7 @@
         "x.com",
         "twitter.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "5f349d3c0d5e7a073d0b05ac65e3f8d82e8c620fc393a1bbe3746a653c0491ac",
       "recipePath": "skills/browserpaw/assets/recipes/x-search-thread.json"
     },
@@ -30,7 +30,7 @@
         "x.com",
         "twitter.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "1dec71b99e675ad56543f8d304868c0047431ea54b58ef0ccb7503c48a9a1a1e",
       "recipePath": "skills/browserpaw/assets/recipes/x-visible-thread.json"
     },
@@ -46,7 +46,7 @@
         "x.com",
         "twitter.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "a0385df13da567f2f0604f5579cd19ae01af6df81638e04c609053f743cce9ed",
       "recipePath": "skills/browserpaw/assets/recipes/x-profile-posts.json"
     },
@@ -62,7 +62,7 @@
         "zhihu.com",
         "www.zhihu.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "99f79ebb3394c84087c19daaa0f27ce5b3eb4b2b3b907d5eaae10d8c529bcf8b",
       "recipePath": "skills/browserpaw/assets/recipes/zhihu-public-search.json"
     },
@@ -78,7 +78,7 @@
         "github.com",
         "api.github.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "3889bcfed6ce2091eb05d2f01e210cdb4bed492267b01ca57ca0bc6db99d62da",
       "recipePath": "skills/browserpaw/assets/recipes/github-repo-search.json"
     },
@@ -94,7 +94,7 @@
         "github.com",
         "api.github.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "a06fc1ed45fed965d8f426348855f654d04377b8fd6c2291de3b0e8ec1bfe1ba",
       "recipePath": "skills/browserpaw/assets/recipes/github-repo-readme.json"
     },
@@ -109,7 +109,7 @@
       "domains": [
         "github.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "d487f175252a9932b74616268e9fb59abebbe5d9248442ae9d12c674d7c43acb",
       "recipePath": "skills/browserpaw/assets/recipes/github-releases.json"
     },
@@ -125,7 +125,7 @@
         "github.com",
         "api.github.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "a8d3cc4a6a334c914cdf077e5774fc5f4bbcf7e6ddab51741192f5f5893a42b2",
       "recipePath": "skills/browserpaw/assets/recipes/github-issue-thread.json"
     },
@@ -141,7 +141,7 @@
         "registry.npmjs.org",
         "api.npmjs.org"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "3f7728a910a4158b0a3d793f6563e921a19e6986cc8f4ecff6afa120e35e596c",
       "recipePath": "skills/browserpaw/assets/recipes/npm-compare.json"
     },
@@ -159,7 +159,7 @@
         "bilibili.com",
         "api.bilibili.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "2252fb5b088902ec30ad9ff7dad36cc7b116ca6e62d175f87bb914757a65d233",
       "recipePath": "skills/browserpaw/assets/recipes/bilibili-popular-videos.json"
     },
@@ -177,7 +177,7 @@
         "bilibili.com",
         "api.bilibili.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "829027dbaacc89c1d90d23d8b5d139baad36cd4cd88569245b41c913a558f2b4",
       "recipePath": "skills/browserpaw/assets/recipes/bilibili-video-detail.json"
     },
@@ -194,7 +194,7 @@
         "m.youtube.com",
         "youtube.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "221bf4343cac245905a8373a460bce40c4031e14a702b512dfc022882d6f65f8",
       "recipePath": "skills/browserpaw/assets/recipes/youtube-search-videos.json"
     },
@@ -212,7 +212,7 @@
         "youtube.com",
         "youtu.be"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "951da16013615b027686b8f2b93bc5e2f9e6bb347d92b1b4647700fb0e4a0ce1",
       "recipePath": "skills/browserpaw/assets/recipes/youtube-video-read.json"
     },
@@ -231,7 +231,7 @@
         "movie.douban.com",
         "book.douban.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "d11666e68622fe4a574071e6cd8f554c901eb0ef506956f2faf00c9e146b6520",
       "recipePath": "skills/browserpaw/assets/recipes/douban-subject-search.json"
     },
@@ -248,7 +248,7 @@
         "reddit.com",
         "old.reddit.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "c19aa761f8d67a6ea20c69458db8857da0bdc4c399b1aa0f0d134a139c4464f5",
       "recipePath": "skills/browserpaw/assets/recipes/reddit-subreddit-posts.json"
     },
@@ -265,7 +265,7 @@
         "reddit.com",
         "old.reddit.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "5fc580e59a49b1e5e8b6b2a644df32730de62a1ddf9a4670ebe920ef01538b66",
       "recipePath": "skills/browserpaw/assets/recipes/reddit-post-read.json"
     },
@@ -281,7 +281,7 @@
         "www.v2ex.com",
         "v2ex.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "910081a2963f94401c3d5de153687ff0ca67c01c76c6543b41834e0a12ded5e7",
       "recipePath": "skills/browserpaw/assets/recipes/v2ex-node-topics.json"
     },
@@ -297,7 +297,7 @@
         "www.v2ex.com",
         "v2ex.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "a760a2c86296087ecf0542a3cc06802b5082c9cb2e6545bff064787d225edbb8",
       "recipePath": "skills/browserpaw/assets/recipes/v2ex-topic-read.json"
     },
@@ -313,7 +313,7 @@
         "news.ycombinator.com",
         "hacker-news.firebaseio.com"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "bd58bf6134609f9a2d1e6a7a4d503b8e0ce3ed89f0d03c6364a80ba291085741",
       "recipePath": "skills/browserpaw/assets/recipes/hackernews-top-stories.json"
     },
@@ -328,7 +328,7 @@
       "domains": [
         "developer.mozilla.org"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "2731c64b48a9898762584d878804b3264fd7ad05c1192e744d68913ba38aa0c2",
       "recipePath": "skills/browserpaw/assets/recipes/mdn-search.json"
     },
@@ -344,7 +344,7 @@
         "arxiv.org",
         "export.arxiv.org"
       ],
-      "version": "5.1.0",
+      "version": "5.1.1",
       "sha256": "23ad4e6ed5b0a1449262a557816f98ad33449baa96cc9ee460c4e1fbcc1c57dc",
       "recipePath": "skills/browserpaw/assets/recipes/arxiv-paper-search.json"
     }

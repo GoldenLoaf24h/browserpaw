@@ -53,7 +53,12 @@ test('dsh-browserpaw exposes its bundle manifest and packs the canonical icon', 
   }
   assert.ok(buildRuntimeNote().includes(`browserpaw@${rootManifest.version}`));
   assert.equal(pkg.peerDependencies?.['@deepseek-ai/dsh-mcp-client'], undefined);
-  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+  for (const field of [
+    'dependencies',
+    'devDependencies',
+    'optionalDependencies',
+    'peerDependencies',
+  ]) {
     const deps = Object.keys(pkg[field] ?? {});
     assert.deepEqual(
       deps.filter((dep) => dep.startsWith('@deepseek-ai/')),
@@ -451,7 +456,10 @@ test('Claude and DSH report a mismatched local npm CLI using metadata in its own
     );
   writeVersion('4.8.2');
   const env = { PATH: tempInstall, BROWSERPAW_HOME: tempInstall };
-  const notice = /BrowserPaw CLI 4\.8\.2 differs from plugin version 5\.1\.0/;
+  const escapedVersion = rootManifest.version.replaceAll('.', '\\.');
+  const notice = new RegExp(
+    `BrowserPaw CLI 4\\.8\\.2 differs from plugin version ${escapedVersion}`,
+  );
   assert.match(buildSessionContext(env).hookSpecificOutput.additionalContext, notice);
   assert.match(buildRuntimeNote({ bundledCliPath: bin, env }), notice);
   assert.match(buildRuntimeNote({ env }), notice);
@@ -510,7 +518,10 @@ test('all official client plugins ship valid PNG icons and hermes ships no bytec
   const canonical = icons.get('browserpaw');
   for (const name of ['browserpaw-dsh', 'browserpaw-hermes']) {
     const icon = icons.get(name);
-    assert.ok(icon.equals(canonical), `${name} icon differs from plugins/browserpaw/assets/icon.png`);
+    assert.ok(
+      icon.equals(canonical),
+      `${name} icon differs from plugins/browserpaw/assets/icon.png`,
+    );
     assert.equal(icon.readUInt32BE(16), 128, `${name} icon width`);
     assert.equal(icon.readUInt32BE(20), 128, `${name} icon height`);
     assert.ok(icon.length <= 32 * 1024, `${name} icon exceeds 32 KiB`);
@@ -520,10 +531,7 @@ test('all official client plugins ship valid PNG icons and hermes ships no bytec
     fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        return [
-          ...(entry.name === '__pycache__' ? [full] : []),
-          ...findCacheDirs(full),
-        ];
+        return [...(entry.name === '__pycache__' ? [full] : []), ...findCacheDirs(full)];
       }
       return [];
     });

@@ -8,6 +8,7 @@ Welcome to the **BrowserPaw** release archive. This directory contains individua
 
 | Version        | Status         | Release Notes                    | Description                                                         |
 | :------------- | :------------- | :------------------------------- | :------------------------------------------------------------------ |
+| **v5.1.1** | npm release (GitHub tag pending) | [v5.1.1.md](./v5.1.1.md) | Microsoft Edge CLI/Host setup (`--browser edge`, `--extension-id`), semantic refs, fast webfetch/websearch, local self-learning, and redesigned Options Insights |
 | **v5.1.0** | Chrome Web Store + npm (GitHub tag pending) | [v5.1.0.md](./v5.1.0.md) | Chrome Web Store distribution, redesigned Settings Center, managed upgrades, and recipe workflows |
 | **Unreleased** | In Development | [unreleased.md](./unreleased.md) | Queued features, documentation governance, and quality gates        |
 

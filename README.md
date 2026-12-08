@@ -67,7 +67,7 @@ browserpaw setup
 browserpaw status
 ```
 
-`browserpaw@5.1.0` automatically registers the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) alongside the staged fallback directory (`~/.browserpaw/extension`).
+`browserpaw@5.1.1` automatically registers the Chrome Web Store extension ID (`kdghgnagnmhiajodpddfjelnfcdmdkac`) alongside the staged fallback directory (`~/.browserpaw/extension`) and supports Microsoft Edge via `--browser edge` and `--extension-id`.
 
 ### 3. Finish First-Run Setup
 

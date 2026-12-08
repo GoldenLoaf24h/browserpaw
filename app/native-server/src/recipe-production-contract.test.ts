@@ -2998,7 +2998,7 @@ describe('expanded read-only marketplace recipes', () => {
     );
     const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as JsonObject;
     expect(catalog.version).toBe(1);
-    expect(catalog.appVersion).toBe('5.1.0');
+    expect(catalog.appVersion).toBe('5.1.1');
     expect(Array.isArray(catalog.plugins)).toBe(true);
     expect(catalog.plugins).toHaveLength(21);
 
@@ -3046,7 +3046,7 @@ describe('expanded read-only marketplace recipes', () => {
       expect(Object.keys(entry).sort()).toEqual(expectedKeys);
       expect(entry.category).toBe(expectedCategories[String(entry.id)]);
       expect(entry.iconKey).toBe(`cat-${entry.category}`);
-      expect(entry.version).toBe('5.1.0');
+      expect(entry.version).toBe('5.1.1');
       expect(entry.recipePath).toBe(`skills/browserpaw/assets/recipes/${entry.id}.json`);
       expect(String(entry.nameZh || '')).not.toBe('');
       expect(String(entry.descriptionZh || '')).not.toBe('');

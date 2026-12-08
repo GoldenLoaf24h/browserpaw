@@ -83,6 +83,7 @@ describe('BrowserPaw setup transaction', () => {
     homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-setup-'));
     sourceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-setup-source-'));
     process.env.BROWSERPAW_HOME = homeDir;
+    jest.spyOn(os, 'homedir').mockReturnValue(homeDir);
     Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
     extensionFails = false;
     recipesFail = false;

@@ -67,7 +67,7 @@ browserpaw setup
 browserpaw status
 ```
 
-`browserpaw@5.1.0` 会自动将 Chrome 应用商店扩展 ID（`kdghgnagnmhiajodpddfjelnfcdmdkac`）连同本地解压回退目录（`~/.browserpaw/extension`）一并注册到 Native Messaging 白名单。
+`browserpaw@5.1.1` 会自动将 Chrome 应用商店扩展 ID（`kdghgnagnmhiajodpddfjelnfcdmdkac`）连同本地解压回退目录（`~/.browserpaw/extension`）一并注册到 Native Messaging 白名单，并支持通过 `--browser edge` 与 `--extension-id` 注册 Microsoft Edge。
 
 ### 3. 完成首次引导
 
