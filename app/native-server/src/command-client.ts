@@ -11,6 +11,7 @@ import {
   isProfileCommand,
   parseCommand,
   CHROME_WEB_STORE_EXTENSION_ID,
+  EDGE_ADDONS_EXTENSION_ID,
   CURRENT_VERSION,
   DEFAULT_SERVER_PORT,
   EXTENSION_RELEASE_ASSET,
@@ -52,7 +53,7 @@ type Fields = Record<string, unknown>;
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
 type BackendResult = { content?: Block[]; structuredContent?: Fields; isError?: boolean };
 type BuildDirectorySource =
-  'explicit' | 'environment' | 'workspace' | 'managed' | 'chrome-web-store';
+  'explicit' | 'environment' | 'workspace' | 'managed' | 'chrome-web-store' | 'edge-addons';
 const MAX_COMMAND_INPUT_BYTES = 8 * 1024 * 1024;
 const disconnectedCodes = new Set([
   'extension_disconnected',
@@ -217,6 +218,14 @@ async function compareExtensionBuild(explicit: string | undefined, extension?: F
   if (!explicit && !environment && extension?.extensionId === CHROME_WEB_STORE_EXTENSION_ID) {
     return {
       dirSource: 'chrome-web-store' as const,
+      ...(actualBuildId ? { actualBuildId } : {}),
+      buildMismatch: false,
+      buildComparison: 'store' as const,
+    };
+  }
+  if (!explicit && !environment && extension?.extensionId === EDGE_ADDONS_EXTENSION_ID) {
+    return {
+      dirSource: 'edge-addons' as const,
       ...(actualBuildId ? { actualBuildId } : {}),
       buildMismatch: false,
       buildComparison: 'store' as const,
@@ -1369,7 +1378,9 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           comparison.buildComparison === 'mismatch' ? 'build_mismatch' : 'build_unavailable',
           ('buildWarning' in comparison ? comparison.buildWarning : undefined) ??
             (comparison.buildComparison === 'store'
-              ? 'The connected extension is the Chrome Web Store build. Pass --extension-dir DIR to compare against a local build.'
+              ? comparison.dirSource === 'edge-addons'
+                ? 'The connected extension is the Microsoft Edge Add-ons build. Pass --extension-dir DIR to compare against a local build.'
+                : 'The connected extension is the Chrome Web Store build. Pass --extension-dir DIR to compare against a local build.'
               : 'Could not verify the loaded extension build.'),
           statusData,
         );

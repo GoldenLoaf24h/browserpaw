@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import {
   CHROME_WEB_STORE_EXTENSION_ID,
   CURRENT_VERSION,
+  EDGE_ADDONS_EXTENSION_ID,
   GITHUB_REPO_URL,
   isCompatibleExtensionVersion,
   parseCommand,
@@ -439,6 +440,32 @@ describe('Extension version compatibility and CLI status reporting', () => {
         },
       },
     });
+    runningExtensionId = EDGE_ADDONS_EXTENSION_ID;
+    runningBuild = 'paw-edge-store';
+    const edgeStoreStatus = await status();
+    expect(edgeStoreStatus).toMatchObject({
+      exit: 0,
+      receipt: {
+        ok: true,
+        data: {
+          dirSource: 'edge-addons',
+          buildComparison: 'store',
+          buildMismatch: false,
+          actualBuildId: 'paw-edge-store',
+        },
+      },
+    });
+    expect(edgeStoreStatus.receipt.data.buildWarning).toBeUndefined();
+    expect(await status('--strict-build')).toMatchObject({
+      exit: 1,
+      receipt: {
+        ok: false,
+        error: {
+          code: 'build_unavailable',
+          message: expect.stringContaining('Microsoft Edge Add-ons'),
+        },
+      },
+    });
     writeBuild(explicitBuild, 'paw-explicit');
     expect(await status('--extension-dir', explicitBuild)).toMatchObject({
       exit: 0,
@@ -448,7 +475,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
           buildComparison: 'mismatch',
           buildMismatch: true,
           expectedBuildId: 'paw-explicit',
-          actualBuildId: 'paw-cws-store',
+          actualBuildId: 'paw-edge-store',
         },
       },
     });

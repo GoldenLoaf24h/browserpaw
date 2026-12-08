@@ -23,6 +23,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   HOST_NAME,
   CHROME_WEB_STORE_EXTENSION_ID,
+  EDGE_ADDONS_EXTENSION_ID,
   CURRENT_VERSION,
   LATEST_EXTENSION_VERSION,
   extensionReleaseAssetUrl,
@@ -49,7 +50,7 @@ import type { requestHost as hostRequest } from './command-client';
 
 const installationRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'));
-export { CHROME_WEB_STORE_EXTENSION_ID };
+export { CHROME_WEB_STORE_EXTENSION_ID, EDGE_ADDONS_EXTENSION_ID };
 const files = ['host.cjs', 'run_host.bat', 'run_host.sh'];
 const { acquireLock, assertNoLinks, atomicWrite, readJson, renameWithRetry } =
   require('./cli-files.cjs') as {
@@ -255,9 +256,9 @@ function allowedOriginsFor(
   extraExtensionIds: readonly string[] = [],
 ): string[] {
   const extras = [...new Set(extraExtensionIds)].sort();
-  return [...new Set([extensionId, CHROME_WEB_STORE_EXTENSION_ID, ...extras])].map(
-    (id) => `chrome-extension://${id}/`,
-  );
+  return [
+    ...new Set([extensionId, CHROME_WEB_STORE_EXTENSION_ID, EDGE_ADDONS_EXTENSION_ID, ...extras]),
+  ].map((id) => `chrome-extension://${id}/`);
 }
 
 function manifestFor(root: string, extensionId: string, extraExtensionIds: readonly string[] = []) {
@@ -661,7 +662,9 @@ export async function manageInstallation(
     const onlineVersion = host?.extension?.manifestVersion;
     const onlineExtensionId =
       typeof host?.extension?.extensionId === 'string' ? host.extension.extensionId : undefined;
-    const isStoreExtension = onlineExtensionId === CHROME_WEB_STORE_EXTENSION_ID;
+    const isStoreExtension =
+      onlineExtensionId === CHROME_WEB_STORE_EXTENSION_ID ||
+      onlineExtensionId === EDGE_ADDONS_EXTENSION_ID;
     const extensionCompatible = host?.connected
       ? isCompatibleExtensionVersion(onlineVersion, CURRENT_VERSION)
       : undefined;

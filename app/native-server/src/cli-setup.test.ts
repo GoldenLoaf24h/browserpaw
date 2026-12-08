@@ -3,7 +3,12 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { CHROME_WEB_STORE_EXTENSION_ID, CURRENT_VERSION, parseCommand } from 'chrome-mcp-shared';
+import {
+  CHROME_WEB_STORE_EXTENSION_ID,
+  CURRENT_VERSION,
+  EDGE_ADDONS_EXTENSION_ID,
+  parseCommand,
+} from 'chrome-mcp-shared';
 import { BrowserType, detectInstalledBrowsers, getBrowserConfig } from './scripts/browser-config';
 import { installSkill, syncInstalledSkillRouting, upgradeInstalledSkill } from './skill-install';
 import { manageInstallation as runInstallation, syncInstalledHostFromDist } from './cli-setup';
@@ -220,6 +225,7 @@ describe('BrowserPaw setup transaction', () => {
     expect(manifest.allowed_origins).toEqual([
       `chrome-extension://${installation.extensionId}/`,
       'chrome-extension://kdghgnagnmhiajodpddfjelnfcdmdkac/',
+      'chrome-extension://kicdjjpdheljnbcoepjpaaecjlinobfo/',
     ]);
     fs.writeFileSync(
       manifestPath,
@@ -255,6 +261,7 @@ describe('BrowserPaw setup transaction', () => {
     expect(repairedManifest.allowed_origins).toEqual([
       `chrome-extension://${installation.extensionId}/`,
       'chrome-extension://kdghgnagnmhiajodpddfjelnfcdmdkac/',
+      'chrome-extension://kicdjjpdheljnbcoepjpaaecjlinobfo/',
     ]);
     expect(mockRequestHost).toHaveBeenLastCalledWith('status?fresh=1', undefined, 4000);
     fs.writeFileSync(path.join(homeDir, 'tasks.json'), '{}\n');
@@ -420,6 +427,19 @@ describe('BrowserPaw setup transaction', () => {
       Response.json({
         connected: true,
         extension: {
+          extensionId: EDGE_ADDONS_EXTENSION_ID,
+          manifestVersion: CURRENT_VERSION,
+          buildId: 'paw-edge-store',
+        },
+      }),
+    );
+    const edgeStoreReport = await manageInstallation(parseCommand(['doctor']), requestHost);
+    expect(edgeStoreReport).toMatchObject({ issues: [] });
+
+    mockRequestHost.mockResolvedValue(
+      Response.json({
+        connected: true,
+        extension: {
           extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
           manifestVersion: CURRENT_VERSION,
           buildId: 'paw-unpacked-other',
@@ -488,6 +508,7 @@ describe('BrowserPaw setup transaction', () => {
     expect(manifest.allowed_origins).toEqual([
       `chrome-extension://${record.extensionId}/`,
       `chrome-extension://${CHROME_WEB_STORE_EXTENSION_ID}/`,
+      `chrome-extension://${EDGE_ADDONS_EXTENSION_ID}/`,
     ]);
     await expect(
       manageInstallation(parseCommand(['setup', '--browser', 'edge', '--no-skill']), requestHost),
