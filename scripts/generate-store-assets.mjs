@@ -13,6 +13,7 @@ const deployedExtension = 'D:\\workspace\\browserpaw';
 const temporaryBase = resolve(repoRoot, 'app/chrome-extension/.wxt/tmp-build');
 const cwsAssetsDir = resolve(repoRoot, '.artifacts/chrome-web-store/assets');
 const edgeAssetsDir = resolve(repoRoot, '.artifacts/edge-addons/assets');
+const readmeImagesDir = resolve(repoRoot, 'docs/images/readme');
 const dshPluginDir = resolve(repoRoot, 'plugins/browserpaw-dsh');
 const marketplaceCatalogPath = resolve(
   dshPluginDir,
@@ -238,7 +239,7 @@ function buildLearningStatus() {
   };
 }
 
-function buildDiagnostics() {
+function buildDiagnostics(version = '5.1.1') {
   const now = Date.parse('2026-12-07T13:28:00.000Z');
   const events = [
     ['open', 'https://github.com/GoldenLoaf24h/browserpaw', true],
@@ -255,13 +256,13 @@ function buildDiagnostics() {
     ['learning', 'nightly consolidation', true],
   ];
   return {
-    cliVersion: '5.1.0',
+    cliVersion: version,
     port: 12307,
     pid: 27404,
     instanceId: '8d9a4e52-70c4-4f16-9e7a-2b3e59c9164a',
     hostRunning: true,
     extensionConnected: true,
-    extensionVersion: '5.1.0',
+    extensionVersion: version,
     extensionBuildId: 'paw-e9ddd0b09c0e',
     events: events.map(([command, status, ok], index) => ({
       ts: new Date(now - index * 193_000).toISOString(),
@@ -273,7 +274,7 @@ function buildDiagnostics() {
       taskId: index < 4 ? 'task-store-preview' : undefined,
     })),
     outCache: {
-      directory: 'C:\\Users\\Lenovo\\.browserpaw\\out',
+      directory: '~/.browserpaw/out',
       totalBytes: 6_812_160,
       bucketCount: 47,
       fileCount: 118,
@@ -313,10 +314,10 @@ function buildMarketplaceState(catalog) {
   };
 }
 
-function createMockState(theme, edge) {
+function createMockState(theme, edge, version = '5.1.1') {
   const insights = buildInsights();
   const learning = buildLearningStatus();
-  const diagnostics = buildDiagnostics();
+  const diagnostics = buildDiagnostics(version);
   return {
     theme,
     edge,
@@ -741,6 +742,7 @@ async function settle(page, pauseMs = 420) {
 }
 
 async function capturePage(cdp, page, path, options = {}) {
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
   const metrics = await page.send('Page.getLayoutMetrics');
   const content = metrics.cssContentSize ?? metrics.contentSize;
   const width = Math.ceil(content.width);
@@ -989,6 +991,7 @@ function renderStandardSlide({
   image,
   titlebar,
   platform,
+  dark = false,
   frameWidth = 1160,
   viewportHeight = 560,
   frameTop = 196,
@@ -998,7 +1001,7 @@ function renderStandardSlide({
   asidePan = 0,
 }) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>${baseSlideStyles()}</style></head>
-  <body><main class="slide ${platform === 'edge' ? 'edge' : ''}">
+  <body><main class="slide ${dark ? 'dark ' : ''}${platform === 'edge' ? 'edge' : ''}">
     <div class="ambient one"></div><div class="ambient two"></div>
     <header class="lockup">
       <span class="eyebrow">${escapeHtml(eyebrow)}</span>
@@ -1016,6 +1019,7 @@ function renderStandardSlide({
       splitX,
       asideX,
       asidePan,
+      dark,
     })}
   </main></body></html>`;
 }
@@ -1354,7 +1358,21 @@ async function main() {
         width: 1440,
         height: 960,
         readyExpression: `document.documentElement.dataset.theme === 'dark' && document.querySelectorAll('.pulse-line, .pulse-bar').length > 0 && !document.querySelector('.activity-placeholder')`,
-        pauseMs: 700,
+        afterReady: `(async () => {
+          const primary = document.querySelector('[aria-label="Primary metric"].mini-segmented');
+          const saved = Array.from(primary?.querySelectorAll('button') ?? []).find((button) => button.textContent?.trim() === 'Saved');
+          saved?.click();
+          const overlay = document.querySelector('[aria-label="Overlay"].mini-segmented');
+          const compare = Array.from(overlay?.querySelectorAll('button') ?? []).find((button) => button.textContent?.trim() === 'Compare');
+          compare?.click();
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          const compareGroup = document.querySelector('[aria-label="Compare with"].mini-segmented');
+          const commands = Array.from(compareGroup?.querySelectorAll('button') ?? []).find((button) => button.textContent?.trim() === 'Commands');
+          commands?.click();
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          return true;
+        })()`,
+        pauseMs: 900,
       },
       {
         key: 'control',
@@ -1406,6 +1424,19 @@ async function main() {
         pauseMs: 500,
       },
       {
+        key: 'welcome',
+        name: 'welcome-light',
+        theme: 'light',
+        edge: false,
+        hash: '',
+        search: '?welcome=1',
+        width: 1440,
+        height: 960,
+        viewportOnly: true,
+        readyExpression: `document.querySelector('.welcome-screen') && document.querySelector('.welcome-state.online')`,
+        pauseMs: 700,
+      },
+      {
         key: 'welcomeEdge',
         name: 'welcome-edge',
         theme: 'light',
@@ -1421,7 +1452,7 @@ async function main() {
     ];
 
     for (const spec of rawSpecs) {
-      const mock = createMockState(spec.theme, spec.edge);
+      const mock = createMockState(spec.theme, spec.edge, manifest.version);
       mock.marketplace = marketplace;
       const output = join(runRoot, `${spec.name}.png`);
       raw[spec.key] = await captureOptionsPage(cdp, extensionId, {
@@ -1451,7 +1482,7 @@ async function main() {
         name: `${spec.name}-edge`,
         edge: true,
       };
-      const mock = createMockState(edgeSpec.theme, true);
+      const mock = createMockState(edgeSpec.theme, true, manifest.version);
       mock.marketplace = marketplace;
       const output = join(runRoot, `${edgeSpec.name}.png`);
       raw[edgeKey] = await captureOptionsPage(cdp, extensionId, {
@@ -1492,6 +1523,7 @@ async function main() {
       learningLight,
       marketplaceLight,
       backupLight,
+      welcomeLight,
       welcomeEdge,
       edgeOverviewLight,
       edgeOverviewDark,
@@ -1507,6 +1539,7 @@ async function main() {
         raw.learning,
         raw.marketplace,
         raw.backup,
+        raw.welcome,
         raw.welcomeEdge,
         raw.edgeOverviewLight,
         raw.edgeOverviewDark,
@@ -1735,6 +1768,97 @@ async function main() {
       resolve(dshPluginDir, 'screenshots.json'),
       '["assets/preview-overview.png", "assets/preview-learning.png", "assets/preview-control.png"]\n',
       'utf8',
+    );
+
+    await mkdir(readmeImagesDir, { recursive: true });
+    const readmeSlides = {
+      'overview.png': renderStandardSlide({
+        eyebrow: 'Activity insights',
+        title: 'A command center that learns with you.',
+        subtitle:
+          'Local activity, streaks, capability growth, and reusable patterns — all on this device.',
+        image: overviewLight,
+        titlebar: 'BrowserPaw — Overview',
+        platform: 'chrome',
+        frameTop: 188,
+        viewportHeight: 572,
+      }),
+      'hero-dark.png': renderStandardSlide({
+        eyebrow: 'Activity insights',
+        title: 'A command center that learns with you.',
+        subtitle:
+          'Local activity, streaks, capability growth, and reusable patterns — all on this device.',
+        image: overviewDark,
+        titlebar: 'BrowserPaw — Dark overview',
+        platform: 'chrome',
+        dark: true,
+        frameTop: 188,
+        viewportHeight: 572,
+      }),
+      'control-policy.png': renderStandardSlide({
+        eyebrow: 'Control & site policy',
+        title: 'Your browser. Your boundaries.',
+        subtitle:
+          'Pause instantly, scope automation by host, and keep every decision on your machine.',
+        image: controlLight,
+        titlebar: 'BrowserPaw — Control & site policy',
+        platform: 'chrome',
+        frameTop: 186,
+        viewportHeight: 576,
+      }),
+      'learning.png': renderStandardSlide({
+        eyebrow: 'Local self-learning',
+        title: 'Patterns become playbooks.',
+        subtitle:
+          'BrowserPaw learns repeated clicks and CLI routines locally, then turns them into reusable workflows.',
+        image: learningLight,
+        titlebar: 'BrowserPaw — Local self-learning',
+        platform: 'chrome',
+        frameTop: 186,
+        viewportHeight: 576,
+      }),
+      'marketplace.png': renderStandardSlide({
+        eyebrow: 'Workflow marketplace',
+        title: 'Focused workflows, one click away.',
+        subtitle:
+          'Install verified read-only recipes for GitHub, YouTube, Hacker News, MDN, arXiv, and more.',
+        image: marketplaceLight,
+        titlebar: 'BrowserPaw — Marketplace',
+        platform: 'chrome',
+      }),
+      'dark-backup.png': renderDarkSlide({
+        eyebrow: 'Private by default',
+        title: 'Private by default. Portable by design.',
+        subtitle:
+          'A native dark theme, secret-free backups, and host diagnostics that stay on your machine.',
+        darkImage: overviewDark,
+        lightImage: backupLight,
+        platform: 'chrome',
+      }),
+      'welcome.png': renderWelcomeSlide({
+        eyebrow: 'Guided setup',
+        title: 'From install to automation in three steps.',
+        subtitle: 'Verify the local bridge, pin BrowserPaw, and choose your starter workflow pack.',
+        image: welcomeLight,
+        platform: 'chrome',
+        titlebar: 'BrowserPaw — Setup assistant',
+      }),
+    };
+    for (const [filename, html] of Object.entries(readmeSlides)) {
+      const png = await renderHtml(
+        cdp,
+        runRoot,
+        `readme-${filename.replace('.png', '')}`,
+        html,
+        1280,
+        800,
+      );
+      await writeAsset(resolve(readmeImagesDir, filename), png);
+      console.log(`[STORE-ASSETS] Rendered README ${filename}`);
+    }
+    await writeAsset(
+      resolve(readmeImagesDir, 'hero-light.png'),
+      await readFile(resolve(readmeImagesDir, 'overview.png')),
     );
 
     const cwsReport = await reportEntries([

@@ -24,7 +24,11 @@
     <a href="README.md">English</a>
   </p>
   <br />
-  <img src="plugins/browserpaw-dsh/assets/preview-overview.png" alt="BrowserPaw 设置中心展示活动指标对比图和八周热力图" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
+    <img src="docs/images/readme/overview.png" alt="BrowserPaw 设置中心展示活动指标对比图和八周热力图" width="100%" />
+  </picture>
   <p><sub>基于 Chrome Native Messaging 的本地回环桥接 · 零云端中转 · <em>截图中的统计数据为演示示例。</em></sub></p>
 </div>
 
@@ -87,10 +91,10 @@ browserpaw status
 
 BrowserPaw 内置全新本地设置中心与紧凑工具栏快捷弹窗，采用 macOS 视觉体系与浅色/深色自适应外观，全程零云端埋点。_以下截图展示演示示例数据。_
 
-|                                 实时控制与站点策略                                  |                                  本地学习                                  |
-| :---------------------------------------------------------------------------------: | :------------------------------------------------------------------------: |
-| ![BrowserPaw 实时控制与站点策略](plugins/browserpaw-dsh/assets/preview-control.png) | ![BrowserPaw 本地学习](plugins/browserpaw-dsh/assets/preview-learning.png) |
-|    工具栏弹窗与设置页实时双向同步，支持跨重启持久暂停与 64 个域名允许/阻止列表。    |          可选开启，学习重复工作流，并设置学习计划和数据保留期限。          |
+|                              实时控制与站点策略                               |                         本地学习                         |
+| :---------------------------------------------------------------------------: | :------------------------------------------------------: |
+|    ![BrowserPaw 实时控制与站点策略](docs/images/readme/control-policy.png)    | ![BrowserPaw 本地学习](docs/images/readme/learning.png)  |
+| 工具栏弹窗与设置页实时双向同步，支持跨重启持久暂停与 64 个域名允许/阻止列表。 | 可选开启，学习重复工作流，并设置学习计划和数据保留期限。 |
 
 |                             内置只读工作流插件市场                              |                      原生深色模式与无密备份还原                      |
 | :-----------------------------------------------------------------------------: | :------------------------------------------------------------------: |

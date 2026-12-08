@@ -24,7 +24,11 @@
     <a href="README.zh-CN.md">Simplified Chinese</a>
   </p>
   <br />
-  <img src="plugins/browserpaw-dsh/assets/preview-overview.png" alt="BrowserPaw Settings Center showing an activity comparison chart and an eight-week heatmap" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
+    <img src="docs/images/readme/overview.png" alt="BrowserPaw Settings Center showing an activity comparison chart and an eight-week heatmap" width="100%" />
+  </picture>
   <p><sub>Local-first Chrome bridge over Native Messaging · Zero cloud relay · <em>Screenshots show illustrative demo metrics.</em></sub></p>
 </div>
 
@@ -89,7 +93,7 @@ BrowserPaw ships a local Settings Center and compact toolbar Popup built with na
 
 |                                 Real-Time Control & Site Policy                                  |                                  Local Learning                                  |
 | :----------------------------------------------------------------------------------------------: | :------------------------------------------------------------------------------: |
-|      ![BrowserPaw Control & Site Policy](plugins/browserpaw-dsh/assets/preview-control.png)      | ![BrowserPaw Local Learning](plugins/browserpaw-dsh/assets/preview-learning.png) |
+|            ![BrowserPaw Control & Site Policy](docs/images/readme/control-policy.png)            |          ![BrowserPaw Local Learning](docs/images/readme/learning.png)           |
 | Live Popup/Options sync, persistent pause across restarts, and a 64-host allowlist or blocklist. | Opt-in learning from repeated workflows, with scheduling and retention controls. |
 
 |                                                Curated Read-Only Marketplace                                                |                                      Dark Mode & Secret-Free Backups                                      |
