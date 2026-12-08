@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="228" height="56" viewBox="0 0 228 56" role="img" aria-label="Available in the Chrome Web Store">
+  <defs>
+    <clipPath id="chrome-clip">
+      <circle cx="33" cy="28" r="15"/>
+    </clipPath>
+  </defs>
+  <rect x="0.75" y="0.75" width="226.5" height="54.5" rx="11" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <g clip-path="url(#chrome-clip)">
+    <path d="M 26.76,31.60 L 9.26,1.29 L 55.50,-10.97 L 68.00,20.80 L 33.00,20.80 Z" fill="#EA4335"/>
+    <path d="M 33.00,20.80 L 68.00,20.80 L 55.50,66.97 L 21.74,61.91 L 39.24,31.60 Z" fill="#FBBC05"/>
+    <path d="M 39.24,31.60 L 21.74,61.91 L -12.00,28.00 L 9.26,1.29 L 26.76,31.60 Z" fill="#34A853"/>
+  </g>
+  <circle cx="33" cy="28" r="7.2" fill="#ffffff"/>
+  <circle cx="33" cy="28" r="5.5" fill="#1A73E8"/>
+  <text x="60" y="21.5" fill="#9ca3af" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" letter-spacing="0.6">AVAILABLE IN THE</text>
+  <text x="60" y="40" fill="#f9fafb" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5" font-weight="600">Chrome Web Store</text>
+</svg>

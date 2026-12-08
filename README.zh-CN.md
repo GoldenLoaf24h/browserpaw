@@ -1,16 +1,18 @@
 <div align="center">
   <img src="docs/images/logo.png" alt="BrowserPaw" width="88" height="88" />
   <h1>BrowserPaw</h1>
-  <p><strong>本地优先、可随时暂停、支持细粒度站点围栏——让 AI Agent 确定地操控你正在使用的 Chrome。</strong></p>
+  <p><strong>本地优先、可随时暂停、支持细粒度站点围栏——让 AI Agent 确定地操控你正在使用的 Chrome 与 Edge。</strong></p>
   <p>
-    <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Add%20to%20Chrome-007AFF?style=flat&logo=googlechrome&logoColor=white" alt="前往 Chrome 应用商店安装" /></a>
+    <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="docs/images/readme/badge-chrome-web-store.svg" alt="前往 Chrome 应用商店安装" height="48" /></a>
+    &nbsp;&nbsp;
+    <a href="https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo"><img src="docs/images/readme/badge-edge-addons.svg" alt="前往 Microsoft Edge 加载项安装" height="48" /></a>
+  </p>
+  <p>
     <a href="https://www.npmjs.com/package/browserpaw"><img src="https://img.shields.io/npm/v/browserpaw?style=flat&label=npm&color=1d1d1f" alt="npm 版本" /></a>
     <a href="INSTALL.md"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.6-3c873a?style=flat" alt="Node.js 22.6 及以上" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-6e7681?style=flat" alt="AGPL-3.0 许可证" /></a>
   </p>
   <p>
-    <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac">Chrome 应用商店</a>
-    &nbsp;·&nbsp;
     <a href="#为什么选择-browserpaw">为什么选择</a>
     &nbsp;·&nbsp;
     <a href="#快速开始">快速开始</a>
@@ -66,8 +68,7 @@ browserpaw CLI  ──(本地回环 HTTP + Bearer Token)──▶  Native Host (
 
 ### 1. 安装浏览器扩展
 
-- **Google Chrome（推荐）：** 前往 **[Chrome 应用商店安装 BrowserPaw](https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac)** 并将其固定到工具栏。无需开启开发者模式，也无需手动加载解压目录。
-- **Microsoft Edge / Chromium：** Microsoft Edge Add-ons 商店上架准备中（CLI 已内置官方 Edge 商店扩展 ID `kicdjjpdheljnbcoepjpaaecjlinobfo` 自动注册）。在商店上架前，Edge 与 Chromium 用户可通过 `browserpaw setup --browser edge` 或 `--browser chromium` 加载本地解压回退目录，详见 [解压版、Edge 与 Chromium 安装说明](INSTALL.md#advanced-unpacked-chromium-offline--source-builds)。
+点击页面顶部的 **Chrome Web Store** 或 **Microsoft Edge** 商店安装标签即可一键安装并固定到浏览器工具栏——无需开启开发者模式，也无需手动加载解压目录。（Chromium 或离线解压加载方式见 [进阶构建说明](INSTALL.md#advanced-unpacked-chromium-offline--source-builds)。）
 
 ### 2. 连接本地桥接（双轨任选其一）
 
@@ -81,8 +82,8 @@ browserpaw CLI  ──(本地回环 HTTP + Bearer Token)──▶  Native Host (
 执行步骤：
 1. 确认 Node.js >= 22.6.0（`node -v`），若版本过低请停止并提示我升级。
 2. 通过 npm 全局安装 `browserpaw@latest`，或使用我的宿主插件自带的 CLI。
-3. 运行 `browserpaw setup` 注册 `com.browserpaw.nativehost`（Microsoft Edge 加 `--browser edge`，Chromium 加 `--browser chromium`，多浏览器加 `--browser all`）。
-4. 若我尚未安装 Chrome 扩展，给我 Chrome 应用商店链接（https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac）并等我确认。
+3. 运行 `browserpaw setup` 注册 `com.browserpaw.nativehost`（Microsoft Edge 加 `--browser edge`，Chromium 加 `--browser chromium`，多浏览器加 `--browser all`）。Chrome 应用商店与 Microsoft Edge 加载项的官方扩展 ID 均已内置自动注册。
+4. 若我尚未安装浏览器扩展，给我对应的商店链接——Chrome 应用商店（https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac）或 Microsoft Edge 加载项（https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo）——并等我确认。
 5. 轮询 `browserpaw status --json` 直到 `data.connected` 为 `true`，再运行 `browserpaw doctor` 确认无异常项。
 6. 提醒我把 BrowserPaw 固定到浏览器工具栏，并完成“欢迎设置助手”。
 ```
