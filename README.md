@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/images/logo.png" alt="BrowserPaw" width="88" height="88" />
   <h1>BrowserPaw</h1>
-  <p><strong>Deterministic AI agent control for your real Chrome session — strictly local, instant pause, granular site policy.</strong></p>
+  <p><strong>Any agent. Your real browser.</strong><br />Let Claude Code, Codex, Cursor, or any CLI agent drive the Chrome or Edge you already use — logged in, with no new browser and no built-in agent.</p>
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Add%20to%20Chrome-007AFF?style=flat&logo=googlechrome&logoColor=white" alt="Add to Chrome on Chrome Web Store" /></a>
     <a href="https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo"><img src="https://img.shields.io/badge/Edge%20Add--ons-Get%20for%20Edge-0078D7?style=flat&logo=microsoftedge&logoColor=white" alt="Get BrowserPaw on Microsoft Edge Add-ons" /></a>
@@ -32,12 +32,14 @@
     <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
     <img src="docs/images/readme/overview.png" alt="BrowserPaw Settings Center showing an activity comparison chart and an eight-week heatmap" width="100%" />
   </picture>
-  <p><sub>Local-first Chrome bridge over Native Messaging · Zero cloud relay · <em>Screenshots show illustrative demo metrics.</em></sub></p>
+  <p><sub>Lightweight Chrome and Edge extension · Local Native Messaging bridge · Zero cloud relay · <em>Screenshots show illustrative demo metrics.</em></sub></p>
 </div>
 
-BrowserPaw gives any shell-capable AI Agent fast, deterministic command-line control of your everyday desktop Chrome or Chromium profile — reusing your active logins, cookies, and extensions without starting a separate headless browser or bloating Agent context with dozens of MCP schemas.
+Agents are good at reasoning and bad at getting into your browser. Most tools make you choose between installing a second browser, handing your logins to a cloud service, or running yet another built-in agent.
 
-The Agent reads the standard BrowserPaw Agent Skill, runs compact `browserpaw` CLI commands over an authenticated local loopback bridge (`com.browserpaw.nativehost`), and receives concise JSON/text receipts or local file paths for screenshots, traces, and exports.
+BrowserPaw is a lightweight bridge instead. Install the extension in the Chrome, Edge, or Chromium you already use, and any shell-capable AI Agent can drive it through compact `browserpaw` CLI commands — reusing your live logins, cookies, and extensions with nothing to migrate and no MCP schemas crowding the Agent's context.
+
+The Agent reads the standard BrowserPaw Agent Skill, runs commands over an authenticated local loopback bridge (`com.browserpaw.nativehost`), and receives concise JSON/text receipts or local file paths for screenshots, traces, and exports.
 
 > **Upgrading from v4.x?** BrowserPaw v5 replaces the legacy MCP server, REPL, and Jev service with the unified `browserpaw` CLI, standard Agent Skill, and Chrome Web Store extension. Read the [Migration Guide](docs/MIGRATION.md) ([Simplified Chinese](docs/MIGRATION.zh-CN.md)), or ask your Agent to follow it end to end.
 
@@ -125,10 +127,24 @@ browserpaw CLI  ──(loopback HTTP + bearer token)──▶  Local Native Host
                                                 Chrome Extension (MV3)  ──▶  Your Real Chrome Tabs
 ```
 
-- **Real browser sessions, zero context bloat**: Reuse your active logins, cookies, and extensions through concise CLI commands and compact JSON/text receipts instead of injecting dozens of MCP tool schemas.
-- **Strict local control and guardrails**: Pause automation immediately from the toolbar Popup or lock pause across restarts; bound automation with up to 64 allowlisted or blocklisted hostnames while regular browsing stays untouched.
-- **Default diagnostic redaction**: `network list` masks query values and URL credentials by default (`--reveal` affects direct terminal output only; saved receipts always remain redacted).
-- **Self-learning local workflows**: Verified read-only recipes and custom site workflows live under `~/.browserpaw` (`skills/`, `recipes/`, and `learned-index.json`), independent from read-only plugin bundles.
+- **Your browser, as it is**: Drive the Chrome, Edge, or Chromium you already use. No second browser to install, no profile import, no cookie export — your logins, tabs, and extensions are already there.
+- **Bring any agent, not another one**: The extension carries no agent and no LLM key. Claude Code, Codex, Cursor, Windsurf, DeepSeek Harness, Hermes, or your own script all use the same CLI and Skill.
+- **Fast and exact first, vision as the safety net**: `observe` returns compact refs, `--delta` and `--text-diff` return only what changed, `batch` runs several steps in one call, and `webfetch` / `websearch` skip the browser tab when plain HTTP is enough. When a page offers no usable ref, take a screenshot and click or `drag` by coordinates.
+- **Sites ready out of the box**: A built-in marketplace installs verified read-only workflows (21 today, covering GitHub, YouTube, Hacker News, MDN, arXiv, and more) that run in your own logged-in session — no per-site API keys, cookie files, or extra tools.
+- **You hold the brake**: Pause automation from the toolbar Popup or lock pause across restarts, and bound agents with up to 64 allowlisted or blocklisted hostnames while regular browsing stays untouched.
+- **Private by default**: Nothing leaves your machine. `network list` masks query values and URL credentials by default (`--reveal` affects direct terminal output only; saved receipts always remain redacted).
+- **Learns locally**: Repeated routines can become reusable workflows stored under `~/.browserpaw` (`skills/`, `recipes/`, and `learned-index.json`), with scheduling and retention controls you set.
+
+### How It Differs
+
+| Approach                        | Typical examples        | What you give up                                               | BrowserPaw                                             |
+| :------------------------------ | :---------------------- | :------------------------------------------------------------- | :----------------------------------------------------- |
+| A separate browser for agents   | ego lite                | Switch browsers and import your data to share logins           | Keep the browser and profile you already use           |
+| Automation libraries and clouds | Browser Use, Playwright | A second browser or remote browser, plus your logins to set up | Reuse the live session in your own browser             |
+| An agent inside the browser     | Nanobrowser             | One built-in agent, run with your own LLM key                  | No agent inside — plug in whichever agent you prefer   |
+| Per-platform reading toolkits   | Agent Reach             | Third-party CLIs, API keys, or exported cookies per site       | Built-in marketplace running in your logged-in browser |
+
+_Comparison reflects each project's public documentation at the time of writing. These tools solve overlapping problems well, and BrowserPaw targets the case where you want your existing browser and your existing agent._
 
 ## Client Plugins
 

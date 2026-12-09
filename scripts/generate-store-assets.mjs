@@ -1091,7 +1091,7 @@ function renderPromoSmall({ platform, title, subtitle, icon }) {
     <div class="brand"><img src="${icon}" alt=""><strong>BrowserPaw</strong></div>
     <h1>${escapeHtml(title)}</h1>
     <p class="subtitle">${escapeHtml(subtitle)}</p>
-    <div class="chips"><span class="chip accent">Local-first</span><span class="chip">Site policy</span><span class="chip">MV3</span></div>
+    <div class="chips"><span class="chip accent">No new browser</span><span class="chip">Any agent</span><span class="chip">Local-first</span></div>
     <img class="brandmark" src="${icon}" alt="">
   </main></body></html>`;
 }
@@ -1122,9 +1122,9 @@ function renderPromoLarge({ platform, icon, lightImage, darkImage }) {
   <body><main class="promo ${edge ? 'edge' : ''}">
     <div class="intro">
       <div class="brand"><img src="${icon}" alt=""><strong>BrowserPaw</strong></div>
-      <h1>${edge ? 'Local AI agent bridge for Edge' : 'Local AI agent bridge for Chrome'}</h1>
-      <p class="subtitle">Deterministic browser control with local learning, host policy, and a native companion that never leaves your machine.</p>
-      <div class="chips"><span class="chip accent">${edge ? 'Microsoft Edge Add-on' : 'Chrome MV3'}</span><span class="chip">Local-first</span><span class="chip">Read-only recipes</span></div>
+      <h1>Any agent. Your real browser.</h1>
+      <p class="subtitle">Let Claude Code, Codex, or any CLI agent drive the ${edge ? 'Edge' : 'Chrome'} you already use. No new browser, no data migration, no built-in agent.</p>
+      <div class="chips"><span class="chip accent">${edge ? 'Microsoft Edge Add-on' : 'Chrome MV3'}</span><span class="chip">Vision fallback</span><span class="chip">Site marketplace</span></div>
     </div>
     <div class="window-stack">
       <div class="orb"></div>
@@ -1553,10 +1553,10 @@ async function main() {
 
     const cwsScreens = {
       'screenshot-1-overview.png': renderStandardSlide({
-        eyebrow: 'Activity insights',
-        title: 'A command center that learns with you.',
+        eyebrow: 'Any agent, your browser',
+        title: 'Any agent. Your real browser.',
         subtitle:
-          'Local activity, streaks, capability growth, and reusable patterns — all on this device.',
+          'Claude Code, Codex, Cursor or any CLI agent drives the browser you already use — logged in, with nothing new to install.',
         image: overviewLight,
         titlebar: 'BrowserPaw for Chrome — Overview',
         platform: 'chrome',
@@ -1566,8 +1566,7 @@ async function main() {
       'screenshot-2-control-policy.png': renderStandardSlide({
         eyebrow: 'Control & site policy',
         title: 'Your browser. Your boundaries.',
-        subtitle:
-          'Pause instantly, scope automation by host, and keep every decision on your machine.',
+        subtitle: 'Pause instantly, scope agents by site, and keep every decision on your machine.',
         image: controlLight,
         titlebar: 'BrowserPaw for Chrome — Control & site policy',
         platform: 'chrome',
@@ -1576,9 +1575,9 @@ async function main() {
       }),
       'screenshot-3-learning.png': renderStandardSlide({
         eyebrow: 'Local self-learning',
-        title: 'Patterns become playbooks.',
+        title: 'Gets faster every run.',
         subtitle:
-          'BrowserPaw learns repeated clicks and CLI routines locally, then turns them into reusable workflows.',
+          'Repeated clicks and CLI routines are learned on-device and become reusable workflows — no cloud, no built-in agent.',
         image: learningLight,
         titlebar: 'BrowserPaw for Chrome — Local self-learning',
         platform: 'chrome',
@@ -1586,10 +1585,10 @@ async function main() {
         viewportHeight: 576,
       }),
       'screenshot-4-marketplace.png': renderStandardSlide({
-        eyebrow: 'Workflow marketplace',
-        title: 'Focused workflows, one click away.',
+        eyebrow: 'Built-in marketplace',
+        title: 'Popular sites, ready for your agent.',
         subtitle:
-          'Install verified read-only recipes for GitHub, YouTube, Hacker News, MDN, arXiv, and more.',
+          'Install verified read-only recipes for GitHub, YouTube, Hacker News, MDN, arXiv and more — they run in your logged-in browser.',
         image: marketplaceLight,
         titlebar: 'BrowserPaw for Chrome — Marketplace',
         platform: 'chrome',
@@ -1620,8 +1619,8 @@ async function main() {
 
     const cwsSmall = renderPromoSmall({
       platform: 'chrome',
-      title: 'Local AI Agent Bridge for Chrome',
-      subtitle: 'Local-first control, site policy, and reusable workflows.',
+      title: 'Any agent. Your real browser.',
+      subtitle: 'Drive the Chrome you already use — no new browser, no built-in agent.',
       icon: iconInline,
     });
     await writeAsset(
@@ -1646,10 +1645,10 @@ async function main() {
 
     const edgeScreens = {
       'screenshot-1-overview.png': renderStandardSlide({
-        eyebrow: 'Activity insights',
-        title: 'A command center that learns with you.',
+        eyebrow: 'Any agent, your browser',
+        title: 'Any agent. Your real browser.',
         subtitle:
-          'Local activity, streaks, capability growth, and reusable patterns — all on this device.',
+          'Claude Code, Codex, Cursor or any CLI agent drives the browser you already use — logged in, with nothing new to install.',
         image: edgeOverviewLight,
         titlebar: 'BrowserPaw for Microsoft Edge — Overview',
         platform: 'edge',
@@ -1659,8 +1658,7 @@ async function main() {
       'screenshot-2-control-policy.png': renderStandardSlide({
         eyebrow: 'Control & site policy',
         title: 'Your browser. Your boundaries.',
-        subtitle:
-          'Pause instantly, scope automation by host, and keep every decision on your machine.',
+        subtitle: 'Pause instantly, scope agents by site, and keep every decision on your machine.',
         image: edgeControl,
         titlebar: 'BrowserPaw for Microsoft Edge — Control & site policy',
         platform: 'edge',
@@ -1669,9 +1667,9 @@ async function main() {
       }),
       'screenshot-3-learning.png': renderStandardSlide({
         eyebrow: 'Local self-learning',
-        title: 'Patterns become playbooks.',
+        title: 'Gets faster every run.',
         subtitle:
-          'BrowserPaw learns repeated clicks and CLI routines locally, then turns them into reusable workflows.',
+          'Repeated clicks and CLI routines are learned on-device and become reusable workflows — no cloud, no built-in agent.',
         image: edgeLearning,
         titlebar: 'BrowserPaw for Microsoft Edge — Local self-learning',
         platform: 'edge',
@@ -1679,10 +1677,10 @@ async function main() {
         viewportHeight: 576,
       }),
       'screenshot-4-marketplace.png': renderStandardSlide({
-        eyebrow: 'Workflow marketplace',
-        title: 'Focused workflows, one click away.',
+        eyebrow: 'Built-in marketplace',
+        title: 'Popular sites, ready for your agent.',
         subtitle:
-          'Install verified read-only recipes for GitHub, YouTube, Hacker News, MDN, arXiv, and more.',
+          'Install verified read-only recipes for GitHub, YouTube, Hacker News, MDN, arXiv and more — they run in your logged-in browser.',
         image: edgeMarketplace,
         titlebar: 'BrowserPaw for Microsoft Edge — Marketplace',
         platform: 'edge',
@@ -1714,8 +1712,9 @@ async function main() {
 
     const edgeWelcome = renderWelcomeSlide({
       eyebrow: 'Guided setup',
-      title: 'From install to automation in three steps.',
-      subtitle: 'Verify the local bridge, pin BrowserPaw, and choose your starter workflow pack.',
+      title: 'Install once. Every agent works.',
+      subtitle:
+        'Verify the local bridge, pin BrowserPaw, and pick a starter pack — no data migration.',
       image: welcomeEdge,
       platform: 'edge',
       titlebar: 'BrowserPaw for Microsoft Edge — Setup assistant',
@@ -1728,8 +1727,8 @@ async function main() {
 
     const edgeSmall = renderPromoSmall({
       platform: 'edge',
-      title: 'Local AI Agent Bridge for Edge',
-      subtitle: 'Local-first control, site policy, and reusable workflows.',
+      title: 'Any agent. Your real browser.',
+      subtitle: 'Drive the Edge you already use — no new browser, no built-in agent.',
       icon: iconInline,
     });
     assertNoChromeCopy(edgeSmall, 'promo-small-440x280.png');
@@ -1773,10 +1772,10 @@ async function main() {
     await mkdir(readmeImagesDir, { recursive: true });
     const readmeSlides = {
       'overview.png': renderStandardSlide({
-        eyebrow: 'Activity insights',
-        title: 'A command center that learns with you.',
+        eyebrow: 'Any agent, your browser',
+        title: 'Any agent. Your real browser.',
         subtitle:
-          'Local activity, streaks, capability growth, and reusable patterns — all on this device.',
+          'Claude Code, Codex, Cursor or any CLI agent drives the browser you already use — logged in, with nothing new to install.',
         image: overviewLight,
         titlebar: 'BrowserPaw — Overview',
         platform: 'chrome',
@@ -1784,10 +1783,10 @@ async function main() {
         viewportHeight: 572,
       }),
       'hero-dark.png': renderStandardSlide({
-        eyebrow: 'Activity insights',
-        title: 'A command center that learns with you.',
+        eyebrow: 'Any agent, your browser',
+        title: 'Any agent. Your real browser.',
         subtitle:
-          'Local activity, streaks, capability growth, and reusable patterns — all on this device.',
+          'Claude Code, Codex, Cursor or any CLI agent drives the browser you already use — logged in, with nothing new to install.',
         image: overviewDark,
         titlebar: 'BrowserPaw — Dark overview',
         platform: 'chrome',
@@ -1798,8 +1797,7 @@ async function main() {
       'control-policy.png': renderStandardSlide({
         eyebrow: 'Control & site policy',
         title: 'Your browser. Your boundaries.',
-        subtitle:
-          'Pause instantly, scope automation by host, and keep every decision on your machine.',
+        subtitle: 'Pause instantly, scope agents by site, and keep every decision on your machine.',
         image: controlLight,
         titlebar: 'BrowserPaw — Control & site policy',
         platform: 'chrome',
@@ -1808,9 +1806,9 @@ async function main() {
       }),
       'learning.png': renderStandardSlide({
         eyebrow: 'Local self-learning',
-        title: 'Patterns become playbooks.',
+        title: 'Gets faster every run.',
         subtitle:
-          'BrowserPaw learns repeated clicks and CLI routines locally, then turns them into reusable workflows.',
+          'Repeated clicks and CLI routines are learned on-device and become reusable workflows — no cloud, no built-in agent.',
         image: learningLight,
         titlebar: 'BrowserPaw — Local self-learning',
         platform: 'chrome',
@@ -1818,10 +1816,10 @@ async function main() {
         viewportHeight: 576,
       }),
       'marketplace.png': renderStandardSlide({
-        eyebrow: 'Workflow marketplace',
-        title: 'Focused workflows, one click away.',
+        eyebrow: 'Built-in marketplace',
+        title: 'Popular sites, ready for your agent.',
         subtitle:
-          'Install verified read-only recipes for GitHub, YouTube, Hacker News, MDN, arXiv, and more.',
+          'Install verified read-only recipes for GitHub, YouTube, Hacker News, MDN, arXiv and more — they run in your logged-in browser.',
         image: marketplaceLight,
         titlebar: 'BrowserPaw — Marketplace',
         platform: 'chrome',
@@ -1837,8 +1835,9 @@ async function main() {
       }),
       'welcome.png': renderWelcomeSlide({
         eyebrow: 'Guided setup',
-        title: 'From install to automation in three steps.',
-        subtitle: 'Verify the local bridge, pin BrowserPaw, and choose your starter workflow pack.',
+        title: 'Install once. Every agent works.',
+        subtitle:
+          'Verify the local bridge, pin BrowserPaw, and pick a starter pack — no data migration.',
         image: welcomeLight,
         platform: 'chrome',
         titlebar: 'BrowserPaw — Setup assistant',

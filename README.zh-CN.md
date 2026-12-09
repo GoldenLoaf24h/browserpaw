@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/images/logo.png" alt="BrowserPaw" width="88" height="88" />
   <h1>BrowserPaw</h1>
-  <p><strong>本地优先、可随时暂停、支持细粒度站点围栏——让 AI Agent 确定地操控你正在使用的 Chrome。</strong></p>
+  <p><strong>任意 Agent，直接操控你的真实浏览器。</strong><br />让 Claude Code、Codex、Cursor 等任意命令行 Agent 直接驱动你日常使用的 Chrome 或 Edge——保留登录态，无需新浏览器，扩展内也不内置 Agent。</p>
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Add%20to%20Chrome-007AFF?style=flat&logo=googlechrome&logoColor=white" alt="前往 Chrome 应用商店安装" /></a>
     <a href="https://microsoftedge.microsoft.com/addons/detail/browserpaw/kicdjjpdheljnbcoepjpaaecjlinobfo"><img src="https://img.shields.io/badge/Edge%20Add--ons-Get%20for%20Edge-0078D7?style=flat&logo=microsoftedge&logoColor=white" alt="前往 Microsoft Edge 加载项商店安装" /></a>
@@ -32,12 +32,14 @@
     <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
     <img src="docs/images/readme/overview.png" alt="BrowserPaw 设置中心展示活动指标对比图和八周热力图" width="100%" />
   </picture>
-  <p><sub>基于 Chrome Native Messaging 的本地回环桥接 · 零云端中转 · <em>截图中的统计数据为演示示例。</em></sub></p>
+  <p><sub>轻量 Chrome / Edge 扩展 · 本地 Native Messaging 桥接 · 零云端中转 · <em>截图中的统计数据为演示示例。</em></sub></p>
 </div>
 
-BrowserPaw 让任意具备命令执行能力的 AI Agent 通过命令行高效、确定地操控你正在使用的桌面版 Chrome 或 Chromium——直接复用已登录状态、Cookie 与浏览器扩展，无需另起无头浏览器，也不会用几十个 MCP Schema 挤占 Agent 上下文。
+Agent 擅长推理，却很难进入你的浏览器。常见方案要么让你再装一个浏览器，要么把登录态交给云服务，要么再塞进一个内置 Agent。
 
-Agent 阅读标准 BrowserPaw Agent Skill 后，即可通过认证的本地回环桥接（`com.browserpaw.nativehost`）运行精简的 `browserpaw` CLI 命令，并获得紧凑的 JSON/文本回执，或截图、Trace 与导出文件的本地路径。
+BrowserPaw 只做一座轻量的桥。在你正在使用的 Chrome、Edge 或 Chromium 中安装扩展，任何具备命令执行能力的 AI Agent 就能通过精简的 `browserpaw` 命令行操控它——直接复用已登录状态、Cookie 与浏览器扩展，无需迁移数据，也不会用 MCP Schema 挤占 Agent 上下文。
+
+Agent 阅读标准 BrowserPaw Agent Skill 后，即可通过认证的本地回环桥接（`com.browserpaw.nativehost`）运行命令，并获得紧凑的 JSON/文本回执，或截图、Trace 与导出文件的本地路径。
 
 > **从 v4.x 升级？** BrowserPaw v5 已由旧版 MCP 服务、REPL 与 Jev 切换为统一的 `browserpaw` CLI、标准 Agent Skill 与 Chrome 应用商店扩展。请阅读 [v5 迁移指南](docs/MIGRATION.zh-CN.md)（[English](docs/MIGRATION.md)），或直接让你的 Agent 按文档自动完成迁移。
 
@@ -125,10 +127,24 @@ browserpaw CLI  ──(本地回环 HTTP + Bearer Token)──▶  Native Host (
                                                 Chrome 扩展 (MV3)  ──▶  你正在使用的 Chrome 标签页
 ```
 
-- **复用真实登录态，不挤占上下文**：直接沿用日常 Chrome 的登录会话、Cookie 与扩展，用精简 CLI 命令和紧凑 JSON/文本回执替代几十个冗余 MCP Schema。
-- **严格本地控制与安全围栏**：在工具栏弹窗一键暂停 Agent 控制，或在设置页开启跨重启持久暂停与最多 64 个域名的白名单/黑名单，不影响你的正常浏览。
-- **诊断默认脱敏**：`network list` 默认遮蔽 URL 查询参数值与认证凭据（`--reveal` 仅在直连终端显示，落盘回执始终脱敏）。
-- **自学习本地工作流**：受信任内置配方与自学习站点工作流统一存放于 `~/.browserpaw`（`skills/`、`recipes/`、`learned-index.json`），与只读插件包完全解耦。
+- **你的浏览器，原样可用**：直接驱动你日常使用的 Chrome、Edge 或 Chromium。无需安装第二个浏览器，无需导入配置文件，也无需导出 Cookie——登录态、标签页与扩展本来就在那里。
+- **自带 Agent，而不是再造一个**：扩展不内置 Agent，也不要求配置 LLM Key。Claude Code、Codex、Cursor、Windsurf、DeepSeek Harness、Hermes 或你自己的脚本，共用同一套 CLI 与 Skill。
+- **精准高效为主，视觉操作兜底**：`observe` 返回紧凑的元素引用，`--delta` 与 `--text-diff` 只返回变化内容，`batch` 一次执行多个步骤，HTTP 能解决的页面用 `webfetch` / `websearch` 直接获取而无需打开标签页。页面没有可用引用时，先截图，再按坐标点击或 `drag` 拖动。
+- **常用网站开箱即用**：内置插件市场可一键安装经过验证的只读工作流（目前 21 个，涵盖 GitHub、YouTube、Hacker News、MDN、arXiv 等），直接在你已登录的浏览器中运行，无需逐站配置 API Key、Cookie 文件或额外工具。
+- **刹车始终在你手里**：在工具栏弹窗一键暂停 Agent 控制，或在设置页开启跨重启持久暂停与最多 64 个域名的白名单/黑名单，不影响你的正常浏览。
+- **默认私密**：数据不离开你的电脑。`network list` 默认遮蔽 URL 查询参数值与认证凭据（`--reveal` 仅在直连终端显示，落盘回执始终脱敏）。
+- **本地自学习**：重复出现的操作可沉淀为可复用工作流，统一存放于 `~/.browserpaw`（`skills/`、`recipes/`、`learned-index.json`），学习时间与保留期限由你设定。
+
+### 与同类方案的区别
+
+| 方案类型              | 典型代表                | 需要付出的代价                                | BrowserPaw                               |
+| :-------------------- | :---------------------- | :-------------------------------------------- | :--------------------------------------- |
+| 为 Agent 专设的浏览器 | ego lite                | 切换到另一个浏览器，并导入数据才能共享登录态  | 沿用你已有的浏览器与配置文件             |
+| 自动化库与云浏览器    | Browser Use、Playwright | 需要另起本地或远程浏览器，并重新配置登录态    | 直接复用你自己浏览器中的实时会话         |
+| 浏览器内置 Agent      | Nanobrowser             | 绑定一个内置 Agent，并自备 LLM Key            | 扩展内不含 Agent，接入你喜欢的任意 Agent |
+| 按平台读取的工具集    | Agent Reach             | 每个站点需要第三方 CLI、API Key 或导出 Cookie | 内置市场，在你已登录的浏览器中运行       |
+
+_对照依据为各项目撰写本文时的公开文档。这些工具在重叠领域各有所长，BrowserPaw 面向的是“想继续用现有浏览器和现有 Agent”的场景。_
 
 ## 官方客户端插件
 
