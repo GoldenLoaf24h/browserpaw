@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/images/logo.png" alt="BrowserPaw" width="88" height="88" />
   <h1>BrowserPaw</h1>
-  <p><strong>用你选的 Agent，操作你常用的浏览器。</strong><br />沿用现有浏览器配置和登录状态，无需迁移数据。</p>
+  <p><strong>用你选的 Agent，操作你常用的浏览器。</strong><br />沿用现有浏览器配置和登录状态，无需安装新的浏览器或迁移数据。</p>
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="docs/images/readme/badge-chrome-web-store.svg" alt="前往 Chrome 应用商店安装" height="48" /></a>
     &nbsp;&nbsp;
@@ -29,23 +29,20 @@
   </p>
   <br />
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
-    <img src="docs/images/readme/overview.png" alt="BrowserPaw 设置中心展示活动指标对比图和八周热力图" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/browser-control-dark.png" />
+    <img src="docs/images/readme/browser-control-light.png" alt="BrowserPaw 设置中心展示活动指标对比图和八周热力图" width="100%" />
   </picture>
   <p><sub>基于 Native Messaging 的 Chrome &amp; Edge 本地回环桥接 · 零云端中转 · <em>截图中的统计数据为演示示例。</em></sub></p>
 </div>
 
-BrowserPaw 通过轻量扩展和本地命令行，把 Codex、Claude Code、Cursor 等支持命令执行的 Agent 接入你正在用的桌面浏览器。Agent 独立运行，沿用浏览器已有的配置和登录状态。常规操作通过页面结构和元素引用精准定位。页面缺少可用目标时，Agent 可以根据截图按坐标点击或拖动。内置市场还提供 GitHub、YouTube、arXiv 等站点的只读工作流。
+BrowserPaw 通过轻量扩展和本地命令行，让任何能够执行命令的 Agent 接入你正在使用的桌面浏览器，包括 Codex、Claude Code 和 Cursor。
 
 ## 为什么选择 BrowserPaw
 
-| 对比维度         | BrowserPaw（v5 CLI + Skill）                             | 传统 Browser MCP                           | 无头浏览器（Playwright / Puppeteer） |
-| :--------------- | :------------------------------------------------------- | :----------------------------------------- | :----------------------------------- |
-| **登录态与扩展** | 直接复用日常 Chrome / Edge 登录会话、Cookie 与扩展       | 视具体实现而定                             | 需重新登录或维护独立 Profile         |
-| **上下文开销**   | 仅加载精简 Agent Skill，按需返回紧凑 JSON 回执或文件路径 | 每轮注入数十个 Tool Schema，持续挤占上下文 | 需编写或封装自动化脚本               |
-| **人类可控性**   | 工具栏一键暂停、跨重启锁定、64 个域名黑白名单            | 多数缺乏浏览器端即时熔断开关               | 后台运行，难以实时人工介入           |
-| **隐私与安全**   | 纯本地 Native Messaging 回环，诊断日志默认脱敏           | 部分依赖额外中转或默认明文日志             | 本地运行，但易触发反爬风控           |
+- **沿用你现有的浏览器会话。** Agent 直接使用现有浏览器配置、登录状态和扩展，无需另装浏览器或迁移数据。
+- **接入你选的 Agent。** 只要 Agent 能执行命令，就能通过同一套 `browserpaw` CLI 和 Agent Skill 操作浏览器，并获得精简的命令结果或本地产物路径。
+- **DOM 语义定位，截图坐标补位。** `observe` 从 DOM 提取精简的语义结构，并在可用时融合浏览器无障碍树（Accessibility Tree）的角色和名称。Agent 通过返回的元素引用执行操作，也可以只读取两次观察之间的变化。遇到 `<canvas>` 等缺少可用元素目标的界面，可以依据截图按坐标点击或拖动。
+- **常用站点有现成工作流。** 内置市场提供 GitHub、YouTube、arXiv 等站点的只读工作流。
 
 ```text
 AI Agent（读取 SKILL.md）

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/images/logo.png" alt="BrowserPaw" width="88" height="88" />
   <h1>BrowserPaw</h1>
-  <p><strong>Your agent. Your everyday browser.</strong><br />Give your AI agent browser control while keeping your existing profile and sign-ins.</p>
+  <p><strong>Your agent. Your everyday browser.</strong><br />Connect your AI agent to the browser you already use. Keep your profile and sign-ins without installing another browser or migrating data.</p>
   <p>
     <a href="https://chromewebstore.google.com/detail/browserpaw/kdghgnagnmhiajodpddfjelnfcdmdkac"><img src="docs/images/readme/badge-chrome-web-store.svg" alt="Available in the Chrome Web Store" height="48" /></a>
     &nbsp;&nbsp;
@@ -29,23 +29,20 @@
   </p>
   <br />
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.png" />
-    <img src="docs/images/readme/overview.png" alt="BrowserPaw Settings Center showing an activity comparison chart and an eight-week heatmap" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/browser-control-dark.png" />
+    <img src="docs/images/readme/browser-control-light.png" alt="BrowserPaw Settings Center showing an activity comparison chart and an eight-week heatmap" width="100%" />
   </picture>
   <p><sub>Local-first Chrome &amp; Edge bridge over Native Messaging · Zero cloud relay · <em>Screenshots show illustrative demo metrics.</em></sub></p>
 </div>
 
-BrowserPaw connects shell-capable agents such as Codex, Claude Code, and Cursor to your existing browser through a lightweight extension and local CLI. The agent runs separately, and your browsing profile stays where it is. Use page structure and element refs for precise actions, then use a screenshot to click or drag by coordinates when the page exposes no usable target. The built-in marketplace offers read-only workflows for sites such as GitHub, YouTube, and arXiv.
+BrowserPaw connects any agent that can run commands, including Codex, Claude Code, and Cursor, to your existing desktop browser through a lightweight extension and local CLI.
 
 ## Why BrowserPaw
 
-| Dimension                 | BrowserPaw (v5 CLI + Skill)                                                          | Typical Browser MCP                              | Headless (Playwright / Puppeteer)               |
-| :------------------------ | :----------------------------------------------------------------------------------- | :----------------------------------------------- | :---------------------------------------------- |
-| **Real Session & Logins** | Reuses your daily Chrome / Edge logins, cookies, and extensions                      | Varies by server                                 | Requires re-login or separate profiles          |
-| **Context Footprint**     | Loads one compact Agent Skill; returns concise JSON receipts or file paths           | Injects dozens of tool schemas into every turn   | Requires writing or wrapping automation scripts |
-| **Human Control**         | Instant toolbar pause, persistent pause across restarts, 64-host allowlist/blocklist | Rarely includes browser-side kill switches       | Runs out of sight; harder to intervene live     |
-| **Privacy & Safety**      | Strictly local Native Messaging loopback; diagnostic logs redacted by default        | Often depends on extra relays or unredacted logs | Local, but frequently hits anti-bot checks      |
+- **Keep your current browser session.** Your existing profile, sign-ins, and extensions are available to the agent. No second browser or data migration is required.
+- **Connect the agent you choose.** Shell-capable agents share the same `browserpaw` CLI and Agent Skill. Commands return concise results or local artifact paths.
+- **Target elements semantically, then use screenshots when needed.** `observe` turns the DOM into a compact semantic view and enriches it with roles and names from the browser's accessibility tree when available. Agents act on the returned element references and can request only the changes between observations. For interfaces such as a `<canvas>` that expose no usable element target, agents can use a screenshot to click or drag by coordinates.
+- **Start with ready-made site workflows.** The built-in marketplace provides read-only workflows for GitHub, YouTube, arXiv, and other sites.
 
 ```text
 AI Agent (reads SKILL.md)

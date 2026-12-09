@@ -1091,7 +1091,7 @@ function renderPromoSmall({ platform, title, subtitle, icon }) {
     <div class="brand"><img src="${icon}" alt=""><strong>BrowserPaw</strong></div>
     <h1>${escapeHtml(title)}</h1>
     <p class="subtitle">${escapeHtml(subtitle)}</p>
-    <div class="chips"><span class="chip accent">No new browser</span><span class="chip">Any agent</span><span class="chip">Local-first</span></div>
+    <div class="chips"><span class="chip accent">Existing sign-ins</span><span class="chip">Local CLI</span></div>
     <img class="brandmark" src="${icon}" alt="">
   </main></body></html>`;
 }
@@ -1122,9 +1122,9 @@ function renderPromoLarge({ platform, icon, lightImage, darkImage }) {
   <body><main class="promo ${edge ? 'edge' : ''}">
     <div class="intro">
       <div class="brand"><img src="${icon}" alt=""><strong>BrowserPaw</strong></div>
-      <h1>Any agent. Your real browser.</h1>
-      <p class="subtitle">Let Claude Code, Codex, or any CLI agent drive the ${edge ? 'Edge' : 'Chrome'} you already use. No new browser, no data migration, no built-in agent.</p>
-      <div class="chips"><span class="chip accent">${edge ? 'Microsoft Edge Add-on' : 'Chrome MV3'}</span><span class="chip">Vision fallback</span><span class="chip">Site marketplace</span></div>
+      <h1>Your agent. Your everyday browser.</h1>
+      <p class="subtitle">Connect your agent to the browser you already use. Keep your sign-ins and skip data migration.</p>
+      <div class="chips"><span class="chip accent">DOM targeting</span><span class="chip">Screenshot controls</span><span class="chip">Site workflows</span></div>
     </div>
     <div class="window-stack">
       <div class="orb"></div>
@@ -1551,12 +1551,14 @@ async function main() {
     );
     const iconInline = dataUri(iconSource);
 
+    const overviewCopy = {
+      eyebrow: 'Browser control via local CLI',
+      title: 'Your agent. Your everyday browser.',
+      subtitle: 'Keep your browser and sign-ins. Connect any agent that can run commands.',
+    };
     const cwsScreens = {
       'screenshot-1-overview.png': renderStandardSlide({
-        eyebrow: 'Any agent, your browser',
-        title: 'Any agent. Your real browser.',
-        subtitle:
-          'Claude Code, Codex, Cursor or any CLI agent drives the browser you already use — logged in, with nothing new to install.',
+        ...overviewCopy,
         image: overviewLight,
         titlebar: 'BrowserPaw for Chrome — Overview',
         platform: 'chrome',
@@ -1619,8 +1621,8 @@ async function main() {
 
     const cwsSmall = renderPromoSmall({
       platform: 'chrome',
-      title: 'Any agent. Your real browser.',
-      subtitle: 'Drive the Chrome you already use — no new browser, no built-in agent.',
+      title: overviewCopy.title,
+      subtitle: 'Connect your agent. Keep your browser and sign-ins.',
       icon: iconInline,
     });
     await writeAsset(
@@ -1645,10 +1647,7 @@ async function main() {
 
     const edgeScreens = {
       'screenshot-1-overview.png': renderStandardSlide({
-        eyebrow: 'Any agent, your browser',
-        title: 'Any agent. Your real browser.',
-        subtitle:
-          'Claude Code, Codex, Cursor or any CLI agent drives the browser you already use — logged in, with nothing new to install.',
+        ...overviewCopy,
         image: edgeOverviewLight,
         titlebar: 'BrowserPaw for Microsoft Edge — Overview',
         platform: 'edge',
@@ -1727,8 +1726,8 @@ async function main() {
 
     const edgeSmall = renderPromoSmall({
       platform: 'edge',
-      title: 'Any agent. Your real browser.',
-      subtitle: 'Drive the Edge you already use — no new browser, no built-in agent.',
+      title: overviewCopy.title,
+      subtitle: 'Connect your agent. Keep your browser and sign-ins.',
       icon: iconInline,
     });
     assertNoChromeCopy(edgeSmall, 'promo-small-440x280.png');
@@ -1771,22 +1770,16 @@ async function main() {
 
     await mkdir(readmeImagesDir, { recursive: true });
     const readmeSlides = {
-      'overview.png': renderStandardSlide({
-        eyebrow: 'Any agent, your browser',
-        title: 'Any agent. Your real browser.',
-        subtitle:
-          'Claude Code, Codex, Cursor or any CLI agent drives the browser you already use — logged in, with nothing new to install.',
+      'browser-control-light.png': renderStandardSlide({
+        ...overviewCopy,
         image: overviewLight,
         titlebar: 'BrowserPaw — Overview',
         platform: 'chrome',
         frameTop: 188,
         viewportHeight: 572,
       }),
-      'hero-dark.png': renderStandardSlide({
-        eyebrow: 'Any agent, your browser',
-        title: 'Any agent. Your real browser.',
-        subtitle:
-          'Claude Code, Codex, Cursor or any CLI agent drives the browser you already use — logged in, with nothing new to install.',
+      'browser-control-dark.png': renderStandardSlide({
+        ...overviewCopy,
         image: overviewDark,
         titlebar: 'BrowserPaw — Dark overview',
         platform: 'chrome',
@@ -1855,11 +1848,6 @@ async function main() {
       await writeAsset(resolve(readmeImagesDir, filename), png);
       console.log(`[STORE-ASSETS] Rendered README ${filename}`);
     }
-    await writeAsset(
-      resolve(readmeImagesDir, 'hero-light.png'),
-      await readFile(resolve(readmeImagesDir, 'overview.png')),
-    );
-
     const cwsReport = await reportEntries([
       [resolve(cwsAssetsDir, 'store-icon-128x128.png'), { width: 128, height: 128, mode: 'RGBA' }],
       [
