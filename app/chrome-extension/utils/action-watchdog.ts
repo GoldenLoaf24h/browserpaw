@@ -165,6 +165,7 @@ export function inPageWaitForDOMSettle(
 
     // 2. Hybrid rAF + MutationObserver Micro-Wait
     let frames = 0;
+    let quietWindowElapsed = false;
     const maxTimeout = isAutocomplete ? Math.min(timeoutMs, 200) : timeoutMs;
     const initialQuietMs =
       !hasActiveRequests && typeof adaptiveMs === 'number' && adaptiveMs > 0
@@ -237,7 +238,7 @@ export function inPageWaitForDOMSettle(
         if (isDone) return;
         frames++;
         if (frames >= 2) {
-          if (mutationCount === 0 || !observer) {
+          if (mutationCount === 0 || quietWindowElapsed || !observer) {
             done(true);
             return;
           }
@@ -249,6 +250,7 @@ export function inPageWaitForDOMSettle(
 
     const settleFromQuietWindow = () => {
       if (isAutocomplete) return;
+      quietWindowElapsed = true;
       const hiddenTab = typeof document !== 'undefined' && (document as Document).hidden === true;
       const rafUnavailable = typeof requestAnimationFrame !== 'function';
       const rafStalled = frames === 0 && mutationCount === 0;
@@ -263,6 +265,7 @@ export function inPageWaitForDOMSettle(
       observer = new MutationObserver((mutations) => {
         if (isDone) return;
         mutationCount += mutations.length;
+        quietWindowElapsed = false;
         if (quietTimer) clearTimeout(quietTimer);
         quietTimer = setTimeout(settleFromQuietWindow, quietPeriodMs);
       });

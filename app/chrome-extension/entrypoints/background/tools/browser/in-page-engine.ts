@@ -190,14 +190,25 @@ export async function executeInPage<R = any>(
     }
   }
 
-  const isAlreadyInjected =
+  const knownDocsForTab =
+    typeof target.tabId === 'number' ? tabDocumentNamespaces.get(target.tabId) : undefined;
+  const documentIdsAlreadyInjected = Boolean(
+    target.documentIds?.length &&
+    knownDocsForTab &&
+    target.documentIds.every((documentId) => knownDocsForTab.has(documentId)),
+  );
+  let isAlreadyInjected =
     typeof target.tabId === 'number' &&
     !target.allFrames &&
-    (!target.frameIds || target.frameIds.every((id) => id === 0)) &&
-    !(observing && target.frameIds) &&
-    !target.documentIds &&
-    injectedTabs.has(target.tabId);
-  if (!isAlreadyInjected) {
+    (documentIdsAlreadyInjected ||
+      ((!target.frameIds || target.frameIds.every((id) => id === 0)) &&
+        !(observing && target.frameIds) &&
+        !target.documentIds &&
+        injectedTabs.has(target.tabId)));
+
+  const ensureEngineInjected = async (): Promise<Array<
+    chrome.scripting.InjectionResult<R> & { error?: string }
+  > | null> => {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const frames = await raceInjection(
@@ -258,7 +269,7 @@ export async function executeInPage<R = any>(
         if (frames.some((frame) => frame.frameId === 0)) {
           injectedTabs.add(target.tabId);
         }
-        break;
+        return null;
       } catch (err) {
         // Injection failed: drop any cached validation for this tab so the next
         // attempt re-validates instead of trusting stale state.
@@ -295,14 +306,21 @@ export async function executeInPage<R = any>(
         throw err;
       }
     }
+    return null;
+  };
+
+  if (!isAlreadyInjected) {
+    const earlyErrorPage = await ensureEngineInjected();
+    if (earlyErrorPage) return earlyErrorPage;
   }
 
-  const slot = `__MCP_CALL_${++callSequence}`;
+  let effectiveTarget: chrome.scripting.InjectionTarget = target;
+  let slot = `__MCP_CALL_${++callSequence}`;
 
   // 1) Evaluate entrypoint: Try Single-Turn Evaluation first.
   // If the entrypoint function is synchronous or settled immediately, return its result in Turn 1.
   // If it returns a Promise, stash it in globalThis[slot] for the poll/retrieve fallback.
-  let startResults: chrome.scripting.InjectionResult<{
+  type StartResultPayload = {
     engineType: string;
     fnType: string;
     singleTurn?: boolean;
@@ -310,13 +328,14 @@ export async function executeInPage<R = any>(
     value?: unknown;
     error?: string;
     promiseType?: string;
-  }>[];
+  };
+  let startResults: chrome.scripting.InjectionResult<StartResultPayload>[] = [];
 
   const cleanupSlot = (slotKey: string, tgt?: chrome.scripting.InjectionTarget) => {
     if (typeof target.tabId === 'number') {
       chrome.scripting
         .executeScript({
-          target: tgt || (typeof effectiveTarget !== 'undefined' ? effectiveTarget : target),
+          target: tgt || effectiveTarget,
           injectImmediately: observing,
           func: (k: string) => {
             const g = globalThis as any;
@@ -331,120 +350,160 @@ export async function executeInPage<R = any>(
     }
   };
 
-  let abandoned = false;
-  const startPromise = chrome.scripting.executeScript({
-    target,
-    injectImmediately: observing,
-    func: (ns: string, name: string, fnArgs: unknown[], slotKey: string, stashSync?: boolean) => {
-      const g = globalThis as any;
-      const engine = g[ns];
-      const fn = engine ? engine[name] : undefined;
+  const runStartStep = async (
+    slotKey: string,
+  ): Promise<
+    | { ok: true; results: chrome.scripting.InjectionResult<StartResultPayload>[] }
+    | { ok: false; errorPage: Array<chrome.scripting.InjectionResult<R> & { error?: string }> }
+  > => {
+    let abandoned = false;
+    const startPromise = chrome.scripting.executeScript({
+      target,
+      injectImmediately: observing,
+      func: (ns: string, name: string, fnArgs: unknown[], sKey: string, stashSync?: boolean) => {
+        const g = globalThis as any;
+        const engine = g[ns];
+        const fn = engine ? engine[name] : undefined;
 
-      if (typeof engine !== 'object' || typeof fn !== 'function') {
-        return {
-          engineType: typeof engine,
-          fnType: typeof fn,
-          singleTurn: false,
-          status: 'unavailable',
-        };
-      }
-
-      try {
-        const raw = fn.call(engine, ...fnArgs);
-        const isAsync = Boolean(raw && typeof raw.then === 'function');
-
-        // Stash box only for async promises, or for allFrames sync when mixed frames might fall back to poll/retrieve
-        if (isAsync || stashSync) {
-          const box: {
-            promise?: unknown;
-            settled: boolean;
-            listening?: boolean;
-            value?: unknown;
-            error?: string;
-          } = {
-            promise: raw,
-            settled: !isAsync,
-            listening: false,
-            value: !isAsync
-              ? raw === undefined
-                ? { __mcpInpageReturn: 'undefined' }
-                : raw
-              : undefined,
-            error: undefined,
+        if (typeof engine !== 'object' || typeof fn !== 'function') {
+          return {
+            engineType: typeof engine,
+            fnType: typeof fn,
+            singleTurn: false,
+            status: 'unavailable',
           };
-          g[slotKey] = box;
         }
 
-        if (!isAsync) {
+        try {
+          const raw = fn.call(engine, ...fnArgs);
+          const isAsync = Boolean(raw && typeof raw.then === 'function');
+
+          // Stash box only for async promises, or for allFrames sync when mixed frames might fall back to poll/retrieve
+          if (isAsync || stashSync) {
+            const box: {
+              promise?: unknown;
+              settled: boolean;
+              listening?: boolean;
+              value?: unknown;
+              error?: string;
+            } = {
+              promise: raw,
+              settled: !isAsync,
+              listening: false,
+              value: !isAsync
+                ? raw === undefined
+                  ? { __mcpInpageReturn: 'undefined' }
+                  : raw
+                : undefined,
+              error: undefined,
+            };
+            g[sKey] = box;
+          }
+
+          if (!isAsync) {
+            return {
+              engineType: 'object',
+              fnType: 'function',
+              singleTurn: true,
+              status: 'success',
+              value: raw === undefined ? { __mcpInpageReturn: 'undefined' } : raw,
+            };
+          }
+
+          return {
+            engineType: 'object',
+            fnType: 'function',
+            singleTurn: false,
+            promiseType: typeof raw,
+          };
+        } catch (err) {
           return {
             engineType: 'object',
             fnType: 'function',
             singleTurn: true,
-            status: 'success',
-            value: raw === undefined ? { __mcpInpageReturn: 'undefined' } : raw,
+            status: 'error',
+            error: String(err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : err),
           };
         }
+      },
+      args: [INPAGE_NAMESPACE, fnName, args, slotKey, Boolean(target.allFrames)],
+    });
 
+    startPromise
+      .then(() => {
+        if (abandoned) {
+          cleanupSlot(slotKey, target);
+        }
+      })
+      .catch(() => {});
+
+    try {
+      const results = (await raceInjection(
+        startPromise,
+        'eval-or-start',
+      )) as unknown as chrome.scripting.InjectionResult<StartResultPayload>[];
+      return { ok: true, results };
+    } catch (err) {
+      abandoned = true;
+      cleanupSlot(slotKey, target);
+      if (typeof target.tabId === 'number' && isNavigationOrContextDestroyedError(err)) {
+        injectedTabs.delete(target.tabId);
+        tabDocumentNamespaces.delete(target.tabId);
+        validatedTabState.delete(target.tabId);
+        validatedDocumentIds.delete(target.tabId);
+      }
+      if (isShowingErrorPageError(err)) {
         return {
-          engineType: 'object',
-          fnType: 'function',
-          singleTurn: false,
-          promiseType: typeof raw,
-        };
-      } catch (err) {
-        return {
-          engineType: 'object',
-          fnType: 'function',
-          singleTurn: true,
-          status: 'error',
-          error: String(err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : err),
+          ok: false,
+          errorPage: [
+            {
+              documentId: '',
+              frameId: 0,
+              result: {
+                error: err instanceof Error ? err.message : String(err),
+                isErrorPage: true,
+                success: false,
+              } as unknown as R,
+            },
+          ],
         };
       }
-    },
-    args: [INPAGE_NAMESPACE, fnName, args, slot, Boolean(target.allFrames)],
-  });
+      throw err;
+    }
+  };
 
-  startPromise
-    .then(() => {
-      if (abandoned) {
-        cleanupSlot(slot, target);
-      }
-    })
-    .catch(() => {});
+  for (let startAttempt = 0; startAttempt < 2; startAttempt++) {
+    const startOutcome = await runStartStep(slot);
+    if (!startOutcome.ok) return startOutcome.errorPage;
+    startResults = startOutcome.results;
 
-  try {
-    startResults = (await raceInjection(
-      startPromise,
-      'eval-or-start',
-    )) as unknown as chrome.scripting.InjectionResult<{
-      engineType: string;
-      fnType: string;
-      singleTurn?: boolean;
-      status?: 'success' | 'error' | 'unavailable';
-      value?: unknown;
-      error?: string;
-      promiseType?: string;
-    }>[];
-  } catch (err) {
-    abandoned = true;
-    cleanupSlot(slot, target);
-    if (typeof target.tabId === 'number' && isNavigationOrContextDestroyedError(err)) {
+    const needsFallbackInject =
+      startAttempt === 0 &&
+      isAlreadyInjected &&
+      (startResults ?? []).some(
+        (r) => r?.result?.engineType !== 'object' || r?.result?.fnType !== 'function',
+      );
+    if (!needsFallbackInject) break;
+
+    // Warm cache missed (e.g. isolated world wiped): evict stale entries, inject once, retry.
+    if (typeof target.tabId === 'number') {
       injectedTabs.delete(target.tabId);
+      const tabDocs = tabDocumentNamespaces.get(target.tabId);
+      const tabValidated = validatedDocumentIds.get(target.tabId);
+      if (target.documentIds?.length) {
+        for (const docId of target.documentIds) {
+          tabDocs?.delete(docId);
+          tabValidated?.delete(docId);
+        }
+      } else {
+        tabDocumentNamespaces.delete(target.tabId);
+        validatedDocumentIds.delete(target.tabId);
+      }
     }
-    if (isShowingErrorPageError(err)) {
-      return [
-        {
-          documentId: '',
-          frameId: 0,
-          result: {
-            error: err instanceof Error ? err.message : String(err),
-            isErrorPage: true,
-            success: false,
-          } as unknown as R,
-        },
-      ];
-    }
-    throw err;
+    isAlreadyInjected = false;
+    const fallbackErrorPage = await ensureEngineInjected();
+    if (fallbackErrorPage) return fallbackErrorPage;
+    slot = `__MCP_CALL_${++callSequence}`;
   }
 
   const validFrames = (startResults ?? [])
@@ -503,7 +562,7 @@ export async function executeInPage<R = any>(
     }));
   }
 
-  const effectiveTarget: chrome.scripting.InjectionTarget =
+  effectiveTarget =
     target.allFrames && typeof target.tabId === 'number' && validFrames.length > 0
       ? { tabId: target.tabId, frameIds: validFrames }
       : target;
@@ -576,7 +635,7 @@ export async function executeInPage<R = any>(
           if (box.error !== undefined) return { __mcpInpageError: box.error };
           return box.value === undefined ? { __mcpInpageReturn: 'undefined' } : box.value;
         },
-        args: [slot, EXECUTE_TIMEOUT_MS],
+        args: [slot, timeoutMs],
       }),
       'retrieve',
     )) as unknown as chrome.scripting.InjectionResult<R>[];
@@ -596,6 +655,7 @@ export async function executeInPage<R = any>(
   } catch (err) {
     if (typeof target.tabId === 'number' && isNavigationOrContextDestroyedError(err)) {
       injectedTabs.delete(target.tabId);
+      tabDocumentNamespaces.delete(target.tabId);
       validatedTabState.delete(target.tabId);
       validatedDocumentIds.delete(target.tabId);
     }
