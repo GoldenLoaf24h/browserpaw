@@ -85,7 +85,10 @@ async function assertTaskDomainFrames(
       throw new TaskDomainPolicyError();
     }
     const allFrames = await chrome.webNavigation.getAllFrames({ tabId });
-    const mainFrame = allFrames?.find(({ frameId }) => frameId === 0);
+    const activeFrames = allFrames?.filter(
+      (frame) => !frame.documentLifecycle || frame.documentLifecycle === 'active',
+    );
+    const mainFrame = activeFrames?.find(({ frameId }) => frameId === 0);
     if (!mainFrame) {
       throw new TaskDomainPolicyError(
         'The frames of this tab could not be verified against the task domain policy.',
@@ -93,7 +96,7 @@ async function assertTaskDomainFrames(
     }
     // The top frame must always resolve to an in-policy http(s) URL.
     assertTaskDomainUrl(guard.domainPolicy, mainFrame.url);
-    for (const frame of allFrames!) {
+    for (const frame of activeFrames!) {
       if (frame.frameId === 0) continue;
       if (isInheritedOrOpaqueFrameUrl(frame.url)) continue;
       assertTaskDomainUrl(guard.domainPolicy, frame.url);

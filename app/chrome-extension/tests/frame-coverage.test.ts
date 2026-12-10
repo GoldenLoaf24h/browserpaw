@@ -66,4 +66,23 @@ describe('coverage compares actual frame inventory rather than trusting returned
       failedFrames: [{ frameId: 9, documentId: 'blocked', reason: 'executeScript timeout' }],
     });
   });
+  it('excludes non-active prerender and cached frames from expected frame coverage', async () => {
+    vi.stubGlobal('chrome', {
+      webNavigation: {
+        getAllFrames: vi.fn(async () => [
+          { frameId: 0, documentId: 'main', documentLifecycle: 'active' },
+          { frameId: 16, documentId: 'warmup', documentLifecycle: 'prerender' },
+          { frameId: 17, documentId: 'bfcache', documentLifecycle: 'cached' },
+        ]),
+      },
+    });
+    expect(
+      await describeFrameCoverage(1, [{ frameId: 0, documentId: 'main', result: {} }]),
+    ).toMatchObject({
+      status: 'complete',
+      expectedFrames: 1,
+      reportedFrames: 1,
+      successfulFrames: 1,
+    });
+  });
 });

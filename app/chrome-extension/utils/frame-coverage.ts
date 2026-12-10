@@ -32,7 +32,10 @@ export async function describeFrameCoverage(
       : {}),
   };
   try {
-    const expected = await chrome.webNavigation.getAllFrames({ tabId });
+    const rawExpected = await chrome.webNavigation.getAllFrames({ tabId });
+    const expected = rawExpected?.filter(
+      (frame) => !frame.documentLifecycle || frame.documentLifecycle === 'active',
+    );
     if (!expected?.length) throw new Error('No frame inventory');
     const observed = new Map(successful.map((frame) => [frame.frameId, frame]));
     const expectedIds = new Set(expected.map((frame) => frame.frameId));

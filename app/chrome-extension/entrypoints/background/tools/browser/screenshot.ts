@@ -1393,9 +1393,12 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
   private async getScreenshotFrames(tabId: number) {
     const frames = await chrome.webNavigation?.getAllFrames?.({ tabId });
-    return frames?.length
-      ? frames.filter((frame) => !isRestrictedChromeUrl(frame.url))
-      : [{ frameId: 0 }];
+    const activeFrames = frames?.filter(
+      (frame) =>
+        (!frame.documentLifecycle || frame.documentLifecycle === 'active') &&
+        !isRestrictedChromeUrl(frame.url),
+    );
+    return activeFrames?.length ? activeFrames : [{ frameId: 0 }];
   }
 
   private async injectScreenshotHelper(tabId: number, force = false): Promise<void> {

@@ -339,6 +339,45 @@ describe('Wave 2 task guard domain policy subframes', () => {
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute.mock.calls[0][0]).toMatchObject({ tabId: 12, frameId: 2 });
   });
+
+  it('ignores non-active prerender and BFCache frames while still blocking active out-of-policy subframes', async () => {
+    const { readDOMTool } = await import('../entrypoints/background/tools/browser/read-dom');
+    const execute = vi.spyOn(readDOMTool, 'execute').mockResolvedValue({
+      content: [{ type: 'text', text: 'ok' }],
+      isError: false,
+    });
+    chromeStub().webNavigation.getAllFrames = vi.fn(async () => [
+      { frameId: 0, documentLifecycle: 'active', url: 'https://example.com/' },
+      {
+        frameId: 16,
+        documentLifecycle: 'prerender',
+        url: 'https://www.google.com/search/warmup.html',
+      },
+      { frameId: 17, documentLifecycle: 'cached', url: 'https://blocked.example.org/' },
+    ]);
+    const { handleCallTool } = await import('../entrypoints/background/tools');
+
+    const allowed = await handleCallTool(
+      { name: TOOL_NAMES.BROWSER.READ_DOM, args: {} },
+      { taskExecutionGuard: guard },
+    );
+    expect(allowed.isError).toBe(false);
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    chromeStub().webNavigation.getAllFrames = vi.fn(async () => [
+      { frameId: 0, documentLifecycle: 'active', url: 'https://example.com/' },
+      { frameId: 18, documentLifecycle: 'active', url: 'https://blocked.example.org/' },
+    ]);
+    const blocked = await handleCallTool(
+      { name: TOOL_NAMES.BROWSER.READ_DOM, args: {} },
+      { taskExecutionGuard: guard },
+    );
+    expect(blocked.isError).toBe(true);
+    expect(parse(blocked)).toMatchObject({
+      code: 'domain_policy_blocked',
+      dispatched: false,
+    });
+  });
 });
 
 describe('Wave 2 javascript contextId policy guard', () => {

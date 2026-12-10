@@ -125,7 +125,11 @@ export async function executeInPage<R = any>(
   if (target.allFrames && observing) {
     let frames: chrome.webNavigation.GetAllFrameResultDetails[] | null = null;
     try {
-      frames = await chrome.webNavigation.getAllFrames({ tabId: target.tabId });
+      const allFrames = await chrome.webNavigation.getAllFrames({ tabId: target.tabId });
+      frames =
+        allFrames?.filter(
+          (frame) => !frame.documentLifecycle || frame.documentLifecycle === 'active',
+        ) ?? null;
     } catch {
       // Preserve the readable main document; coverage remains unverified without inventory.
     }

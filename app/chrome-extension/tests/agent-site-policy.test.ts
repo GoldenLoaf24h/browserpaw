@@ -126,6 +126,18 @@ describe('BrowserPaw site policy', () => {
     expect(batch).not.toHaveBeenCalled();
   });
 
+  it('ignores non-active prerender and cached frames during all-frame site policy checks', async () => {
+    const execute = vi.spyOn(readDOMTool, 'execute').mockResolvedValue(receipt);
+    vi.mocked(chrome.webNavigation.getAllFrames).mockResolvedValue([
+      { frameId: 0, documentLifecycle: 'active', url: allowedUrl },
+      { frameId: 16, documentLifecycle: 'prerender', url: deniedUrl },
+      { frameId: 17, documentLifecycle: 'cached', url: deniedUrl },
+    ] as chrome.webNavigation.GetAllFrameResultDetails[]);
+
+    expect(await handleCallTool({ name: tools.READ_DOM, args: { tabId: 42 } })).toBe(receipt);
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
   it('withholds a dispatched receipt if the tab redirects outside the policy', async () => {
     vi.mocked(chrome.tabs.get).mockResolvedValueOnce({
       id: 42,

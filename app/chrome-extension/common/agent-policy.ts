@@ -74,12 +74,15 @@ export async function assertAgentSiteFrames(
 ): Promise<void> {
   if (frameIds === 'all') {
     const frames = await chrome.webNavigation.getAllFrames({ tabId });
-    if (!frames?.some(({ frameId }) => frameId === 0)) {
+    const activeFrames = frames?.filter(
+      (frame) => !frame.documentLifecycle || frame.documentLifecycle === 'active',
+    );
+    if (!activeFrames?.some(({ frameId }) => frameId === 0)) {
       throw new AgentSitePolicyError(
         'The frames of this tab could not be verified against the BrowserPaw site policy.',
       );
     }
-    for (const frame of frames) assertAgentSiteUrl(policy, frame.url);
+    for (const frame of activeFrames) assertAgentSiteUrl(policy, frame.url);
     return;
   }
   for (const frameId of frameIds) {
