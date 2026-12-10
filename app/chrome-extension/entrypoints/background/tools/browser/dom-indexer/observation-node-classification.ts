@@ -249,23 +249,10 @@ export function isInformationalNode(el: Element, domCache: DomQueryCache): boole
   if (role === 'alert' || role === 'status' || role === 'heading') return true;
   if (el.hasAttribute('aria-live')) return true;
   if (PRUNER_NON_INFORMATIONAL_TAGS.has(tag)) return false;
-  // Fast leaf path: an element with zero child elements and no shadow root cannot
-  // contain hidden descendants; avoid allocating full composed-text state just to
-  // test whether visible text exists.
+  // Fast leaf path: avoids composedChildren(el) allocation while delegating to
+  // extractComposedVisibleText's O(1) leaf path + cache so aria-hidden/hidden/opacity are respected.
   if (el.childElementCount === 0 && !getShadowRoot(el) && tag !== 'slot') {
-    const rawText = el.textContent || '';
-    if (rawText) {
-      const cleaned = rawText.replace(/[\s\uE000-\uF8FF]+/g, '');
-      if (cleaned.length > 0) return true;
-    }
-    if (
-      Object.prototype.hasOwnProperty.call(el, 'innerText') &&
-      typeof (el as HTMLElement).innerText === 'string' &&
-      (el as HTMLElement).innerText.replace(/[\s\uE000-\uF8FF]+/g, '').length > 0
-    ) {
-      return true;
-    }
-    return false;
+    return extractComposedVisibleText(el, { maxLen: 16, cache: domCache }).length > 0;
   }
   // Text budgets truncate long leaves during serialization instead of hiding their content.
   if (

@@ -345,9 +345,10 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
     if (tag === 'body' || tag === 'html') {
       const style = getCachedComputedStyle(node, window, domCache);
       const nextPointer = style?.cursor === 'pointer' || parentHasPointer;
+      const nextProtected = insideProtectedLandmark || isProtectedLandmarkNode(node);
       for (const child of composedChildren(node)) {
         const childInShadow = insideShadow || child.getRootNode?.()?.nodeType === 11;
-        traverse(child, propagatingParentRect, nextPointer, childInShadow, insideProtectedLandmark);
+        traverse(child, propagatingParentRect, nextPointer, childInShadow, nextProtected);
       }
       return;
     }

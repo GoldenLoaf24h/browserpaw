@@ -504,6 +504,13 @@ export async function executeInPage<R = any>(
         validatedDocumentIds.delete(target.tabId);
       }
     }
+    if (
+      (startResults ?? []).some(
+        (r) => r?.result?.singleTurn === false && r?.result?.status !== 'unavailable',
+      )
+    ) {
+      cleanupSlot(slot, target);
+    }
     isAlreadyInjected = false;
     const fallbackErrorPage = await ensureEngineInjected();
     if (fallbackErrorPage) return fallbackErrorPage;

@@ -13,6 +13,7 @@ import {
   getLocatorAccessibleName,
 } from '../entrypoints/background/tools/browser/dom-indexer';
 import { getCachedLabelsForId } from '../entrypoints/background/tools/browser/dom-indexer/dom-cache';
+import { isInformationalNode } from '../entrypoints/background/tools/browser/dom-indexer/observation-node-classification';
 import { inPageWaitForDOMSettle } from '../utils/action-watchdog';
 
 function mockRect(el: Element, x: number, y: number, w = 100, h = 30): DOMRect {
@@ -352,6 +353,55 @@ describe('Dev audit fixes: in-page-engine caching, fastSnapshot cleanup, watchdo
       expect(getCachedLabelsForId(document, 'f2', cache)).toHaveLength(1);
       expect(getCachedLabelsForId(document, 'missing', cache)).toHaveLength(0);
       expect(qsaSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Code review regression fixes', () => {
+    it('fastSnapshot preserves opacity:0 proxy checkboxes paired with a visible label', () => {
+      document.body.innerHTML = `
+        <label for="proxy-box"><span>Accept terms</span></label>
+        <input id="proxy-box" type="checkbox" style="opacity:0" />
+      `;
+      const label = document.querySelector('label')!;
+      const checkbox = document.getElementById('proxy-box')!;
+      mockRect(label, 10, 10, 120, 24);
+      mockRect(checkbox, 10, 10, 16, 16);
+
+      const result = fastSnapshot({ legacyVisibility: true });
+      expect(result).not.toBeNull();
+      expect(result!.actions.some((a) => a.label === 'Accept terms')).toBe(true);
+    });
+
+    it('fastSnapshot respects fieldset[disabled] inside a shadow root even when light DOM has none', () => {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      mockRect(host, 0, 0, 200, 100);
+      const shadow = host.attachShadow({ mode: 'open' });
+      shadow.innerHTML = `
+        <fieldset disabled>
+          <button id="shadow-disabled-btn">Disabled Inside Shadow</button>
+        </fieldset>
+        <button id="shadow-enabled-btn">Enabled Inside Shadow</button>
+      `;
+      const disabledBtn = shadow.getElementById('shadow-disabled-btn')!;
+      const enabledBtn = shadow.getElementById('shadow-enabled-btn')!;
+      mockRect(disabledBtn, 10, 10, 100, 30);
+      mockRect(enabledBtn, 10, 50, 100, 30);
+
+      const result = fastSnapshot({ legacyVisibility: true });
+      expect(result).not.toBeNull();
+      expect(result!.actions.some((a) => a.label === 'Disabled Inside Shadow')).toBe(false);
+      expect(result!.actions.some((a) => a.label === 'Enabled Inside Shadow')).toBe(true);
+    });
+
+    it('isInformationalNode rejects aria-hidden leaf elements', () => {
+      const span = document.createElement('span');
+      span.setAttribute('aria-hidden', 'true');
+      span.textContent = '×';
+      document.body.appendChild(span);
+
+      const cache = createDomQueryCache();
+      expect(isInformationalNode(span, cache)).toBe(false);
     });
   });
 });

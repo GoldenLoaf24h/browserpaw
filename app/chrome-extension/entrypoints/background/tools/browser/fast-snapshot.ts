@@ -497,10 +497,26 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       return role === 'alert' || role === 'status' || (live !== '' && live !== 'off');
     };
 
-    const hasDisabledFieldset = Boolean(document.querySelector('fieldset[disabled]'));
+    const disabledFieldsetByRoot = new WeakMap<Node, boolean>();
+    const hasDisabledFieldsetInRoot = (el: Element): boolean => {
+      const root = el.getRootNode?.() ?? document;
+      const cached = disabledFieldsetByRoot.get(root);
+      if (cached !== undefined) return cached;
+      let found = false;
+      try {
+        found = Boolean(
+          typeof (root as ParentNode).querySelector === 'function' &&
+          (root as ParentNode).querySelector('fieldset[disabled]'),
+        );
+      } catch {
+        found = false;
+      }
+      disabledFieldsetByRoot.set(root, found);
+      return found;
+    };
     const isDisabledElement = (el: Element): boolean => {
       if ((el as HTMLButtonElement).disabled === true) return true;
-      if (hasDisabledFieldset && typeof el.matches === 'function') {
+      if (hasDisabledFieldsetInRoot(el) && typeof el.matches === 'function') {
         try {
           return el.matches(':disabled');
         } catch {
@@ -552,7 +568,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       ];
     };
 
-    const guardScopeMemo = new WeakMap<Element, Element | null>();
+    const closestGuardContainerMemo = new WeakMap<Element, Element | null>();
     const isGuardScopeContainer = (el: Element): boolean => {
       const tag = el.tagName;
       if (tag === 'FORM' || tag === 'DIALOG' || tag === 'ARTICLE' || tag === 'LI' || tag === 'TR') {
@@ -561,14 +577,14 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       const role = el.getAttribute('role');
       return role === 'dialog' || role === 'row';
     };
-    const guardScope = (element: Element): Element | null => {
-      const cached = guardScopeMemo.get(element);
+    const closestGuardContainer = (element: Element): Element | null => {
+      const cached = closestGuardContainerMemo.get(element);
       if (cached !== undefined) return cached;
       const path: Element[] = [];
       const seen = new Set<Element>();
       let found: Element | null = null;
       for (let cur: Element | null = element; cur && !seen.has(cur); cur = composedParent(cur)) {
-        const curCached = guardScopeMemo.get(cur);
+        const curCached = closestGuardContainerMemo.get(cur);
         if (curCached !== undefined) {
           found = curCached;
           break;
@@ -580,15 +596,12 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
         }
         path.push(cur);
       }
-      if (found) {
-        for (const node of path) guardScopeMemo.set(node, found);
-        guardScopeMemo.set(found, found);
-        return found;
-      }
-      const fallback = element.parentElement;
-      guardScopeMemo.set(element, fallback);
-      return fallback;
+      for (const node of path) closestGuardContainerMemo.set(node, found);
+      if (found) closestGuardContainerMemo.set(found, found);
+      return found;
     };
+    const guardScope = (element: Element): Element | null =>
+      closestGuardContainer(element) || element.parentElement;
     const scopeTextMemo = new WeakMap<Element, string>();
     const scopeText = (scope: Element | null): string => {
       if (!scope || scope === document.body || scope === document.documentElement) return '';
@@ -837,20 +850,24 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       if (
         el.getAttribute('aria-hidden') === 'true' ||
         el.hasAttribute('inert') ||
-        (el as HTMLElement).inert === true ||
-        el.hasAttribute('hidden') ||
-        (el as HTMLElement).hidden === true
+        (el as HTMLElement).inert === true
       ) {
         return true;
       }
+      if (el.hasAttribute('hidden') || (el as HTMLElement).hidden === true) {
+        const style = getCachedComputedStyle(el);
+        if (style.display === 'none') return true;
+      }
       const inlineDisplay = (el as HTMLElement).style?.display;
       if (inlineDisplay === 'none') return true;
-      const inlineOpacity = (el as HTMLElement).style?.opacity;
-      if (inlineOpacity === '0') return true;
+      // Only prune opacity:0 on container elements; leaf inputs (e.g. proxy checkboxes/radios
+      // with opacity:0 paired with a visible <label>) are handled by visible().
+      const isContainer = el.childElementCount > 0 || Boolean(getShadowRoot(el));
+      if (isContainer && (el as HTMLElement).style?.opacity === '0') return true;
       if (excludeList.length > 0 && isExcluded(el)) return true;
       if (options?.legacyVisibility || typeof (el as any).checkVisibility !== 'function') {
         const style = getCachedComputedStyle(el);
-        if (style.display === 'none' || parseFloat(style.opacity || '1') === 0) {
+        if (style.display === 'none' || (isContainer && parseFloat(style.opacity || '1') === 0)) {
           return true;
         }
       }
