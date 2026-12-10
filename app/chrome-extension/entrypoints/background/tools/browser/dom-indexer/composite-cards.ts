@@ -1,4 +1,4 @@
-import { composedClosest, extractComposedVisibleText } from './composed-dom';
+import { composedClosest, composedParent, extractComposedVisibleText } from './composed-dom';
 import { querySelectorDeep } from './deep-query';
 import { type DomQueryCache, getCachedBoundingClientRect } from './dom-cache';
 import { extractCleanElementText } from './element-text';
@@ -55,8 +55,40 @@ export function flattenCompositeCards(
     }
   };
 
-  // Group candidate elements by their closest ancestor card container
+  // Group candidate elements by their closest ancestor card container (memoized O(1) tag/attr walk)
   const cardMap = new Map<Element, Array<(typeof candidates)[0]>>();
+  const closestCardMemo = new WeakMap<Element, Element | null>();
+  const isCardContainer = (el: Element): boolean => {
+    const tag = el.tagName;
+    if (tag === 'ARTICLE' || tag === 'LI' || tag === 'article' || tag === 'li') return true;
+    const role = el.getAttribute('role');
+    if (role === 'article' || role === 'listitem') return true;
+    const roleDesc = el.getAttribute('aria-roledescription');
+    return roleDesc === 'card' || roleDesc === 'item';
+  };
+  const findClosestCard = (el: Element): Element | null => {
+    const cached = closestCardMemo.get(el);
+    if (cached !== undefined) return cached;
+    const path: Element[] = [];
+    const seen = new Set<Element>();
+    let found: Element | null = null;
+    for (let cur: Element | null = el; cur && !seen.has(cur); cur = composedParent(cur)) {
+      const curCached = closestCardMemo.get(cur);
+      if (curCached !== undefined) {
+        found = curCached;
+        break;
+      }
+      seen.add(cur);
+      if (isCardContainer(cur)) {
+        found = cur;
+        break;
+      }
+      path.push(cur);
+    }
+    for (const node of path) closestCardMemo.set(node, found);
+    if (found) closestCardMemo.set(found, found);
+    return found;
+  };
 
   for (const cand of candidates) {
     if (cand.isVirtualMarker || cand.isFile || !cand.node || !(cand.node instanceof Element)) {
@@ -64,10 +96,7 @@ export function flattenCompositeCards(
     }
     if ((cand as any).isTableStructure) continue;
 
-    const card = composedClosest(
-      cand.node,
-      'article, [role="article"], [role="listitem"], li, [aria-roledescription="card"], [aria-roledescription="item"]',
-    );
+    const card = findClosestCard(cand.node);
     if (!card || card.tagName.toLowerCase() === 'body') continue;
 
     let items = cardMap.get(card);

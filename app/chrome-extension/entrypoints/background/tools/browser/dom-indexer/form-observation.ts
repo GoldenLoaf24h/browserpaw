@@ -1,5 +1,6 @@
 import { getLocatorAccessibleName } from './accessible-names';
 import { composedContains, composedParent } from './composed-dom';
+import { type DomQueryCache } from './dom-cache';
 import { getAriaReferenceText } from './element-references';
 
 export interface FormObservationMetadata {
@@ -19,7 +20,10 @@ export function isAriaInvalidToken(value: string | null | undefined): boolean {
   return token !== '' && token !== 'false';
 }
 
-export function readFormObservationMetadata(el: Element): FormObservationMetadata | null {
+export function readFormObservationMetadata(
+  el: Element,
+  cache?: DomQueryCache,
+): FormObservationMetadata | null {
   const tag = el.tagName.toLowerCase();
   const role = (el.getAttribute('role') || '').trim().toLowerCase();
   const editable =
@@ -50,7 +54,7 @@ export function readFormObservationMetadata(el: Element): FormObservationMetadat
     ] as const
   ).find((reason) => validity?.[reason]);
   const validationMessage = nativeControl ? (el as HTMLInputElement).validationMessage : '';
-  const label = getLocatorAccessibleName(el).replace(/\s+/g, ' ').trim().slice(0, 120);
+  const label = getLocatorAccessibleName(el, cache).replace(/\s+/g, ' ').trim().slice(0, 120);
   const description = getAriaReferenceText(el, 'aria-describedby', 120);
   const errormessage = ariaInvalid ? getAriaReferenceText(el, 'aria-errormessage', 120) : '';
 

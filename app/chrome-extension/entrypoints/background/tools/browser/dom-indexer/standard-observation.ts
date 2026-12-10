@@ -225,7 +225,7 @@ export function inPageDOMPruner(options?: {
 
   const targetSelector = options?.scope || options?.selector;
   if (targetSelector) {
-    interactionScope = computeInteractionScope(window, { explicitScope: true });
+    interactionScope = computeInteractionScope(window, { explicitScope: true, cache: domCache });
     try {
       const allRoots = targetSelector.includes(':has-text(')
         ? queryWithHasText(document, targetSelector, false)
@@ -252,7 +252,7 @@ export function inPageDOMPruner(options?: {
       selectorMatched = false;
     }
   } else if (mainOnly) {
-    interactionScope = computeInteractionScope(window);
+    interactionScope = computeInteractionScope(window, { cache: domCache });
     if (interactionScope.modalIsolated) {
       roots = interactionScope.roots;
       modalIsolated = true;
@@ -274,13 +274,13 @@ export function inPageDOMPruner(options?: {
       selectorMatched = roots.length > 0;
     }
   } else if (options?.isolateModal !== false) {
-    interactionScope = computeInteractionScope(window);
+    interactionScope = computeInteractionScope(window, { cache: domCache });
     roots = interactionScope.roots;
     modalIsolated = interactionScope.modalIsolated;
     selectorMatched = roots.length > 0;
   } else if (document.body) {
     interactionScope = {
-      ...computeInteractionScope(window, { explicitScope: true }),
+      ...computeInteractionScope(window, { explicitScope: true, cache: domCache }),
       roots: [document.body],
     };
     roots = [document.body];
@@ -356,7 +356,10 @@ export function inPageDOMPruner(options?: {
   );
   // Durable semantic signatures for cross-rerender ref recovery. Computed in
   // candidate (document) order so duplicate role+name pairs get ::0, ::1, ...
-  const semanticSignatures = computeSemanticSignatures(eligible.map((candidate) => candidate.node));
+  const semanticSignatures = computeSemanticSignatures(
+    eligible.map((candidate) => candidate.node),
+    domCache,
+  );
   const totalCandidates = eligible.length;
   const omittedCandidates = Math.max(0, totalCandidates - maxElements);
   let selectedCandidates: Set<SamplingCandidate> | undefined;
@@ -401,6 +404,40 @@ export function inPageDOMPruner(options?: {
   const indexTableReference = selectedNodes
     ? (node: Element) => (selectedNodes.has(node) ? assignCandidateIndex(node) : undefined)
     : undefined;
+
+  const insideDialogMemo = new WeakMap<Element, boolean>();
+  const isInsideDialog = (el: Element): boolean => {
+    const cached = insideDialogMemo.get(el);
+    if (cached !== undefined) return cached;
+    const path: Element[] = [];
+    const seen = new Set<Element>();
+    let found = false;
+    for (let cur: Element | null = el; cur && !seen.has(cur); cur = composedParent(cur)) {
+      const curCached = insideDialogMemo.get(cur);
+      if (curCached !== undefined) {
+        found = curCached;
+        break;
+      }
+      seen.add(cur);
+      path.push(cur);
+      const tag = cur.tagName;
+      if (tag === 'DIALOG' || tag === 'dialog') {
+        found = true;
+        break;
+      }
+      const role = cur.getAttribute('role');
+      if (role === 'dialog' || role === 'alertdialog') {
+        found = true;
+        break;
+      }
+      if (cur.classList?.contains('modal')) {
+        found = true;
+        break;
+      }
+    }
+    for (const node of path) insideDialogMemo.set(node, found);
+    return found;
+  };
 
   for (const cand of candidates) {
     if ((cand as any).isCardSecondary) {
@@ -544,7 +581,7 @@ export function inPageDOMPruner(options?: {
       const el = cand.node as HTMLInputElement;
       const supportsValidity =
         cand.tag === 'input' || cand.tag === 'textarea' || cand.tag === 'select';
-      const formMeta = readFormObservationMetadata(cand.node);
+      const formMeta = readFormObservationMetadata(cand.node, domCache);
       if (formMeta?.valid !== undefined) attributes['valid'] = String(formMeta.valid);
       if (formMeta?.invalidReason) attributes['invalidReason'] = formMeta.invalidReason;
       if (formMeta?.validationMessage) attributes['validationMessage'] = formMeta.validationMessage;
@@ -593,7 +630,7 @@ export function inPageDOMPruner(options?: {
 
     // Dialog / modal status (P1-7)
     try {
-      if (composedClosest(cand.node, 'dialog, [role="dialog"], [role="alertdialog"], .modal')) {
+      if (isInsideDialog(cand.node)) {
         attributes['dialog'] = 'true';
       }
     } catch {}

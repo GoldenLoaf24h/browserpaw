@@ -101,8 +101,8 @@ export function isReliableSemanticSignature(role: string, name: string): boolean
  * and falls back to HTML-AAM `placeholder` (for text controls) and `name` (for
  * form controls) when the control has no explicit label.
  */
-export function resolveSemanticName(el: Element): string {
-  const accessible = normalizeSemanticName(getLocatorAccessibleName(el));
+export function resolveSemanticName(el: Element, cache?: DomQueryCache): string {
+  const accessible = normalizeSemanticName(getLocatorAccessibleName(el, cache));
   if (accessible) return accessible;
 
   const tag = el.tagName?.toLowerCase();
@@ -127,9 +127,12 @@ export interface SemanticSignatureKey {
  * Build the `{role, name, baseKey}` triple for an element, or `null` when the
  * element has no reliable semantic identity (anonymous/generic container).
  */
-export function buildSemanticSignatureKey(el: Element): SemanticSignatureKey | null {
+export function buildSemanticSignatureKey(
+  el: Element,
+  cache?: DomQueryCache,
+): SemanticSignatureKey | null {
   const role = resolveSemanticRole(el);
-  const name = resolveSemanticName(el);
+  const name = resolveSemanticName(el, cache);
   if (!isReliableSemanticSignature(role, name)) return null;
   return { role, name, baseKey: `${role}::${name}` };
 }
@@ -139,11 +142,15 @@ export function buildSemanticSignatureKey(el: Element): SemanticSignatureKey | n
  * in input order: `${role}::${name}::${nth}` (nth is 0-based). Duplicate buttons
  * therefore become `::0`, `::1`, ... rather than colliding.
  */
-export function computeSemanticSignatures(elements: readonly Element[]): Map<Element, string> {
+export function computeSemanticSignatures(
+  elements: readonly Element[],
+  cache?: DomQueryCache,
+): Map<Element, string> {
+  const domCache = cache ?? createDomQueryCache();
   const counts = new Map<string, number>();
   const signatures = new Map<Element, string>();
   for (const el of elements) {
-    const key = buildSemanticSignatureKey(el);
+    const key = buildSemanticSignatureKey(el, domCache);
     if (!key) continue;
     // Ordinals are assigned on the case/width-insensitive canonical form, while
     // the emitted signature keeps the original display casing for readability.

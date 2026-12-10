@@ -3,7 +3,12 @@ import {
   getNativeLabelText,
   getReferencedSvgName,
 } from './accessible-names';
-import { composedParent, extractComposedVisibleText, isCustomElement } from './composed-dom';
+import {
+  composedParent,
+  extractComposedVisibleText,
+  getShadowRoot,
+  isCustomElement,
+} from './composed-dom';
 import { querySelectorDeep } from './deep-query';
 import { type DomQueryCache } from './dom-cache';
 
@@ -65,7 +70,7 @@ export function extractCleanElementText(
 
   if (!text) {
     // 1. ARIA labelledby (highest priority in W3C accessible name specification)
-    text = getAriaLabelledByText(el);
+    text = getAriaLabelledByText(el, domCache);
   }
 
   if (!text) {
@@ -75,7 +80,7 @@ export function extractCleanElementText(
       text = ariaLabel;
     } else {
       const rawValue = String((el as HTMLInputElement).value ?? '').trim();
-      const nativeLabel = getNativeLabelText(el);
+      const nativeLabel = getNativeLabelText(el, domCache);
       if (nativeLabel && nativeLabel !== rawValue) {
         text = nativeLabel;
       } else {
@@ -86,24 +91,40 @@ export function extractCleanElementText(
           const ariaDesc = el.getAttribute?.('aria-description')?.trim();
           if (ariaDesc) {
             text = ariaDesc;
-          } else {
+          } else if (el.childElementCount > 0 || getShadowRoot(el)) {
             // 3. Inner accessible children ([role="img"][aria-label], [aria-label], SVG titles)
+            // Lazy short-circuit avoids running 5 full deep queries on empty/void elements.
             try {
               const innerRoleImg = querySelectorDeep('[role="img"][aria-label]', el)
                 ?.getAttribute('aria-label')
                 ?.trim();
-              const svgAria = querySelectorDeep('svg[aria-label]', el)
-                ?.getAttribute('aria-label')
-                ?.trim();
-              const svgTitle = querySelectorDeep('svg title, svg desc', el)?.textContent?.trim();
-              const anyInnerAria = querySelectorDeep('[aria-label]', el)
-                ?.getAttribute('aria-label')
-                ?.trim();
-              if (innerRoleImg) text = innerRoleImg;
-              else if (svgAria) text = svgAria;
-              else if (svgTitle) text = svgTitle;
-              else if (anyInnerAria) text = anyInnerAria;
-              else text = getReferencedSvgName(querySelectorDeep('svg use', el), domCache);
+              if (innerRoleImg) {
+                text = innerRoleImg;
+              } else {
+                const svgAria = querySelectorDeep('svg[aria-label]', el)
+                  ?.getAttribute('aria-label')
+                  ?.trim();
+                if (svgAria) {
+                  text = svgAria;
+                } else {
+                  const svgTitle = querySelectorDeep(
+                    'svg title, svg desc',
+                    el,
+                  )?.textContent?.trim();
+                  if (svgTitle) {
+                    text = svgTitle;
+                  } else {
+                    const anyInnerAria = querySelectorDeep('[aria-label]', el)
+                      ?.getAttribute('aria-label')
+                      ?.trim();
+                    if (anyInnerAria) {
+                      text = anyInnerAria;
+                    } else {
+                      text = getReferencedSvgName(querySelectorDeep('svg use', el), domCache);
+                    }
+                  }
+                }
+              }
             } catch {}
           }
         }

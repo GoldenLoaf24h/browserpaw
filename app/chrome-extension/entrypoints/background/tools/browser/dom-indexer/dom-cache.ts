@@ -3,6 +3,8 @@ export interface DomQueryCache {
   rects: WeakMap<Element, DOMRect>;
   subtreeHiddenByFlags: Map<number, WeakMap<Element, boolean>>;
   locatorSubtreeHidden: WeakMap<Element, boolean>;
+  labelsByRoot: WeakMap<ParentNode, Map<string, Element[]>>;
+  visibleText: WeakMap<Element, string>;
 }
 
 export function createDomQueryCache(): DomQueryCache {
@@ -11,7 +13,47 @@ export function createDomQueryCache(): DomQueryCache {
     rects: new WeakMap<Element, DOMRect>(),
     subtreeHiddenByFlags: new Map<number, WeakMap<Element, boolean>>(),
     locatorSubtreeHidden: new WeakMap<Element, boolean>(),
+    labelsByRoot: new WeakMap<ParentNode, Map<string, Element[]>>(),
+    visibleText: new WeakMap<Element, string>(),
   };
+}
+
+export function isDomQueryCache(value: unknown): value is DomQueryCache {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    'styles' in (value as Record<string, unknown>) &&
+    'rects' in (value as Record<string, unknown>)
+  );
+}
+
+export function getCachedLabelsForId(
+  root: ParentNode,
+  id: string,
+  cache?: DomQueryCache,
+): Element[] {
+  if (!cache || !cache.labelsByRoot) {
+    return Array.from(root.querySelectorAll('label[for]')).filter(
+      (label) => label.getAttribute('for') === id,
+    );
+  }
+  let byId = cache.labelsByRoot.get(root);
+  if (!byId) {
+    byId = new Map<string, Element[]>();
+    try {
+      const labels = root.querySelectorAll('label[for]');
+      for (let i = 0; i < labels.length; i++) {
+        const label = labels[i];
+        const forId = label.getAttribute('for');
+        if (!forId) continue;
+        const list = byId.get(forId);
+        if (list) list.push(label);
+        else byId.set(forId, [label]);
+      }
+    } catch {}
+    cache.labelsByRoot.set(root, byId);
+  }
+  return byId.get(id) ?? [];
 }
 
 export function getCachedComputedStyle(

@@ -574,7 +574,92 @@ export function extractComposedVisibleText(
   root: Node | null | undefined,
   options: ComposedVisibleTextOptions = {},
 ): string {
-  return root ? (collectComposedVisibleText(root, options)?.text ?? '') : '';
+  if (!root) return '';
+  const maxLen = options.maxLen ?? 0;
+  const rawCache = options.cache;
+  const cache =
+    rawCache && typeof rawCache === 'object' && rawCache.visibleText ? rawCache : undefined;
+  const isDefaultOptions =
+    !options.includeSvgTitle &&
+    !options.includeHidden &&
+    options.skipAriaHidden !== false &&
+    options.stripPua !== false &&
+    !options.fallbackLightDomWithoutSlot;
+
+  if (root.nodeType === 1) {
+    const el = root as Element;
+    if (cache && isDefaultOptions) {
+      const cached = cache.visibleText.get(el);
+      if (cached !== undefined) {
+        return maxLen > 0 && cached.length > maxLen ? cached.slice(0, maxLen) : cached;
+      }
+    }
+
+    // Fast path for leaf elements (no child elements, no shadow root, not <slot>):
+    // avoids allocating visited Set, ranges Map, stack, and block-layout checks.
+    if (el.childElementCount === 0 && !getShadowRoot(el)) {
+      const tag = (el.tagName || '').toLowerCase();
+      if (tag !== 'slot' && tag !== 'title') {
+        if (NON_CONTENT_TAGS.has(tag) || tag === 'br') {
+          if (cache && isDefaultOptions) cache.visibleText.set(el, '');
+          return '';
+        }
+        const includeHidden = options.includeHidden === true;
+        const skipAriaHidden = options.skipAriaHidden !== false;
+        let hidden = false;
+        if (!includeHidden) {
+          if (
+            (el as HTMLElement).hidden === true ||
+            el.hasAttribute?.('hidden') ||
+            (el as any).inert === true ||
+            el.hasAttribute?.('inert') ||
+            (skipAriaHidden && el.getAttribute?.('aria-hidden') === 'true')
+          ) {
+            hidden = true;
+          } else {
+            const view =
+              el.ownerDocument?.defaultView || (typeof window !== 'undefined' ? window : null);
+            const style = getCachedComputedStyle(el, view, cache);
+            if (
+              style &&
+              (style.display === 'none' ||
+                style.visibility === 'hidden' ||
+                style.visibility === 'collapse' ||
+                (style.opacity !== '' && Number.parseFloat(style.opacity) <= 0))
+            ) {
+              hidden = true;
+            }
+          }
+        }
+        if (hidden) {
+          if (cache && isDefaultOptions) cache.visibleText.set(el, '');
+          return '';
+        }
+        let raw = el.textContent || '';
+        if (
+          !raw &&
+          Object.prototype.hasOwnProperty.call(el, 'innerText') &&
+          typeof (el as HTMLElement).innerText === 'string'
+        ) {
+          raw = (el as HTMLElement).innerText;
+        }
+        if (options.stripPua !== false) {
+          raw = raw.replace(/[\uE000-\uF8FF]/g, ' ');
+        }
+        const normalized = raw.replace(/\s+/g, ' ').trim();
+        if (cache && isDefaultOptions) cache.visibleText.set(el, normalized);
+        return maxLen > 0 && normalized.length > maxLen ? normalized.slice(0, maxLen) : normalized;
+      }
+    }
+
+    if (cache && isDefaultOptions && maxLen === 0) {
+      const full = collectComposedVisibleText(el, options)?.text ?? '';
+      cache.visibleText.set(el, full);
+      return full;
+    }
+  }
+
+  return collectComposedVisibleText(root, options)?.text ?? '';
 }
 
 export function indexComposedVisibleText(

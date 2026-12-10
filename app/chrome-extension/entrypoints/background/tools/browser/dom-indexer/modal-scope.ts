@@ -3,8 +3,15 @@ import {
   composedContains,
   composedParent,
   extractComposedVisibleText,
+  getShadowRoot,
   isElementHiddenInComposedTree,
 } from './composed-dom';
+import {
+  createDomQueryCache,
+  getCachedBoundingClientRect,
+  getCachedComputedStyle,
+  type DomQueryCache,
+} from './dom-cache';
 import { querySelectorAllDeep, querySelectorDeep } from './deep-query';
 import { indexElement } from './index-state';
 import { getDeepActiveElement } from './composed-focus';
@@ -43,19 +50,37 @@ interface ModalCandidate {
 const MODAL_SURFACE_CONTROL_SELECTOR =
   'input, textarea, select, button, a[href], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [tabindex]:not([tabindex="-1"]), dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
 
-function hasPositionedOverlayAncestor(el: Element, win: Window): boolean {
+function hasPositionedOverlayAncestor(
+  el: Element,
+  win: Window,
+  cache?: DomQueryCache,
+  memo?: WeakMap<Element, boolean>,
+): boolean {
+  const path: Element[] = [];
+  let result = false;
   const seen = new Set<Element>();
   for (let cur = composedParent(el); cur && !seen.has(cur); cur = composedParent(cur)) {
     seen.add(cur);
     if (cur === win.document.body || cur === win.document.documentElement) break;
-    try {
-      const pos = win.getComputedStyle(cur).position;
-      if (pos === 'fixed' || pos === 'absolute' || pos === 'sticky') {
-        return true;
+    if (memo) {
+      const cached = memo.get(cur);
+      if (cached !== undefined) {
+        result = cached;
+        break;
       }
-    } catch {}
+      path.push(cur);
+    }
+    const style = getCachedComputedStyle(cur, win, cache);
+    const pos = style?.position;
+    if (pos === 'fixed' || pos === 'absolute' || pos === 'sticky') {
+      result = true;
+      break;
+    }
   }
-  return false;
+  if (memo) {
+    for (const node of path) memo.set(node, result);
+  }
+  return result;
 }
 
 function isElementVisibleInViewport(
@@ -110,7 +135,60 @@ function maskHasVisibleModalSurface(
   return false;
 }
 
-function findFrontModalCandidates(win: Window): ModalCandidate[] {
+const MODAL_CLASS_HINT_RE = /modal|dialog|backdrop|overlay|mask/;
+const MODAL_ID_HINT_RE = /modal|dialog|overlay/;
+const MODAL_STYLE_HINT_RE = /fixed|absolute/;
+
+function matchesModalDiscoveryHint(el: Element, body: Element | null, inShadow: boolean): boolean {
+  if (!inShadow && body && el.parentElement === body) return true;
+  const tag = el.tagName;
+  if ((tag === 'DIALOG' || tag === 'dialog') && el.hasAttribute('open')) return true;
+  if (el.hasAttribute('popover')) return true;
+  const ariaModal = el.getAttribute('aria-modal');
+  if (ariaModal === 'true') return true;
+  const role = el.getAttribute('role');
+  if (role === 'dialog' || role === 'alertdialog') return true;
+  const cls = typeof el.className === 'string' ? el.className : el.getAttribute('class') || '';
+  if (cls && MODAL_CLASS_HINT_RE.test(cls)) return true;
+  if (!inShadow) {
+    const id = el.id;
+    if (id && MODAL_ID_HINT_RE.test(id)) return true;
+    const styleAttr = el.getAttribute('style');
+    if (styleAttr && MODAL_STYLE_HINT_RE.test(styleAttr)) return true;
+  }
+  return false;
+}
+
+function collectModalCandidatesFast(doc: Document, win: Window): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
+  const body = doc.body;
+
+  const walk = (rootNode: Node, inShadow: boolean) => {
+    if (typeof doc.createTreeWalker !== 'function') return;
+    const walker = doc.createTreeWalker(rootNode, 1 /* NodeFilter.SHOW_ELEMENT */);
+    let node: Node | null = walker.nextNode();
+    while (node) {
+      const el = node as Element;
+      if (
+        matchesModalDiscoveryHint(el, body, inShadow) &&
+        isHTMLElementInWindow(el, win) &&
+        !seen.has(el)
+      ) {
+        seen.add(el);
+        out.push(el);
+      }
+      const sr = getShadowRoot(el);
+      if (sr) walk(sr, true);
+      node = walker.nextNode();
+    }
+  };
+
+  walk(doc, false);
+  return out;
+}
+
+function findFrontModalCandidates(win: Window, cache?: DomQueryCache): ModalCandidate[] {
   try {
     const doc = win.document;
     if (!doc || typeof doc.querySelectorAll !== 'function') return [];
@@ -121,39 +199,19 @@ function findFrontModalCandidates(win: Window): ModalCandidate[] {
     // Class/id markers are discovery hints only. Qualification below uses
     // top-layer truth, explicit dialog semantics, or a verified full-viewport
     // scrim with a real surface.
-    const positionedCandidates = Array.from(
-      doc.querySelectorAll(
-        'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover], [class*="modal"], [class*="dialog"], [class*="backdrop"], [class*="overlay"], [class*="mask"], [id*="modal"], [id*="dialog"], [id*="overlay"], [style*="fixed"], [style*="absolute"], body > *',
-      ),
-    ) as HTMLElement[];
-    const seenPositionedCandidates = new Set<HTMLElement>(positionedCandidates);
-
-    try {
-      const shadowCandidates = querySelectorAllDeep(
-        'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [popover], [class*="modal"], [class*="dialog"], [class*="backdrop"], [class*="overlay"], [class*="mask"]',
-        doc,
-      );
-      for (const sc of shadowCandidates) {
-        if (isHTMLElementInWindow(sc, win) && !seenPositionedCandidates.has(sc)) {
-          seenPositionedCandidates.add(sc);
-          positionedCandidates.push(sc);
-        }
-      }
-    } catch {}
+    const positionedCandidates = collectModalCandidatesFast(doc, win);
 
     const candidates: ModalCandidate[] = [];
     const styles = new WeakMap<Element, CSSStyleDeclaration>();
+    const positionedAncestorMemo = new WeakMap<Element, boolean>();
     const canHitTest = hasUsableHitTest(doc, vpWidth, vpHeight);
 
     for (const d of positionedCandidates) {
-      if (!d || isLikelyNonOverlayLeaf(d) || isElementHiddenInComposedTree(d, win)) continue;
-      let style: CSSStyleDeclaration;
-      try {
-        style = win.getComputedStyle(d);
-        styles.set(d, style);
-      } catch {
+      if (!d || isLikelyNonOverlayLeaf(d) || isElementHiddenInComposedTree(d, win, { cache }))
         continue;
-      }
+      const style = getCachedComputedStyle(d, win, cache);
+      if (!style) continue;
+      styles.set(d, style);
       if (
         style.display === 'none' ||
         style.visibility === 'hidden' ||
@@ -167,7 +225,7 @@ function findFrontModalCandidates(win: Window): ModalCandidate[] {
         pos === 'fixed' ||
         pos === 'absolute' ||
         pos === 'sticky' ||
-        hasPositionedOverlayAncestor(d, win);
+        hasPositionedOverlayAncestor(d, win, cache, positionedAncestorMemo);
       const tag = d.tagName.toLowerCase();
       const role = (d.getAttribute('role') || '').toLowerCase();
       const ariaModal = (d.getAttribute('aria-modal') || '').toLowerCase();
@@ -200,7 +258,7 @@ function findFrontModalCandidates(win: Window): ModalCandidate[] {
       const isExplicitModal = explicitModalSemantics || isNativeModalDialog;
       if (!isTopLayer && !isPositioned && !isNativeOpenDialog) continue;
 
-      const rect = d.getBoundingClientRect();
+      const rect = getCachedBoundingClientRect(d, cache);
       const ix = Math.max(0, Math.min(rect.right, vpWidth) - Math.max(rect.left, 0));
       const iy = Math.max(0, Math.min(rect.bottom, vpHeight) - Math.max(rect.top, 0));
       const cov = vpArea > 0 ? (ix * iy) / vpArea : 0;
@@ -961,35 +1019,59 @@ function isSecondaryScrollChrome(el: HTMLElement, win: Window): boolean {
   return false;
 }
 
-function scrollContainersInRoots(roots: Element[], win: Window): HTMLElement[] {
+function scrollContainersInRoots(
+  roots: Element[],
+  win: Window,
+  cache?: DomQueryCache,
+): HTMLElement[] {
   const found: HTMLElement[] = [];
   const seen = new Set<HTMLElement>();
-  for (const root of roots) {
-    const all = [
-      ...(isHTMLElementInWindow(root, win) ? [root] : []),
-      ...querySelectorAllDeep('*', root),
-    ];
-    for (const el of all) {
-      if (!isHTMLElementInWindow(el, win) || seen.has(el)) continue;
-      if (el === win.document.body || el === win.document.documentElement) continue;
-      const tag = (el.tagName || '').toLowerCase();
-      if (NON_SCROLL_CONTAINER_TAGS.has(tag)) continue;
-      // Vertical scroll containers must actually scroll vertically. A wide table
-      // that only overflows horizontally (overflow-x: auto) must not be counted
-      // as the page's vertical scroll container.
-      if (!(el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 2)) continue;
-      let style: CSSStyleDeclaration;
-      try {
-        style = win.getComputedStyle(el);
-      } catch {
-        // Inaccessible stylesheets must not make observation fail open.
-        continue;
-      }
-      if (!/(auto|scroll|overlay)/.test(style.overflowY)) continue;
-      if (isElementHiddenInComposedTree(el, win)) continue;
-      seen.add(el);
-      found.push(el);
+  const doc = win.document;
+
+  const inspectElement = (el: Element) => {
+    if (!isHTMLElementInWindow(el, win) || seen.has(el)) return;
+    if (el === doc.body || el === doc.documentElement) return;
+    const tag = (el.tagName || '').toLowerCase();
+    if (NON_SCROLL_CONTAINER_TAGS.has(tag)) return;
+    // Vertical scroll containers must actually scroll vertically. A wide table
+    // that only overflows horizontally (overflow-x: auto) must not be counted
+    // as the page's vertical scroll container.
+    if (!(el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 2)) return;
+    const style = getCachedComputedStyle(el, win, cache);
+    if (!style || !/(auto|scroll|overlay)/.test(style.overflowY)) return;
+    if (isElementHiddenInComposedTree(el, win, { cache })) return;
+    seen.add(el);
+    found.push(el);
+  };
+
+  const walkRoot = (rootNode: Node) => {
+    if (rootNode.nodeType === 1) {
+      const rootEl = rootNode as Element;
+      inspectElement(rootEl);
+      const rootShadow = getShadowRoot(rootEl);
+      if (rootShadow) walkRoot(rootShadow);
     }
+    if (typeof doc.createTreeWalker !== 'function') {
+      if (rootNode instanceof Element || rootNode instanceof ShadowRoot) {
+        for (const el of querySelectorAllDeep('*', rootNode)) {
+          inspectElement(el);
+        }
+      }
+      return;
+    }
+    const walker = doc.createTreeWalker(rootNode, 1 /* NodeFilter.SHOW_ELEMENT */);
+    let node: Node | null = walker.nextNode();
+    while (node) {
+      const el = node as Element;
+      inspectElement(el);
+      const sr = getShadowRoot(el);
+      if (sr) walkRoot(sr);
+      node = walker.nextNode();
+    }
+  };
+
+  for (const root of roots) {
+    walkRoot(root);
   }
   return found;
 }
@@ -1087,9 +1169,10 @@ export function buildScopedScrollInfo(
 
 export function computeInteractionScope(
   win: Window = window,
-  options?: { explicitScope?: boolean; includeScrollContainers?: boolean },
+  options?: { explicitScope?: boolean; includeScrollContainers?: boolean; cache?: DomQueryCache },
 ): InteractionScopeInfo {
-  const candidates = findFrontModalCandidates(win);
+  const cache = options?.cache ?? createDomQueryCache();
+  const candidates = findFrontModalCandidates(win, cache);
   const blocker = candidates.length === 1 ? describeModalCandidate(candidates[0], win) : null;
   const modalAmbiguous = candidates.length > 1;
   const focusTrapped = candidates.length > 0;
@@ -1131,7 +1214,7 @@ export function computeInteractionScope(
     modalElement,
     roots,
     scrollContainers:
-      options?.includeScrollContainers === false ? [] : scrollContainersInRoots(roots, win),
+      options?.includeScrollContainers === false ? [] : scrollContainersInRoots(roots, win, cache),
   };
 }
 

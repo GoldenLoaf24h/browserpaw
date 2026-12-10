@@ -1,4 +1,100 @@
-import { composedClosest } from './composed-dom';
+import { composedParent } from './composed-dom';
+
+const SVG_ELEMENT_TAGS = new Set([
+  'svg',
+  'path',
+  'g',
+  'rect',
+  'circle',
+  'line',
+  'polygon',
+  'polyline',
+  'ellipse',
+  'text',
+  'tspan',
+  'use',
+  'image',
+]);
+
+const SVG_NON_INTERACTIVE_TAGS = new Set([
+  'defs',
+  'clippath',
+  'mask',
+  'pattern',
+  'lineargradient',
+  'radialgradient',
+  'filter',
+  'metadata',
+  'style',
+  'title',
+  'desc',
+]);
+
+const SVG_INTERACTIVE_ROLES = new Set(['button', 'link', 'checkbox', 'menuitem', 'tab', 'switch']);
+
+const STANDARD_HTML_NON_SVG_TAGS = new Set([
+  'div',
+  'span',
+  'p',
+  'a',
+  'button',
+  'input',
+  'textarea',
+  'select',
+  'option',
+  'label',
+  'form',
+  'ul',
+  'ol',
+  'li',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'td',
+  'th',
+  'section',
+  'article',
+  'main',
+  'nav',
+  'header',
+  'footer',
+  'aside',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'img',
+  'figure',
+  'figcaption',
+  'strong',
+  'em',
+  'b',
+  'i',
+  'small',
+  'br',
+  'hr',
+]);
+
+function hasSvgAncestorFast(el: Element): boolean {
+  for (let cur = composedParent(el); cur; cur = composedParent(cur)) {
+    const t = cur.tagName;
+    if (t === 'svg' || t === 'SVG') return true;
+  }
+  return false;
+}
+
+function hasSearchAncestorFast(el: Element): boolean {
+  for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
+    if (cur.getAttribute('role') === 'search') return true;
+    const cls = cur.classList;
+    if (cls && (cls.contains('search-box') || cls.contains('search-form'))) return true;
+  }
+  return false;
+}
 
 /**
  * Whitelist check for interactive SVG nodes (e.g. icons, clickable vectors).
@@ -13,21 +109,16 @@ export function isInteractiveSvgNode(
     return false;
   const tag = (el.tagName || '').toLowerCase();
   const isSvg =
-    tag === 'svg' ||
-    /^(path|g|rect|circle|line|polygon|polyline|ellipse|text|tspan|use|image)$/i.test(tag) ||
+    SVG_ELEMENT_TAGS.has(tag) ||
     el.namespaceURI === 'http://www.w3.org/2000/svg' ||
-    Boolean(composedClosest(el, 'svg'));
+    (!STANDARD_HTML_NON_SVG_TAGS.has(tag) && hasSvgAncestorFast(el));
   if (!isSvg) return false;
 
-  if (
-    /^(defs|clippath|mask|pattern|lineargradient|radialgradient|filter|metadata|style|title|desc)$/i.test(
-      tag,
-    )
-  ) {
+  if (SVG_NON_INTERACTIVE_TAGS.has(tag)) {
     return false;
   }
   const role = el.getAttribute?.('role')?.toLowerCase();
-  if (role && /^(button|link|checkbox|menuitem|tab|switch)$/.test(role)) return true;
+  if (role && SVG_INTERACTIVE_ROLES.has(role)) return true;
   if (
     el.hasAttribute?.('onclick') ||
     el.hasAttribute?.('onmousedown') ||
@@ -107,17 +198,18 @@ export function detectEditorSemantics(el: Element): {
   // 1. Search Box Detection
   const isSearchType = tag === 'input' && type === 'search';
   const isSearchRole = role === 'searchbox' || role === 'search';
-  const hasSearchAncestor = Boolean(
-    composedClosest(el, '[role="search"], form[role="search"], .search-box, .search-form'),
-  );
-  const matchesSearchText = /(search|query|find|sousuo|搜索|查找)/i.test(
-    `${id} ${name} ${ariaLabel} ${placeholder} ${dataTestId}`,
-  );
+  const matchesSearchText =
+    !isSearchType &&
+    !isSearchRole &&
+    !isContentEditable &&
+    /(search|query|find|sousuo|搜索|查找)/i.test(
+      `${id} ${name} ${ariaLabel} ${placeholder} ${dataTestId}`,
+    );
 
   const isSearch =
     isSearchType ||
     isSearchRole ||
-    (!isContentEditable && matchesSearchText && (tag === 'input' || hasSearchAncestor));
+    (matchesSearchText && (tag === 'input' || hasSearchAncestorFast(el)));
 
   if (isSearch) {
     return { isComposer: false, isEditor: false, isSearch: true };

@@ -97,23 +97,20 @@ export async function readFastDOM(
   const subFrames = snapRes.filter(
     (r) => r !== mainFrame && r.result && !(r.result as any).isErrorPage,
   );
-  const seenIndices = new Set<number>();
+  const elementsByIndex = new Map<number, any>();
   const snapshotElements: any[] = [];
 
   const processActionsToElements = (actions: any[], frameId: number) => {
     for (const a of actions) {
       if (!/^e\d+$/.test(a.id)) continue;
       const index = Number(a.id.slice(1));
-      if (seenIndices.has(index)) {
-        if (a.kind === 'fill' && a.value) {
-          const existing = snapshotElements.find((e) => e.index === index);
-          if (existing && existing.attributes) {
-            existing.attributes.value = a.value;
-          }
+      const existing = elementsByIndex.get(index);
+      if (existing) {
+        if (a.kind === 'fill' && a.value && existing.attributes) {
+          existing.attributes.value = a.value;
         }
         continue;
       }
-      seenIndices.add(index);
       const actionText = a.label || a.name || '';
       const rect = a.rect
         ? {
@@ -123,7 +120,7 @@ export async function readFastDOM(
             height: a.rect.h ?? a.rect.height ?? 0,
           }
         : { x: 0, y: 0, width: 0, height: 0 };
-      snapshotElements.push({
+      const entry = {
         index,
         tagName: a.role || a.kind || 'element',
         isInteractive: true,
@@ -155,7 +152,9 @@ export async function readFastDOM(
         text: actionText,
         value: a.kind === 'fill' ? a.value : a.current_value,
         rect,
-      });
+      };
+      elementsByIndex.set(index, entry);
+      snapshotElements.push(entry);
     }
   };
 
@@ -166,7 +165,7 @@ export async function readFastDOM(
 
   const mergeStructuralElements = (elements: IndexedElement[], frameId: number) => {
     for (const element of elements) {
-      const existing = snapshotElements.find((candidate) => candidate.index === element.index);
+      const existing = elementsByIndex.get(element.index);
       if (existing) {
         existing.role = element.role || existing.role;
         existing.attributes = {
@@ -177,14 +176,16 @@ export async function readFastDOM(
         if (!existing.text && element.text) existing.text = element.text;
         continue;
       }
-      snapshotElements.push({
+      const added = {
         ...element,
         frameId: frameId !== 0 ? frameId : undefined,
         attributes: {
           ...element.attributes,
           ...(frameId !== 0 ? { frame: String(frameId) } : {}),
         },
-      });
+      };
+      elementsByIndex.set(element.index, added);
+      snapshotElements.push(added);
     }
   };
   mergeStructuralElements(fastData.structuralElements || [], mainFrame.frameId ?? 0);
@@ -278,7 +279,7 @@ export async function readFastDOM(
   const retainedActionIds = new Set([...selectedByFrame.values()].flat().map((a) => a.id));
   const pagedElements = snapshotElements
     .filter((e) => retainedElementIds.has(e.index))
-    .sort((a, b) => observationPriority(b) - observationPriority(a));
+    .sort((a, b) => (priorities.get(b.index) ?? 0) - (priorities.get(a.index) ?? 0));
 
   const coverage = await describeFrameCoverage(tab.id, snapRes);
   const snapshot = snapshotCacheManager.setSnapshot(tab.id, {

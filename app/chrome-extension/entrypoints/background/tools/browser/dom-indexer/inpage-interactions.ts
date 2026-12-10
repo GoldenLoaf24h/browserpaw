@@ -1179,7 +1179,7 @@ function nativeChoiceActivationTarget(
   const view = el.ownerDocument.defaultView || window;
   const labels = getNativeChoiceLabels(el, view);
   if (labels.length > 0) {
-    const scope = computeInteractionScope(view);
+    const scope = computeInteractionScope(view, { includeScrollContainers: false });
     const scopedLabels = scope.focusTrapped
       ? labels.filter((label) =>
           scope.roots.some((root) => composedContains(root, el) && composedContains(root, label)),

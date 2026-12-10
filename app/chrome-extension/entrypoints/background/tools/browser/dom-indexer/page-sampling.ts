@@ -1,6 +1,11 @@
 import type { PageAsset } from 'chrome-mcp-shared';
 import { describeAssetSource } from './asset-source';
-import { composedChildren, composedClosest, extractComposedVisibleText } from './composed-dom';
+import {
+  composedChildren,
+  composedClosest,
+  composedParent,
+  extractComposedVisibleText,
+} from './composed-dom';
 import {
   createDomQueryCache,
   getCachedBoundingClientRect,
@@ -208,25 +213,27 @@ function interactiveControlSignature(root: Element): string {
   return signatures.sort().join(';');
 }
 
+const PROTECTED_LANDMARK_SELECTOR =
+  'header, nav, footer, [role="navigation"], [role="banner"], [role="contentinfo"], [role="search"], dialog';
+
+function isProtectedLandmarkNode(element: Element): boolean {
+  const tag = (element.tagName || '').toLowerCase();
+  if (tag === 'header' || tag === 'nav' || tag === 'footer' || tag === 'dialog') return true;
+  const role = (element.getAttribute('role') || '').toLowerCase();
+  return role === 'navigation' || role === 'banner' || role === 'contentinfo' || role === 'search';
+}
+
 function isProtectedFromVirtualization(
   element: Element,
-  focused: Element | null,
-  contains: PageSamplingOptions['composedContains'],
+  focusedAncestors: Set<Element>,
+  insideProtectedLandmark: boolean,
   domCache?: DomQueryCache,
 ): boolean {
-  if (contains(element, focused)) return true;
+  if (insideProtectedLandmark || focusedAncestors.has(element)) return true;
   const tag = (element.tagName || '').toLowerCase();
   if (VIRTUALIZATION_PROTECTED_TAGS.has(tag)) return true;
   const role = (element.getAttribute('role') || '').toLowerCase();
   if (VIRTUALIZATION_PROTECTED_ROLES.has(role)) {
-    return true;
-  }
-  if (
-    composedClosest(
-      element,
-      'header, nav, footer, [role="navigation"], [role="banner"], [role="contentinfo"], [role="search"], dialog',
-    )
-  ) {
     return true;
   }
   const position = getCachedComputedStyle(element, window, domCache)?.position;
@@ -234,7 +241,7 @@ function isProtectedFromVirtualization(
   return false;
 }
 
-function childSignature(element: Element): string {
+function structuralChildSignature(element: Element): string {
   const tag = (element.tagName || '').toLowerCase();
   let classSignature = '';
   const rawClass =
@@ -257,11 +264,9 @@ function childSignature(element: Element): string {
   const role = element.getAttribute('role');
   const testId = element.getAttribute('data-testid')?.replace(/[-_]\d+$/, '');
   const testIdPart = testId ? `[data-testid*="${testId}"]` : '';
-  const structural = role
+  return role
     ? `${tag}${classSignature}${testIdPart}[role="${role}"]`
     : `${tag}${classSignature}${testIdPart}`;
-  const actions = interactiveControlSignature(element);
-  return actions ? `${structural}|actions:${actions}` : structural;
 }
 
 export function samplePage(options: PageSamplingOptions): PageSamplingResult {
@@ -275,6 +280,22 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
   let assetSequence = 0;
   let virtualizedCount = 0;
   const visited = new Set<Element>();
+  const actionSigCache = new WeakMap<Element, string>();
+  const focusedAncestors = new Set<Element>();
+  for (
+    let cur: Element | null = options.focusForVirtualization;
+    cur && !focusedAncestors.has(cur);
+    cur = composedParent(cur)
+  ) {
+    focusedAncestors.add(cur);
+  }
+  const getCachedActionSignature = (el: Element): string => {
+    const cached = actionSigCache.get(el);
+    if (cached !== undefined) return cached;
+    const sig = interactiveControlSignature(el);
+    actionSigCache.set(el, sig);
+    return sig;
+  };
 
   const pushAsset = (
     kind: PageAsset['kind'],
@@ -313,6 +334,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
     propagatingParentRect?: DOMRect | null,
     parentHasPointer = false,
     insideShadow = false,
+    insideProtectedLandmark = false,
   ) {
     if (!node || visited.has(node)) return;
     if (options.isExcluded(node, false)) return;
@@ -325,7 +347,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
       const nextPointer = style?.cursor === 'pointer' || parentHasPointer;
       for (const child of composedChildren(node)) {
         const childInShadow = insideShadow || child.getRootNode?.()?.nodeType === 11;
-        traverse(child, propagatingParentRect, nextPointer, childInShadow);
+        traverse(child, propagatingParentRect, nextPointer, childInShadow, insideProtectedLandmark);
       }
       return;
     }
@@ -543,9 +565,10 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
         ? rect
         : propagatingParentRect;
     const nextPointer = currentHasPointer || parentHasPointer;
+    const nextProtectedLandmark = insideProtectedLandmark || isProtectedLandmarkNode(node);
     let childrenToTraverse = rawChildren;
 
-    if (options.shouldVirtualize && rawChildren.length >= 4) {
+    if (options.shouldVirtualize && !nextProtectedLandmark && rawChildren.length >= 4) {
       let containerRect: DOMRect | null = null;
       try {
         const inlineStyle = (node as HTMLElement).style;
@@ -555,29 +578,27 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
         }
       } catch {}
 
-      const groups = new Map<string, Element[]>();
+      // Phase 1: O(1) structural grouping without walking subtrees.
+      const structuralGroups = new Map<string, Element[]>();
       for (const child of rawChildren) {
-        const signature = childSignature(child);
-        const group = groups.get(signature) || [];
-        group.push(child);
-        groups.set(signature, group);
+        const structural = structuralChildSignature(child);
+        const group = structuralGroups.get(structural);
+        if (group) group.push(child);
+        else structuralGroups.set(structural, [child]);
       }
 
       const folded = new Set<Element>();
-      for (const [signature, items] of groups) {
-        if (items.length < 4) continue;
-        const visible: Element[] = [];
-        const offscreen: Element[] = [];
-        for (const item of items) {
+      for (const [structural, structuralItems] of structuralGroups) {
+        if (structuralItems.length < 4) continue;
+
+        // Pre-check viewport/protection on the structural group before running expensive subtree action signatures.
+        const offscreenFlags = new WeakMap<Element, boolean>();
+        let candidateOffscreenCount = 0;
+        for (const item of structuralItems) {
           if (
-            isProtectedFromVirtualization(
-              item,
-              options.focusForVirtualization,
-              options.composedContains,
-              domCache,
-            )
+            isProtectedFromVirtualization(item, focusedAncestors, nextProtectedLandmark, domCache)
           ) {
-            visible.push(item);
+            offscreenFlags.set(item, false);
             continue;
           }
           const childRect = getCachedBoundingClientRect(item, domCache);
@@ -593,46 +614,71 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
             childRect.top <= options.winHeight + 100 &&
             childRect.right >= 0 &&
             childRect.left <= options.winWidth;
-          (inViewport ? visible : offscreen).push(item);
+          const isOffscreen = !inViewport;
+          offscreenFlags.set(item, isOffscreen);
+          if (isOffscreen) candidateOffscreenCount++;
         }
-        if (offscreen.length < 3) continue;
-        const foldedItems = offscreen.slice(1);
-        for (const item of foldedItems) folded.add(item);
-        virtualizedCount += foldedItems.length;
-        const parentTag = (node.tagName || '').toLowerCase();
-        const parentId = node.id ? `#${node.id}` : '';
-        const parentClass =
-          typeof node.className === 'string' && node.className.trim()
-            ? `.${node.className.trim().split(/\s+/)[0]}`
-            : '';
-        virtualizedSummary.push({
-          selector: `${parentTag}${parentId || parentClass} > ${signature}`,
-          count: foldedItems.length,
-        });
-        const markerRect = getCachedBoundingClientRect(offscreen[0], domCache);
-        candidates.push({
-          node: items[0],
-          tag: 'virtual_marker',
-          rect: {
-            x: markerRect.x,
-            y: markerRect.y,
-            top: markerRect.top,
-            bottom: markerRect.bottom,
-            left: markerRect.left,
-            right: markerRect.right,
-            width: markerRect.width,
-            height: markerRect.height,
-          } as DOMRect,
-          isFile: false,
-          isInteractive: false,
-          ...({
-            isVirtualMarker: true,
-            virtualCount: foldedItems.length,
-            virtualSig: signature,
-          } as any),
-        });
+        if (candidateOffscreenCount < 3) continue;
+
+        // Phase 2: refine only qualifying structural groups by memoized interactive control signature.
+        const refinedGroups = new Map<string, Element[]>();
+        for (const item of structuralItems) {
+          const actions = getCachedActionSignature(item);
+          const signature = actions ? `${structural}|actions:${actions}` : structural;
+          const group = refinedGroups.get(signature);
+          if (group) group.push(item);
+          else refinedGroups.set(signature, [item]);
+        }
+
+        for (const [signature, items] of refinedGroups) {
+          if (items.length < 4) continue;
+          const offscreen: Element[] = [];
+          for (const item of items) {
+            if (offscreenFlags.get(item)) {
+              offscreen.push(item);
+            }
+          }
+          if (offscreen.length < 3) continue;
+          const foldedItems = offscreen.slice(1);
+          for (const item of foldedItems) folded.add(item);
+          virtualizedCount += foldedItems.length;
+          const parentTag = (node.tagName || '').toLowerCase();
+          const parentId = node.id ? `#${node.id}` : '';
+          const parentClass =
+            typeof node.className === 'string' && node.className.trim()
+              ? `.${node.className.trim().split(/\s+/)[0]}`
+              : '';
+          virtualizedSummary.push({
+            selector: `${parentTag}${parentId || parentClass} > ${signature}`,
+            count: foldedItems.length,
+          });
+          const markerRect = getCachedBoundingClientRect(offscreen[0], domCache);
+          candidates.push({
+            node: items[0],
+            tag: 'virtual_marker',
+            rect: {
+              x: markerRect.x,
+              y: markerRect.y,
+              top: markerRect.top,
+              bottom: markerRect.bottom,
+              left: markerRect.left,
+              right: markerRect.right,
+              width: markerRect.width,
+              height: markerRect.height,
+            } as DOMRect,
+            isFile: false,
+            isInteractive: false,
+            ...({
+              isVirtualMarker: true,
+              virtualCount: foldedItems.length,
+              virtualSig: signature,
+            } as any),
+          });
+        }
       }
-      childrenToTraverse = rawChildren.filter((child) => !folded.has(child));
+      if (folded.size > 0) {
+        childrenToTraverse = rawChildren.filter((child) => !folded.has(child));
+      }
     }
 
     for (const child of childrenToTraverse) {
@@ -640,14 +686,15 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
         Boolean(shadowRoot) ||
         child.getRootNode?.()?.nodeType === 11 ||
         (effectiveInShadow && !isSlot);
-      traverse(child, nextPropagatingRect, nextPointer, childInShadow);
+      traverse(child, nextPropagatingRect, nextPointer, childInShadow, nextProtectedLandmark);
     }
   }
 
   for (const root of options.roots) {
     if (!options.isExcluded(root, true)) {
       const rootInShadow = root.getRootNode?.()?.nodeType === 11;
-      traverse(root, null, false, rootInShadow);
+      const rootProtected = Boolean(composedClosest(root, PROTECTED_LANDMARK_SELECTOR));
+      traverse(root, null, false, rootInShadow, rootProtected);
     }
   }
 
