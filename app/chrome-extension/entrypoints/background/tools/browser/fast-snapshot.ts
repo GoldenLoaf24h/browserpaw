@@ -6,6 +6,7 @@ import {
   composedContains,
   composedParent,
   getShadowRoot,
+  isElementHiddenInComposedTree,
 } from './dom-indexer/composed-dom';
 import { getDeepActiveElement } from './dom-indexer/composed-focus';
 import { querySelectorAllDeep } from './dom-indexer/deep-query';
@@ -26,7 +27,11 @@ import {
 } from './dom-indexer/index-state';
 import { computeSemanticSignatures } from './dom-indexer/semantic-refs';
 import { buildScopedScrollInfo, computeInteractionScope } from './dom-indexer/modal-scope';
-import { createDomQueryCache } from './dom-indexer/dom-cache';
+import {
+  createDomQueryCache,
+  getCachedBoundingClientRect,
+  type DomQueryCache,
+} from './dom-indexer/dom-cache';
 import {
   deepElementFromPoint,
   getNativeChoiceLabels,
@@ -271,10 +276,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
 
     const safe = (e: any): boolean => !['password', 'file', 'hidden'].includes(e.type);
 
-    const hiddenByAncestorMemo = new WeakMap<Element, boolean>();
-    const hiddenByAncestor = (element: Element): boolean => {
-      const cached = hiddenByAncestorMemo.get(element);
-      if (cached !== undefined) return cached;
+    const hiddenByAncestor = (element: Element, memo?: WeakMap<Element, boolean>): boolean => {
       const path: Element[] = [];
       const seen = new Set<Element>();
       let hidden = false;
@@ -283,7 +285,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
         node && !seen.has(node);
         node = composedParent(node)
       ) {
-        const nodeCached = hiddenByAncestorMemo.get(node);
+        const nodeCached = memo?.get(node);
         if (nodeCached !== undefined) {
           hidden = nodeCached;
           break;
@@ -299,67 +301,29 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
           break;
         }
       }
-      for (const node of path) hiddenByAncestorMemo.set(node, hidden);
+      if (memo) for (const node of path) memo.set(node, hidden);
       return hidden;
     };
 
-    const styleHiddenAncestorMemo = new WeakMap<Element, boolean>();
-    const isStyleHiddenByAncestor = (element: Element): boolean => {
-      const cached = styleHiddenAncestorMemo.get(element);
-      if (cached !== undefined) return cached;
-      const path: Element[] = [];
-      const seen = new Set<Element>();
-      let hidden = false;
-      for (
-        let current: Element | null = element;
-        current && !seen.has(current);
-        current = composedParent(current)
-      ) {
-        const nodeCached = styleHiddenAncestorMemo.get(current);
-        if (nodeCached !== undefined) {
-          hidden = nodeCached;
-          break;
+    const hiddenByAncestorMemo = new WeakMap<Element, boolean>();
+    const checkVisible = (element: Element, metrics?: DomQueryCache): boolean => {
+      if (!getNativeChoiceLabels(element, window, metrics).length) {
+        if (!options?.legacyVisibility && typeof element.checkVisibility === 'function') {
+          if (hiddenByAncestor(element, metrics && hiddenByAncestorMemo)) return false;
+          return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
         }
-        seen.add(current);
-        path.push(current);
-        const style = getCachedComputedStyle(current);
-        if (
-          style.display === 'none' ||
-          style.visibility === 'hidden' ||
-          parseFloat(style.opacity || '1') === 0
-        ) {
-          hidden = true;
-          break;
-        }
+        if (isElementHiddenInComposedTree(element, window, { cache: metrics })) return false;
       }
-      for (const node of path) styleHiddenAncestorMemo.set(node, hidden);
-      return hidden;
+      const rect = getCachedBoundingClientRect(element, metrics);
+      return rect.width > 0 && rect.height > 0;
     };
 
     const visibleMemo = new WeakMap<Element, boolean>();
-    const visible = (e: Element | null): boolean => {
-      if (!e) return false;
-      const cached = visibleMemo.get(e);
+    const visible = (element: Element): boolean => {
+      const cached = visibleMemo.get(element);
       if (cached !== undefined) return cached;
-      let result: boolean;
-      if (hiddenByAncestor(e)) {
-        result = false;
-      } else if (getNativeChoiceLabels(e, window).length > 0) {
-        const rect = getCachedBoundingRect(e);
-        result = rect.width > 0 && rect.height > 0;
-      } else if (options?.legacyVisibility || typeof (e as any).checkVisibility !== 'function') {
-        if (isStyleHiddenByAncestor(e)) {
-          result = false;
-        } else {
-          const r = getCachedBoundingRect(e);
-          result = r.width > 0 && r.height > 0;
-        }
-      } else {
-        result = Boolean(
-          (e as any).checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }),
-        );
-      }
-      visibleMemo.set(e, result);
+      const result = checkVisible(element, scopeDomCache);
+      visibleMemo.set(element, result);
       return result;
     };
 
@@ -421,18 +385,6 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       'listbox',
     ];
 
-    const candidateRoleSet = new Set([
-      ...roles,
-      'table',
-      'grid',
-      'row',
-      'cell',
-      'gridcell',
-      'columnheader',
-      'rowheader',
-      'alert',
-      'status',
-    ]);
     const candidateTagSet = new Set([
       'BUTTON',
       'INPUT',
@@ -454,16 +406,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       'columnheader',
       'rowheader',
     ]);
-    const actionRoleSet = new Set([
-      ...roles,
-      'table',
-      'grid',
-      'row',
-      'cell',
-      'gridcell',
-      'columnheader',
-      'rowheader',
-    ]);
+    const actionRoleSet = new Set([...roles, ...tableStructuralRoleSet]);
     const isActionElement = (el: Element): boolean => {
       const tag = el.tagName;
       if (candidateTagSet.has(tag)) return true;
@@ -497,34 +440,8 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       return role === 'alert' || role === 'status' || (live !== '' && live !== 'off');
     };
 
-    const disabledFieldsetByRoot = new WeakMap<Node, boolean>();
-    const hasDisabledFieldsetInRoot = (el: Element): boolean => {
-      const root = el.getRootNode?.() ?? document;
-      const cached = disabledFieldsetByRoot.get(root);
-      if (cached !== undefined) return cached;
-      let found = false;
-      try {
-        found = Boolean(
-          typeof (root as ParentNode).querySelector === 'function' &&
-          (root as ParentNode).querySelector('fieldset[disabled]'),
-        );
-      } catch {
-        found = false;
-      }
-      disabledFieldsetByRoot.set(root, found);
-      return found;
-    };
-    const isDisabledElement = (el: Element): boolean => {
-      if ((el as HTMLButtonElement).disabled === true) return true;
-      if (hasDisabledFieldsetInRoot(el) && typeof el.matches === 'function') {
-        try {
-          return el.matches(':disabled');
-        } catch {
-          return false;
-        }
-      }
-      return false;
-    };
+    const isDisabledElement = (element: Element): boolean =>
+      (element as HTMLButtonElement).disabled === true || element.matches(':disabled');
 
     cache.pageKey = () => {
       const controls: Element[] = [];
@@ -568,7 +485,6 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       ];
     };
 
-    const closestGuardContainerMemo = new WeakMap<Element, Element | null>();
     const isGuardScopeContainer = (el: Element): boolean => {
       const tag = el.tagName;
       if (tag === 'FORM' || tag === 'DIALOG' || tag === 'ARTICLE' || tag === 'LI' || tag === 'TR') {
@@ -577,14 +493,15 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       const role = el.getAttribute('role');
       return role === 'dialog' || role === 'row';
     };
-    const closestGuardContainer = (element: Element): Element | null => {
-      const cached = closestGuardContainerMemo.get(element);
-      if (cached !== undefined) return cached;
+    const guardScope = (
+      element: Element,
+      memo?: WeakMap<Element, Element | null>,
+    ): Element | null => {
       const path: Element[] = [];
       const seen = new Set<Element>();
       let found: Element | null = null;
       for (let cur: Element | null = element; cur && !seen.has(cur); cur = composedParent(cur)) {
-        const curCached = closestGuardContainerMemo.get(cur);
+        const curCached = memo?.get(cur);
         if (curCached !== undefined) {
           found = curCached;
           break;
@@ -596,20 +513,15 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
         }
         path.push(cur);
       }
-      for (const node of path) closestGuardContainerMemo.set(node, found);
-      if (found) closestGuardContainerMemo.set(found, found);
-      return found;
+      if (memo) {
+        for (const node of path) memo.set(node, found);
+        if (found) memo.set(found, found);
+      }
+      return found || element.parentElement;
     };
-    const guardScope = (element: Element): Element | null =>
-      closestGuardContainer(element) || element.parentElement;
-    const scopeTextMemo = new WeakMap<Element, string>();
     const scopeText = (scope: Element | null): string => {
       if (!scope || scope === document.body || scope === document.documentElement) return '';
-      const cached = scopeTextMemo.get(scope);
-      if (cached !== undefined) return cached;
-      const text = (scope as HTMLElement).innerText?.slice(0, 100) ?? '';
-      scopeTextMemo.set(scope, text);
-      return text;
+      return (scope as HTMLElement).innerText?.slice(0, 100) ?? '';
     };
     const buildGuard = (
       element: Element,
@@ -636,7 +548,10 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       ];
     };
     cache.guard = (element) =>
-      element?.isConnected && visible(element) && safe(element)
+      element?.isConnected &&
+      safe(element) &&
+      checkVisible(element) &&
+      !composedClosest(element, '[aria-disabled="true"]')
         ? buildGuard(element, getRole(element), name(element), scopeText(guardScope(element)))
         : null;
 
@@ -854,18 +769,18 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       ) {
         return true;
       }
-      if (el.hasAttribute('hidden') || (el as HTMLElement).hidden === true) {
-        const style = getCachedComputedStyle(el);
-        if (style.display === 'none') return true;
-      }
-      const inlineDisplay = (el as HTMLElement).style?.display;
-      if (inlineDisplay === 'none') return true;
       // Only prune opacity:0 on container elements; leaf inputs (e.g. proxy checkboxes/radios
       // with opacity:0 paired with a visible <label>) are handled by visible().
       const isContainer = el.childElementCount > 0 || Boolean(getShadowRoot(el));
-      if (isContainer && (el as HTMLElement).style?.opacity === '0') return true;
-      if (excludeList.length > 0 && isExcluded(el)) return true;
-      if (options?.legacyVisibility || typeof (el as any).checkVisibility !== 'function') {
+      if (!mainOnlyFallback && excludeList.length > 0 && isExcluded(el)) return true;
+      const inlineStyle = (el as HTMLElement).style;
+      if (
+        el.hasAttribute('hidden') ||
+        inlineStyle?.display === 'none' ||
+        (isContainer && inlineStyle?.opacity === '0') ||
+        options?.legacyVisibility ||
+        typeof el.checkVisibility !== 'function'
+      ) {
         const style = getCachedComputedStyle(el);
         if (style.display === 'none' || (isContainer && parseFloat(style.opacity || '1') === 0)) {
           return true;
@@ -1339,6 +1254,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     });
     const page_key = cache.pageKey();
     const guards: Record<string | number, any> = {};
+    const closestGuardContainerMemo = new WeakMap<Element, Element | null>();
     const scopeSummaries = new WeakMap<Element, string>();
 
     for (const action of actions) {
@@ -1346,7 +1262,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       const element = findIndexedElement(action.node);
       const semantics = element ? actionNames.get(element) : undefined;
       if (!element || !semantics) continue;
-      const scope = guardScope(element);
+      const scope = guardScope(element, closestGuardContainerMemo);
       let contextText = '';
       if (scope) {
         contextText = scopeSummaries.get(scope) ?? scopeText(scope);

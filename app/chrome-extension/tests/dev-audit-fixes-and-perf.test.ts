@@ -70,6 +70,42 @@ describe('Dev audit fixes: in-page-engine caching, fastSnapshot cleanup, watchdo
   });
 
   describe('in-page-engine warm documentIds cache & recovery', () => {
+    const success = {
+      frameId: 0,
+      documentId: 'first',
+      result: {
+        engineType: 'object',
+        fnType: 'function',
+        singleTurn: true,
+        status: 'success',
+        value: true,
+      },
+    };
+    const unavailable = {
+      frameId: 1,
+      documentId: 'second',
+      result: { status: 'unavailable', engineType: 'undefined', fnType: 'undefined' },
+    };
+    it.each([
+      ['mixed', [success, unavailable]],
+      ['missing', [{ ...success, result: undefined }, unavailable]],
+      ['partial', [unavailable]],
+      ['duplicate', [success, { ...success, frameId: 1 }]],
+      ['empty', []],
+    ] as const)('rejects %s results without replaying the action', async (_scenario, results) => {
+      const target = { tabId: 62, documentIds: ['first', 'second'] };
+      tabDocumentNamespaces.set(target.tabId, new Set(target.documentIds));
+      const executeScript = vi.fn().mockResolvedValueOnce(results).mockResolvedValue([]);
+      (globalThis as any).chrome = {
+        tabs: { get: async () => ({ url: 'https://example.com/' }) },
+        scripting: { executeScript },
+      };
+      await expect(executeInPage(target, 'inPageFillIndex', [])).rejects.toThrow(/unavailable/);
+      const starts = executeScript.mock.calls.filter(([details]) => details.args?.length > 1);
+      expect(starts).toHaveLength(1);
+      expect(executeScript.mock.calls.some(([details]) => details.files)).toBe(false);
+    });
+
     it('reuses cached documentIds without re-injecting inpage-engine.js and retries once if isolated world was wiped', async () => {
       let bundleInjections = 0;
       let funcExecutions = 0;
@@ -106,6 +142,8 @@ describe('Dev audit fixes: in-page-engine caching, fastSnapshot cleanup, watchdo
                 }),
               );
             }
+            if (details.args?.length === 1) return [];
+            expect(details.args[4]).toBe(true);
             funcExecutions++;
             const docIds: string[] = details.target?.documentIds || ['doc-main'];
             if (wipedOnce) {
@@ -357,6 +395,15 @@ describe('Dev audit fixes: in-page-engine caching, fastSnapshot cleanup, watchdo
   });
 
   describe('Code review regression fixes', () => {
+    it('retains main-only fallback exceptions inside otherwise excluded subtrees', () => {
+      document.body.innerHTML =
+        '<nav><button>Menu</button><button data-testid="save">Save</button></nav>';
+      for (const button of document.querySelectorAll('button')) mockRect(button, 10, 10);
+      const snapshot = fastSnapshot({ mainOnly: true })!;
+      expect(snapshot.actions.map((action) => action.label)).toContain('Save');
+      expect(snapshot.actions.map((action) => action.label)).not.toContain('Menu');
+    });
+
     it('fastSnapshot preserves opacity:0 proxy checkboxes paired with a visible label', () => {
       document.body.innerHTML = `
         <label for="proxy-box"><span>Accept terms</span></label>

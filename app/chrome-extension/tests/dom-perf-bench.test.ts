@@ -297,5 +297,8 @@ describe('BrowserPaw Performance Benchmark', () => {
 
     expect(lastPruner?.indexedElements?.length).toBeGreaterThan(0);
     expect(lastFast?.actions?.length).toBeGreaterThan(0);
+    expect(coldInjections).toBe(frames.length);
+    expect(scriptFileInjections).toBe(0);
+    expect(totalExecuteScriptCalls).toBe(10 * frames.length);
   });
 });

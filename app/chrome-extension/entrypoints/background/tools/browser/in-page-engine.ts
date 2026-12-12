@@ -201,7 +201,7 @@ export async function executeInPage<R = any>(
     knownDocsForTab &&
     target.documentIds.every((documentId) => knownDocsForTab.has(documentId)),
   );
-  let isAlreadyInjected =
+  const isAlreadyInjected =
     typeof target.tabId === 'number' &&
     !target.allFrames &&
     (documentIdsAlreadyInjected ||
@@ -319,6 +319,8 @@ export async function executeInPage<R = any>(
   }
 
   let effectiveTarget: chrome.scripting.InjectionTarget = target;
+  const multipleTargets =
+    Boolean(target.allFrames) || (target.documentIds?.length ?? target.frameIds?.length ?? 0) > 1;
   let slot = `__MCP_CALL_${++callSequence}`;
 
   // 1) Evaluate entrypoint: Try Single-Turn Evaluation first.
@@ -430,7 +432,7 @@ export async function executeInPage<R = any>(
           };
         }
       },
-      args: [INPAGE_NAMESPACE, fnName, args, slotKey, Boolean(target.allFrames)],
+      args: [INPAGE_NAMESPACE, fnName, args, slotKey, multipleTargets],
     });
 
     startPromise
@@ -479,15 +481,22 @@ export async function executeInPage<R = any>(
   for (let startAttempt = 0; startAttempt < 2; startAttempt++) {
     const startOutcome = await runStartStep(slot);
     if (!startOutcome.ok) return startOutcome.errorPage;
-    startResults = startOutcome.results;
+    startResults = startOutcome.results ?? [];
+    if (target.documentIds?.length) {
+      const reported = new Set(startResults.map((frame) => frame.documentId));
+      if (
+        startResults.length !== target.documentIds.length ||
+        !target.documentIds.every((documentId) => reported.has(documentId))
+      ) {
+        cleanupSlot(slot, target);
+        throw new Error(`In-page engine ${fnName} unavailable in one or more target documents`);
+      }
+    }
 
-    const needsFallbackInject =
-      startAttempt === 0 &&
-      isAlreadyInjected &&
-      (startResults ?? []).some(
-        (r) => r?.result?.engineType !== 'object' || r?.result?.fnType !== 'function',
-      );
-    if (!needsFallbackInject) break;
+    const allUnavailable =
+      startResults.length > 0 &&
+      startResults.every((frame) => frame.result?.status === 'unavailable');
+    if (startAttempt !== 0 || !isAlreadyInjected || !allUnavailable) break;
 
     // Warm cache missed (e.g. isolated world wiped): evict stale entries, inject once, retry.
     if (typeof target.tabId === 'number') {
@@ -504,59 +513,32 @@ export async function executeInPage<R = any>(
         validatedDocumentIds.delete(target.tabId);
       }
     }
-    if (
-      (startResults ?? []).some(
-        (r) => r?.result?.singleTurn === false && r?.result?.status !== 'unavailable',
-      )
-    ) {
-      cleanupSlot(slot, target);
-    }
-    isAlreadyInjected = false;
     const fallbackErrorPage = await ensureEngineInjected();
     if (fallbackErrorPage) return fallbackErrorPage;
     slot = `__MCP_CALL_${++callSequence}`;
   }
 
-  const validFrames = (startResults ?? [])
+  const validFrames = startResults
     .filter((r) => r?.result?.engineType === 'object' && r?.result?.fnType === 'function')
     .map((r) => r.frameId);
 
-  if (target.allFrames) {
-    if (validFrames.length === 0 || validFrames.length !== startResults.length) {
-      if (typeof target.tabId === 'number') {
-        injectedTabs.delete(target.tabId);
-      }
-      cleanupSlot(slot, target);
-      throw new Error(`In-page engine ${fnName} unavailable in one or more frames`);
-    }
-  } else {
-    for (const r of startResults ?? []) {
-      const info = r?.result;
-      if (!info || info.engineType !== 'object' || info.fnType !== 'function') {
-        if (typeof target.tabId === 'number') {
-          injectedTabs.delete(target.tabId);
-        }
-        throw new Error(
-          `In-page engine ${fnName} unavailable: ${info ? `engine=${info.engineType} fn=${info.fnType}` : 'no injection result'}`,
-        );
-      }
-    }
+  if (validFrames.length === 0 || validFrames.length !== startResults.length) {
+    injectedTabs.delete(target.tabId);
+    tabDocumentNamespaces.delete(target.tabId);
+    validatedDocumentIds.delete(target.tabId);
+    cleanupSlot(slot, target);
+    throw new Error(`In-page engine ${fnName} unavailable in one or more frames`);
   }
 
   // Fast Path: Check if all valid frames resolved in Single-Turn Evaluation
-  const validResults = target.allFrames
-    ? (startResults ?? []).filter((r) => validFrames.includes(r.frameId))
-    : (startResults ?? []);
-
-  const allSingleTurn =
-    validResults.length > 0 && validResults.every((r) => r?.result?.singleTurn === true);
+  const allSingleTurn = startResults.every((frame) => frame.result?.singleTurn === true);
 
   if (allSingleTurn) {
-    if (target.allFrames) {
+    if (multipleTargets) {
       cleanupSlot(slot, target);
     }
 
-    for (const r of validResults) {
+    for (const r of startResults) {
       if (r?.result?.status === 'error') {
         throw new Error(`In-page engine ${fnName} failed: ${r.result.error}`);
       }
@@ -566,7 +548,7 @@ export async function executeInPage<R = any>(
       }
     }
 
-    return validResults.map((r) => ({
+    return startResults.map((r) => ({
       documentId: r.documentId,
       frameId: r.frameId,
       result: r.result?.value as R,

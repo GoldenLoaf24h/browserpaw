@@ -33,6 +33,46 @@ describe('observed target guard', () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
+  it.each([
+    ['form text changes', () => (document.querySelector('span')!.textContent = 'Published')],
+    ['a fieldset is disabled', () => (document.querySelector('fieldset')!.disabled = true)],
+    ['the button is hidden', () => (document.querySelector('button')!.style.display = 'none')],
+    ['an ancestor becomes inert', () => document.querySelector('form')!.setAttribute('inert', '')],
+    [
+      'an ancestor is disabled via ARIA',
+      () => document.querySelector('form')!.setAttribute('aria-disabled', 'true'),
+    ],
+    [
+      'the same button moves to another form',
+      () => document.forms[1].append(document.querySelector('button')!),
+    ],
+  ] as const)('rejects the old guard after %s', (_scenario, changePage) => {
+    document.body.innerHTML =
+      '<form><span>Draft</span><fieldset><button>Save</button></fieldset></form><form>Archive</form>';
+    for (const form of document.forms) {
+      Object.defineProperty(form, 'innerText', { get: () => form.textContent });
+    }
+    const snapshot = fastSnapshot()!;
+    const index = snapshot.actions.find((action) => action.label === 'Save')!.node!;
+    const guard = snapshot.guards[index];
+    expect(inPageValidateObservedGuard(index, guard)).toBe(true);
+    changePage();
+    expect(inPageValidateObservedGuard(index, guard)).toBe(false);
+  });
+
+  it('rechecks native visibility on every validation of the same snapshot', () => {
+    const button = document.querySelector('button')!;
+    const checkVisibility = vi.fn(() => true);
+    Object.defineProperty(button, 'checkVisibility', { value: checkVisibility });
+    const snapshot = fastSnapshot()!;
+    const index = snapshot.actions.find((action) => action.kind === 'click')!.node!;
+    const guard = snapshot.guards[index];
+    checkVisibility.mockReturnValue(false);
+    expect(inPageValidateObservedGuard(index, guard)).toBe(false);
+    checkVisibility.mockReturnValue(true);
+    expect(inPageValidateObservedGuard(index, guard)).toBe(true);
+  });
+
   it('rejects a changed label and a replacement node using the real snapshot guard', () => {
     const snapshot = fastSnapshot()!;
     const action = snapshot.actions.find((a) => a.kind === 'click')!;

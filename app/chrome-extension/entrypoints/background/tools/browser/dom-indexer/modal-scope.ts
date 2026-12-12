@@ -1,5 +1,6 @@
 import type { ScrollInfo } from 'chrome-mcp-shared';
 import {
+  composedChildren,
   composedContains,
   composedParent,
   extractComposedVisibleText,
@@ -1044,12 +1045,20 @@ function scrollContainersInRoots(
     found.push(el);
   };
 
+  const visitedRoots = new Set<Node>();
+  const visitElement = (element: Element) => {
+    inspectElement(element);
+    const shadow = getShadowRoot(element);
+    if (shadow) walkRoot(shadow);
+    if (element.localName === 'slot') {
+      for (const assigned of composedChildren(element)) walkRoot(assigned);
+    }
+  };
   const walkRoot = (rootNode: Node) => {
+    if (visitedRoots.has(rootNode)) return;
+    visitedRoots.add(rootNode);
     if (rootNode.nodeType === 1) {
-      const rootEl = rootNode as Element;
-      inspectElement(rootEl);
-      const rootShadow = getShadowRoot(rootEl);
-      if (rootShadow) walkRoot(rootShadow);
+      visitElement(rootNode as Element);
     }
     if (typeof doc.createTreeWalker !== 'function') {
       if (rootNode instanceof Element || rootNode instanceof ShadowRoot) {
@@ -1062,10 +1071,7 @@ function scrollContainersInRoots(
     const walker = doc.createTreeWalker(rootNode, 1 /* NodeFilter.SHOW_ELEMENT */);
     let node: Node | null = walker.nextNode();
     while (node) {
-      const el = node as Element;
-      inspectElement(el);
-      const sr = getShadowRoot(el);
-      if (sr) walkRoot(sr);
+      visitElement(node as Element);
       node = walker.nextNode();
     }
   };

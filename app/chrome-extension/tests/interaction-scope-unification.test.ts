@@ -729,6 +729,22 @@ describe('Interaction Scope Unification (Modal, Fast Snapshot, Scroll)', () => {
     expect(scrolled.newScrollTop).toBe(320);
   });
 
+  it('finds the scroll container projected into a shadow dialog through a slot', () => {
+    document.body.innerHTML = '<section><div style="overflow-y: auto"></div></section>';
+    const host = document.querySelector('section')!;
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<dialog open><slot></slot></dialog>';
+    const pane = host.querySelector('div')!;
+    Object.defineProperty(pane, 'clientHeight', { value: 100 });
+    Object.defineProperty(pane, 'scrollHeight', { value: 400 });
+    const dialog = shadow.querySelector('dialog')!;
+    expect(buildScopedScrollInfo([dialog], window, { modalActive: true })).toMatchObject({
+      scope: 'element',
+      containerIndex: indexElement(pane),
+      pages_down: 3,
+    });
+  });
+
   it('17. buildScopedScrollInfo reports page scroll rather than ambiguous when non-modal page itself scrolls', () => {
     document.body.innerHTML = `
       <aside id="left-rail" style="overflow-y: auto; height: 240px;"></aside>
