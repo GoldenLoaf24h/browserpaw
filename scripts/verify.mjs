@@ -716,12 +716,33 @@ export async function executeSteps(root = repoRoot) {
 
     // Step 11: Build the local distribution for the package smoke test.
     recordStep('build', 'pnpm build', () => {
-      const res = runPnpm(['build'], { cwd: root });
-      if (res.error) throw new Error(`Failed to spawn pnpm build: ${res.error.message}`);
-      if (res.status !== 0) {
-        throw new Error(`pnpm build failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
+      let buildTempDir = null;
+      try {
+        const options = { cwd: root };
+        if (process.platform === 'win32') {
+          const artifactsRoot = path.resolve(root, '.artifacts');
+          fs.mkdirSync(artifactsRoot, { recursive: true });
+          buildTempDir = fs.mkdtempSync(path.join(artifactsRoot, 'paw-build-tmp-'));
+          options.env = { ...process.env, TEMP: buildTempDir, TMP: buildTempDir };
+        }
+        const res = runPnpm(['build'], options);
+        if (res.error) throw new Error(`Failed to spawn pnpm build: ${res.error.message}`);
+        if (res.status !== 0) {
+          throw new Error(`pnpm build failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
+        }
+        return { status: 0 };
+      } finally {
+        if (buildTempDir) {
+          try {
+            fs.rmSync(buildTempDir, {
+              recursive: true,
+              force: true,
+              maxRetries: 3,
+              retryDelay: 100,
+            });
+          } catch {}
+        }
       }
-      return { status: 0 };
     });
 
     recordStep('package-smoke', 'node test/package-smoke.mjs', () => {

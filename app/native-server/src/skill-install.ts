@@ -4,6 +4,35 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isNewerVersion } from 'chrome-mcp-shared';
 
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_MAX_ATTEMPTS = 8;
+
+function sleepSync(milliseconds: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+  } catch {
+    const deadline = Date.now() + milliseconds;
+    while (Date.now() < deadline) {
+      // Busy-wait fallback when Atomics.wait is unavailable.
+    }
+  }
+}
+
+function renameWithRetrySync(from: string, to: string): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RENAME_CODES.has(code) || attempt >= RENAME_MAX_ATTEMPTS) {
+        throw error;
+      }
+      sleepSync(15 * (attempt + 1));
+    }
+  }
+}
+
 export interface SkillInstallOptions {
   scope?: string;
   scopeHint?: InstalledSkillScope;
@@ -205,19 +234,19 @@ export function installSkill(options: SkillInstallOptions = {}): SkillInstallRes
   const existed = fs.existsSync(destination);
   if (existed) {
     try {
-      fs.renameSync(destination, backup);
+      renameWithRetrySync(destination, backup);
     } catch (error) {
       fs.rmSync(staging, { recursive: true, force: true });
       throw error;
     }
   }
   try {
-    fs.renameSync(staging, destination);
+    renameWithRetrySync(staging, destination);
   } catch (error) {
     fs.rmSync(staging, { recursive: true, force: true });
     if (existed && fs.existsSync(backup)) {
       try {
-        fs.renameSync(backup, destination);
+        renameWithRetrySync(backup, destination);
       } catch {
         // Preserve the backup if restoration is not possible rather than deleting the old install.
       }
@@ -326,7 +355,7 @@ export function syncInstalledSkillRouting(
   const temporary = path.join(targetDir, `.SKILL.md.${randomUUID()}.tmp`);
   try {
     fs.writeFileSync(temporary, updated, { flag: 'wx', mode: 0o600 });
-    fs.renameSync(temporary, skillFile);
+    renameWithRetrySync(temporary, skillFile);
   } finally {
     fs.rmSync(temporary, { force: true });
   }

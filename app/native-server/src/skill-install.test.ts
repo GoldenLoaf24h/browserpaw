@@ -320,4 +320,30 @@ describe('BrowserPaw neutral skill installer', () => {
       fs.rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  it('retries transient EPERM errors when moving staged skill into place', () => {
+    const sourceDir = sourceFixture();
+    const targetRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-skill-retry-'));
+    const destination = path.join(targetRoot, 'browserpaw');
+    const originalRename = fs.renameSync.bind(fs);
+    let attempts = 0;
+    const spy = jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (path.resolve(String(to)) === path.resolve(destination)) {
+        attempts += 1;
+        if (attempts <= 2) {
+          throw Object.assign(new Error('transient lock'), { code: 'EPERM' });
+        }
+      }
+      return originalRename(from, to);
+    });
+    try {
+      const installed = installSkill({ sourceDir, targetRoot, version: '4.0.0' });
+      expect(installed.installedPath).toBe(destination);
+      expect(attempts).toBe(3);
+    } finally {
+      spy.mockRestore();
+      fs.rmSync(sourceDir, { recursive: true, force: true });
+      fs.rmSync(targetRoot, { recursive: true, force: true });
+    }
+  });
 });
