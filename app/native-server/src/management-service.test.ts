@@ -356,6 +356,16 @@ describe('Native management backend', () => {
     });
   });
 
+  it('requires a dedicated consent and a known reader for optional export tools', async () => {
+    for (const params of [{ id: 'youtube-video-read' }, { id: 'other', confirm: true }]) {
+      const result = await handleManagementOperation(
+        { action: 'marketplace_install_media', params },
+        { homeDir },
+      );
+      expect(result).toMatchObject({ ok: false, code: 'invalid_params' });
+    }
+  });
+
   it('lists bundled marketplace entries without a catalog file next to the installed host', async () => {
     const response = await handleManagementOperation({ action: 'marketplace_list' }, { homeDir });
     expect(response).toMatchObject({

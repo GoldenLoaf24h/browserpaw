@@ -62,6 +62,16 @@ afterEach(() => {
 });
 
 describe('decideCapture', () => {
+  it('supports exclusions without reinterpreting previous opt-ins', () => {
+    const policy = sanitizeLearningSettings({
+      clicksEnabled: true,
+      excludedHosts: ['Example.com'],
+    })!;
+    expect(decideCapture(baseInput({ settings: policy, host: 'sub.example.com' }))).toBeNull();
+    expect(decideCapture(baseInput({ settings: policy, host: 'notexample.com' }))).not.toBeNull();
+    expect(decideCapture(baseInput({ settings: settings({ hosts: [] }) }))).toBeNull();
+  });
+
   it('accepts a clean allow-listed human click', () => {
     expect(decideCapture(baseInput())).toEqual({
       host: 'example.com',

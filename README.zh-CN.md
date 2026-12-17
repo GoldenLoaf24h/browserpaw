@@ -95,7 +95,9 @@ browserpaw status
 
 ### 3. 完成首次引导
 
-安装后在扩展内完成三步**欢迎设置助手**，确认本地桥接状态、工具栏固定状态及初始工作流偏好（含可选的国内镜像加速插件市场）。
+安装后在扩展的**欢迎设置助手**里检查本地连接、固定工具栏并按网站勾选插件，也可以一个都不选。CLI 自学习可选开启，人工点击学习单独授权。学习设置改动即生效，排除域名时会同时排除子域。
+
+**开发站点插件**：参阅[插件开发指南](docs/development/SITE_PLUGINS.md)，包含提取示例、iframe 与 Shadow DOM、图标、依赖、验证和目录提交流程。
 
 - **需要 `npx`、项目级 Skill、Edge/Chromium、离线包或升级步骤？** 请查阅完整 **[安装指南（INSTALL.md，英文）](INSTALL.md)**（[v5 升级与商店迁移](INSTALL.md#upgrade-an-existing-v5-installation) · [解压版 / Chromium / 离线 / 源码构建](INSTALL.md#advanced-unpacked-chromium-offline--source-builds)）。
 - **从 v4.x 升级？** BrowserPaw v5 已由旧版 MCP 服务、REPL 与 Jev 切换为统一的 `browserpaw` CLI 与标准 Agent Skill。请阅读 [v5 迁移指南](docs/MIGRATION.zh-CN.md)（[English](docs/MIGRATION.md)）或让你的 Agent 自动迁移。
@@ -139,10 +141,10 @@ BrowserPaw 内置全新本地设置中心与紧凑工具栏快捷弹窗，采用
 |    ![BrowserPaw 实时控制与站点策略](docs/images/readme/control-policy.png)    | ![BrowserPaw 本地学习](docs/images/readme/learning.png)  |
 | 工具栏弹窗与设置页实时双向同步，支持跨重启持久暂停与 64 个域名允许/阻止列表。 | 可选开启，学习重复工作流，并设置学习计划和数据保留期限。 |
 
-|                             内置只读工作流插件市场                              |                      原生深色模式与无密备份还原                      |
-| :-----------------------------------------------------------------------------: | :------------------------------------------------------------------: |
-|           ![BrowserPaw 插件市场](docs/images/readme/marketplace.png)            | ![BrowserPaw 深色模式与备份还原](docs/images/readme/dark-backup.png) |
-| 21 个经校验的只读站点工作流（社交、代码、视频、社区、学术），支持可选镜像加速。 |   自适应深色界面与自动剔除敏感凭据的便携 JSON 配置备份导入/导出。    |
+|                   内置只读工作流插件市场                   |                      原生深色模式与无密备份还原                      |
+| :--------------------------------------------------------: | :------------------------------------------------------------------: |
+| ![BrowserPaw 插件市场](docs/images/readme/marketplace.png) | ![BrowserPaw 深色模式与备份还原](docs/images/readme/dark-backup.png) |
+|  23 项只读工作流按网站分组，支持独立安装和可选镜像加速。   |   自适应深色界面与自动剔除敏感凭据的便携 JSON 配置备份导入/导出。    |
 
 <details>
 <summary><strong>首次安装三步欢迎设置助手</strong></summary>

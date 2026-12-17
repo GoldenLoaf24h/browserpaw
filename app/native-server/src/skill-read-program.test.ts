@@ -34,6 +34,8 @@ const publishedIds = [
   'v2ex-node-topics',
   'v2ex-topic-read',
   'x-profile-posts',
+  'x-post-detail',
+  'xiaohongshu-visible-search',
   'x-search-thread',
   'x-visible-thread',
   'youtube-search-videos',
@@ -336,6 +338,47 @@ describe('reviewed read-only programs', () => {
       output,
     });
     expect(await store.find('https://new.example/search?q=alpha', 'extract')).toEqual([]);
+  });
+
+  it('shares deep selectors across fields, recovers structural changes and reports skipped frames', () => {
+    const config = assertReadOnlyDomConfig({
+      deep: true,
+      fields: [
+        {
+          name: 'titles',
+          selector: '.old',
+          fallbackSelectors: ['h2'],
+          value: 'text',
+          multiple: true,
+        },
+        { name: 'id', selector: 'h2', value: 'attribute', attribute: 'id' },
+      ],
+    });
+    const query = jest.fn((selector: string) =>
+      selector === 'h2' ? [{ textContent: 'Heading', getAttribute: () => 'heading' }] : [],
+    );
+    const shadowRoot = { querySelectorAll: query };
+    const contentDocument = {
+      querySelectorAll: (selector: string) => (selector === '*' ? [{ shadowRoot }] : []),
+    };
+    const document = {
+      querySelectorAll: (selector: string) =>
+        selector === '*'
+          ? [
+              { localName: 'iframe', contentDocument },
+              { localName: 'iframe', contentDocument: null },
+            ]
+          : [],
+    };
+    const extract = new Function('input', 'document', 'location', DOM_EXTRACTION_PROGRAM);
+    const result = extract({ config }, document, { href: 'https://example.com/' });
+    expect(result.fields).toEqual({ titles: ['Heading'], id: 'heading' });
+    expect(result.sources.skippedFrames).toBe(1);
+    expect(query.mock.calls.filter(([selector]) => selector === 'h2')).toHaveLength(1);
+    expect(() => assertReadOnlyDomConfig({ ...config, deep: 'true' })).toThrow();
+    expect(() =>
+      assertReadOnlyDomConfig({ fields: [{ ...config.fields[0], fallbackSelectors: [null] }] }),
+    ).toThrow();
   });
 
   it('reads a single value without scanning past the first of many matches', async () => {

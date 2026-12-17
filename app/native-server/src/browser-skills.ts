@@ -9,6 +9,7 @@ import {
   DOM_EXTRACTION_PROGRAM,
   DOM_EXTRACTION_PROGRAM_ALIAS,
   DOM_EXTRACTION_PROGRAM_HASH,
+  LEGACY_DOM_EXTRACTION_HASH,
   PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS,
   PUBLISHED_READ_ONLY_PROGRAMS,
   UnsupportedReadOnlyProgramError,
@@ -367,7 +368,10 @@ export class BrowserSkillStore {
     string,
     { version: number; promise: Promise<ReturnType<BrowserSkillStore['summary']>> }
   >();
-  private readonly approvedPrograms = new Set<string>([DOM_EXTRACTION_PROGRAM_HASH]);
+  private readonly approvedPrograms = new Set<string>([
+    DOM_EXTRACTION_PROGRAM_HASH,
+    LEGACY_DOM_EXTRACTION_HASH,
+  ]);
   private readonly publishedPrograms: Readonly<Record<string, string>>;
   private readonly previousPublishedPrograms: Readonly<Record<string, readonly string[]>>;
   private readonly bundledDefinitionHashes = new Map<string, string>();
@@ -453,6 +457,8 @@ export class BrowserSkillStore {
       unsupported('Unsupported automatic skill: dom-extract requires a config object');
     }
     if (step.args.config !== undefined) {
+      if (hasCode && programHash(code) === LEGACY_DOM_EXTRACTION_HASH)
+        code = DOM_EXTRACTION_PROGRAM;
       if (hasCode && programHash(code) !== DOM_EXTRACTION_PROGRAM_HASH) {
         unsupported(
           'Unsupported automatic skill: data config is only valid with the reviewed DOM extraction program',
@@ -808,7 +814,7 @@ export class BrowserSkillStore {
       }
       if (typeof step.args.code !== 'string') continue;
       const digest = programHash(step.args.code);
-      if (digest === DOM_EXTRACTION_PROGRAM_HASH) {
+      if (digest === DOM_EXTRACTION_PROGRAM_HASH || digest === LEGACY_DOM_EXTRACTION_HASH) {
         approved.add(digest);
         continue;
       }
@@ -846,6 +852,7 @@ export class BrowserSkillStore {
     this.bundledFileCache.clear();
     this.approvedPrograms.clear();
     this.approvedPrograms.add(DOM_EXTRACTION_PROGRAM_HASH);
+    this.approvedPrograms.add(LEGACY_DOM_EXTRACTION_HASH);
   }
 
   async loadBundledSkills(directory: string): Promise<void> {

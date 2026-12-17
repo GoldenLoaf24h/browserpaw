@@ -236,7 +236,7 @@ export const COMMANDS = {
   },
   'context learn start': {
     usage: 'context learn start [--domain HOST]',
-    summary: 'Opt into learning from eligible CLI task steps on allowed hosts.',
+    summary: 'Opt into CLI task learning with site exclusions, or scope a new setup to --domain.',
     ...metadata({}, { domain: 'value' }),
   },
   'context learn stop': {

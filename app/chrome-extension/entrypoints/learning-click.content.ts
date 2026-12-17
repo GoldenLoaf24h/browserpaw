@@ -1,17 +1,21 @@
-import { LEARNING_CLICK_ROLES, type LearningClickRole } from 'chrome-mcp-shared';
+import {
+  LEARNING_CLICK_ROLES,
+  learningHostAllowed,
+  type LearningClickRole,
+} from 'chrome-mcp-shared';
 import { LEARNING_MESSAGE_TYPES } from '@/common/message-types';
 
 /**
  * Opt-in human click capture.
  *
  * This content script never decides whether learning is enabled: the background
- * worker forwards candidates to the native host only for explicitly allow-listed
+ * worker forwards candidates to the native host only for eligible
  * hosts. It transmits a coarse role plus a structure-only digest and a timestamp.
  * It never reads or transmits page text, URLs, attributes (besides `href`
  * presence), coordinates, DOM ids, or user input.
  *
- * It is registered at runtime (never a global manifest script) only for allow-
- * listed hosts, and each injected instance consults the shared settings first so
+ * It is registered at runtime (never a global manifest script) only for eligible
+ * hosts, and each injected instance consults the shared settings first so
  * it stops doing any work (including hashing) the instant capture is turned off.
  */
 
@@ -35,29 +39,32 @@ const DEDUPE_TTL_MS = 5_000;
 // The content script reads the SAME settings key the background persists to
 // chrome.storage.local (default-exposed to extension content scripts). One key,
 // no duplicated policy store: injected instances go inert the moment clicks are
-// disabled or the current host is removed from the allow-list.
+// disabled or the current host is excluded.
 const SETTINGS_STORAGE_KEY = 'browserpawLearningSettings';
 
 interface CapturePolicy {
   enabled: boolean;
   hosts: string[];
+  excludedHosts?: string[];
 }
 
 let policy: CapturePolicy = { enabled: false, hosts: [] };
 
 function applyPolicy(raw: unknown): void {
-  const record = raw as { clicksEnabled?: unknown; hosts?: unknown } | undefined;
+  const record = raw as (Partial<CapturePolicy> & { clicksEnabled?: boolean }) | undefined;
   const hosts = Array.isArray(record?.hosts)
     ? record.hosts.filter((host): host is string => typeof host === 'string')
     : [];
   policy = {
-    enabled: record?.clicksEnabled === true && hosts.length > 0,
+    enabled: record?.clicksEnabled === true,
     hosts,
+    excludedHosts:
+      !hosts.length && Array.isArray(record?.excludedHosts) ? record.excludedHosts : undefined,
   };
 }
 
 function hostAllowed(host: string): boolean {
-  return policy.hosts.includes(host);
+  return learningHostAllowed(policy, host);
 }
 
 function classifyRole(element: Element): LearningClickRole | undefined {
@@ -132,13 +139,16 @@ function initLearningClickCapture(): void {
     (event) => {
       try {
         // Cheap gate first: no closest()/hashing while capture is off or the host
-        // is not allow-listed. Keeps already-injected listeners inert.
+        // is excluded. Keeps already-injected listeners inert.
         if (!policy.enabled || !hostAllowed(location.hostname.toLowerCase())) return;
         if (!event.isTrusted || event.button !== 0) return;
         const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
         const raw = (path[0] as Node | undefined) ?? (event.target as Node | null);
         if (!raw || raw.nodeType !== 1) return;
-        const element = (raw as Element).closest(ACTIONABLE_SELECTOR);
+        const element =
+          path.find(
+            (node): node is Element => node instanceof Element && node.matches(ACTIONABLE_SELECTOR),
+          ) ?? (raw as Element).closest(ACTIONABLE_SELECTOR);
         if (!element) return;
         const role = classifyRole(element);
         if (!role || !(LEARNING_CLICK_ROLES as readonly string[]).includes(role)) return;

@@ -539,7 +539,7 @@ describe('bundled recipe production contracts', () => {
       .readdirSync(recipeRoot)
       .filter((name) => name.endsWith('.json'))
       .sort();
-    expect(files.length).toBe(21);
+    expect(files.length).toBe(23);
 
     for (const file of files) {
       const def = JSON.parse(
@@ -1215,6 +1215,65 @@ describe('bundled recipe production contracts', () => {
       query: 'fetch',
       source: 'https://x.com/search?q=fetch&src=typed_query&f=live',
     });
+  });
+
+  it('binds articles and media to the requested X status, not a recommendation', async () => {
+    const definition = recipe('x-post-detail');
+    const input = { author: 'example', postId: '123' };
+    const post = (id: string) => {
+      const link = new URL(`https://x.com/example/status/${id}`);
+      const article: JsonObject = {
+        getClientRects: () => [{}],
+        querySelectorAll: (selector: string) => [
+          {
+            getClientRects: () => [{}],
+            closest: (query: string) =>
+              query === 'article' ? article : query === 'a[href]' ? link : null,
+            innerText: selector.includes('RichText') ? `Full article ${id}` : `Post ${id}`,
+            localName: 'img',
+            getAttribute: () => 'A photo',
+          },
+        ],
+      };
+      return article;
+    };
+    const page = xPage([], 'https://x.com/example/status/123');
+    page.document = { querySelectorAll: () => [post('999'), post('123')] };
+    const code = `const input = ${JSON.stringify(input)};\n${definition.steps[0].args.code}`;
+    const output = await runPageCode(code, page);
+    expect(output).toMatchObject({
+      article: 'Full article 123',
+      media: [{ kind: 'image', description: 'A photo' }],
+    });
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    page.location = pageLocation('https://x.com/i/flow/login');
+    expect(await runPageCode(code, page)).toMatchObject({
+      success: false,
+      status: 'requires_auth',
+    });
+  });
+
+  it('deduplicates visible notes, omits tracking parameters and rejects stale queries', async () => {
+    const definition = recipe('xiaohongshu-visible-search');
+    const card = {
+      getClientRects: () => [{}],
+      querySelector: (selector: string) =>
+        selector.startsWith('a[')
+          ? new URL('https://www.xiaohongshu.com/explore/0123456789abcdef01234567?tracking=omit')
+          : { innerText: 'Coffee' },
+    };
+    const page: FakePage = {
+      ...apiSearchPage('https://www.xiaohongshu.com/search_result?keyword=coffee', {}),
+      document: { querySelector: () => null, querySelectorAll: () => [card, card] },
+    };
+    const code = `const input = {"query":"coffee"};\n${definition.steps[0].args.code}`;
+    const output = await runPageCode(code, page);
+    expect(output.notes).toEqual([
+      { title: 'Coffee', url: 'https://www.xiaohongshu.com/explore/0123456789abcdef01234567' },
+    ]);
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    page.location = pageLocation('https://www.xiaohongshu.com/search_result?keyword=travel');
+    expect(await runPageCode(code, page)).toMatchObject({ success: false, status: 'wrong_search' });
   });
 
   it('reads only the focal and later same-author visible articles from the same X section', async () => {
@@ -2996,7 +3055,7 @@ describe('expanded read-only marketplace recipes', () => {
     expect(limited).toMatchObject({ success: false, status: 'rate_limited' });
   });
 
-  it('publishes a 21-entry catalog whose SHA-256 values match the recipe bytes', () => {
+  it('publishes a catalog whose SHA-256 values match the recipe bytes', () => {
     const catalogPath = path.resolve(
       __dirname,
       '../../../skills/browserpaw/assets/marketplace/catalog.json',
@@ -3005,12 +3064,14 @@ describe('expanded read-only marketplace recipes', () => {
     expect(catalog.version).toBe(1);
     expect(catalog.appVersion).toBe(rootVersion);
     expect(Array.isArray(catalog.plugins)).toBe(true);
-    expect(catalog.plugins).toHaveLength(21);
+    expect(catalog.plugins).toHaveLength(23);
 
     const expectedCategories: Record<string, string> = {
       'x-search-thread': 'social',
       'x-visible-thread': 'social',
       'x-profile-posts': 'social',
+      'x-post-detail': 'social',
+      'xiaohongshu-visible-search': 'social',
       'zhihu-public-search': 'social',
       'github-repo-search': 'code',
       'github-repo-readme': 'code',
@@ -3031,7 +3092,7 @@ describe('expanded read-only marketplace recipes', () => {
       'arxiv-paper-search': 'research',
     };
     const ids = (catalog.plugins as JsonObject[]).map((entry) => String(entry.id));
-    expect(new Set(ids).size).toBe(21);
+    expect(new Set(ids).size).toBe(ids.length);
     expect(ids.sort()).toEqual(Object.keys(expectedCategories).sort());
 
     const expectedKeys = [

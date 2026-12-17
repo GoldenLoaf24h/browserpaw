@@ -1,0 +1,44 @@
+{
+  "id": "xiaohongshu-visible-search",
+  "name": "Xiaohongshu visible notes",
+  "description": "Read source-linked note titles from the current search, deduplicated by note ID. Only mounted public results are included.",
+  "source": { "type": "builtin", "urls": ["https://www.xiaohongshu.com/search_result?keyword=coffee", "https://www.xiaohongshu.com/search_result?keyword=travel"] },
+  "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+  "keywords": ["rednote", "xiaohongshu", "小红书", "小红书笔记", "笔记搜索"],
+  "startUrl": "https://www.xiaohongshu.com/search_result?keyword={{query}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": { "type": "string", "minLength": 1, "maxLength": 100 },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 }
+    },
+    "required": ["query"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": { "const": true },
+      "coverage": { "const": "visible_only" },
+      "query": { "type": "string" },
+      "notes": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "type": "object", "properties": { "title": { "type": "string", "minLength": 1 }, "url": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$" } }, "required": ["title", "url"] } },
+      "sources": { "type": "object", "properties": { "page": { "type": "string" } }, "required": ["page"] }
+    },
+    "required": ["success", "coverage", "query", "notes", "sources"],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const { query, limit = 8 } = input;\nfor (let attempt = 0; attempt < 20; attempt++) {\n  const page = new URL(location.href);\n  if (document.querySelector('.login-container, .login-modal')?.getClientRects().length) return { success: false, status: 'requires_auth' };\n  if (page.pathname !== '/search_result' || page.searchParams.get('keyword') !== query) return { success: false, status: 'wrong_search' };\n  const notes = [];\n  const seen = new Set();\n  for (const card of document.querySelectorAll('section.note-item, [data-testid=note-item]')) {\n    if (!card.getClientRects().length) continue;\n    const title = card.querySelector('.title, [data-testid=note-title]')?.innerText?.trim();\n    const link = card.querySelector('a[href*=\"/explore/\"], a[href*=\"/search_result/\"]');\n    const id = link?.pathname.match(/^\\/(?:explore|search_result)\\/([a-f0-9]{24})\\/?$/i)?.[1];\n    if (!id || !title || seen.has(id) || link.origin !== page.origin) continue;\n    seen.add(id);\n    notes.push({ title, url: 'https://www.xiaohongshu.com/explore/' + id });\n    if (notes.length >= limit) break;\n  }\n  if (notes.length) return { success: true, coverage: 'visible_only', query, notes, sources: { page: page.origin + '/search_result?keyword=' + encodeURIComponent(query) } };\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": { "tool": "chrome_read_dom", "args": { "format": "compact", "activeViewportOnly": false }, "resultPath": "/treeString" },
+  "tests": [
+    { "inputs": { "query": "coffee" }, "expect": { "type": "object", "properties": { "notes": { "type": "array", "minItems": 1 }, "query": { "const": "coffee" } }, "required": ["notes", "query"] }, "observe": { "type": "string", "pattern": "coffee|咖啡" } },
+    { "inputs": { "query": "travel", "limit": 3 }, "expect": { "type": "object", "properties": { "notes": { "type": "array", "minItems": 1, "maxItems": 3 }, "query": { "const": "travel" } }, "required": ["notes", "query"] }, "observe": { "type": "string", "pattern": "travel|旅行" } }
+  ]
+}

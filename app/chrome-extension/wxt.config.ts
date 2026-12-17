@@ -110,6 +110,7 @@ export default defineConfig({
       'tabGroups',
       'history',
       'bookmarks',
+      'favicon',
       'cookies',
       'alarms',
     ],

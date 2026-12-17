@@ -1,6 +1,7 @@
 import {
   LEARNING_CLICK_ROLES,
   MAX_LEARNING_HOSTS,
+  learningHostAllowed,
   normalizeLearningHost,
   type LearningClickRole,
   type LearningSettings,
@@ -13,7 +14,7 @@ import {
  * host, which owns the store, retention, schedule and recipe suggestions.
  *
  * The background never forwards full URLs, never captures from incognito tabs,
- * and only forwards for explicitly allow-listed hosts. The native host performs
+ * and only forwards for eligible hosts. The native host performs
  * the authoritative gate, so a stale extension cache can never leak data.
  */
 
@@ -94,18 +95,19 @@ export function sanitizeLearningSettings(raw: unknown): LearningSettings | undef
         ),
       ).slice(0, MAX_LEARNING_HOSTS)
     : [];
+  const excludedHosts =
+    !hosts.length && Array.isArray(record.excludedHosts)
+      ? record.excludedHosts.map(normalizeLearningHost).filter((host): host is string => !!host)
+      : undefined;
   return {
     cliEnabled: record.cliEnabled === true,
     clicksEnabled: record.clicksEnabled === true,
     hosts,
+    ...(excludedHosts && { excludedHosts }),
     schedule,
     customTime,
     retention,
   };
-}
-
-function hostAllowed(host: string, hosts: readonly string[]): boolean {
-  return hosts.includes(host);
 }
 
 export interface CaptureDecisionInput {
@@ -134,7 +136,7 @@ export function decideCapture(input: CaptureDecisionInput): CapturePayload | nul
   if (!current || !current.clicksEnabled) return null;
   if (input.incognito || input.frameId !== 0) return null;
   if (input.scheme !== 'http:' && input.scheme !== 'https:') return null;
-  if (!input.host || !hostAllowed(input.host, current.hosts)) return null;
+  if (!input.host || !learningHostAllowed(current, input.host)) return null;
   if (
     typeof input.role !== 'string' ||
     !(LEARNING_CLICK_ROLES as readonly string[]).includes(input.role)
@@ -227,7 +229,7 @@ const LEARNING_SCRIPT_FILE = 'content-scripts/learning-click.js';
 
 /**
  * Keeps runtime content-script registration in sync with the settings. The
- * script is only injected for allow-listed hosts and is fully unregistered when
+ * script is only injected for eligible hosts and is fully unregistered when
  * capture is off. The content script reads the same settings key from
  * `chrome.storage.local`, so already-injected instances stop doing any work
  * (including hashing) the instant settings change.
@@ -235,17 +237,17 @@ const LEARNING_SCRIPT_FILE = 'content-scripts/learning-click.js';
 async function reconcileContentScript(): Promise<void> {
   const scripting = chrome.scripting;
   if (!scripting?.registerContentScripts) return;
-  const enabled = Boolean(settings?.clicksEnabled && settings.hosts.length > 0);
   try {
     const existing =
       (await scripting.getRegisteredContentScripts?.({ ids: [LEARNING_SCRIPT_ID] })) ?? [];
-    if (!enabled) {
+    if (!settings?.clicksEnabled || (!settings.excludedHosts && !settings.hosts.length)) {
       if (existing.length) await scripting.unregisterContentScripts({ ids: [LEARNING_SCRIPT_ID] });
       return;
     }
     const definition = {
       id: LEARNING_SCRIPT_ID,
-      matches: settings!.hosts.map((host) => `*://${host}/*`),
+      matches: settings.excludedHosts ? ['*://*/*'] : settings.hosts.map((host) => `*://${host}/*`),
+      excludeMatches: (settings.excludedHosts ?? []).map((host) => `*://*.${host}/*`),
       js: [LEARNING_SCRIPT_FILE],
       allFrames: false,
       runAt: 'document_start' as const,

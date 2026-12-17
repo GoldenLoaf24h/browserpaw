@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   LEARNING_CLICK_ROLES,
   MAX_LEARNING_HOSTS,
+  learningHostAllowed,
   normalizeLearningHost,
   type LearningSettings,
   type LearningStatus,
@@ -178,6 +179,9 @@ function sanitizeSettings(raw: unknown): LearningSettings {
   if (typeof raw.cliEnabled === 'boolean') settings.cliEnabled = raw.cliEnabled;
   if (typeof raw.clicksEnabled === 'boolean') settings.clicksEnabled = raw.clicksEnabled;
   settings.hosts = sanitizeHosts(raw.hosts);
+  if (!settings.hosts.length && Array.isArray(raw.excludedHosts)) {
+    settings.excludedHosts = sanitizeHosts(raw.excludedHosts);
+  }
   if (SCHEDULE_VALUES.includes(raw.schedule as (typeof SCHEDULE_VALUES)[number])) {
     settings.schedule = raw.schedule as LearningSettings['schedule'];
   }
@@ -522,21 +526,22 @@ function bumpSiteCli(store: LearningStore, host: string, now: number, delta: num
 }
 
 function pruneDisallowedHosts(store: LearningStore): boolean {
-  const allowed = new Set(store.settings.hosts);
   let changed = false;
   for (const host of Object.keys(store.sites)) {
-    if (!allowed.has(host)) {
+    if (!learningHostAllowed(store.settings, host)) {
       delete store.sites[host];
       changed = true;
     }
   }
   for (const [id, trace] of Object.entries(store.traces)) {
-    if (!allowed.has(trace.host)) {
+    if (!learningHostAllowed(store.settings, trace.host)) {
       delete store.traces[id];
       changed = true;
     }
   }
-  const keptSuggestions = store.suggestions.filter((suggestion) => allowed.has(suggestion.host));
+  const keptSuggestions = store.suggestions.filter((suggestion) =>
+    learningHostAllowed(store.settings, suggestion.host),
+  );
   if (keptSuggestions.length !== store.suggestions.length) {
     store.suggestions = keptSuggestions;
     changed = true;
@@ -697,17 +702,21 @@ function coerceSettings(patch: unknown, current: LearningSettings): LearningSett
       next[key] = patch[key];
     }
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'hosts')) {
-    if (!Array.isArray(patch.hosts)) throw new Error('hosts must be an array of hostnames.');
-    if (patch.hosts.length > MAX_LEARNING_HOSTS) {
-      throw new Error(`At most ${MAX_LEARNING_HOSTS} allowed hosts.`);
+  for (const key of ['hosts', 'excludedHosts'] as const) {
+    if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+    const list = patch[key];
+    if (!Array.isArray(list)) throw new Error(`${key} must be an array of hostnames.`);
+    if (list.length > MAX_LEARNING_HOSTS) {
+      throw new Error(`At most ${MAX_LEARNING_HOSTS} hosts.`);
     }
-    for (const value of patch.hosts) {
+    for (const value of list) {
       if (normalizeLearningHost(value) === undefined) {
-        throw new Error('Each allowed host must be a bare DNS name, IPv4, or localhost.');
+        throw new Error('Each host must be a bare DNS name, IPv4, or localhost.');
       }
     }
-    next.hosts = sanitizeHosts(patch.hosts);
+    next[key] = sanitizeHosts(list);
+    if (key === 'excludedHosts') next.hosts = [];
+    else delete next.excludedHosts;
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'schedule')) {
     if (!SCHEDULE_VALUES.includes(patch.schedule as (typeof SCHEDULE_VALUES)[number])) {
@@ -807,7 +816,10 @@ export function configureLearning(
           })
         : input;
     const next = coerceSettings(raw, current);
-    const hostsDidChange = hostsChanged(next.hosts, current.hosts);
+    const hostsDidChange =
+      hostsChanged(next.hosts, current.hosts) ||
+      Boolean(next.excludedHosts) !== Boolean(current.excludedHosts) ||
+      hostsChanged(next.excludedHosts ?? [], current.excludedHosts ?? []);
     const captureScopeChanged =
       next.cliEnabled !== current.cliEnabled ||
       next.clicksEnabled !== current.clicksEnabled ||
@@ -885,10 +897,9 @@ function slugHost(host: string): string {
 }
 
 function mineSuggestions(store: LearningStore, now: number): LearningSuggestion[] {
-  const allowed = new Set(store.settings.hosts);
   const byHost = new Map<string, LearningTrace[]>();
   for (const trace of Object.values(store.traces)) {
-    if (!allowed.has(trace.host)) continue;
+    if (!learningHostAllowed(store.settings, trace.host)) continue;
     if (trace.broken) continue;
     if (trace.steps.length < MIN_PATTERN_STEPS) continue;
     const list = byHost.get(trace.host) ?? [];
@@ -1096,7 +1107,7 @@ export function addLearningClick(
   try {
     const { store } = readStoreInternal(home, now);
     const settings = store.settings;
-    if (!settings.clicksEnabled || !settings.hosts.includes(host)) return false;
+    if (!settings.clicksEnabled || !learningHostAllowed(settings, host)) return false;
     if (observedAt < store.configuredAt || observedAt < store.clearedAt) return false;
     const { site, bucket } = ensureSiteBucket(store, host, observedAt);
     bucket.clickCount += 1;
@@ -1138,7 +1149,7 @@ export function appendLearningStep(
 
     const taskDigest = digestTask(taskId);
     const active = findActiveTrace(store, taskDigest);
-    const hostAllowed = hostName !== undefined && settings.hosts.includes(hostName);
+    const hostAllowed = hostName !== undefined && learningHostAllowed(settings, hostName);
 
     if (validStep === undefined) {
       if (active && !active.broken) {
@@ -1202,10 +1213,9 @@ export function appendLearningStep(
 
 function visibleSuggestions(store: LearningStore, now: number): LearningSuggestion[] {
   const cutoff = retentionCutoff(store.settings.retention, now);
-  const allowed = new Set(store.settings.hosts);
   return store.suggestions.filter(
     (suggestion) =>
-      allowed.has(suggestion.host) &&
+      learningHostAllowed(store.settings, suggestion.host) &&
       suggestion.createdAtMs >= store.clearedAt &&
       (cutoff === undefined || suggestion.createdAtMs >= cutoff),
   );
@@ -1255,9 +1265,8 @@ export function getLearningStatus(homeDir = browserPawHome(), now = Date.now()):
   const home = browserPawHome(homeDir);
   const { store } = readStoreInternal(home, now);
   const cutoff = retentionCutoff(store.settings.retention, now);
-  const allowed = new Set(store.settings.hosts);
   const aggregatedSites = Object.values(store.sites)
-    .filter((site) => allowed.has(site.host))
+    .filter((site) => learningHostAllowed(store.settings, site.host))
     .map((site) => aggregateSite(site, cutoff))
     .filter((site): site is NonNullable<typeof site> => site !== undefined);
   const suggestions = visibleSuggestions(store, now);
@@ -1285,6 +1294,14 @@ export function getLearningStatus(homeDir = browserPawHome(), now = Date.now()):
     settings: { ...store.settings, hosts: [...store.settings.hosts] },
     eventCount,
     suggestionCount: suggestions.length,
+    ...(suggestions.length && {
+      suggestions: suggestions.slice(0, 5).map(({ id, host, count, steps }) => ({
+        id,
+        host,
+        count,
+        commands: steps.map((step) => step.argv[0]),
+      })),
+    }),
     ...(store.lastRunAt ? { lastRunAt: store.lastRunAt } : {}),
     sites: siteRows,
   };

@@ -178,6 +178,13 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
     },
   ],
   'x-search-thread': [{ hosts: x, paths: ['/search?q={{query}}'] }],
+  'x-post-detail': [{ hosts: x, paths: ['/{{author}}/status/{{postId}}'] }],
+  'xiaohongshu-visible-search': [
+    {
+      hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
+      paths: ['/search_result?keyword={{query}}'],
+    },
+  ],
   'x-visible-thread': [
     { hosts: x, paths: ['/{{author}}/status/{{postId}}', '/i/web/status/{{postId}}'] },
   ],

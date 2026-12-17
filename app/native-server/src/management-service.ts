@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
@@ -1139,7 +1141,57 @@ type ManagementHandler = (
   context: ManagementContext,
 ) => Promise<ManagementResponseEnvelope> | ManagementResponseEnvelope;
 
+const runPython = promisify(execFile);
+let mediaInstallation: Promise<void> | undefined;
+
+async function installMediaTools() {
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const options = { windowsHide: true, timeout: 90000 };
+  try {
+    await runPython(python, ['-P', '-m', 'yt_dlp', '--version'], options);
+    return;
+  } catch {
+    try {
+      await runPython(
+        python,
+        [
+          '-I',
+          '-m',
+          'pip',
+          '--isolated',
+          'install',
+          '--user',
+          '--only-binary=:all:',
+          '--disable-pip-version-check',
+          '--no-input',
+          'yt-dlp',
+        ],
+        options,
+      );
+      await runPython(python, ['-P', '-m', 'yt_dlp', '--version'], options);
+    } catch {
+      throw new ManagementError(
+        `Check Python 3.11+ and pip, then run: ${python} -m pip install --user yt-dlp`,
+        'media_install_failed',
+      );
+    }
+  }
+}
+
 const managementHandlers: Record<string, ManagementHandler> = {
+  marketplace_install_media: async (params) => {
+    if (
+      params.confirm !== true ||
+      !['youtube-video-read', 'bilibili-video-detail'].includes(requireId(params))
+    ) {
+      throw new ManagementError('Confirm the optional media tool installation.', 'invalid_params');
+    }
+    mediaInstallation ??= installMediaTools().finally(() => {
+      mediaInstallation = undefined;
+    });
+    await mediaInstallation;
+    return { ok: true, data: { installed: true } };
+  },
   'learning.status': (_params, homeDir) => ({ ok: true, data: getLearningStatus(homeDir) }),
   'learning.configure': (params, homeDir) => {
     configureLearning(params, homeDir);

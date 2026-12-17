@@ -16,6 +16,8 @@ Learned site skills and saved CLI recipes are stored under `~/.browserpaw` (`~/.
    - `browserpaw recipe validate site-search query="typescript"`
 4. Execute directly with typed `KEY=VALUE` inputs (numbers, booleans, and JSON values are coerced from the schema):
    - `browserpaw recipe run x-search-thread query="typescript" limit=5`
+   - Scope X research to one question, e.g. `browserpaw recipe run x-search-thread query="from:OpenAI release since:2026-01-01 until:2026-02-01" limit=5`. Cite the returned account, date and direct URL. A visible sample is not exhaustive. Do not invent results or silently forward queries to another service.
+   - Use `x-post-detail` with `author` and `postId` for mounted long-form text and media descriptions. Use `x-visible-thread` for verified same-author continuation instead. Stop at login or verification gates.
 
 ## Save a Learned CLI Workflow
 
@@ -56,7 +58,7 @@ Save a reviewed JSON file with `browserpaw recipe save FILE` (or `-` via stdin).
 
 ### Optional Local Learning
 
-- **Extension Options-only (no CLI switch; guide the user to the extension Options page):** enabling CLI step learning, the user click-collection toggle, the exact allowed-hostname list, the scheduled-learning time (nightly at 02:00 local, a custom daily time, or off), and the retention period (1 day, 7 days, 30 days, 365 days, or no limit). Both learning sources are off by default. Changing allowed hosts while click collection is enabled must also be done in Options.
+- **Options:** CLI steps and human clicks are separate and off by default. Changes apply immediately. Exclusions cover the domain and its subdomains; adding an exclusion prunes matching activity and suggestions. Existing exact-host opt-ins remain scoped until explicitly switched. Set the schedule (nightly at 02:00 local, a custom daily time, or off) and retention (1 day, 7 days, 30 days, 365 days, or no limit) here.
 - **CLI commands the agent can run directly:** `browserpaw context learn start --domain HOST` (opts into CLI learning only), `browserpaw context learn stop` (stops that source without deleting retained data), `browserpaw context learn status` (counts), `browserpaw context learn run` (analyze now without driving a tab), `browserpaw context learn suggest` (analysis results), `browserpaw context learn promote SUGGESTION_ID --id NEW_ID` (save a candidate without activating or running it), and `browserpaw context learn clear --yes` (delete retained activity and suggestions, not saved recipes or site memory).
 - Scheduled work needs Chrome running with the host connected; the next connection catches up the latest missed run. **Run now** in Options and `browserpaw context learn run` analyze immediately. Review promoted definitions with the existing Recipe checks; mutating recipes cannot be automatically validated or activated. A safety cap still applies to retention.
 - Eligible CLI learning uses successful direct commands on task-owned pages, starting with `open`. It does not use old logs, batch or Recipe replay steps, numeric refs, or coordinates. URL, locator, search, and input values must be supplied again when using a suggested recipe. User clicks contribute to frequency statistics, not replayable actions.

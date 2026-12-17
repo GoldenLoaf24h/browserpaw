@@ -13,7 +13,7 @@ Use `browserpaw help data` + [browser data](references/browser-data.md) for hist
 
 Before browsing manually, run `browserpaw recipe find <query> --url <url>` (bundled read-only recipes sync to `~/.browserpaw`). Inspect inputs with `recipe show ID`, run with `recipe run ID key=value...`, and list candidates via `recipe list --all`.
 
-Save or repair repeatable flows as candidates and validate read-only steps before activation. For opt-in local learning, use `context learn status|start|run|suggest|promote` (configure schedule, retention, click capture, and allowed hosts in Options; promote only to inactive candidates). See [recipe contract](references/recipe-contract.md). Never store credentials, tab IDs, or refs in recipes.
+Save or repair repeatable flows as candidates and validate read-only steps before activation. For opt-in local learning, use `context learn status|start|run|suggest|promote` (configure schedule, retention, click capture, and site exclusions in Options; promote only to inactive candidates). See [recipe contract](references/recipe-contract.md). Never store credentials, tab IDs, or refs in recipes.
 
 ## HTTP-First Web Research
 

@@ -7,7 +7,7 @@
       "name": "X search results reader",
       "nameZh": "X 帖子搜索",
       "description": "Read visible X search results and return source-linked posts; this recipe does not read a full conversation thread. It waits briefly for the authenticated search timeline, returns an explicit empty result only for recognized no-results text, and reports loading_timeout instead of treating transient login text as authentication failure.",
-      "descriptionZh": "读取 X 搜索页可见帖子并返回来源链接，明确区分空结果与加载失败。",
+      "descriptionZh": "支持 from:、since:、until: 限定账号和时间，返回带日期和原文链接的可见推文，区分空结果与加载失败。",
       "category": "social",
       "iconKey": "cat-social",
       "domains": [
@@ -15,8 +15,21 @@
         "twitter.com"
       ],
       "version": "5.2.0",
-      "sha256": "5f349d3c0d5e7a073d0b05ac65e3f8d82e8c620fc393a1bbe3746a653c0491ac",
+      "sha256": "60d762059179e3f5ef8589f6d9b0b71067699f6cce72f39ed309c9e8acf7c093",
       "recipePath": "skills/browserpaw/assets/recipes/x-search-thread.json"
+    },
+    {
+      "id": "x-post-detail",
+      "name": "X post, article and media",
+      "nameZh": "推文详情、长文与媒体",
+      "description": "Read the exact mounted post, long-form article text, publication date and visible media descriptions. Exclude quoted posts, replies and recommendations.",
+      "descriptionZh": "按作者和帖子 ID 定位原文，读取已加载的长文、发布时间和媒体描述，不混入引用或推荐。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": ["x.com", "twitter.com"],
+      "version": "5.2.0",
+      "sha256": "057ea4bb95319af3137a3e4f86ad44d773740250d2f16c9e54484f03fa05f48b",
+      "recipePath": "skills/browserpaw/assets/recipes/x-post-detail.json"
     },
     {
       "id": "x-visible-thread",
@@ -49,6 +62,19 @@
       "version": "5.2.0",
       "sha256": "a0385df13da567f2f0604f5579cd19ae01af6df81638e04c609053f743cce9ed",
       "recipePath": "skills/browserpaw/assets/recipes/x-profile-posts.json"
+    },
+    {
+      "id": "xiaohongshu-visible-search",
+      "name": "Xiaohongshu visible notes",
+      "nameZh": "小红书笔记搜索",
+      "description": "Read source-linked note titles from the current search, deduplicated by note ID. Only mounted public results are included.",
+      "descriptionZh": "按笔记 ID 去重，返回当前搜索页已加载的笔记标题和来源链接。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+      "version": "5.2.0",
+      "sha256": "eabff7ed5a8ba3f98fcff3a852a2ed58a89b1004df06eaf6f38cf90e1d938039",
+      "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-visible-search.json"
     },
     {
       "id": "zhihu-public-search",

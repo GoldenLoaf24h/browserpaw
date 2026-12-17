@@ -136,7 +136,7 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 ## learn
 
 - `context clear [--domain HOST] [--yes]` — Clear local site memory for one domain or all remembered domains (bulk clear requires --yes).
-- `context learn start [--domain HOST]` — Opt into learning from eligible CLI task steps on allowed hosts.
+- `context learn start [--domain HOST]` — Opt into CLI task learning with site exclusions, or scope a new setup to --domain.
 - `context learn stop` — Stop CLI step learning without deleting the data or changing click capture.
 - `context learn status` — Show local learning consent, schedule, retention, and per-site activity counts.
 - `context learn run` — Analyze retained activity locally now without running or activating recipes.

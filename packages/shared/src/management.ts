@@ -199,15 +199,27 @@ export interface LearningSettings {
   cliEnabled: boolean;
   clicksEnabled: boolean;
   hosts: string[];
+  excludedHosts?: string[];
   schedule: 'off' | 'nightly' | 'custom';
   customTime: string;
   retention: 'day' | 'week' | 'month' | 'year' | 'forever';
+}
+
+export function learningHostAllowed(
+  policy: Pick<LearningSettings, 'hosts' | 'excludedHosts'>,
+  hostname: string,
+): boolean {
+  const host = normalizeLearningHost(hostname);
+  if (!host) return false;
+  if (!policy.excludedHosts) return policy.hosts.includes(host);
+  return !policy.excludedHosts.some((domain) => host === domain || host.endsWith(`.${domain}`));
 }
 
 export interface LearningStatus {
   settings: LearningSettings;
   eventCount: number;
   suggestionCount: number;
+  suggestions?: Array<{ id: string; host: string; count: number; commands: string[] }>;
   lastRunAt?: string;
   sites: Array<{
     host: string;
@@ -221,6 +233,7 @@ export type ManagementAction =
   | 'get_insights'
   | 'marketplace_list'
   | 'marketplace_install'
+  | 'marketplace_install_media'
   | 'marketplace_toggle'
   | 'marketplace_uninstall'
   | 'marketplace_import'

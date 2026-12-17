@@ -120,6 +120,14 @@ describe('activity learning store', () => {
     const suggestions = listLearningSuggestions(home, 2_000);
     expect(suggestions).toHaveLength(1);
     expect(suggestions[0]!.steps.map((step) => step.argv[0])).toEqual(['open', 'fill', 'text']);
+    expect(getLearningStatus(home, 2_000).suggestions).toEqual([
+      {
+        id: suggestions[0]!.id,
+        host: 'example.com',
+        count: 3,
+        commands: ['open', 'fill', 'text'],
+      },
+    ]);
 
     const serialized = fs.readFileSync(storeFile(), 'utf8');
     for (const raw of ['11111111-', 'secret', 'https://example.com', '/private', 'key=raw']) {
@@ -289,6 +297,18 @@ describe('activity learning store', () => {
       startedAt: 1_250,
     });
     expect(getLearningStatus(home, 2_000).eventCount).toBe(2);
+  });
+
+  it('applies exclusions to subdomains, prunes history and keeps unrelated sites', () => {
+    configureLearning({ clicksEnabled: true, excludedHosts: [] }, home, 1000);
+    const click = (host: string, observedAt: number) =>
+      addLearningClick({ host, role: 'button', fingerprint, observedAt }, home, observedAt + 1);
+    expect(click('app.example.com', 1200)).toBe(true);
+    configureLearning({ excludedHosts: ['EXAMPLE.com'] }, home, 1500);
+    expect(getLearningStatus(home, 1600).eventCount).toBe(0);
+    expect(click('example.com', 1700)).toBe(false);
+    expect(click('new.app.example.com', 1800)).toBe(false);
+    expect(click('notexample.com', 1900)).toBe(true);
   });
 
   it('records sanitized human clicks only for consenting hosts and rejects stale data', () => {

@@ -95,7 +95,9 @@ browserpaw status
 
 ### 3. Finish First-Run Setup
 
-Complete the **Welcome Setup Assistant** inside the extension to confirm bridge connectivity, toolbar pinning, and starter workflow preferences (including the optional mirror accelerator for the built-in read-only marketplace).
+Complete the **Welcome Setup Assistant** to confirm connectivity and toolbar pinning. Select any sites or none. CLI learning is optional; human click capture is a separate opt-in. Learning settings apply immediately and exclusions cover subdomains.
+
+**Build a site plugin:** See the [plugin development guide](docs/development/SITE_PLUGINS.md) for a working extraction example, iframe and Shadow DOM support, icons, dependencies, verification, and catalog submission.
 
 - **Need `npx`, project-scoped skills, Edge/Chromium, offline tarballs, or upgrade steps?** See the full **[Installation Guide](INSTALL.md)** ([Upgrades & Store Migration](INSTALL.md#upgrade-an-existing-v5-installation) · [Unpacked, Chromium, Offline & Source](INSTALL.md#advanced-unpacked-chromium-offline--source-builds)).
 - **Upgrading from v4.x?** BrowserPaw v5 replaces the retired MCP server, REPL, and Jev service with the unified `browserpaw` CLI and Agent Skill. Read the [Migration Guide](docs/MIGRATION.md) ([Simplified Chinese](docs/MIGRATION.zh-CN.md)) or ask your Agent to follow it.
@@ -139,10 +141,10 @@ BrowserPaw ships a local Settings Center and compact toolbar Popup built with na
 |            ![BrowserPaw Control & Site Policy](docs/images/readme/control-policy.png)            |          ![BrowserPaw Local Learning](docs/images/readme/learning.png)           |
 | Live Popup/Options sync, persistent pause across restarts, and a 64-host allowlist or blocklist. | Opt-in learning from repeated workflows, with scheduling and retention controls. |
 
-|                                                Curated Read-Only Marketplace                                                |                                      Dark Mode & Secret-Free Backups                                      |
-| :-------------------------------------------------------------------------------------------------------------------------: | :-------------------------------------------------------------------------------------------------------: |
-|                       ![BrowserPaw Built-In Workflow Marketplace](docs/images/readme/marketplace.png)                       |                   ![BrowserPaw Dark Mode & Backup](docs/images/readme/dark-backup.png)                    |
-| 21 verified read-only site workflows across Social, Code, Video, Community, and Research with optional mirror acceleration. | Adaptive dark appearance and portable JSON snapshot export/restore that strips credentials automatically. |
+|                                      Curated Read-Only Marketplace                                      |                                      Dark Mode & Secret-Free Backups                                      |
+| :-----------------------------------------------------------------------------------------------------: | :-------------------------------------------------------------------------------------------------------: |
+|             ![BrowserPaw Built-In Workflow Marketplace](docs/images/readme/marketplace.png)             |                   ![BrowserPaw Dark Mode & Backup](docs/images/readme/dark-backup.png)                    |
+| 23 read-only workflows grouped by site, with independent installation and optional mirror acceleration. | Adaptive dark appearance and portable JSON snapshot export/restore that strips credentials automatically. |
 
 <details>
 <summary><strong>Guided First-Run Welcome Setup Assistant</strong></summary>

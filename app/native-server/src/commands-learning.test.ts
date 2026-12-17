@@ -51,6 +51,22 @@ describe('local learning CLI and management', () => {
     expect(fs.readdirSync(homeDir)).toEqual([]);
   });
 
+  it('starts CLI-only learning with no required sites, keeping exclusions on resume', async () => {
+    expect(run('start')).toMatchObject({
+      cliEnabled: true,
+      clicksEnabled: false,
+      excludedHosts: [],
+    });
+    await handleManagementOperation(
+      { action: 'learning.configure', params: { excludedHosts: ['example.com'] } },
+      { homeDir },
+    );
+    run('stop');
+    expect(run('start')).toMatchObject({ excludedHosts: ['example.com'] });
+    await capture(['open', taskPage.url], '11111111-1111-4111-8111-111111111111');
+    expect(run('status')).toMatchObject({ eventCount: 0 });
+  });
+
   it('turns repeated CLI tasks into an explicitly saved, non-overwriting candidate', async () => {
     run('start', '--domain', 'example.com');
     for (const index of [1, 2, 3]) {

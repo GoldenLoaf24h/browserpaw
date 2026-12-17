@@ -29,6 +29,7 @@ import { callManagement } from '@/common/management-client';
 import { formatDuration } from '@/common/i18n';
 import type { SelectSwatch } from '../components/select-types';
 import { useOptionsI18n } from '../i18n';
+import { groupPlugins, pluginSite } from '../plugin-sites';
 
 export type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics';
 
@@ -166,9 +167,12 @@ function createOptionsCenter() {
   );
   const categoryCounts = computed<Record<string, number>>(() => {
     const plugins = marketplace.value?.plugins ?? [];
-    const counts: Record<string, number> = { all: plugins.length };
-    for (const plugin of plugins) {
-      counts[plugin.category] = (counts[plugin.category] ?? 0) + 1;
+    const groups = groupPlugins(plugins);
+    const counts: Record<string, number> = { all: groups.length };
+    for (const group of groups) {
+      for (const category of new Set(group.plugins.map((plugin) => plugin.category))) {
+        counts[category] = (counts[category] ?? 0) + 1;
+      }
     }
     return counts;
   });
@@ -178,7 +182,11 @@ function createOptionsCenter() {
     const matches = plugins.filter((plugin) => {
       if (categoryFilter.value !== 'all' && plugin.category !== categoryFilter.value) return false;
       if (!query) return true;
+      const site = pluginSite(plugin);
       return [
+        site.name,
+        site.nameZh,
+        plugin.id,
         plugin.name,
         plugin.nameZh,
         plugin.description,
@@ -189,9 +197,14 @@ function createOptionsCenter() {
         .toLowerCase()
         .includes(query);
     });
+    const groups = groupPlugins(matches);
     return installedFirst.value
-      ? matches.sort((left, right) => Number(right.installed) - Number(left.installed))
-      : matches;
+      ? groups.sort(
+          (left, right) =>
+            Number(right.plugins.some((item) => item.installed)) -
+            Number(left.plugins.some((item) => item.installed)),
+        )
+      : groups;
   });
 
   const persistentPaused = ref(false);
@@ -368,7 +381,7 @@ function createOptionsCenter() {
         action === 'marketplace_install'
           ? t('pluginInstalled')
           : action === 'marketplace_uninstall'
-            ? t('pluginActive')
+            ? t('pluginRemoved')
             : enabled
               ? t('pluginActive')
               : t('pluginDisabled'),

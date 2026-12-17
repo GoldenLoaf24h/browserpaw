@@ -1,9 +1,15 @@
 <script setup lang="ts">
+import { computed, ref, watch } from 'vue';
+import type { MarketplacePluginView } from 'chrome-mcp-shared';
 import CategoryGlyph from './CategoryGlyph.vue';
+import SiteIcon from './SiteIcon.vue';
+import MediaDependency from './MediaDependency.vue';
+import { hasMediaExport } from '../plugin-sites';
 import { useOptionsCenterContext } from '../composables/useOptionsCenter';
 
 const {
   t,
+  language,
   mirrorEnabled,
   customMirrorBase,
   savingMirror,
@@ -32,6 +38,33 @@ const {
   uninstallPlugin,
   pluginSource,
 } = useOptionsCenterContext();
+
+const expanded = ref('');
+const pendingReader = ref('');
+const grid = ref<HTMLElement>();
+const columnCount = ref(1);
+watch(grid, (element, _, onCleanup) => {
+  if (!element) return;
+  const observer = new ResizeObserver(([entry]) => {
+    columnCount.value = Math.max(1, Math.floor((entry.contentRect.width + 12) / 296));
+  });
+  observer.observe(element);
+  onCleanup(() => observer.disconnect());
+});
+const columns = computed(() =>
+  Array.from({ length: columnCount.value }, (_, column) =>
+    filteredPlugins.value.filter((_, index) => index % columnCount.value === column),
+  ),
+);
+
+function install(plugin: MarketplacePluginView) {
+  if (hasMediaExport(plugin) && pendingReader.value !== plugin.id) {
+    pendingReader.value = plugin.id;
+    return;
+  }
+  pendingReader.value = '';
+  void installPlugin(plugin);
+}
 </script>
 
 <template>
@@ -205,71 +238,155 @@ const {
       <p v-if="marketplaceError" class="form-error" role="alert">{{ marketplaceError }}</p>
       <p v-if="marketplaceLoading" class="muted-copy">{{ t('loading') }}</p>
       <div v-else-if="!filteredPlugins.length" class="empty-state">{{ t('noPlugins') }}</div>
-      <div v-else class="plugin-grid">
-        <article
-          v-for="plugin in filteredPlugins"
-          :key="plugin.id"
-          class="plugin-card"
-          :class="{ installed: plugin.installed, active: plugin.active }"
-        >
-          <div class="plugin-head">
-            <CategoryGlyph class="icon-tile lg" :category="plugin.category" />
-            <div class="plugin-title-stack">
-              <h3>{{ pluginDisplayName(plugin) }}</h3>
-              <span class="plugin-meta"
-                >{{ t(plugin.category === 'custom' ? 'pluginSourceCustom' : plugin.category) }} ·
-                v{{ plugin.version }}</span
-              >
-            </div>
-            <span v-if="plugin.installed" class="plugin-status" :class="{ active: plugin.active }">
-              <i v-if="plugin.active"></i>{{ pluginStatus(plugin) }}
-            </span>
-          </div>
-          <p class="plugin-desc">{{ pluginDescription(plugin) }}</p>
-          <div v-if="plugin.domains.length" class="domain-pills">
-            <span v-for="domain in plugin.domains.slice(0, 4)" :key="domain">{{ domain }}</span>
-            <details v-if="plugin.domains.length > 4" class="extra-domains reveal-details">
-              <summary>
-                <i-lucide-chevron-right aria-hidden="true" />
-                {{ t('pluginDomainsMore', { count: plugin.domains.length - 4 }) }}
-              </summary>
-              <div class="domain-pills">
-                <span v-for="domain in plugin.domains.slice(4)" :key="domain">{{ domain }}</span>
+      <div v-else ref="grid" class="plugin-grid">
+        <div v-for="(column, index) in columns" :key="index" class="site-stack">
+          <article
+            v-for="site in column"
+            :key="site.key"
+            class="plugin-card site-card"
+            :class="{ active: site.plugins.some((item) => item.active) }"
+          >
+            <button
+              type="button"
+              class="site-head"
+              :aria-expanded="expanded === site.key"
+              :aria-controls="`capabilities-${site.key}`"
+              @click="expanded = expanded === site.key ? '' : site.key"
+            >
+              <SiteIcon :site="site" />
+              <span class="plugin-title-stack">
+                <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
+                <span class="plugin-meta"
+                  >{{ t('siteCapabilities', { count: site.plugins.length }) }}
+                  <template v-if="site.plugins.some((item) => item.active)">
+                    ·
+                    {{
+                      t('siteEnabled', { count: site.plugins.filter((item) => item.active).length })
+                    }}
+                  </template>
+                </span>
+              </span>
+              <i-lucide-chevron-down class="site-chevron" aria-hidden="true" />
+            </button>
+            <div
+              :id="`capabilities-${site.key}`"
+              class="disclosure"
+              :data-open="expanded === site.key"
+              :inert="expanded !== site.key"
+            >
+              <div class="disclosure-inner">
+                <section v-for="plugin in site.plugins" :key="plugin.id" class="capability">
+                  <div class="setting-title-row">
+                    <h3>{{ pluginDisplayName(plugin) }}</h3>
+                    <span
+                      v-if="plugin.installed"
+                      class="plugin-status"
+                      :class="{ active: plugin.active }"
+                    >
+                      <i v-if="plugin.active"></i>{{ pluginStatus(plugin) }}
+                    </span>
+                  </div>
+                  <code class="plugin-meta">{{ plugin.id }} · v{{ plugin.version }}</code>
+                  <p class="muted-copy">{{ pluginDescription(plugin) }}</p>
+                  <div class="domain-pills">
+                    <span v-for="domain in plugin.domains" :key="domain">{{ domain }}</span>
+                  </div>
+                  <MediaDependency
+                    v-if="hasMediaExport(plugin)"
+                    :id="plugin.id"
+                    :prompt="pendingReader === plugin.id"
+                  />
+                  <div class="plugin-actions">
+                    <button
+                      v-if="!plugin.installed"
+                      class="primary-button small"
+                      type="button"
+                      :disabled="!!marketplaceBusy"
+                      @click="install(plugin)"
+                    >
+                      {{ t(pendingReader === plugin.id ? 'mediaContinue' : 'pluginInstall') }}
+                    </button>
+                    <button
+                      v-else
+                      class="secondary-button small"
+                      type="button"
+                      :disabled="!!marketplaceBusy"
+                      @click="togglePlugin(plugin)"
+                    >
+                      {{ plugin.active ? t('pluginDisable') : t('pluginEnable') }}
+                    </button>
+                    <button
+                      v-if="plugin.installed"
+                      class="text-button danger small"
+                      type="button"
+                      :disabled="!!marketplaceBusy"
+                      @click="uninstallPlugin(plugin)"
+                    >
+                      {{ t('pluginUninstall') }}
+                    </button>
+                    <span class="plugin-source">{{ pluginSource(plugin) }}</span>
+                  </div>
+                </section>
               </div>
-            </details>
-          </div>
-          <div class="plugin-actions">
-            <button
-              v-if="!plugin.installed"
-              class="primary-button small"
-              type="button"
-              :disabled="marketplaceBusy === plugin.id"
-              @click="installPlugin(plugin)"
-            >
-              {{ t('pluginInstall') }}
-            </button>
-            <button
-              v-else
-              class="secondary-button small"
-              type="button"
-              :disabled="marketplaceBusy === plugin.id"
-              @click="togglePlugin(plugin)"
-            >
-              {{ plugin.active ? t('pluginDisable') : t('pluginEnable') }}
-            </button>
-            <button
-              v-if="plugin.installed"
-              class="text-button danger small"
-              type="button"
-              :disabled="marketplaceBusy === plugin.id"
-              @click="uninstallPlugin(plugin)"
-            >
-              {{ t('pluginUninstall') }}
-            </button>
-            <span class="plugin-source">{{ pluginSource(plugin) }}</span>
-          </div>
-        </article>
+            </div>
+          </article>
+        </div>
       </div>
     </section>
   </section>
 </template>
+
+<style scoped>
+.site-stack {
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.site-card {
+  align-self: start;
+  gap: 0;
+  padding: 0;
+}
+.site-head {
+  background: transparent;
+  border: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--space-3);
+  align-items: center;
+  text-align: start;
+  border-radius: inherit;
+  padding: var(--space-4);
+}
+.site-head[aria-expanded='true'] {
+  background: var(--accent-tint);
+  color: var(--accent-text);
+}
+.plugin-title-stack {
+  display: grid;
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
+}
+.site-chevron {
+  color: var(--ink-secondary);
+  transition: transform var(--duration-fast) var(--ease-smooth-out);
+}
+[aria-expanded='true'] .site-chevron {
+  transform: rotate(180deg);
+}
+.capability {
+  display: grid;
+  gap: var(--space-2);
+  border-top: 1px solid var(--line);
+  padding: var(--space-4);
+  overflow-wrap: anywhere;
+  transition:
+    opacity var(--duration-fast) var(--ease-out),
+    transform var(--duration-fast) var(--ease-smooth-out);
+}
+[data-open='false'] .capability {
+  opacity: 0;
+  transform: translateY(calc(-1 * var(--distance-small)));
+}
+</style>

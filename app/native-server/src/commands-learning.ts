@@ -23,6 +23,14 @@ export function runLearningCommand(command: ParsedCommand, homeDir = browserPawH
         throw new CommandError('--domain must be an exact hostname without a URL or port.');
       }
       return configureLearning((settings: LearningSettings) => {
+        if (!domain) {
+          return settings.hosts.length || settings.excludedHosts
+            ? { cliEnabled: true }
+            : { cliEnabled: true, excludedHosts: [] };
+        }
+        if (settings.excludedHosts) {
+          throw new CommandError('Site exclusions are active. Change learning sites in Options.');
+        }
         if (
           typeof domain === 'string' &&
           !settings.hosts.includes(domain) &&

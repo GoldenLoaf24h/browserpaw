@@ -171,7 +171,9 @@ describe('Options and onboarding source contracts', () => {
     expect(welcomeSource).toContain('WelcomeField');
     expect(welcomeSource).toContain('changeStep(-1)');
     expect(welcomeSource).toContain('prefers-reduced-motion');
-    expect(welcomeSource).toContain('starterMode');
+    expect(welcomeSource).toContain('toggleSite(site.key)');
+    expect(welcomeSource).toContain('learning.configure');
+    expect(welcomeSource).not.toContain('starterPluginIds');
     expect(welcomeSource).toContain('mirrorEnabled');
     expect(welcomeSource).toContain('diagnostics_doctor');
   });

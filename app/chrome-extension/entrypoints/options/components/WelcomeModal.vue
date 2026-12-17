@@ -2,7 +2,10 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { callManagement } from '@/common/management-client';
 import { useI18n } from '@/common/i18n';
-import CategoryGlyph from './CategoryGlyph.vue';
+import type { LearningStatus, MarketplaceStatePayload } from 'chrome-mcp-shared';
+import { groupPlugins, hasMediaExport } from '../plugin-sites';
+import SiteIcon from './SiteIcon.vue';
+import MediaDependency from './MediaDependency.vue';
 import WelcomeField from './WelcomeField.vue';
 import '../styles/welcome.css';
 
@@ -16,7 +19,7 @@ const emit = defineEmits<{
   complete: [];
 }>();
 
-const { t } = useI18n();
+const { t, language } = useI18n();
 const dialog = ref<HTMLElement>();
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const followsReducedMotion = ref(reducedMotion.matches);
@@ -25,7 +28,21 @@ const direction = ref<'forward' | 'backward'>('forward');
 const step = ref(1);
 const pinState = ref<'checking' | 'pinned' | 'unpinned'>('checking');
 const doctorState = ref<'idle' | 'running' | 'ok' | 'error'>('idle');
-const starterMode = ref<'pure' | 'starter'>('pure');
+const catalog = ref<MarketplaceStatePayload>();
+const selected = ref<string[]>([]);
+const learning = ref<LearningStatus>();
+const learnCli = ref(false);
+const sites = computed(() =>
+  groupPlugins(catalog.value?.plugins.filter((plugin) => plugin.category !== 'custom') ?? []),
+);
+const readers = computed(() =>
+  sites.value
+    .filter((site) => selected.value.includes(site.key))
+    .flatMap((site) => site.plugins)
+    .filter((plugin) => !plugin.installed),
+);
+const mediaReader = computed(() => readers.value.find(hasMediaExport));
+const loading = ref(false);
 const mirrorEnabled = ref(false);
 const finishing = ref(false);
 const dismissing = ref(false);
@@ -33,15 +50,6 @@ const finishError = ref('');
 const setupCopied = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 let pinTimer: ReturnType<typeof setInterval> | undefined;
-
-const starterPluginIds = [
-  'github-repo-search',
-  'x-search-thread',
-  'bilibili-popular-videos',
-  'reddit-subreddit-posts',
-  'mdn-search',
-  'arxiv-paper-search',
-] as const;
 
 const pinLabel = computed(() => {
   if (pinState.value === 'pinned') return t('pinDetected');
@@ -55,7 +63,6 @@ const doctorLabel = computed(() => {
   if (doctorState.value === 'error') return t('doctorFailed');
   return t('runDoctor');
 });
-const starterCategories = ['social', 'code', 'video', 'community', 'research'] as const;
 
 const connectionLabel = computed(
   () =>
@@ -110,24 +117,10 @@ async function runDoctor() {
   doctorState.value = response.ok ? 'ok' : 'error';
 }
 
-async function applyStarterPack() {
-  if (starterMode.value !== 'starter') return;
-  try {
-    const current = await callManagement<{
-      plugins: Array<{ id: string; installed: boolean }>;
-    }>('marketplace_list');
-    if (!current.ok || !current.data) return;
-    const installed = new Set(
-      current.data.plugins.filter((plugin) => plugin.installed).map((plugin) => plugin.id),
-    );
-    for (const id of starterPluginIds) {
-      if (!installed.has(id)) {
-        await callManagement('marketplace_install', { id });
-      }
-    }
-  } catch {
-    // A starter pack is best-effort; the user can install plugins from the marketplace.
-  }
+function toggleSite(key: string) {
+  selected.value = selected.value.includes(key)
+    ? selected.value.filter((value) => value !== key)
+    : [...selected.value, key];
 }
 
 async function finishSetup() {
@@ -135,21 +128,35 @@ async function finishSetup() {
   finishing.value = true;
   finishError.value = '';
   try {
-    const response = await callManagement('preferences_set', {
-      pureCore: starterMode.value === 'pure',
-      mirrorEnabled: mirrorEnabled.value,
-    });
-    if (!response.ok) {
-      finishError.value = response.error ?? t('managementFailed');
-      return;
+    if (catalog.value) {
+      const response = await callManagement('preferences_set', {
+        mirrorEnabled: mirrorEnabled.value,
+      });
+      if (!response.ok) throw new Error(response.error ?? t('managementFailed'));
+      for (const plugin of readers.value) {
+        const installed = await callManagement('marketplace_install', { id: plugin.id });
+        if (!installed.ok)
+          throw new Error(`${plugin.id}: ${installed.error ?? t('installFailed')}`);
+        plugin.installed = true;
+      }
+    }
+    const settings = learning.value?.settings;
+    if (settings && settings.cliEnabled !== learnCli.value) {
+      const result = await callManagement<LearningStatus>('learning.configure', {
+        cliEnabled: learnCli.value,
+        ...(!settings.hosts.length && !settings.excludedHosts && { excludedHosts: [] }),
+        ...(learnCli.value && settings.schedule === 'off' && { schedule: 'nightly' }),
+      });
+      if (!result.ok) throw new Error(result.error ?? t('managementFailed'));
+      if (learnCli.value && !result.data?.settings.excludedHosts && !settings.hosts.length) {
+        throw new Error(t('updateHost'));
+      }
     }
     await chrome.storage.local.set({
       welcomeCompleted: true,
       welcomeAutoOpened: true,
-      welcomeStarterMode: starterMode.value,
     });
     emit('close');
-    await applyStarterPack();
     emit('complete');
   } catch (error) {
     finishError.value = error instanceof Error ? error.message : t('error');
@@ -209,16 +216,28 @@ function onDialogKey(event: KeyboardEvent) {
   }
 }
 
-async function loadStarterMode() {
-  try {
-    const values = await chrome.storage.local.get(['welcomeStarterMode']);
-    if (values.welcomeStarterMode) {
-      starterMode.value = values.welcomeStarterMode === 'starter' ? 'starter' : 'pure';
-    }
-  } catch {
-    // The default remains available when local storage cannot be read.
-  }
-}
+watch(
+  () => props.open && step.value === 3,
+  async (active, _, onCleanup) => {
+    if (!active) return;
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    loading.value = true;
+    const [market, status] = await Promise.all([
+      callManagement<MarketplaceStatePayload>('marketplace_list'),
+      callManagement<LearningStatus>('learning.status'),
+    ]);
+    if (cancelled) return;
+    catalog.value = market.data;
+    learning.value = status.data;
+    mirrorEnabled.value = market.data?.preferences.mirrorEnabled ?? false;
+    learnCli.value = status.data?.settings.cliEnabled ?? false;
+    finishError.value = market.error || status.error || '';
+    loading.value = false;
+  },
+);
 
 function syncReducedMotion() {
   followsReducedMotion.value = reducedMotion.matches;
@@ -232,7 +251,9 @@ watch(
       doctorState.value = 'idle';
       finishError.value = '';
       direction.value = 'forward';
-      void loadStarterMode();
+      selected.value = [];
+      catalog.value = undefined;
+      learning.value = undefined;
       void nextTick(focusStep);
     }
   },
@@ -377,45 +398,48 @@ onUnmounted(() => {
                   /></span>
                   <h2 tabindex="-1">{{ t('welcomeStep3Title') }}</h2>
                 </div>
-                <div class="welcome-choices" role="group" :aria-label="t('welcomeStep3Title')">
+                <p class="muted-copy">{{ loading ? t('loading') : t('welcomePlugins') }}</p>
+                <div
+                  class="welcome-choices site-choices"
+                  role="group"
+                  :aria-label="t('welcomeStep3Title')"
+                >
                   <button
+                    v-for="site in sites"
+                    :key="site.key"
                     class="welcome-choice"
                     type="button"
-                    :aria-pressed="starterMode === 'pure'"
-                    :disabled="finishing"
-                    @click="starterMode = 'pure'"
+                    :aria-pressed="
+                      selected.includes(site.key) ||
+                      site.plugins.every((plugin) => plugin.installed)
+                    "
+                    :disabled="
+                      finishing || loading || site.plugins.every((plugin) => plugin.installed)
+                    "
+                    @click="toggleSite(site.key)"
                   >
-                    <div class="choice-top">
-                      <span class="choice-glyph blue" aria-hidden="true"><i-lucide-shield /></span>
-                      <span class="choice-radio" aria-hidden="true"><i-lucide-check /></span>
-                    </div>
-                    <strong>{{ t('pureCore') }}</strong>
-                    <span class="choice-pill">{{ t('pureCoreBadge') }}</span>
-                  </button>
-                  <button
-                    class="welcome-choice"
-                    type="button"
-                    :aria-pressed="starterMode === 'starter'"
-                    :disabled="finishing"
-                    @click="starterMode = 'starter'"
-                  >
-                    <div class="choice-top">
-                      <span class="choice-glyph purple" aria-hidden="true"><i-lucide-box /></span>
-                      <span class="choice-radio" aria-hidden="true"><i-lucide-check /></span>
-                    </div>
-                    <strong>{{ t('starterPack') }}</strong>
-                    <span class="choice-app-fan" aria-hidden="true">
-                      <CategoryGlyph
-                        v-for="category in starterCategories"
-                        :key="category"
-                        class="icon-tile"
-                        :category="category"
-                      />
-                    </span>
-                    <span class="choice-pill">{{ t('starterPluginsBadge') }}</span>
+                    <SiteIcon :site="site" />
+                    <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
+                    <span class="choice-radio" aria-hidden="true"><i-lucide-check /></span>
                   </button>
                 </div>
-                <label class="welcome-mirror">
+                <MediaDependency v-if="mediaReader" :id="mediaReader.id" />
+                <label v-if="learning" class="welcome-mirror">
+                  <span class="welcome-mirror-label">
+                    <span class="icon-tile accent" aria-hidden="true"><i-lucide-brain /></span>
+                    <span
+                      >{{ t('welcomeLearning') }}<small>{{ t('welcomeLearningHint') }}</small></span
+                    >
+                  </span>
+                  <input
+                    v-model="learnCli"
+                    type="checkbox"
+                    role="switch"
+                    :disabled="finishing || loading"
+                  />
+                  <i aria-hidden="true"></i>
+                </label>
+                <label v-if="catalog" class="welcome-mirror">
                   <span class="welcome-mirror-label">
                     <span class="icon-tile accent" aria-hidden="true"><i-lucide-zap /></span>
                     <span>{{ t('chinaMirror') }}</span>
@@ -424,7 +448,7 @@ onUnmounted(() => {
                     v-model="mirrorEnabled"
                     type="checkbox"
                     role="switch"
-                    :disabled="finishing"
+                    :disabled="finishing || loading"
                   />
                   <i aria-hidden="true"></i>
                 </label>
@@ -467,7 +491,7 @@ onUnmounted(() => {
               v-else
               class="welcome-next"
               type="button"
-              :disabled="finishing"
+              :disabled="finishing || loading"
               @click="finishSetup"
             >
               {{ finishing ? t('loading') : t('finishSetup') }}

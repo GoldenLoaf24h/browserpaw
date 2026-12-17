@@ -19,6 +19,7 @@ const resultArea = ref<'settings' | 'activity' | 'clear'>('activity');
 const cliEnabled = ref(false);
 const clicksEnabled = ref(false);
 const hosts = ref<string[]>([]);
+const scoped = ref(false);
 const hostInput = ref('');
 const schedule = ref<LearningSettings['schedule']>('off');
 const customTime = ref('02:00');
@@ -44,7 +45,8 @@ function applyStatus(next: LearningStatus, syncForm = true) {
   if (!syncForm) return;
   cliEnabled.value = next.settings.cliEnabled;
   clicksEnabled.value = next.settings.clicksEnabled;
-  hosts.value = [...next.settings.hosts];
+  scoped.value = !next.settings.excludedHosts && next.settings.hosts.length > 0;
+  hosts.value = [...(next.settings.excludedHosts ?? [])];
   schedule.value = next.settings.schedule;
   customTime.value = next.settings.customTime || '02:00';
   retention.value = next.settings.retention;
@@ -73,8 +75,13 @@ function addHost() {
     return;
   }
   error.value = '';
-  if (!hosts.value.includes(host) && hosts.value.length < MAX_LEARNING_HOSTS) {
+  if (!hosts.value.includes(host)) {
+    if (hosts.value.length >= MAX_LEARNING_HOSTS) {
+      error.value = t('learningHostsHelp');
+      return;
+    }
     hosts.value = [...hosts.value, host];
+    void save();
   }
   hostInput.value = '';
 }
@@ -82,6 +89,7 @@ function addHost() {
 function removeHost(host: string) {
   if (busy.value) return;
   hosts.value = hosts.value.filter((value) => value !== host);
+  void save();
 }
 
 function isValidTime(value: string): boolean {
@@ -97,19 +105,17 @@ async function save() {
   resultArea.value = 'settings';
   error.value = '';
   notice.value = '';
-  if ((cliEnabled.value || clicksEnabled.value) && hosts.value.length === 0) {
-    error.value = t('learningHostsRequired');
-    return;
-  }
   if (schedule.value === 'custom' && !isValidTime(customTime.value)) {
     error.value = t('learningCustomTimeHelp');
+    if (status.value) applyStatus(status.value);
     return;
   }
   pending.value = 'save';
   const payload: LearningSettings = {
     cliEnabled: cliEnabled.value,
     clicksEnabled: clicksEnabled.value,
-    hosts: hosts.value,
+    hosts: scoped.value ? status.value!.settings.hosts : [],
+    ...(!scoped.value && { excludedHosts: hosts.value }),
     schedule: schedule.value,
     customTime: isValidTime(customTime.value) ? customTime.value : '02:00',
     retention: retention.value,
@@ -119,11 +125,11 @@ async function save() {
       'learning.configure',
       payload as unknown as Record<string, unknown>,
     );
-    if (response.ok && response.data) {
+    if (response.ok && response.data && (scoped.value || response.data.settings.excludedHosts)) {
       applyStatus(response.data);
-      notice.value = t('learningSaved');
     } else {
-      error.value = responseError(response, t('settingSaveFailed'));
+      if (status.value) applyStatus(status.value);
+      error.value = responseError(response, response.ok ? t('updateHost') : t('settingSaveFailed'));
     }
   } finally {
     pending.value = null;
@@ -238,7 +244,10 @@ onMounted(() => void load());
             :aria-checked="cliEnabled"
             :aria-label="t('learningCliToggle')"
             :disabled="busy"
-            @click="cliEnabled = !cliEnabled"
+            @click="
+              cliEnabled = !cliEnabled;
+              save();
+            "
           >
             <span></span>
           </button>
@@ -256,7 +265,10 @@ onMounted(() => void load());
             :aria-checked="clicksEnabled"
             :aria-label="t('learningClicksToggle')"
             :disabled="busy"
-            @click="clicksEnabled = !clicksEnabled"
+            @click="
+              clicksEnabled = !clicksEnabled;
+              save();
+            "
           >
             <span></span>
           </button>
@@ -267,7 +279,21 @@ onMounted(() => void load());
             <p>{{ t('learningHostsDesc') }}</p>
           </div>
         </div>
-        <div class="host-chip-builder">
+        <div v-if="scoped" class="host-chip-builder">
+          <p>{{ t('legacyScope') }} {{ status?.settings.hosts.join(', ') }}</p>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="busy"
+            @click="
+              scoped = false;
+              save();
+            "
+          >
+            {{ t('useExclusions') }}
+          </button>
+        </div>
+        <div v-else class="host-chip-builder">
           <div class="inline-field">
             <input
               v-model="hostInput"
@@ -324,7 +350,12 @@ onMounted(() => void load());
             :model-value="schedule"
             :options="scheduleChoices"
             :disabled="busy"
-            @update:model-value="(value) => (schedule = value)"
+            @update:model-value="
+              (value) => {
+                schedule = value;
+                save();
+              }
+            "
           />
         </div>
         <div class="disclosure" :data-open="schedule === 'custom'" :inert="schedule !== 'custom'">
@@ -338,6 +369,7 @@ onMounted(() => void load());
                 v-model="customTime"
                 class="learning-time setting-control"
                 type="time"
+                @change="save"
                 :disabled="busy || schedule !== 'custom'"
                 :aria-label="t('learningCustomTime')"
               />
@@ -355,13 +387,13 @@ onMounted(() => void load());
             :model-value="retention"
             :options="retentionChoices"
             :disabled="busy"
-            @update:model-value="(value) => (retention = value)"
+            @update:model-value="
+              (value) => {
+                retention = value;
+                save();
+              }
+            "
           />
-        </div>
-        <div class="site-actions">
-          <button class="primary-button" type="button" :disabled="busy" @click="save">
-            {{ pending === 'save' ? t('loading') : t('learningSave') }}
-          </button>
         </div>
         <template v-if="resultArea === 'settings'">
           <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
@@ -418,6 +450,21 @@ onMounted(() => void load());
           <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
           <p v-if="error" class="form-error" role="alert">{{ error }}</p>
         </template>
+      </section>
+
+      <section v-if="status?.suggestions?.length" class="surface-card">
+        <h2>{{ t('learningStatSuggestions') }}</h2>
+        <p class="muted-copy">{{ t('learningReuse') }}</p>
+        <ul class="learning-sites">
+          <li v-for="item in status.suggestions" :key="item.id" class="learning-site-row">
+            <strong class="learning-site-host">{{ item.host }}</strong>
+            <small>{{ t('learningRepeats', { count: item.count }) }}</small>
+            <details class="learning-site-top">
+              <summary>{{ item.commands.join(' → ') }}</summary>
+              <code>browserpaw context learn promote {{ item.id }} --id {{ item.id }}</code>
+            </details>
+          </li>
+        </ul>
       </section>
 
       <section class="surface-card learning-danger">

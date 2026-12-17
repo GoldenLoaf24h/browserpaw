@@ -30,6 +30,7 @@
     "properties": {
       "query": {
         "type": "string",
+        "description": "Scope one question with X operators, e.g. from:OpenAI release since:2026-01-01 until:2026-02-01. Return dated source links, not a claim of exhaustive coverage.",
         "minLength": 1,
         "maxLength": 200
       },

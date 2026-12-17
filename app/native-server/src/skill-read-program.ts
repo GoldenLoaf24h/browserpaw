@@ -13,6 +13,7 @@ export class UnsupportedReadOnlyProgramError extends Error {
 export interface ReadOnlyDomField {
   name: string;
   selector: string;
+  fallbackSelectors?: string[];
   value: 'text' | 'attribute';
   attribute?: string;
   multiple?: boolean;
@@ -20,6 +21,7 @@ export interface ReadOnlyDomField {
 
 export interface ReadOnlyDomConfig {
   fields: ReadOnlyDomField[];
+  deep?: boolean;
 }
 
 export interface ReadOnlyProgramStep {
@@ -43,6 +45,45 @@ if (!document || (typeof document.querySelector !== 'function' && typeof documen
   return { success: false, status: 'invalid_page', message: 'document query APIs are unavailable' };
 }
 const fields = {};
+const roots = [document];
+let skippedFrames = 0;
+if (config.deep === true) {
+  const visited = new Set(roots);
+  for (const root of roots) {
+    for (const element of root.querySelectorAll('*')) {
+      let child = element.shadowRoot;
+      if (element.localName === 'iframe' || element.localName === 'frame') {
+        try { child = element.contentDocument; } catch { child = null; }
+        if (!child) skippedFrames++;
+      }
+      if (child && !visited.has(child)) {
+        visited.add(child);
+        roots.push(child);
+      }
+    }
+  }
+}
+const queries = new Map();
+function select(selector, many) {
+  const cached = queries.get(selector);
+  if (cached && (!many || cached.many)) return cached;
+  const nodes = [];
+  let count = 0;
+  for (const root of roots) {
+    if (!many && typeof root.querySelector === 'function') {
+      const first = root.querySelector(selector);
+      if (first) { nodes.push(first); count = 1; break; }
+    } else {
+      const matches = root.querySelectorAll(selector);
+      count += matches.length;
+      if (!many && count) { nodes.push(matches[0]); count = 1; break; }
+      if (count <= ${DOM_EXTRACTION_MAX_MATCHES}) nodes.push(...matches);
+    }
+  }
+  const result = { nodes, many, count };
+  queries.set(selector, result);
+  return result;
+}
 for (let index = 0; index < config.fields.length; index += 1) {
   const field = config.fields[index];
   if (!field || typeof field.name !== 'string' || typeof field.selector !== 'string' || !('value' in field)) {
@@ -56,23 +97,19 @@ for (let index = 0; index < config.fields.length; index += 1) {
   }
   let nodes;
   try {
-    if (field.multiple === true) {
-      if (typeof document.querySelectorAll !== 'function') {
-        return { success: false, status: 'invalid_page', message: 'document.querySelectorAll is unavailable', field: field.name };
-      }
-      const matches = document.querySelectorAll(field.selector);
-      const count = typeof matches.length === 'number' ? matches.length : Array.from(matches).length;
-      if (count > ${DOM_EXTRACTION_MAX_MATCHES}) {
-        return { success: false, status: 'limit_exceeded', field: field.name, count, limit: ${DOM_EXTRACTION_MAX_MATCHES} };
-      }
-      nodes = Array.from(matches);
-    } else if (typeof document.querySelector === 'function') {
-      const node = document.querySelector(field.selector);
-      nodes = node ? [node] : [];
-    } else {
-      const matches = document.querySelectorAll(field.selector);
-      nodes = matches && matches.length ? [matches[0]] : [];
+    const many = field.multiple === true;
+    if (many && typeof document.querySelectorAll !== 'function') {
+      return { success: false, status: 'invalid_page', message: 'document.querySelectorAll is unavailable', field: field.name };
     }
+    let result = select(field.selector, many);
+    for (const selector of field.fallbackSelectors || []) {
+      if (result.count) break;
+      result = select(selector, many);
+    }
+    if (result.count > ${DOM_EXTRACTION_MAX_MATCHES}) {
+      return { success: false, status: 'limit_exceeded', field: field.name, count: result.count, limit: ${DOM_EXTRACTION_MAX_MATCHES} };
+    }
+    nodes = many ? result.nodes : result.nodes.slice(0, 1);
   } catch (error) {
     return { success: false, status: 'invalid_selector', message: String(error && error.message || error), field: field.name };
   }
@@ -93,7 +130,7 @@ for (let index = 0; index < config.fields.length; index += 1) {
   if (field.multiple === true) fields[field.name] = values;
   else fields[field.name] = values.length ? values[0] : null;
 }
-return { success: true, fields, sources: { page: location.href } };`;
+return { success: true, fields, sources: { page: location.href, ...(skippedFrames ? { skippedFrames } : {}) } };`;
 
 export const DOM_EXTRACTION_OUTPUT_SCHEMA = {
   type: 'object',
@@ -111,7 +148,10 @@ export const DOM_EXTRACTION_OUTPUT_SCHEMA = {
     },
     sources: {
       type: 'object',
-      properties: { page: { type: 'string', minLength: 1 } },
+      properties: {
+        page: { type: 'string', minLength: 1 },
+        skippedFrames: { type: 'integer', minimum: 1 },
+      },
       required: ['page'],
       additionalProperties: false,
     },
@@ -120,7 +160,14 @@ export const DOM_EXTRACTION_OUTPUT_SCHEMA = {
   additionalProperties: false,
 };
 
-const FIELD_KEYS = new Set(['name', 'selector', 'value', 'attribute', 'multiple']);
+const FIELD_KEYS = new Set([
+  'name',
+  'selector',
+  'value',
+  'attribute',
+  'multiple',
+  'fallbackSelectors',
+]);
 const FIELD_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const ATTRIBUTE_NAME = /^[A-Za-z_:][A-Za-z0-9:_.-]{0,127}$/;
 
@@ -132,7 +179,9 @@ export function assertReadOnlyDomConfig(value: unknown): ReadOnlyDomConfig {
   };
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('config must be an object');
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).some((key) => key !== 'fields')) fail('unknown config key');
+  if (Object.keys(record).some((key) => key !== 'fields' && key !== 'deep'))
+    fail('unknown config key');
+  if (record.deep !== undefined && typeof record.deep !== 'boolean') fail('deep must be boolean');
   const rawFields = record.fields;
   if (!Array.isArray(rawFields) || rawFields.length < 1 || rawFields.length > 32) {
     fail('fields must contain 1-32 entries');
@@ -182,11 +231,27 @@ export function assertReadOnlyDomConfig(value: unknown): ReadOnlyDomConfig {
     } else if (field.attribute !== undefined) {
       fail(`field ${String(field.name)} attribute is only valid for attribute reads`);
     }
+    if (field.fallbackSelectors !== undefined) {
+      const selectors = field.fallbackSelectors;
+      if (
+        !Array.isArray(selectors) ||
+        selectors.length > 4 ||
+        selectors.some(
+          (selector) =>
+            typeof selector !== 'string' ||
+            !selector.trim() ||
+            selector.length > 512 ||
+            selector.includes('\0'),
+        )
+      )
+        return fail(`field ${String(field.name)} requires at most four fallback selectors`);
+      normalized.fallbackSelectors = [...selectors];
+    }
     if (field.multiple === true) normalized.multiple = true;
     return normalized;
   });
 
-  return { fields };
+  return { fields, ...(record.deep === true && { deep: true }) };
 }
 
 export function createDomExtractionStep(config: unknown): ReadOnlyProgramStep {
@@ -205,6 +270,8 @@ export function programHash(code: string): string {
 }
 
 export const DOM_EXTRACTION_PROGRAM_HASH = programHash(DOM_EXTRACTION_PROGRAM);
+export const LEGACY_DOM_EXTRACTION_HASH =
+  '4c32c6f61632f73b566f999bbb1873f00a423b1c232fa1421f2000c4e9ab177a';
 
 export const PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, string>> = Object.freeze({
   'arxiv-paper-search': '1f6378bf28a7f2148df33f6fdc9e1aaeba11af8d314e4b4dbca74e1aca4f23b4',
@@ -223,6 +290,8 @@ export const PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, string>> = Ob
   'v2ex-node-topics': 'c25312a140e0ddb5d937130cdbb2c75aa7d6245e7f4c6d388ebef057bef9950f',
   'v2ex-topic-read': 'ee9ae86e6881e38a540d9efc51fd7282dd069195a33e700d3ae786122140b5c2',
   'x-profile-posts': 'fb0869522e1aff847a4a70c124bd42712107bb3ba2b1d061073e2faa55e41064',
+  'x-post-detail': '78984214bb468aa11e1a14592be92e2068cd5a1a0a6c1f22d0ba87cb522bbabe',
+  'xiaohongshu-visible-search': 'f1c8072b7a5f4f7372e97d6cea175c200f855a1310cbbf20b6be7c6e8ff52b5f',
   'x-search-thread': '405b4148642c646c7b60117aaabf99a68f4e5616d7db88d51646116490e9fc87',
   'x-visible-thread': '9db24745e0451e22390001e825e9fd6a229d461d52383b8caa19bea6ebc0f710',
   'youtube-search-videos': 'a088545e157be5be1bcd1ed7148db3d7c6ffd7e7d69ed149fddbf60a2dfd2070',

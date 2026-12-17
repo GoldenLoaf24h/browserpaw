@@ -340,6 +340,28 @@ function initAgentCursor() {
       position: fixed;
       inset: 0;
     }
+    .codex-agent-overlay::before, .codex-agent-overlay::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 350ms ease-out;
+    }
+    .codex-agent-overlay::before {
+      box-shadow: inset 0 0 3px #488cff, inset 0 0 28px #437cff66, inset 0 0 64px #508aff22;
+    }
+    .codex-agent-overlay::after {
+      background: radial-gradient(ellipse 75% 12% at 50% 100%, #487aff66, transparent),
+                  radial-gradient(ellipse 65% 10% at 50% 0%, #689fff55, transparent);
+    }
+    .codex-agent-overlay.working::before { opacity: 1; }
+    .codex-agent-overlay.working::after { animation: edge-breathe 1.8s ease-in-out infinite alternate; }
+    @keyframes edge-breathe { from { opacity: .2; } to { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) {
+      .codex-agent-overlay.working::after { animation: none; }
+      .codex-agent-overlay::before, .codex-agent-tooltip { transition: none !important; }
+    }
     @media print {
       .codex-agent-overlay {
         display: none;
@@ -351,6 +373,15 @@ function initAgentCursor() {
   const overlay = document.createElement('div');
   overlay.className = 'codex-agent-overlay';
   overlay.setAttribute('aria-hidden', 'true');
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? {
+    matches: false,
+  };
+  let edgeTimer: number | undefined;
+  const showActivity = (duration = 3000) => {
+    overlay.classList.add('working');
+    clearTimeout(edgeTimer);
+    edgeTimer = window.setTimeout(() => overlay.classList.remove('working'), duration);
+  };
   (globalThis as any)[Symbol.for('__browserpaw_agent_overlay__')] = overlay;
 
   const cursorContainer = document.createElement('div');
@@ -413,13 +444,14 @@ function initAgentCursor() {
   actionTooltip.style.alignItems = 'center';
   actionTooltip.style.gap = '6px';
   actionTooltip.style.padding = '5px 12px';
-  actionTooltip.style.background = 'rgba(24, 24, 27, 0.94)';
+  actionTooltip.style.background = 'rgba(255, 255, 255, 0.88)';
   actionTooltip.style.backdropFilter = 'blur(12px)';
   actionTooltip.style.setProperty('-webkit-backdrop-filter', 'blur(12px)');
-  actionTooltip.style.border = '1px solid rgba(255, 255, 255, 0.14)';
+  actionTooltip.style.border = '1px solid rgba(15, 23, 42, 0.09)';
   actionTooltip.style.borderRadius = '8px';
-  actionTooltip.style.boxShadow = '0 4px 16px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.2)';
-  actionTooltip.style.color = '#ffffff';
+  actionTooltip.style.boxShadow =
+    '0 4px 16px rgba(15, 23, 42, 0.16), 0 1px 3px rgba(15, 23, 42, 0.1)';
+  actionTooltip.style.color = '#101828';
   actionTooltip.style.fontFamily =
     '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
   actionTooltip.style.fontSize = '12px';
@@ -429,14 +461,13 @@ function initAgentCursor() {
   actionTooltip.style.opacity = '0';
   actionTooltip.style.transform = 'translate3d(0, 0, 0) scale(0.92)';
   actionTooltip.style.transformOrigin = 'center center';
-  actionTooltip.style.transition =
-    'opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1), transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)';
+  actionTooltip.style.transition = 'opacity 150ms ease-out';
   actionTooltip.style.willChange = 'transform, opacity';
 
   const tooltipText = document.createElement('span');
   tooltipText.style.overflow = 'hidden';
   tooltipText.style.textOverflow = 'ellipsis';
-  tooltipText.style.maxWidth = '340px';
+  tooltipText.style.maxWidth = 'min(340px, calc(100vw - 56px))';
   actionTooltip.appendChild(tooltipText);
   overlay.appendChild(actionTooltip);
 
@@ -445,17 +476,17 @@ function initAgentCursor() {
   let caretRemoveTimer: number | null = null;
   let currentNoteText = '';
   let tooltipVisible = false;
+  let tooltipWidth = 140;
+  let tooltipHeight = 28;
 
   const updateTooltipPosition = (scale = 1) => {
     if (!tooltipVisible) return;
-    const tooltipWidth = actionTooltip.offsetWidth || 140;
-    const tooltipHeight = actionTooltip.offsetHeight || 28;
-    // Horizontally centered below cursor
-    let tx = Math.round(cursorState.point.x - tooltipWidth / 2 + 10);
+    let tx = Math.round(cursorState.point.x + 14);
+    if (tx + tooltipWidth > window.innerWidth - 12) tx -= tooltipWidth + 28;
     tx = clamp(tx, 12, window.innerWidth - tooltipWidth - 12);
 
     // Below cursor by default, flip above if near bottom edge
-    let ty = Math.round(cursorState.point.y + 24);
+    let ty = Math.round(cursorState.point.y + 14);
     if (ty + tooltipHeight > window.innerHeight - 10) {
       ty = Math.round(cursorState.point.y - tooltipHeight - 12);
     }
@@ -463,6 +494,16 @@ function initAgentCursor() {
 
     actionTooltip.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
   };
+
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(([entry]) => {
+      const size = entry.borderBoxSize[0];
+      if (!size) return;
+      tooltipWidth = size.inlineSize;
+      tooltipHeight = size.blockSize;
+      updateTooltipPosition();
+    }).observe(actionTooltip);
+  }
 
   const showActionNote = (noteText: string, autoHideMs = 2800) => {
     if (cursorMode === 'off') {
@@ -480,6 +521,7 @@ function initAgentCursor() {
     }
 
     tooltipVisible = true;
+    showActivity(Math.max(3000, autoHideMs));
     agentActiveUntil = Math.max(agentActiveUntil, Date.now() + Math.max(3000, autoHideMs));
     actionTooltip.style.opacity = '1';
 
@@ -495,7 +537,7 @@ function initAgentCursor() {
       }
 
       // Smooth typewriter reveal (1:1 with reference video pCfdTz2KS1i7qtOM.mp4)
-      if (text.length <= 40) {
+      if (text.length <= 40 && !reducedMotion.matches) {
         let charIndex = 0;
         tooltipText.textContent = '';
         const caret = document.createElement('span');
@@ -543,6 +585,8 @@ function initAgentCursor() {
   };
 
   const hideActionNote = () => {
+    clearTimeout(edgeTimer);
+    overlay.classList.remove('working');
     if (tooltipHideTimer) {
       clearTimeout(tooltipHideTimer);
       tooltipHideTimer = null;
@@ -598,6 +642,10 @@ function initAgentCursor() {
 
     if (note) {
       showActionNote(note);
+    } else showActivity();
+    if (reducedMotion.matches) {
+      if (cursorMode === 'auto') resetAutoIdleTimer();
+      return;
     }
     // Dynamic multi-ripple spawn (ensures rapid double/triple clicks render distinct concentric ripples)
     const ripple = clickRipple.cloneNode(true) as HTMLDivElement;
@@ -607,13 +655,14 @@ function initAgentCursor() {
     ripple.style.opacity = '0.95';
     ripple.style.transition = 'none';
     overlay.appendChild(ripple);
-    void ripple.offsetWidth;
-    ripple.style.transition = 'transform 0.35s cubic-bezier(0, 0, 0.2, 1), opacity 0.35s ease-out';
-    ripple.style.transform = 'scale(1.8)';
-    ripple.style.opacity = '0';
-    setTimeout(() => {
-      ripple.remove();
-    }, 380);
+    const pulse = ripple.animate(
+      [
+        { transform: 'scale(0.2)', opacity: 0.95 },
+        { transform: 'scale(1.8)', opacity: 0 },
+      ],
+      { duration: 350, easing: 'ease-out' },
+    );
+    pulse.onfinish = pulse.oncancel = () => ripple.remove();
 
     // Natural physiological dip on click
     assetImg.style.transition = 'transform 0.08s ease-out';
@@ -922,7 +971,7 @@ function initAgentCursor() {
 
     if (actionNote) {
       showActionNote(actionNote);
-    }
+    } else showActivity();
 
     const target: Point = {
       x: clamp(targetX, 0, window.innerWidth),
@@ -959,16 +1008,15 @@ function initAgentCursor() {
 
     const distance = dist(cursorState.point, target);
 
-    // STRICTLY FORBID TELEPORTATION:
-    // Only snap if distance < 1.5. Every movement between two points executes
-    // a natural Bezier curve trajectory with control point bias.
-    if (distance < 1.5) {
+    if (distance < 1.5 || reducedMotion.matches) {
+      resetSpring(cursorState.visibilitySpring, 1);
       cursorState.point = target;
       resetSpring(cursorState.positionXSpring, target.x);
       resetSpring(cursorState.positionYSpring, target.y);
       resetSpring(cursorState.stretchSpring, 1);
       cursorState.motion = null;
       renderCursor();
+      if (cursorMode === 'auto') resetAutoIdleTimer();
       pendingMoveSequence = null;
       triggerArrivalCallback(moveSequence);
       return;

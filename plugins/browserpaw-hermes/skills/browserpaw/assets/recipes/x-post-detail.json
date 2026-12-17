@@ -1,0 +1,51 @@
+{
+  "id": "x-post-detail",
+  "name": "X post, article and media",
+  "description": "Read the exact mounted post, long-form article text, publication date and visible media descriptions. Exclude quoted posts, replies and recommendations.",
+  "source": {
+    "type": "builtin",
+    "urls": ["https://x.com/Ytautomation6/status/2115063891591921877", "https://x.com/crypto_vazima/status/2115072668210803107"]
+  },
+  "domains": ["x.com", "twitter.com"],
+  "keywords": ["x article", "tweet detail", "tweet media", "推文详情", "推特长文", "推文配图"],
+  "startUrl": "https://x.com/{{author}}/status/{{postId}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "author": { "type": "string", "pattern": "^[A-Za-z0-9_]{1,15}$" },
+      "postId": { "type": "string", "pattern": "^[0-9]{1,24}$" }
+    },
+    "required": ["author", "postId"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": { "const": true },
+      "coverage": { "const": "visible_only" },
+      "author": { "type": "string" },
+      "postId": { "type": "string" },
+      "publishedAt": { "type": "string" },
+      "text": { "type": "string" },
+      "article": { "type": "string" },
+      "media": { "type": "array", "maxItems": 12, "items": { "type": "object", "properties": { "kind": { "enum": ["image", "video"] }, "description": { "type": "string" } }, "required": ["kind", "description"] } },
+      "sources": { "type": "object", "properties": { "page": { "type": "string", "pattern": "^https://x\\.com/[^/]+/status/[0-9]+$" } }, "required": ["page"] }
+    },
+    "required": ["success", "coverage", "author", "postId", "publishedAt", "text", "article", "media", "sources"],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const { author, postId } = input;\nconst path = '/' + author + '/status/' + postId;\nconst page = 'https://x.com' + path;\nconst textOf = node => (node?.innerText || '').trim();\nfor (let attempt = 0; attempt < 20; attempt++) {\n  if (location.pathname.startsWith('/i/flow/login') || location.pathname === '/login') return { success: false, status: 'requires_auth' };\n  if (location.pathname.toLowerCase() !== path.toLowerCase()) return { success: false, status: 'wrong_post' };\n  for (const post of document.querySelectorAll('article')) {\n    if (!post.getClientRects().length || post.parentElement?.closest('article')) continue;\n    const own = selector => Array.from(post.querySelectorAll(selector)).filter(node => node.closest('article') === post && !node.closest('[data-testid=quoteTweet], div[role=link][tabindex]') && node.getClientRects().length);\n    const time = own('a[href] time')[0];\n    const link = time?.closest('a[href]');\n    if (!link || link.pathname.toLowerCase() !== path.toLowerCase() || !['x.com','twitter.com'].includes(link.hostname)) continue;\n    const text = textOf(own('[data-testid=tweetText]')[0]);\n    const article = textOf(own('[data-testid=twitterArticleReadView], [data-testid=twitterArticleRichTextView], .public-DraftEditor-content')[0]);\n    const media = own('[data-testid=tweetPhoto] img, video').slice(0, 12).map(node => ({ kind: node.localName === 'video' ? 'video' : 'image', description: node.getAttribute('alt') || node.getAttribute('aria-label') || '' }));\n    if (text || article || media.length) return { success: true, coverage: 'visible_only', author, postId, publishedAt: time.dateTime || '', text, article, media, sources: { page } };\n  }\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": { "tool": "chrome_read_dom", "args": { "format": "compact", "selector": "main", "activeViewportOnly": false }, "resultPath": "/treeString" },
+  "tests": [
+    { "inputs": { "author": "Ytautomation6", "postId": "2115063891591921877" }, "expect": { "type": "object", "properties": { "postId": { "const": "2115063891591921877" }, "text": { "type": "string", "minLength": 3 } }, "required": ["postId", "text"] }, "observe": { "type": "string", "pattern": "6/8" } },
+    { "inputs": { "author": "crypto_vazima", "postId": "2115072668210803107" }, "expect": { "type": "object", "properties": { "postId": { "const": "2115072668210803107" }, "text": { "type": "string", "minLength": 3 } }, "required": ["postId", "text"] }, "observe": { "type": "string", "pattern": "QA Automation" } }
+  ]
+}
