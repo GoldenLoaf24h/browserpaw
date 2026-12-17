@@ -64,6 +64,7 @@ const commandOptions = Object.fromEntries(
 const pathCommands = names.filter((name) => {
   const requiredArgs = COMMANDS[name].usage.slice(name.length).split(' [', 1)[0].trim().split(' ');
   return (
+    name === 'batch' ||
     name === 'recipe patch' ||
     requiredArgs.some(
       (part, index) => /^FILE\b/.test(part) && !requiredArgs[index - 1]?.startsWith('--'),

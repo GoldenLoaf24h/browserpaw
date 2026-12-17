@@ -111,16 +111,46 @@ function isAxFrameConflict(elementRawFrameId: unknown, axFrameToken: string): bo
   return elementFrame !== axFrame;
 }
 
+export function needsAxFusion(
+  elements: readonly IndexedElement[] | undefined,
+  indexMap?: PrunedDOMTreeResult['indexMap'],
+): boolean {
+  if (!Array.isArray(elements) || elements.length === 0) return false;
+  for (const element of elements) {
+    const tag = (element.tagName || '').toLowerCase();
+    const isCandidateDivOrSpan =
+      (tag === 'div' || tag === 'span') && element.role !== 'button' && element.role !== 'link';
+    const isCandidateInput = (tag === 'input' || tag === 'textarea') && element.value === undefined;
+    if (!isCandidateDivOrSpan && !isCandidateInput) continue;
+    const indexEntry = indexMap?.[element.index];
+    const hasBackendNodeId =
+      (typeof element.backendNodeId === 'number' && Number.isFinite(element.backendNodeId)) ||
+      (typeof indexEntry?.backendNodeId === 'number' && Number.isFinite(indexEntry.backendNodeId));
+    if (hasBackendNodeId) return true;
+    if (!isMainFrameValue(indexEntry?.frameId)) continue;
+    if (normalizeIdentity(element.attributes?.id) || elementIdentityName(element)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function applyAxInfoToElement(element: IndexedElement, info: AxNodeInfo): boolean {
   const tagName = (element.tagName || '').toLowerCase();
   let changed = false;
 
   if (info.role === 'button' || info.role === 'link') {
     if (tagName === 'div' || tagName === 'span') {
-      element.role = info.role;
-      element.isInteractive = true;
-      if (element.attributes) element.attributes.role = info.role;
-      changed = true;
+      if (
+        element.role !== info.role ||
+        !element.isInteractive ||
+        (element.attributes && element.attributes.role !== info.role)
+      ) {
+        element.role = info.role;
+        element.isInteractive = true;
+        if (element.attributes) element.attributes.role = info.role;
+        changed = true;
+      }
     }
   }
   if (info.value !== undefined && (tagName === 'input' || tagName === 'textarea')) {
@@ -140,9 +170,14 @@ function applyAxInfoToElement(element: IndexedElement, info: AxNodeInfo): boolea
     const alreadyMasked = element.value === '••••••••' || attrs?.value === '••••••••';
     const sensitive = alreadyMasked || isSensitiveFieldDescriptor(descriptor, attrs?.type || '');
     const safeValue = sensitive ? '••••••••' : info.value;
-    element.value = safeValue;
-    if (element.attributes) element.attributes.value = safeValue;
-    changed = true;
+    if (
+      element.value !== safeValue ||
+      (element.attributes && element.attributes.value !== safeValue)
+    ) {
+      element.value = safeValue;
+      if (element.attributes) element.attributes.value = safeValue;
+      changed = true;
+    }
   }
   return changed;
 }

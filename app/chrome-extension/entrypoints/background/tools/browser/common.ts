@@ -316,29 +316,36 @@ class NavigateTool extends BaseBrowserToolExecutor {
       return;
     }
     try {
-      const tab = await chrome.tabs.get(tabId).catch(() => null);
-      if (tab?.status !== 'complete') {
-        let cleanup: (() => void) | undefined;
-        await new Promise<void>((resolve) => {
-          const listener = (updatedTabId: number, changeInfo: chrome.tabs.TabChangeInfo) => {
-            if (updatedTabId === tabId && changeInfo.status === 'complete') {
-              if (cleanup) cleanup();
-              resolve();
-            }
-          };
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const listener = (updatedTabId: number, changeInfo: chrome.tabs.TabChangeInfo) => {
+          if (updatedTabId === tabId && changeInfo.status === 'complete') {
+            finish();
+          }
+        };
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            chrome.tabs.onUpdated.removeListener(listener);
+          } catch {}
+          resolve();
+        };
+        const timer = setTimeout(finish, 15000);
+        try {
           chrome.tabs.onUpdated.addListener(listener);
-          const timer = setTimeout(() => {
-            if (cleanup) cleanup();
-            resolve();
-          }, 15000);
-          cleanup = () => {
-            clearTimeout(timer);
-            try {
-              chrome.tabs.onUpdated.removeListener(listener);
-            } catch {}
-          };
-        });
-      }
+        } catch {
+          finish();
+          return;
+        }
+        void chrome.tabs
+          .get(tabId)
+          .then((tab) => {
+            if (tab?.status === 'complete') finish();
+          })
+          .catch(() => {});
+      });
 
       if (!scoped) {
         await waitForReadiness(tabId, { tier: 'stable', timeoutMs: 1500 }).catch(() => {});

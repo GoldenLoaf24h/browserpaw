@@ -317,6 +317,7 @@ export function isBlockLikeElement(
 
 export interface ComposedVisibleTextOptions {
   maxLen?: number;
+  exclude?: (element: Element) => boolean;
   includeSvgTitle?: boolean;
   includeHidden?: boolean;
   skipAriaHidden?: boolean;
@@ -415,11 +416,16 @@ function collectComposedVisibleText(
 
   const pushChunk = (raw: string) => {
     if (!raw || limits?.candidatesOnly) return;
-    charCount += raw.length;
     if (!limits) {
-      parts.push(raw);
+      let chunk = raw.replace(stripPua ? /[\s\uE000-\uF8FF]+/g : /\s+/g, ' ');
+      if ((!charCount || trailingSpace) && chunk.startsWith(' ')) chunk = chunk.slice(1);
+      if (!chunk) return;
+      charCount += chunk.length;
+      trailingSpace = chunk.endsWith(' ');
+      parts.push(chunk);
       return;
     }
+    charCount += raw.length;
     if (charCount > limits.maxCharacters) return;
     let chunk = raw.replace(/[\s\uE000-\uF8FF]+/g, ' ');
     if (trailingSpace && chunk[0] === ' ') chunk = chunk.slice(1);
@@ -449,6 +455,7 @@ function collectComposedVisibleText(
     if (node.nodeType !== 1) return;
 
     const el = node as Element;
+    if (el !== root && options.exclude?.(el)) return;
     const tag = (el.tagName || '').toLowerCase();
 
     if (tag === 'title') {
@@ -530,7 +537,7 @@ function collectComposedVisibleText(
         ? branch.children[branch.cursor]
         : branch.lightChildren?.[branch.cursor - branch.children.length];
     if (child) {
-      if (maxLen > 0 && charCount >= maxLen * 2 + 64) {
+      if (maxLen > 0 && charCount >= maxLen + Number(trailingSpace)) {
         branch.cursor = branch.children.length + (branch.lightChildren?.length ?? 0);
       } else {
         branch.cursor++;
@@ -580,6 +587,7 @@ export function extractComposedVisibleText(
   const cache =
     rawCache && typeof rawCache === 'object' && rawCache.visibleText ? rawCache : undefined;
   const isDefaultOptions =
+    !options.exclude &&
     !options.includeSvgTitle &&
     !options.includeHidden &&
     options.skipAriaHidden !== false &&

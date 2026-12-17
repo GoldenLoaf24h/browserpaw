@@ -98,9 +98,13 @@ export function createPointerTargetVerifier(
     const occludedBy = typeof hit?.occludedBy === 'string' ? hit.occludedBy : undefined;
     const detail = occludedBy ? ` by ${occludedBy}` : '';
     const explanation = typeof hit?.detail === 'string' && hit.detail ? ` (${hit.detail})` : '';
+    const recovery =
+      reason === 'occluded'
+        ? 'Observe the page before retrying. For a nonessential popup, use its close ref or browserpaw dismiss --max 1, then re-observe.'
+        : 'Observe the page before retrying.';
     throw new PointerTargetError(
       `target_${reason}`,
-      `${targetLabel} is ${String(reason).replaceAll('_', ' ')}${detail}${explanation}. Observe the page before retrying.`,
+      `${targetLabel} is ${String(reason).replaceAll('_', ' ')}${detail}${explanation}. ${recovery}`,
       occludedBy,
     );
   };

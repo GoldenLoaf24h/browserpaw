@@ -16,8 +16,8 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 
 ## page
 
-- `open URL [--foreground]` — Open a new tab. --foreground applies only to non-task opens.
-- `nav URL|back|forward|reload` — Navigate the selected page.
+- `open URL [--foreground] [--observe]` — Open a new tab (optionally observing immediately with --observe). --foreground applies only to non-task opens.
+- `nav URL|back|forward|reload [--observe]` — Navigate the selected page (optionally observing immediately with --observe).
 - `tab focus ID` — Bring the selected tab to the foreground.
 - `tab close ID...` — Close explicitly named tabs.
 - `tabs [QUERY...] [--content] [--limit N]` — List windows and tabs or search titles and URLs. --content also searches loaded pages.
@@ -55,7 +55,7 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 - `dialog accept|dismiss [--id ID] [--text TEXT]` — Handle a dialog from the selected page.
 - `download [TARGET] [--url URL] [--out DIR] [--timeout MS]` — Trigger and wait for a verified download from this page. --out FILE only applies with --url URL; a <ref> download returns its receipt without a destination path.
 - `ask-human MESSAGE [--timeout MS]` — Pause at a page and ask the user to intervene.
-- `batch FILE|-` — Run JSON argument arrays in order, stopping at the first failure.
+- `batch [FILE|-] [--steps JSON]` — Run JSON argument arrays from a file, stdin (-), or inline --steps JSON in order, stopping at the first failure.
 - `select TARGET [VALUE...]` — List available choices or select by value.
 - `scroll [TARGET] [--up|--down|--top|--bottom] [--by PX] [--until TEXT|--selector CSS] [--max N] [--step PX] [--timeout MS] [--regex]` — Scroll the page or a scroll container, optionally until text or a selector is found.
 - `dismiss [--max N]` — Dismiss visible overlays on the selected page.

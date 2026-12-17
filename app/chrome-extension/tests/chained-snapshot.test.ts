@@ -254,4 +254,157 @@ describe('Chained Snapshot Enhancement (v3.4.0)', () => {
       (executeInPage as any).mock.calls.filter((call: any[]) => call[1] === 'inPageDOMPruner'),
     ).toHaveLength(1);
   });
+
+  it('surfaces reindexedRanges and moved-element previousIndex in chainedSnapshot and changeSummary', async () => {
+    (executeInPage as any).mockImplementation((_target: any, fnName: string) => {
+      if (fnName === 'inPageGetActiveElementSummary') {
+        return Promise.resolve([{ result: { tagName: 'body' } }]);
+      }
+      if (fnName === 'inPageDOMPruner') {
+        return Promise.resolve([
+          {
+            frameId: 0,
+            result: {
+              indexedElements: [
+                { index: 1, tagName: 'div', role: 'alert', text: 'Saved' },
+                { index: 2, tagName: 'a', text: 'Home', attributes: { href: '/home' } },
+                {
+                  index: 3,
+                  tagName: 'button',
+                  text: 'Submit',
+                  isInteractive: true,
+                  attributes: { id: 'submit-btn' },
+                },
+              ],
+            },
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    snapshotCacheManager.setSnapshot(testTabId, {
+      url: testUrl,
+      elementCount: 2,
+      elements: [
+        { index: 1, tagName: 'a', text: 'Home', attributes: { href: '/home' } },
+        {
+          index: 2,
+          tagName: 'button',
+          text: 'Submit',
+          isInteractive: true,
+          attributes: { id: 'submit-btn', disabled: 'true' },
+        },
+      ],
+    });
+
+    const result = await captureChainedSnapshot(testTabId, testUrl, {
+      maxItems: 5,
+      delayMs: 0,
+    });
+
+    expect(result.delta?.reindexedCount).toBe(2);
+    expect(result.delta?.reindexedRanges).toBe('[1..2]->[2..3] +1');
+    expect(result.summary.reindexedCount).toBe(2);
+    expect(result.summary.reindexedRanges).toBe('[1..2]->[2..3] +1');
+    expect(result.summary.changeSummary).toContain('reindexed:2 ([1..2]->[2..3] +1)');
+    expect(result.summary.changeSummary).toContain('~[3<-2] button "Submit"');
+    expect(result.summary.keyChanges.find((c) => c.type === 'modified')?.previousIndex).toBe(2);
+  });
+
+  it('treats compound table ref-index shifts as reindexed while still flagging real table moves', () => {
+    const tableBaseline = [
+      { index: 10, tagName: 'table', role: 'table', text: 'Orders', attributes: { id: 'orders' } },
+      {
+        index: 11,
+        tagName: 'th',
+        role: 'columnheader',
+        text: 'Item',
+        attributes: { parentTable: '10', parentRow: '11', row: '1', column: '1' },
+      },
+      {
+        index: 12,
+        tagName: 'tr',
+        role: 'row',
+        text: 'Widget',
+        attributes: { parentTable: '10', row: '2' },
+      },
+      {
+        index: 13,
+        tagName: 'td',
+        role: 'cell',
+        text: 'Widget',
+        attributes: {
+          id: 'cell-widget',
+          parentTable: '10',
+          parentRow: '12',
+          row: '2',
+          column: '1',
+          headerRefs: '11',
+        },
+      },
+    ];
+    snapshotCacheManager.setSnapshot(testTabId, {
+      url: testUrl,
+      elementCount: tableBaseline.length,
+      elements: tableBaseline,
+    });
+
+    // Toast inserted before table (+1) AND a new row inserted inside table before Widget (+2)
+    const shiftedElements = [
+      { index: 1, tagName: 'div', role: 'alert', text: 'Order added' },
+      { index: 11, tagName: 'table', role: 'table', text: 'Orders', attributes: { id: 'orders' } },
+      {
+        index: 12,
+        tagName: 'th',
+        role: 'columnheader',
+        text: 'Item',
+        attributes: { parentTable: '11', parentRow: '12', row: '1', column: '1' },
+      },
+      {
+        index: 13,
+        tagName: 'tr',
+        role: 'row',
+        text: 'New Row',
+        attributes: { parentTable: '11', row: '2' },
+      },
+      {
+        index: 14,
+        tagName: 'tr',
+        role: 'row',
+        text: 'Widget',
+        attributes: { parentTable: '11', row: '2' },
+      },
+      {
+        index: 15,
+        tagName: 'td',
+        role: 'cell',
+        text: 'Widget',
+        attributes: {
+          id: 'cell-widget',
+          parentTable: '11',
+          parentRow: '14',
+          row: '2',
+          column: '1',
+          headerRefs: '12',
+        },
+      },
+    ];
+
+    const shiftedDiff = snapshotCacheManager.diffWithPrevious(testTabId, shiftedElements);
+    expect(shiftedDiff.added.map((e: any) => e.index)).toEqual([1, 13]);
+    expect(shiftedDiff.modified).toHaveLength(0);
+    expect(shiftedDiff.removed).toHaveLength(0);
+    expect(shiftedDiff.reindexedCount).toBe(4);
+    expect(shiftedDiff.reindexedRanges).toBe('[10..11]->[11..12] +1; [12..13]->[14..15] +2');
+
+    // Moving the cell to a different table must still be flagged as modified
+    const movedElements = shiftedElements.map((el) =>
+      el.index === 15 ? { ...el, attributes: { ...el.attributes, parentTable: '99' } } : el,
+    );
+    const movedDiff = snapshotCacheManager.diffWithPrevious(testTabId, movedElements);
+    expect(movedDiff.modified).toHaveLength(1);
+    expect(movedDiff.modified[0].index).toBe(15);
+    expect(movedDiff.modified[0].diffHints?.changes).toContain('parentTable');
+  });
 });

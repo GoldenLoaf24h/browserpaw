@@ -191,4 +191,49 @@ describe('chrome_read_dom pagination continuation lines', () => {
     expect(page2.treeString).not.toContain('~ ... 3 more options');
     expect(page2.treeString.split('~').length - 1).toBe(0);
   });
+
+  it('skips AX fusion when candidate div/span elements lack matchable identity or reside in subframes without backendNodeId', async () => {
+    const { needsAxFusion } = await import('../entrypoints/background/tools/browser/read-dom-ax');
+    expect(
+      needsAxFusion(
+        [
+          {
+            index: 1,
+            tagName: 'div',
+            attributes: {},
+            rect: { x: 0, y: 0, width: 10, height: 10 },
+            isInteractive: false,
+          },
+          {
+            index: 2,
+            tagName: 'span',
+            text: 'Subframe label',
+            attributes: { id: 'sub-1' },
+            rect: { x: 0, y: 0, width: 10, height: 10 },
+            isInteractive: false,
+          },
+        ],
+        {
+          1: { selector: 'div', tagName: 'div' },
+          2: { selector: 'span', frameId: '2', tagName: 'span' },
+        },
+      ),
+    ).toBe(false);
+
+    expect(
+      needsAxFusion(
+        [
+          {
+            index: 1,
+            tagName: 'div',
+            text: 'Clickable card',
+            attributes: {},
+            rect: { x: 0, y: 0, width: 10, height: 10 },
+            isInteractive: false,
+          },
+        ],
+        { 1: { selector: 'div', tagName: 'div' } },
+      ),
+    ).toBe(true);
+  });
 });

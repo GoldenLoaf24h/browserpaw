@@ -84,14 +84,15 @@ export const COMMANDS = {
     ...metadata({}, { limit: 'value' }),
   },
   open: {
-    usage: 'open URL [--foreground]',
-    summary: 'Open a new tab. --foreground applies only to non-task opens.',
-    ...metadata({ task: true, tab: true }, { foreground: 'flag' }),
+    usage: 'open URL [--foreground] [--observe]',
+    summary:
+      'Open a new tab (optionally observing immediately with --observe). --foreground applies only to non-task opens.',
+    ...metadata({ task: true, tab: true }, { foreground: 'flag', observe: 'flag' }),
   },
   nav: {
-    usage: 'nav URL|back|forward|reload',
-    summary: 'Navigate the selected page.',
-    ...metadata({ task: true, tab: true }, {}),
+    usage: 'nav URL|back|forward|reload [--observe]',
+    summary: 'Navigate the selected page (optionally observing immediately with --observe).',
+    ...metadata({ task: true, tab: true }, { observe: 'flag' }),
   },
   'tab focus': {
     usage: 'tab focus ID',
@@ -449,9 +450,10 @@ export const COMMANDS = {
     ...metadata({ task: true }, {}),
   },
   batch: {
-    usage: 'batch FILE|-',
-    summary: 'Run JSON argument arrays in order, stopping at the first failure.',
-    ...metadata({ task: true, tab: true }, {}),
+    usage: 'batch [FILE|-] [--steps JSON]',
+    summary:
+      'Run JSON argument arrays from a file, stdin (-), or inline --steps JSON in order, stopping at the first failure.',
+    ...metadata({ task: true, tab: true }, { steps: 'value' }),
   },
   'recipe list': {
     usage: 'recipe list [--url URL] [--query TEXT] [--all]',
@@ -882,13 +884,20 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
     'setup --browser chromium --skill-dir ./custom-skills',
     'setup --browser edge --extension-id abcdefghijklmnopabcdefghijklmnop',
   ],
-  open: ['open https://example.com --task TASK_ID', 'open https://example.com --foreground'],
+  open: [
+    'open https://example.com --task TASK_ID --observe',
+    'open https://example.com --foreground',
+  ],
   observe: ['observe --task TASK_ID --json', 'observe --selector main --tab 12'],
   click: ['click 7 --task TASK_ID --frame 0', 'click @120,240 --capture CAPTURE_ID --tab 12'],
   fill: ['fill label:Email agent@example.com --tab 12', 'fill 8 --task TASK_ID --input draft.txt'],
   select: ['select 19 --tab 12', 'select 19 blue red --tab 12'],
   screenshot: ['screenshot --task TASK_ID --out page.png', 'screenshot --tab 12 --full'],
-  batch: ['batch steps.json --task TASK_ID', 'batch - --tab 12'],
+  batch: [
+    'batch steps.json --task TASK_ID',
+    'batch - --tab 12',
+    'batch --steps \'[["fill","1","hello"],["click","2"]]\' --task TASK_ID',
+  ],
   'task resume': ['task resume --task TASK_ID --adopt'],
   'task finish': ['task finish --task TASK_ID', 'task finish --task TASK_ID --keep 12'],
   'recipe find': ['recipe find twitter search', 'recipe find --url https://x.com/search?q=ai'],

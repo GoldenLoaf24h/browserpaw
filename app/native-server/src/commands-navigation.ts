@@ -52,22 +52,88 @@ async function openPage(command: ParsedCommand, { run, task, taskId, tabId }: Co
           false,
         ));
   const data = taskId && tabId === undefined ? tryParseCallResult(opened) : undefined;
-  return attachMatchedRecipes(
+  const baseResult = attachMatchedRecipes(
     data?.ok === true && typeof data.tabId === 'number'
       ? { ...opened, content: [], structuredContent: { ...data, created: true } }
       : opened,
     first,
   );
+  if (!options.observe || commandFailed(baseResult)) return baseResult;
+  const openedData = tryParseCallResult(baseResult);
+  const targetTabId = typeof openedData?.tabId === 'number' ? openedData.tabId : tabId;
+  if (targetTabId === undefined) {
+    return withStructuredPayload(baseResult, {
+      ...openedData,
+      observationError: 'Navigation did not return a tab ID for observation.',
+    });
+  }
+  return attachImmediateObservation(
+    baseResult,
+    run,
+    { tabId: targetTabId },
+    taskId !== undefined || tabId !== undefined,
+  );
 }
 
 async function navigatePage(command: ParsedCommand, { run, taskId }: CommandContext) {
+  const { options } = command;
   const [first] = command.operands;
   argumentCount(command, 1);
   const navigated = await run(
     'chrome_navigate',
     first === 'reload' ? { refresh: true } : { url: first },
   );
-  return attachMatchedRecipes(attachTaskAdoptionHint(navigated, taskId), first);
+  const baseResult = attachMatchedRecipes(attachTaskAdoptionHint(navigated, taskId), first);
+  if (!options.observe || commandFailed(baseResult)) return baseResult;
+  return attachImmediateObservation(baseResult, run, {}, true);
+}
+
+async function attachImmediateObservation(
+  navigationResult: CallToolResult,
+  run: CommandContext['run'],
+  args: Record<string, unknown>,
+  includeContext: boolean,
+): Promise<CallToolResult> {
+  const baseData = tryParseCallResult(navigationResult) ?? {};
+  try {
+    const observed = await run('chrome_read_dom', args, includeContext);
+    const obsData = tryParseCallResult(observed);
+    if (commandFailed(observed)) {
+      const errText =
+        (typeof obsData?.error === 'string' && obsData.error) ||
+        observed.content
+          ?.filter((item): item is { type: 'text'; text: string } => item?.type === 'text')
+          .map((item) => item.text)
+          .join(' ')
+          .trim() ||
+        'Observation failed after navigation.';
+      return {
+        ...navigationResult,
+        content: [],
+        structuredContent: {
+          ...baseData,
+          observationError: errText,
+        },
+      };
+    }
+    return {
+      ...navigationResult,
+      content: [],
+      structuredContent: {
+        ...baseData,
+        observation: obsData ?? observed,
+      },
+    };
+  } catch (error) {
+    return {
+      ...navigationResult,
+      content: [],
+      structuredContent: {
+        ...baseData,
+        observationError: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
 }
 
 function attachTaskAdoptionHint(result: CallToolResult, taskId?: string): CallToolResult {

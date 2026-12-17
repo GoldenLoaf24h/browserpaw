@@ -22,6 +22,7 @@ import {
   calculateExtensionSourceFingerprint,
   isPathInsideRelative,
   sha256File,
+  unpackedExtensionId,
   validateSyncTargetBoundaries,
   REQUIRED_STEP_NAMES,
 } from './extension-artifacts.mjs';
@@ -460,12 +461,62 @@ function createNativeFixture(root) {
   }
 }
 
+{
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'paw-ext-id-'));
+  try {
+    const keyless = path.join(dir, 'keyless.json');
+    fs.writeFileSync(keyless, JSON.stringify({ manifest_version: 3 }));
+    if (process.platform === 'win32') {
+      for (const drive of ['D', 'd']) {
+        assert.equal(
+          unpackedExtensionId(keyless, `${drive}:\\workspace\\browserpaw`),
+          'khhcnflfblablipoehnkcagaamejkele',
+        );
+      }
+    }
+
+    const key = Buffer.from('stable manifest key').toString('base64');
+    const keyed = path.join(dir, 'keyed.json');
+    fs.writeFileSync(keyed, JSON.stringify({ manifest_version: 3, key }));
+    const keyedId = unpackedExtensionId(keyed, dir);
+    assert.match(keyedId, /^[a-p]{32}$/);
+    assert.strictEqual(
+      unpackedExtensionId(keyed, path.join(dir, 'another-location')),
+      keyedId,
+      'A manifest key must pin the ID regardless of the install path',
+    );
+
+    const pemKeyed = path.join(dir, 'pem.json');
+    fs.writeFileSync(
+      pemKeyed,
+      JSON.stringify({
+        manifest_version: 3,
+        key: `-----BEGIN PUBLIC KEY-----\n${key}\n-----END PUBLIC KEY-----`,
+      }),
+    );
+    assert.strictEqual(unpackedExtensionId(pemKeyed, dir), keyedId);
+
+    const invalid = path.join(dir, 'invalid.json');
+    fs.writeFileSync(invalid, JSON.stringify({ manifest_version: 3, key: 'not base64!' }));
+    assert.throws(() => unpackedExtensionId(invalid, dir), /invalid manifest key/);
+    assert.throws(
+      () => unpackedExtensionId(path.join(dir, 'missing.json'), dir),
+      /Cannot determine/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // 5. Deploy & CheckDeployment with verification gate evidence checks and negative counterexamples
 {
   const { root, outDir } = createFixtureSandbox();
   const targetDir = fs.mkdtempSync(path.join(tempRoot, 'paw-deploy-target-'));
+  const previousLocalAppData = process.env.LOCALAPPDATA;
+  const localAppData = path.join(root, '.artifacts', 'fake-local-app-data');
+  process.env.LOCALAPPDATA = localAppData;
   try {
-    const extensionKey = 'fixture-key';
+    const extensionKey = Buffer.from('fixture deployment key').toString('base64');
     const manifestPath = path.join(outDir, 'manifest.json');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, key: extensionKey }));
@@ -500,6 +551,12 @@ function createNativeFixture(root) {
     const deployRes = await deploy(options);
     assert.strictEqual(deployRes.success, true);
     assert.strictEqual(deployRes.buildId, buildInfo.buildId);
+    assert.match(deployRes.extensionId, /^[a-p]{32}$/);
+    assert.strictEqual(
+      deployRes.extensionId,
+      (await checkDeployment(options)).extensionId,
+      'Deploy and delivery verification must report the same extension ID',
+    );
     assert.strictEqual(
       fs.statSync(targetDir).ino,
       initialTargetIno,
@@ -516,6 +573,62 @@ function createNativeFixture(root) {
     );
 
     const retiredMetadataPath = path.join(targetDir, 'browserpaw-build.json');
+    const targetManifestPath = path.join(targetDir, 'manifest.json');
+    const deployedManifest = fs.readFileSync(targetManifestPath, 'utf8');
+    const deployedReceipt = fs.readFileSync(retiredMetadataPath, 'utf8');
+    if (process.platform === 'win32') {
+      const profile = path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Profile 1');
+      fs.mkdirSync(profile, { recursive: true });
+      const preferences = path.join(profile, 'Preferences');
+      const securePreferences = path.join(profile, 'Secure Preferences');
+      const staleId = 'khhcnflfblablipoehnkcagaamejkele';
+      const matchingRegistration = { [deployRes.extensionId]: { path: targetDir } };
+      fs.writeFileSync(
+        preferences,
+        JSON.stringify({ extensions: { settings: matchingRegistration } }),
+      );
+      fs.writeFileSync(
+        securePreferences,
+        JSON.stringify({
+          extensions: {
+            settings: { ...matchingRegistration, [staleId]: { path: targetDir.toLowerCase() } },
+          },
+        }),
+      );
+      const conflict = /Chrome has conflicting extension IDs.*khhcnflfblablipoehnkcagaamejkele/;
+      await assert.rejects(() => deploy(options), conflict);
+      await assert.rejects(() => checkDeployment(options), conflict);
+      assert.equal(fs.readFileSync(targetManifestPath, 'utf8'), deployedManifest);
+      assert.equal(fs.readFileSync(retiredMetadataPath, 'utf8'), deployedReceipt);
+      fs.writeFileSync(
+        securePreferences,
+        JSON.stringify({ extensions: { settings: { [staleId]: { path: root } } } }),
+      );
+      assert.equal((await deploy(options)).extensionId, deployRes.extensionId);
+    }
+    const changedId = /Extension ID would change.*[a-p]{32} -> [a-p]{32}/;
+    for (const previousManifest of [
+      manifest,
+      { ...manifest, key: Buffer.from('different deployment key').toString('base64') },
+    ]) {
+      const previousContent = JSON.stringify(previousManifest);
+      fs.writeFileSync(targetManifestPath, previousContent);
+      await assert.rejects(() => deploy(options), changedId);
+      assert.equal(fs.readFileSync(targetManifestPath, 'utf8'), previousContent);
+      assert.equal(fs.readFileSync(retiredMetadataPath, 'utf8'), deployedReceipt);
+    }
+    fs.unlinkSync(targetManifestPath);
+    await assert.rejects(() => deploy(options), /Cannot verify the existing extension ID/);
+    fs.writeFileSync(
+      targetManifestPath,
+      JSON.stringify({
+        ...manifest,
+        key: `-----BEGIN PUBLIC KEY-----\n${extensionKey}\n-----END PUBLIC KEY-----`,
+      }),
+    );
+    await deploy(options);
+    assert.equal(fs.readFileSync(targetManifestPath, 'utf8'), deployedManifest);
+
     const retiredMetadata = JSON.parse(fs.readFileSync(retiredMetadataPath, 'utf-8'));
     retiredMetadata.artifacts['retired.md'] = 'previous-build-owned-file';
     retiredMetadata.artifacts['old-chunks/retired.js'] = 'previous-build-owned-nested-file';
@@ -653,6 +766,8 @@ function createNativeFixture(root) {
     fs.writeFileSync(path.join(root, 'new-source.mjs'), 'export const changed = true;');
     await assert.rejects(() => checkDeployment(options), /sourceFingerprint mismatch/);
   } finally {
+    if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previousLocalAppData;
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(targetDir, { recursive: true, force: true });
   }

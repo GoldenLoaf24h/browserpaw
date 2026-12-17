@@ -21,12 +21,7 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
       .trim()
       .slice(0, 120);
 
-  let text = el.text ? `"${el.text}"` : '';
-  if (!text && el.attributes?.['aria-label']) {
-    text = `"${el.attributes['aria-label']}"`;
-  } else if (!text && el.attributes?.title) {
-    text = `"${el.attributes.title}"`;
-  }
+  const text = el.text || el.attributes?.['aria-label'] || el.attributes?.title;
 
   const parts: string[] = [`[${el.index}]`];
   if (el.isClosedShadowHost) {
@@ -40,7 +35,7 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
     parts.push('[editor]');
   }
   parts.push(role);
-  if (text) parts.push(text);
+  if (text) parts.push(JSON.stringify(text));
 
   if (
     ['table', 'grid', 'row', 'header', 'columnheader', 'rowheader', 'cell', 'gridcell'].includes(

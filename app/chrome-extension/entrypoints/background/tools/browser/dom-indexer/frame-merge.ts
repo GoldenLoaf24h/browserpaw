@@ -12,6 +12,13 @@ export interface FrameBuckets<T> {
   items: T[];
 }
 
+export function scopedObservationFrames<
+  Frame extends FrameObservation<{ modalIsolated?: boolean; modalContainsFrame?: boolean }>,
+>(frames: Frame[]): Frame[] {
+  const main = frames.find((frame) => frame.frameId === 0);
+  return main?.result?.modalIsolated && main.result.modalContainsFrame === false ? [main] : frames;
+}
+
 function renderFrameLines(
   source: string,
   elements: IndexedElement[],
@@ -60,7 +67,7 @@ export function roundRobinUniqueByFrame<T>(
 }
 
 export function mergeStandardFrames(
-  results: FrameObservation[],
+  frames: FrameObservation[],
   mainFrame: FrameObservation,
   format: 'compact' | 'html' | 'fast' | undefined,
   renderElement: (element: IndexedElement, frameId?: number) => string,
@@ -71,6 +78,7 @@ export function mergeStandardFrames(
   standardFrameBuckets: FrameBuckets<IndexedElement>[];
 } {
   const mainData = mainFrame.result!;
+  const results = scopedObservationFrames(frames);
   const mergedData: PrunedDOMTreeResult = {
     treeString: mainData.treeString,
     elementCount: mainData.elementCount,
@@ -86,6 +94,8 @@ export function mergeStandardFrames(
     focusTrapped: mainData.focusTrapped,
     isConfirmationTrap: mainData.isConfirmationTrap,
     modalIsolated: mainData.modalIsolated,
+    modalContainsFrame: mainData.modalContainsFrame,
+    ...(mainData.blockingOverlays ? { blockingOverlays: [...mainData.blockingOverlays] } : {}),
     virtualizedCount: mainData.virtualizedCount,
     virtualizedSummary: mainData.virtualizedSummary,
     flattenedCardCount: mainData.flattenedCardCount,
@@ -109,6 +119,11 @@ export function mergeStandardFrames(
     if (frame.frameId === mainFrame.frameId || !frame.result || (frame.result as any).isErrorPage)
       continue;
     const subData = frame.result;
+    if (subData.blockingOverlays?.length) {
+      (mergedData.blockingOverlays ??= []).push(
+        ...subData.blockingOverlays.map((overlay) => ({ ...overlay, frameId: frame.frameId })),
+      );
+    }
     mergedData.elementCount += subData.elementCount;
 
     if (typeof subData.virtualizedCount === 'number' && subData.virtualizedCount > 0) {

@@ -170,6 +170,89 @@ test('checkPackageVersions verifies consistency across monorepo packages', () =>
   }
 });
 
+function writeVersionFixture(root, version) {
+  const files = {
+    'package.json': JSON.stringify({ version }),
+    'app/native-server/package.json': JSON.stringify({ version }),
+    'packages/shared/package.json': JSON.stringify({ version }),
+    'app/chrome-extension/package.json': JSON.stringify({ version }),
+    'plugins/browserpaw/plugin.json': JSON.stringify({ version }),
+    'plugins/browserpaw-claude/.claude-plugin/plugin.json': JSON.stringify({ version }),
+    'plugins/browserpaw-dsh/package.json': JSON.stringify({
+      version,
+      dependencies: { browserpaw: `^${version}` },
+    }),
+    'plugins/browserpaw-hermes/plugin.yaml': `version: '${version}'\n`,
+    'packages/shared/src/version.ts': [
+      `export const CURRENT_VERSION = '${version}';`,
+      `export const LATEST_EXTENSION_VERSION = '${version}';`,
+      "export const MIN_COMPATIBLE_EXTENSION_VERSION = '5.0.0';",
+    ].join('\n'),
+    'skills/browserpaw/assets/marketplace/catalog.json': JSON.stringify({
+      version: 1,
+      appVersion: version,
+      plugins: [{ id: 'demo', version }],
+    }),
+    'plugins/browserpaw-claude/README.md': `# Claude\n\nBrowserPaw plugin **v${version}**.`,
+    'plugins/browserpaw-dsh/README.md': [
+      '# DeepSeek Harness',
+      '',
+      `Bundle for **BrowserPaw v${version}**.`,
+      '',
+      `\`dependencies.browserpaw\` declares \`^${version}\`.`,
+    ].join('\n'),
+    'plugins/browserpaw-hermes/README.md': [
+      '# Hermes',
+      '',
+      `Plugin for BrowserPaw v${version}.`,
+      '',
+      `Install \`browserpaw@${version}\`.`,
+    ].join('\n'),
+  };
+  for (const [relative, content] of Object.entries(files)) {
+    const file = path.join(root, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, 'utf8');
+  }
+}
+
+test('checkPackageVersions enforces single-digit major and ecosystem version parity', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-doc-version-policy-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  writeVersionFixture(root, '5.3.0');
+  let res = checkPackageVersions(root);
+  assert.equal(res.matched, true, res.errors.join('\n'));
+
+  writeVersionFixture(root, '10.0.0');
+  res = checkPackageVersions(root);
+  assert.equal(res.matched, false);
+  assert.ok(res.errors.some((error) => error.includes('double-digit major')));
+
+  writeVersionFixture(root, '5.3.0');
+  fs.writeFileSync(
+    path.join(root, 'plugins/browserpaw-dsh/package.json'),
+    JSON.stringify({ version: '5.3.0', dependencies: { browserpaw: '^5.2.0' } }),
+  );
+  res = checkPackageVersions(root);
+  assert.equal(res.matched, false);
+  assert.ok(res.errors.some((error) => error.includes('dependencies.browserpaw')));
+
+  writeVersionFixture(root, '5.3.0');
+  fs.writeFileSync(
+    path.join(root, 'skills/browserpaw/assets/marketplace/catalog.json'),
+    JSON.stringify({
+      version: 1,
+      appVersion: '5.2.0',
+      plugins: [{ id: 'demo', version: '5.2.0' }],
+    }),
+  );
+  res = checkPackageVersions(root);
+  assert.equal(res.matched, false);
+  assert.ok(res.errors.some((error) => error.includes('appVersion')));
+  assert.ok(res.errors.some((error) => error.includes('plugin demo version')));
+});
+
 test('checkPackageVersions rejects runtime constant and plugin README drift', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-doc-versions-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -197,6 +280,15 @@ test('checkPackageVersions rejects runtime constant and plugin README drift', (t
       '',
       `Install \`browserpaw@${stale}\`.`,
     ].join('\n'),
+    'plugins/browserpaw-dsh/package.json': JSON.stringify({
+      version,
+      dependencies: { browserpaw: `^${version}` },
+    }),
+    'skills/browserpaw/assets/marketplace/catalog.json': JSON.stringify({
+      version: 1,
+      appVersion: version,
+      plugins: [{ id: 'demo', version }],
+    }),
   };
   for (const [relative, content] of Object.entries(files)) {
     const file = path.join(root, relative);

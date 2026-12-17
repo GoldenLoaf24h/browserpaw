@@ -143,7 +143,7 @@ describe('Dev audit fixes: in-page-engine caching, fastSnapshot cleanup, watchdo
               );
             }
             if (details.args?.length === 1) return [];
-            expect(details.args[4]).toBe(true);
+            expect(details.args).toHaveLength(4);
             funcExecutions++;
             const docIds: string[] = details.target?.documentIds || ['doc-main'];
             if (wipedOnce) {
@@ -449,6 +449,139 @@ describe('Dev audit fixes: in-page-engine caching, fastSnapshot cleanup, watchdo
 
       const cache = createDomQueryCache();
       expect(isInformationalNode(span, cache)).toBe(false);
+    });
+
+    it('settles async executeInPage calls inline during poll without a separate retrieve round-trip', async () => {
+      const target = { tabId: 88, documentIds: ['doc-async-1'] };
+      tabDocumentNamespaces.set(target.tabId, new Set(target.documentIds));
+      const prevInpage = (globalThis as any).__MCP_INPAGE__;
+      (globalThis as any).__MCP_INPAGE__ = {
+        asyncSample: () => Promise.resolve({ ok: true, value: 42 }),
+      };
+      const executeScript = vi.fn(async (spec: any) => {
+        const out = spec.func(...(spec.args || []));
+        return [{ frameId: 0, documentId: 'doc-async-1', result: out }];
+      });
+      (globalThis as any).chrome = {
+        tabs: { get: async () => ({ url: 'https://example.com/' }) },
+        scripting: { executeScript },
+      };
+      try {
+        const results = await executeInPage(target, 'asyncSample', []);
+        expect(results).toHaveLength(1);
+        expect(results[0]?.result).toEqual({ ok: true, value: 42 });
+        // Start attaches .then immediately; first poll returns value & cleans up without retrieve.
+        expect(executeScript).toHaveBeenCalledTimes(2);
+      } finally {
+        (globalThis as any).__MCP_INPAGE__ = prevInpage;
+      }
+    });
+
+    it('completes sync multi-target executeInPage in one executeScript call without redundant slot cleanup', async () => {
+      const target = { tabId: 89, documentIds: ['doc-sync-1', 'doc-sync-2'] };
+      tabDocumentNamespaces.set(target.tabId, new Set(target.documentIds));
+      const prevInpage = (globalThis as any).__MCP_INPAGE__;
+      (globalThis as any).__MCP_INPAGE__ = {
+        syncMulti: (tag: string) => ({ ok: true, tag }),
+      };
+      const executeScript = vi.fn(async (spec: any) =>
+        (spec.target?.documentIds || []).map((documentId: string, frameId: number) => ({
+          frameId,
+          documentId,
+          result: spec.func(...(spec.args || [])),
+        })),
+      );
+      (globalThis as any).chrome = {
+        tabs: { get: async () => ({ url: 'https://example.com/' }) },
+        scripting: { executeScript },
+      };
+      try {
+        const results = await executeInPage(target, 'syncMulti', ['fast']);
+        expect(results.map((r) => r.result)).toEqual([
+          { ok: true, tag: 'fast' },
+          { ok: true, tag: 'fast' },
+        ]);
+        expect(executeScript).toHaveBeenCalledTimes(1);
+      } finally {
+        (globalThis as any).__MCP_INPAGE__ = prevInpage;
+      }
+    });
+
+    it('preserves sync frame results and narrows poll target in mixed sync/async multi-frame calls', async () => {
+      const target = { tabId: 90, documentIds: ['doc-mix-sync', 'doc-mix-async'] };
+      tabDocumentNamespaces.set(target.tabId, new Set(target.documentIds));
+      const prevInpage = (globalThis as any).__MCP_INPAGE__;
+      let currentDoc = '';
+      const frameGlobals: Record<string, Record<string, any>> = {
+        'doc-mix-sync': {},
+        'doc-mix-async': {},
+      };
+      (globalThis as any).__MCP_INPAGE__ = {
+        mixedSample: () =>
+          currentDoc === 'doc-mix-sync'
+            ? { frame: 'sync', ok: true }
+            : Promise.resolve({ frame: 'async', ok: true }),
+      };
+      const executeScript = vi.fn(async (spec: any) => {
+        const docIds: string[] = spec.target?.documentIds || [];
+        return docIds.map((documentId: string, idx: number) => {
+          currentDoc = documentId;
+          const slotKey = spec.args?.[spec.args.length - 1];
+          const saved = typeof slotKey === 'string' ? (globalThis as any)[slotKey] : undefined;
+          if (typeof slotKey === 'string') {
+            if (slotKey in frameGlobals[documentId]) {
+              (globalThis as any)[slotKey] = frameGlobals[documentId][slotKey];
+            } else {
+              delete (globalThis as any)[slotKey];
+            }
+          }
+          const out = spec.func(...(spec.args || []));
+          if (typeof slotKey === 'string') {
+            if (slotKey in (globalThis as any)) {
+              frameGlobals[documentId][slotKey] = (globalThis as any)[slotKey];
+            } else {
+              delete frameGlobals[documentId][slotKey];
+            }
+            if (saved === undefined) delete (globalThis as any)[slotKey];
+            else (globalThis as any)[slotKey] = saved;
+          }
+          return {
+            frameId: documentId === 'doc-mix-sync' ? 0 : idx + 1,
+            documentId,
+            result: out,
+          };
+        });
+      });
+      (globalThis as any).chrome = {
+        tabs: { get: async () => ({ url: 'https://example.com/' }) },
+        scripting: { executeScript },
+      };
+      try {
+        const results = await executeInPage(target, 'mixedSample', []);
+        expect(results.map((r) => ({ documentId: r.documentId, result: r.result }))).toEqual([
+          { documentId: 'doc-mix-sync', result: { frame: 'sync', ok: true } },
+          { documentId: 'doc-mix-async', result: { frame: 'async', ok: true } },
+        ]);
+        expect(executeScript).toHaveBeenCalledTimes(2);
+        expect(executeScript.mock.calls[1]?.[0]?.target).toEqual({
+          tabId: 90,
+          documentIds: ['doc-mix-async'],
+        });
+        expect(Object.keys(frameGlobals['doc-mix-sync'])).toEqual([]);
+        expect(Object.keys(frameGlobals['doc-mix-async'])).toEqual([]);
+      } finally {
+        (globalThis as any).__MCP_INPAGE__ = prevInpage;
+      }
+    });
+
+    it('fastSnapshot skips page_key, guards, and marker when includeDetails is false', () => {
+      document.body.innerHTML = '<button id="go">Go</button><input id="name" value="Ada" />';
+      for (const el of document.querySelectorAll('button, input')) mockRect(el, 10, 10);
+      const lean = fastSnapshot({ legacyVisibility: true, includeDetails: false })!;
+      expect(lean.actions.some((a) => a.label === 'Go')).toBe(true);
+      expect(lean.page_key).toEqual([]);
+      expect(lean.guards).toEqual({});
+      expect(lean.marker).toEqual([]);
     });
   });
 });

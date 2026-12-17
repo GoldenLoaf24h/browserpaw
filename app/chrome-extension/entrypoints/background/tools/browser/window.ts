@@ -17,39 +17,155 @@ function isTabAllowed(policy: AgentSitePolicy | undefined, tab: chrome.tabs.Tab)
   }
 }
 
+interface WindowToolArgs {
+  tabIds?: unknown;
+  relatedToTabIds?: unknown;
+}
+
+function parseTabIdList(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const result: number[] = [];
+  for (const item of raw) {
+    if (typeof item === 'number' && Number.isInteger(item) && item > 0) {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
 class WindowTool extends BaseBrowserToolExecutor {
   name = TOOL_NAMES.BROWSER.GET_WINDOWS_AND_TABS;
-  async execute(_args?: unknown, context?: ToolCallContext): Promise<ToolResult> {
+  async execute(args?: unknown, context?: ToolCallContext): Promise<ToolResult> {
     try {
-      await tabGroupManager.ensureStorageLoaded();
       let sourceDownloads = false;
-      try {
-        await downloadsWatchdog.ensureReady();
-        sourceDownloads = downloadsWatchdog.sourceTrackingAvailable;
-      } catch {
-        // Inventory remains usable; source-scoped download calls must fail closed.
-      }
-      const windows = await chrome.windows.getAll({ populate: true });
-      const browserInstanceId = await getBrowserInstanceId();
+      const typedArgs = (args && typeof args === 'object' ? args : {}) as WindowToolArgs;
+      const requestedTabIds = parseTabIdList(typedArgs.tabIds);
+      const requestedRelatedIds = parseTabIdList(typedArgs.relatedToTabIds);
+      const scopedQuery = requestedTabIds.length > 0 || requestedRelatedIds.length > 0;
+      const directTabLookup =
+        requestedTabIds.length > 0 &&
+        requestedRelatedIds.length === 0 &&
+        typeof chrome.tabs?.get === 'function' &&
+        typeof chrome.windows?.get === 'function';
+      const uniqueRequestedTabIds = directTabLookup ? [...new Set(requestedTabIds)] : [];
       const sitePolicy = context?.agentSitePolicy;
-      const visibleWindows = windows.map((window) => ({
-        ...window,
-        tabs: (window.tabs || []).filter((tab) => isTabAllowed(sitePolicy, tab)),
-      }));
+
       const documentIds = new Map<number, string>();
-      await Promise.all(
-        visibleWindows.flatMap((window) =>
-          (window.tabs || []).map(async (tab) => {
-            if (typeof tab.id !== 'number') return;
-            try {
-              const frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
-              if (frame?.documentId) documentIds.set(tab.id, frame.documentId);
-            } catch {
-              // Restricted or closing pages have no verifiable document identity.
-            }
+      const [, , browserInstanceId, windowsOrDirectTabs] = await Promise.all([
+        tabGroupManager.ensureStorageLoaded(),
+        downloadsWatchdog
+          .ensureReady()
+          .then(() => {
+            sourceDownloads = downloadsWatchdog.sourceTrackingAvailable;
+          })
+          .catch(() => {
+            // Inventory remains usable; source-scoped download calls must fail closed.
           }),
-        ),
-      );
+        getBrowserInstanceId(),
+        directTabLookup
+          ? Promise.all(
+              uniqueRequestedTabIds.map(async (tabId) => {
+                const [tab, frame] = await Promise.all([
+                  chrome.tabs.get(tabId).catch(() => null),
+                  typeof chrome.webNavigation?.getFrame === 'function'
+                    ? Promise.resolve(chrome.webNavigation.getFrame({ tabId, frameId: 0 })).catch(
+                        () => null,
+                      )
+                    : Promise.resolve(null),
+                ]);
+                if (tab && isTabAllowed(sitePolicy, tab) && frame?.documentId) {
+                  documentIds.set(tabId, frame.documentId);
+                }
+                return tab;
+              }),
+            )
+          : chrome.windows.getAll({ populate: true }),
+      ]);
+
+      let totalWindowCount = 0;
+      let visibleWindows: chrome.windows.Window[];
+      if (directTabLookup) {
+        const allowedTabs = (windowsOrDirectTabs as Array<chrome.tabs.Tab | null>).filter(
+          (tab): tab is chrome.tabs.Tab => tab !== null && isTabAllowed(sitePolicy, tab),
+        );
+        const tabsByWindow = new Map<number, chrome.tabs.Tab[]>();
+        for (const tab of allowedTabs) {
+          const windowId = typeof tab.windowId === 'number' ? tab.windowId : 0;
+          let list = tabsByWindow.get(windowId);
+          if (!list) {
+            list = [];
+            tabsByWindow.set(windowId, list);
+          }
+          list.push(tab);
+        }
+        const windowEntries = await Promise.all(
+          Array.from(tabsByWindow.entries()).map(async ([windowId, tabs]) => {
+            const windowInfo =
+              windowId > 0 ? await chrome.windows.get(windowId).catch(() => null) : null;
+            return {
+              ...(windowInfo ?? { id: windowId, focused: false, state: 'normal' as const }),
+              id: windowInfo?.id ?? windowId,
+              tabs,
+            } as chrome.windows.Window;
+          }),
+        );
+        visibleWindows = windowEntries;
+        totalWindowCount = visibleWindows.length;
+      } else {
+        const windows = windowsOrDirectTabs as chrome.windows.Window[];
+        totalWindowCount = windows.length;
+        visibleWindows = windows.map((window) => ({
+          ...window,
+          tabs: (window.tabs || []).filter((tab) => isTabAllowed(sitePolicy, tab)),
+        }));
+
+        if (scopedQuery) {
+          const selectedTabIds = new Set<number>(requestedTabIds);
+          const relatedOpenerIds = new Set<number>(requestedRelatedIds);
+          if (relatedOpenerIds.size > 0) {
+            let expanded = true;
+            while (expanded) {
+              expanded = false;
+              for (const window of visibleWindows) {
+                for (const tab of window.tabs || []) {
+                  if (
+                    typeof tab.id === 'number' &&
+                    typeof tab.openerTabId === 'number' &&
+                    relatedOpenerIds.has(tab.openerTabId) &&
+                    !selectedTabIds.has(tab.id)
+                  ) {
+                    selectedTabIds.add(tab.id);
+                    relatedOpenerIds.add(tab.id);
+                    expanded = true;
+                  }
+                }
+              }
+            }
+          }
+          visibleWindows = visibleWindows
+            .map((window) => ({
+              ...window,
+              tabs: (window.tabs || []).filter(
+                (tab) => typeof tab.id === 'number' && selectedTabIds.has(tab.id),
+              ),
+            }))
+            .filter((window) => window.tabs.length > 0);
+        }
+
+        await Promise.all(
+          visibleWindows.flatMap((window) =>
+            (window.tabs || []).map(async (tab) => {
+              if (typeof tab.id !== 'number') return;
+              try {
+                const frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
+                if (frame?.documentId) documentIds.set(tab.id, frame.documentId);
+              } catch {
+                // Restricted or closing pages have no verifiable document identity.
+              }
+            }),
+          ),
+        );
+      }
       let tabCount = 0;
 
       const structuredWindows = visibleWindows.map((window) => {
@@ -100,7 +216,7 @@ class WindowTool extends BaseBrowserToolExecutor {
       const result = {
         browserInstanceId,
         capabilities: { sourceDownloads, exactTaskNavigation: true, taskDomainPolicy: true },
-        windowCount: windows.length,
+        windowCount: scopedQuery ? structuredWindows.length : totalWindowCount,
         tabCount: tabCount,
         windows: structuredWindows,
       };

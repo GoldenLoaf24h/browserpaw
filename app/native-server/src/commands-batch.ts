@@ -4,7 +4,13 @@ import { tryParseCallResult } from './browser-tasks';
 import { taskPrefix, type Fields } from './command-context';
 import { commandFailed } from './command-result';
 
-export { batchCommands, recipeSteps } from './batch-parse';
+export { batchCommands, recipeSteps, resolveBatchInput } from './batch-parse';
+
+const intermediateBatchSteps = new WeakSet<ParsedCommand>();
+
+export function isIntermediateBatchStep(command: ParsedCommand): boolean {
+  return intermediateBatchSteps.has(command);
+}
 
 export type BatchDispatch = (
   command: ParsedCommand,
@@ -22,7 +28,11 @@ export async function runBatch(
   for (const [index, command] of commands.entries()) {
     try {
       signal.throwIfAborted();
-      const result = await dispatch(command, signal);
+      const stepCommand = index < commands.length - 1 ? { ...command } : command;
+      if (index < commands.length - 1) {
+        intermediateBatchSteps.add(stepCommand);
+      }
+      const result = await dispatch(stepCommand, signal);
       steps.push({ command: command.name, result });
       if (commandFailed(result)) {
         const data = tryParseCallResult(result);

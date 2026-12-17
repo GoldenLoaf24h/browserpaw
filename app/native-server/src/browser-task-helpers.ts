@@ -1,6 +1,6 @@
 import type { BrowserCall, BrowserTask, BrowserTaskManagerOptions } from './browser-task-types';
 import { reserveCommandTab, type CommandTabReserver } from './command-tab-reservation';
-import { readBrowserInventory } from './browser-task-inventory';
+import { readBrowserInventory, type BrowserInventoryScope } from './browser-task-inventory';
 import { BrowserTaskLedger, hasTask, isForbiddenTaskId } from './browser-task-ledger';
 import { requiredString } from './browser-task-results';
 
@@ -12,11 +12,47 @@ export class BrowserTaskRuntime {
   protected readonly call: BrowserCall;
   protected readonly ledgerStore: BrowserTaskLedger;
   protected lastKnownBrowserInstanceId?: string;
-  protected readonly readInventory = async (sessionId?: string, signal?: AbortSignal) => {
-    const inventory = await readBrowserInventory(this.call.bind(this), sessionId, signal);
+  protected readonly readInventory = async (
+    sessionId?: string,
+    signal?: AbortSignal,
+    scope?: BrowserInventoryScope,
+  ) => {
+    const inventory = await readBrowserInventory(this.call.bind(this), sessionId, signal, scope);
     this.lastKnownBrowserInstanceId = inventory.browserInstanceId;
     return inventory;
   };
+
+  protected taskInventoryScope(
+    task: BrowserTask,
+    options?: { extraTabIds?: Iterable<number>; includeRelated?: boolean },
+  ): BrowserInventoryScope | undefined {
+    const tabIds = new Set<number>();
+    const relatedToTabIds = new Set<number>();
+    for (const page of task.pages) {
+      tabIds.add(page.tabId);
+      if (options?.includeRelated && page.ownership === 'owned' && page.state === 'active') {
+        relatedToTabIds.add(page.tabId);
+      }
+    }
+    const pendingOpeners = this.pendingPopupOpeners.get(task.id);
+    if (pendingOpeners) {
+      for (const popupTabId of pendingOpeners.keys()) {
+        tabIds.add(popupTabId);
+      }
+    }
+    if (options?.extraTabIds) {
+      for (const tabId of options.extraTabIds) {
+        if (typeof tabId === 'number' && Number.isInteger(tabId) && tabId > 0) {
+          tabIds.add(tabId);
+        }
+      }
+    }
+    if (tabIds.size === 0 && relatedToTabIds.size === 0) return undefined;
+    return {
+      ...(tabIds.size > 0 ? { tabIds: [...tabIds] } : {}),
+      ...(relatedToTabIds.size > 0 ? { relatedToTabIds: [...relatedToTabIds] } : {}),
+    };
+  }
   protected readonly taskQueues = new Map<string, Promise<unknown>>();
   protected readonly activeTaskCalls = new Map<string, Set<AbortController>>();
   protected readonly pendingPopupOpeners = new Map<string, Map<number, number | undefined>>();

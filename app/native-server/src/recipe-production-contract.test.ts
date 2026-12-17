@@ -11,6 +11,11 @@ import { sanitizeAndLimitOutput } from '../../chrome-extension/utils/output-sani
 type JsonObject = Record<string, any>;
 
 const recipeRoot = path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes');
+const rootVersion = (
+  JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../package.json'), 'utf8')) as {
+    version: string;
+  }
+).version;
 const recipe = (id: string): SkillDefinition =>
   JSON.parse(fs.readFileSync(path.join(recipeRoot, `${id}.json`), 'utf8')) as SkillDefinition;
 
@@ -2998,7 +3003,7 @@ describe('expanded read-only marketplace recipes', () => {
     );
     const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8')) as JsonObject;
     expect(catalog.version).toBe(1);
-    expect(catalog.appVersion).toBe('5.2.0');
+    expect(catalog.appVersion).toBe(rootVersion);
     expect(Array.isArray(catalog.plugins)).toBe(true);
     expect(catalog.plugins).toHaveLength(21);
 

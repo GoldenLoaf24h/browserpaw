@@ -264,7 +264,15 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         handoverTracker = null;
       };
 
-      const runAction = async (): Promise<ToolResult> => {
+      const runAction = async (
+        receipt: import('@/utils/action-receipt').ActionReceiptHandle,
+      ): Promise<ToolResult> => {
+        let dispatchedAt: number | null = null;
+        const markDispatched = () => {
+          actionDispatched = true;
+          if (dispatchedAt === null) dispatchedAt = Date.now();
+          receipt.markDispatched(dispatchedAt);
+        };
         throwIfAborted(signal, 'before interact_index action');
         const existingDialog = cdpSessionManager.getPendingDialog(tabId);
         if (existingDialog) {
@@ -293,9 +301,10 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         const initialBindingError = await validateCaptureBinding();
         if (initialBindingError) return createErrorResponse(initialBindingError);
 
-        const preSignature = await sampleActionSignature(tabId, { readOnly: true });
-
-        await ensureSnapshotBaseline(tabId, !args.expectedGuard && args.includeDelta !== false);
+        const [preSignature] = await Promise.all([
+          sampleActionSignature(tabId, { readOnly: true }),
+          ensureSnapshotBaseline(tabId, !args.expectedGuard && args.includeDelta !== false),
+        ]);
 
         // D3 (TESTING-NOTES #19): when no explicit tabId/session bound the
         // target, resolveAffinityTab fell through to the user's ACTIVE tab -
@@ -971,7 +980,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             inputType: coordResult?.inputType,
             attributes: coordResult?.attributes,
           });
-        await animateAgentCursor(tabId, x, y, {
+        const cursorArrival = animateAgentCursor(tabId, x, y, {
           waitForArrival: true,
           timeoutMs: 350,
           actionNote: actNote,
@@ -986,6 +995,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         usedNativeCDP = false;
         let dragOutcome: IndexedDragOutcome | undefined;
         if (action === 'drag') {
+          await cursorArrival;
           dragOutcome = await dispatchIndexedDrag({
             tabId,
             start: { x, y },
@@ -998,16 +1008,22 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             signal,
           });
           usedNativeCDP = true;
+          markDispatched();
         } else if (isSelectOptionInteracted) {
+          await cursorArrival;
           // Task B4: Direct in-page select option interaction complete, skip CDP mouse dispatch
+          markDispatched();
         } else {
           // Primary path: Native CDP Mouse Event Dispatch (isTrusted=true)
           try {
-            await armProbe(targetScope);
             const shouldLockScroll = !args.captureId && action !== 'hover';
-            if (shouldLockScroll) {
-              await executeInPage({ tabId }, 'inPageLockScroll', [true]).catch(() => {});
-            }
+            await Promise.all([
+              cursorArrival,
+              armProbe(targetScope),
+              shouldLockScroll
+                ? executeInPage({ tabId }, 'inPageLockScroll', [true]).catch(() => {})
+                : Promise.resolve(),
+            ]);
             let rendererBlocked = false;
             try {
               await cdpSessionManager.withSession(tabId, 'interact-index', async () => {
@@ -1069,7 +1085,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                 };
 
                 const dispatchPointerEvent = (params: Record<string, unknown>) => {
-                  if (params.type === 'mousePressed') actionDispatched = true;
+                  if (params.type === 'mousePressed') markDispatched();
                   return raceCdp(tabId, 'Input.dispatchMouseEvent', params);
                 };
                 const compensatePointerEvent = (params: Record<string, unknown>) =>
@@ -1215,6 +1231,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   }
                 } else if (action === 'hover') {
                   // Mouse movement already dispatched above
+                  markDispatched();
                 }
               });
               usedNativeCDP = true;
@@ -1311,7 +1328,8 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         let recordedClickDelivered = false;
         let deliveryHits: any[] | undefined;
         let deliveryWarning: string | undefined;
-        if (probeArmed && usedNativeCDP) {
+        const deliveryProbeTask = (async () => {
+          if (!probeArmed || !usedNativeCDP) return;
           try {
             const probe = (await executeInPage(targetScope, 'inPageReadDeliveryProbe', [true]))?.[0]
               ?.result;
@@ -1325,7 +1343,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           } catch {
             deliveryVerified = undefined;
           }
-        }
+        })();
 
         // Visibility: screenshot-context TTL silently expires after 5 minutes;
         // surface the remaining budget so stale coordinate projection is detected
@@ -1341,13 +1359,21 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           const fullWindow =
             isNavigationProneTarget(coordResult) || Boolean(navigationWatch?.state);
           const firstWindow = fullWindow ? FULL_HANDOVER_WINDOW_MS : SHORT_HANDOVER_WINDOW_MS;
-          const first = await handoverTracker.waitForHandover(firstWindow);
+          const elapsedSinceDispatch =
+            dispatchedAt === null ? 0 : Math.max(0, Date.now() - dispatchedAt);
+          const remainingFirstWindow = Math.max(0, firstWindow - elapsedSinceDispatch);
+          const first = await handoverTracker.waitForHandover(remainingFirstWindow);
           if (first || fullWindow || !navigationWatch?.state) return first;
-          return handoverTracker.waitForHandover(FULL_HANDOVER_WINDOW_MS - firstWindow);
+          const remainingFullWindow =
+            dispatchedAt === null
+              ? FULL_HANDOVER_WINDOW_MS - firstWindow
+              : Math.max(0, FULL_HANDOVER_WINDOW_MS - (Date.now() - dispatchedAt));
+          return handoverTracker.waitForHandover(remainingFullWindow);
         })();
         const [networkResult, initialHandover] = await Promise.all([
           netCapture.waitForResult(),
           handoverWait,
+          deliveryProbeTask,
         ]);
         // The handover promise races the network/settle window. If a child tab
         // appeared just after that race settled, probe once more without waiting.
@@ -1360,24 +1386,25 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         }
         const observedNavigation = navigationWatch?.state;
         const canObserve = observedNavigation?.status !== 'pending';
-        const observation =
+        const snapshotDelayMs =
+          dispatchedAt === null ? 80 : Math.max(0, 80 - (Date.now() - dispatchedAt));
+        const snapshotFrameId = observedNavigation?.status === 'committed' ? 0 : targetFrameId;
+        const [observation, postSignature, goalObservation] = await Promise.all([
           canObserve && !args.expectedGuard && args.includeDelta !== false
-            ? await captureChainedSnapshot(tabId, previousUrl, {
+            ? captureChainedSnapshot(tabId, previousUrl, {
                 maxItems: 10,
-                delayMs: 80,
-                frameId: observedNavigation?.status === 'committed' ? 0 : targetFrameId,
+                delayMs: snapshotDelayMs,
+                ...(snapshotFrameId !== undefined ? { frameId: snapshotFrameId } : {}),
               })
-            : undefined;
-
-        const postSignature = canObserve ? await sampleActionSignature(tabId) : null;
-
-        const goalObservation =
+            : Promise.resolve(undefined),
+          canObserve ? sampleActionSignature(tabId) : Promise.resolve(null),
           canObserve && args.expectedGuard
-            ? await captureGoalObservation(tabId, args.sessionId || args.sessionContext)
-            : undefined;
+            ? captureGoalObservation(tabId, args.sessionId || args.sessionContext)
+            : Promise.resolve(undefined),
+        ]);
 
         const updatedTab =
-          navigationWatch?.state?.status === 'committed'
+          observation !== undefined || navigationWatch?.state?.status === 'committed'
             ? await chrome.tabs.get(tabId).catch(() => null)
             : (pendingTabState ?? (await chrome.tabs.get(tabId).catch(() => null)));
         const currentUrl = updatedTab?.url || previousUrl;

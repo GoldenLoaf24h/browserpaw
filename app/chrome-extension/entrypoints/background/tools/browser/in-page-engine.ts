@@ -41,6 +41,20 @@ export const injectedTabs = new Set<number>();
 export const tabDocumentNamespaces = new Map<number, Set<string>>();
 const validatedTabState = new Map<number, { restricted: boolean; url: string }>();
 const validatedDocumentIds = new Map<number, Set<string>>();
+const inFlightTabLookups = new Map<number, Promise<chrome.tabs.Tab | null>>();
+
+function lookupTabOnce(tabId: number): Promise<chrome.tabs.Tab | null> {
+  const existing = inFlightTabLookups.get(tabId);
+  if (existing) return existing;
+  const pending = chrome.tabs
+    .get(tabId)
+    .catch(() => null)
+    .finally(() => {
+      inFlightTabLookups.delete(tabId);
+    });
+  inFlightTabLookups.set(tabId, pending);
+  return pending;
+}
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
@@ -179,7 +193,7 @@ export async function executeInPage<R = any>(
       target.documentIds.every((documentId) => cachedDocuments.has(documentId)),
     );
     if (!cachedTab && !documentsAlreadyValidated) {
-      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const tab = await lookupTabOnce(tabId);
       // A failed lookup means we do not actually know whether the tab is
       // restricted; do not cache a bogus "not restricted" verdict.
       if (tab) {
@@ -319,8 +333,6 @@ export async function executeInPage<R = any>(
   }
 
   let effectiveTarget: chrome.scripting.InjectionTarget = target;
-  const multipleTargets =
-    Boolean(target.allFrames) || (target.documentIds?.length ?? target.frameIds?.length ?? 0) > 1;
   let slot = `__MCP_CALL_${++callSequence}`;
 
   // 1) Evaluate entrypoint: Try Single-Turn Evaluation first.
@@ -366,7 +378,7 @@ export async function executeInPage<R = any>(
     const startPromise = chrome.scripting.executeScript({
       target,
       injectImmediately: observing,
-      func: (ns: string, name: string, fnArgs: unknown[], sKey: string, stashSync?: boolean) => {
+      func: (ns: string, name: string, fnArgs: unknown[], sKey: string) => {
         const g = globalThis as any;
         const engine = g[ns];
         const fn = engine ? engine[name] : undefined;
@@ -384,26 +396,44 @@ export async function executeInPage<R = any>(
           const raw = fn.call(engine, ...fnArgs);
           const isAsync = Boolean(raw && typeof raw.then === 'function');
 
-          // Stash box only for async promises, or for allFrames sync when mixed frames might fall back to poll/retrieve
-          if (isAsync || stashSync) {
+          // Stash box only for async promises; sync frames return inline without touching globalThis.
+          if (isAsync) {
             const box: {
               promise?: unknown;
               settled: boolean;
               listening?: boolean;
+              abandoned?: boolean;
               value?: unknown;
               error?: string;
             } = {
               promise: raw,
-              settled: !isAsync,
-              listening: false,
-              value: !isAsync
-                ? raw === undefined
-                  ? { __mcpInpageReturn: 'undefined' }
-                  : raw
-                : undefined,
+              settled: false,
+              listening: true,
+              value: undefined,
               error: undefined,
             };
             g[sKey] = box;
+            try {
+              raw.then(
+                (value: unknown) => {
+                  if (box.abandoned) return;
+                  box.value = value;
+                  box.settled = true;
+                },
+                (err: unknown) => {
+                  if (box.abandoned) return;
+                  box.error = String(
+                    err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : err,
+                  );
+                  box.settled = true;
+                },
+              );
+            } catch (thenErr) {
+              box.error = String(
+                thenErr instanceof Error ? `${thenErr.message}\n${thenErr.stack ?? ''}` : thenErr,
+              );
+              box.settled = true;
+            }
           }
 
           if (!isAsync) {
@@ -432,7 +462,7 @@ export async function executeInPage<R = any>(
           };
         }
       },
-      args: [INPAGE_NAMESPACE, fnName, args, slotKey, multipleTargets],
+      args: [INPAGE_NAMESPACE, fnName, args, slotKey],
     });
 
     startPromise
@@ -488,7 +518,13 @@ export async function executeInPage<R = any>(
         startResults.length !== target.documentIds.length ||
         !target.documentIds.every((documentId) => reported.has(documentId))
       ) {
-        cleanupSlot(slot, target);
+        if (
+          startResults.some(
+            (frame) => frame.result?.singleTurn === false && frame.result?.status !== 'unavailable',
+          )
+        ) {
+          cleanupSlot(slot, target);
+        }
         throw new Error(`In-page engine ${fnName} unavailable in one or more target documents`);
       }
     }
@@ -526,7 +562,13 @@ export async function executeInPage<R = any>(
     injectedTabs.delete(target.tabId);
     tabDocumentNamespaces.delete(target.tabId);
     validatedDocumentIds.delete(target.tabId);
-    cleanupSlot(slot, target);
+    if (
+      startResults.some(
+        (frame) => frame.result?.singleTurn === false && frame.result?.status !== 'unavailable',
+      )
+    ) {
+      cleanupSlot(slot, target);
+    }
     throw new Error(`In-page engine ${fnName} unavailable in one or more frames`);
   }
 
@@ -534,10 +576,6 @@ export async function executeInPage<R = any>(
   const allSingleTurn = startResults.every((frame) => frame.result?.singleTurn === true);
 
   if (allSingleTurn) {
-    if (multipleTargets) {
-      cleanupSlot(slot, target);
-    }
-
     for (const r of startResults) {
       if (r?.result?.status === 'error') {
         throw new Error(`In-page engine ${fnName} failed: ${r.result.error}`);
@@ -561,19 +599,72 @@ export async function executeInPage<R = any>(
       : target;
 
   let retrieved = false;
+  let pollTarget: chrome.scripting.InjectionTarget = effectiveTarget;
   try {
-    // 2) Poll: attach settle callbacks; every dispatcher stays synchronous.
+    // 2) Poll: collect settled values inline to avoid a separate retrieve round-trip.
+    type PollPayload = {
+      done: boolean;
+      missing?: boolean;
+      hasValue?: boolean;
+      value?: unknown;
+    };
+    const frameKey = (r: { documentId?: string; frameId: number }) =>
+      r.documentId ? `doc:${r.documentId}` : `frame:${r.frameId}`;
+    const collectedByKey = new Map<string, chrome.scripting.InjectionResult<R>>();
+    const asyncStartFrames: chrome.scripting.InjectionResult<StartResultPayload>[] = [];
+    for (const frame of startResults) {
+      if (frame.result?.singleTurn === true) {
+        collectedByKey.set(frameKey(frame), {
+          documentId: frame.documentId,
+          frameId: frame.frameId,
+          result: (frame.result.status === 'error'
+            ? { __mcpInpageError: frame.result.error }
+            : frame.result.value) as R,
+        });
+      } else {
+        asyncStartFrames.push(frame);
+      }
+    }
+    if (typeof target.tabId === 'number' && asyncStartFrames.length < startResults.length) {
+      if (
+        asyncStartFrames.every((frame) => typeof frame.documentId === 'string' && frame.documentId)
+      ) {
+        pollTarget = {
+          tabId: target.tabId,
+          documentIds: asyncStartFrames.map((frame) => frame.documentId!),
+        };
+      } else {
+        pollTarget = {
+          tabId: target.tabId,
+          frameIds: asyncStartFrames.map((frame) => frame.frameId),
+        };
+      }
+    }
+    let allDone = false;
+    let allCollectedInPoll = true;
     const deadline = Date.now() + timeoutMs;
     let pollDelayMs = 2;
     while (Date.now() < deadline) {
       const pollResults = (await raceInjection(
         chrome.scripting.executeScript({
-          target: effectiveTarget,
+          target: pollTarget,
           injectImmediately: observing,
           func: (slotKey: string) => {
-            const box = (globalThis as any)[slotKey];
+            const g = globalThis as any;
+            const box = g[slotKey];
             if (!box) return { done: true, missing: true };
-            if (box.settled) return { done: true };
+            if (box.settled) {
+              box.abandoned = true;
+              delete g[slotKey];
+              if (box.error !== undefined) {
+                return { done: true, hasValue: true, value: { __mcpInpageError: box.error } };
+              }
+              return {
+                done: true,
+                hasValue: true,
+                value: box.value === undefined ? { __mcpInpageReturn: 'undefined' } : box.value,
+              };
+            }
             const promise = box.promise;
             if (promise && typeof promise.then === 'function') {
               if (box.listening) return { done: false };
@@ -594,44 +685,107 @@ export async function executeInPage<R = any>(
               );
               return { done: false };
             }
-            box.value = promise;
-            box.settled = true;
-            return { done: true };
+            box.abandoned = true;
+            delete g[slotKey];
+            return {
+              done: true,
+              hasValue: true,
+              value: promise === undefined ? { __mcpInpageReturn: 'undefined' } : promise,
+            };
           },
           args: [slot],
         }),
         'poll',
-      )) as unknown as chrome.scripting.InjectionResult<{ done: boolean }>[];
+      )) as unknown as chrome.scripting.InjectionResult<PollPayload>[];
 
-      if ((pollResults ?? []).every((r) => r?.result?.done)) break;
+      const pendingResults: chrome.scripting.InjectionResult<PollPayload>[] = [];
+      for (const r of pollResults ?? []) {
+        if (r?.result?.done) {
+          if (r.result.hasValue) {
+            collectedByKey.set(frameKey(r), {
+              documentId: r.documentId,
+              frameId: r.frameId,
+              result: r.result.value as R,
+            });
+          } else if (r.result.missing && !collectedByKey.has(frameKey(r))) {
+            collectedByKey.set(frameKey(r), {
+              documentId: r.documentId,
+              frameId: r.frameId,
+              result: undefined as R,
+            });
+          } else {
+            allCollectedInPoll = false;
+          }
+        } else {
+          pendingResults.push(r);
+        }
+      }
+
+      if (pendingResults.length === 0) {
+        allDone = true;
+        break;
+      }
+      if (typeof target.tabId === 'number' && collectedByKey.size > 0) {
+        if (pendingResults.every((r) => typeof r.documentId === 'string' && r.documentId)) {
+          pollTarget = {
+            tabId: target.tabId,
+            documentIds: pendingResults.map((r) => r.documentId!),
+          };
+        } else {
+          pollTarget = {
+            tabId: target.tabId,
+            frameIds: pendingResults.map((r) => r.frameId),
+          };
+        }
+      }
       await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
       pollDelayMs = pollDelayMs < 5 ? 5 : 10;
     }
 
-    // 3) Retrieve: collect settled values and clean the box up.
-    const results = (await raceInjection(
-      chrome.scripting.executeScript({
-        target: effectiveTarget,
-        injectImmediately: observing,
-        func: (slotKey: string, timeoutMs: number) => {
-          const g = globalThis as any;
-          const box = g[slotKey];
-          if (box) {
-            box.abandoned = true;
-            delete g[slotKey];
-          }
-          // A frame can navigate away between start and retrieve - drop it
-          // silently; real engine-missing cases already fail at the start step.
-          if (!box) return undefined;
-          if (!box.settled)
-            return { __mcpInpageError: `timeout: entrypoint did not settle in ${timeoutMs}ms` };
-          if (box.error !== undefined) return { __mcpInpageError: box.error };
-          return box.value === undefined ? { __mcpInpageReturn: 'undefined' } : box.value;
-        },
-        args: [slot, timeoutMs],
-      }),
-      'retrieve',
-    )) as unknown as chrome.scripting.InjectionResult<R>[];
+    let results: chrome.scripting.InjectionResult<R>[];
+    if (allDone && allCollectedInPoll && collectedByKey.size > 0) {
+      results = startResults
+        .map((frame) => collectedByKey.get(frameKey(frame)))
+        .filter((item): item is chrome.scripting.InjectionResult<R> => item !== undefined);
+      if (results.length === 0) {
+        results = Array.from(collectedByKey.values());
+      }
+    } else {
+      // 3) Fallback retrieve: collect remaining or timed-out values and clean up boxes.
+      const remainingResults = (await raceInjection(
+        chrome.scripting.executeScript({
+          target: pollTarget,
+          injectImmediately: observing,
+          func: (slotKey: string, timeoutMs: number) => {
+            const g = globalThis as any;
+            const box = g[slotKey];
+            if (box) {
+              box.abandoned = true;
+              delete g[slotKey];
+            }
+            // A frame can navigate away between start and retrieve - drop it
+            // silently; real engine-missing cases already fail at the start step.
+            if (!box) return undefined;
+            if (!box.settled)
+              return { __mcpInpageError: `timeout: entrypoint did not settle in ${timeoutMs}ms` };
+            if (box.error !== undefined) return { __mcpInpageError: box.error };
+            return box.value === undefined ? { __mcpInpageReturn: 'undefined' } : box.value;
+          },
+          args: [slot, timeoutMs],
+        }),
+        'retrieve',
+      )) as unknown as chrome.scripting.InjectionResult<R>[];
+      if (collectedByKey.size === 0) {
+        results = remainingResults;
+      } else {
+        for (const r of remainingResults ?? []) {
+          collectedByKey.set(frameKey(r), r);
+        }
+        results = startResults
+          .map((frame) => collectedByKey.get(frameKey(frame)))
+          .filter((item): item is chrome.scripting.InjectionResult<R> => item !== undefined);
+      }
+    }
     retrieved = true;
 
     for (const r of results ?? []) {
@@ -668,7 +822,7 @@ export async function executeInPage<R = any>(
     throw err;
   } finally {
     if (!retrieved) {
-      cleanupSlot(slot);
+      cleanupSlot(slot, pollTarget);
     }
   }
 }

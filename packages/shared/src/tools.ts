@@ -361,7 +361,23 @@ const schemas: Tool[] = [
   },
   {
     name: TOOL_NAMES.BROWSER.GET_WINDOWS_AND_TABS,
-    inputSchema: { type: 'object', properties: {}, required: [] },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabIds: {
+          type: 'array',
+          items: { type: 'integer', minimum: 1 },
+          description: 'Optional list of tab IDs to restrict inventory and frame lookups to.',
+        },
+        relatedToTabIds: {
+          type: 'array',
+          items: { type: 'integer', minimum: 1 },
+          description:
+            'Optional list of opener tab IDs whose descendant tabs should also be included.',
+        },
+      },
+      required: [],
+    },
   },
   {
     name: TOOL_NAMES.BROWSER.NAVIGATE,

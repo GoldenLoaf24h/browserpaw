@@ -9,6 +9,7 @@ import {
 import { getDeepActiveElement } from './composed-focus';
 import { flattenCompositeCards } from './composite-cards';
 import { querySelectorAllDeep } from './deep-query';
+import { hasExplicitDismissSemantics } from './dismiss-overlays';
 import { createDomQueryCache, getCachedComputedStyle } from './dom-cache';
 import { detectEditorSemantics, isInteractiveSvgNode } from './element-semantics';
 import { extractCleanElementText } from './element-text';
@@ -31,6 +32,7 @@ import { computeSemanticSignatures } from './semantic-refs';
 import {
   buildScopedScrollInfo,
   computeInteractionScope,
+  modalContainsFrame,
   type InteractionScopeInfo,
 } from './modal-scope';
 import { buildExcludeChecker, queryWithHasText } from './observation-selectors';
@@ -329,7 +331,9 @@ export function inPageDOMPruner(options?: {
     isExcluded,
     isInteractive,
     isAdOrTrackingElement: (element) => isAdOrTrackingElement(element, domCache),
-    isInformationalNode: (element) => isInformationalNode(element, domCache),
+    isInformationalNode: (element, children) => isInformationalNode(element, domCache, children),
+    maxTextLength,
+    excludeText: options?.exclude ? baseIsExcluded : undefined,
     getShadowRoot,
     isInteractiveSvgNode,
     isCustomElement,
@@ -340,13 +344,37 @@ export function inPageDOMPruner(options?: {
 
   type TreeOutputItem = { type: 'element'; el: IndexedElement } | { type: 'marker'; line: string };
   const treeOutputItems: TreeOutputItem[] = [];
+  const floatingBlockers = new Set<Element>();
+  const reachableControls = new Map<Element, number>();
+
+  const rememberBlocker = (blocker: Element) => {
+    let positioned: Element | undefined;
+    for (
+      let node: Element | null = blocker;
+      node && node !== document.body;
+      node = composedParent(node)
+    ) {
+      const position = getCachedComputedStyle(node, window, domCache)?.position;
+      if (position === 'fixed' || position === 'sticky') {
+        positioned = node;
+        break;
+      }
+      if (position === 'absolute') positioned = node;
+    }
+    if (positioned) floatingBlockers.add(positioned);
+  };
 
   const inferVisualShape = createVisualShapeInference();
 
   // Phase 2: Decoupled batch hit-testing & indexing pass (eliminates layout thrashing)
   let flattenedCardCount = 0;
   if (options?.flattenCards !== false) {
-    flattenedCardCount = flattenCompositeCards(candidates as any, maxTextLength, domCache);
+    flattenedCardCount = flattenCompositeCards(
+      candidates,
+      maxTextLength,
+      domCache,
+      options?.exclude ? baseIsExcluded : undefined,
+    );
   }
 
   const deepActiveElement = getDeepActiveElement();
@@ -456,6 +484,10 @@ export function inPageDOMPruner(options?: {
     if (selectedCandidates && !selectedCandidates.has(cand)) continue;
 
     const occlusion = checkOcclusionGrid(cand.node, cand.rect);
+    if (!modalIsolated && occlusion.occludingElements && !occlusion.safeClickPoint) {
+      const first = occlusion.occludingElements.values().next().value;
+      if (first) rememberBlocker(first);
+    }
     const scrollToReveal =
       !occlusion.safeClickPoint &&
       occlusion.occludingElements &&
@@ -678,7 +710,13 @@ export function inPageDOMPruner(options?: {
       ? tableObservation.text || ''
       : isCard
         ? (cand as any).aggregatedText
-        : extractCleanElementText(cand.node, maxTextLength, domCache);
+        : (cand.text ??
+          extractCleanElementText(
+            cand.node,
+            maxTextLength,
+            domCache,
+            options?.exclude ? baseIsExcluded : undefined,
+          ));
     const editorSemantics = detectEditorSemantics(cand.node);
     let role =
       tableObservation?.role || (isCard ? 'card' : cand.node.getAttribute('role') || undefined);
@@ -736,6 +774,9 @@ export function inPageDOMPruner(options?: {
     };
 
     indexedElements.push(indexedElem);
+    if (cand.isInteractive && occlusion.safeClickPoint && !attributes.disabled) {
+      reachableControls.set(cand.node, assignedIndex);
+    }
     treeOutputItems.push({ type: 'element', el: indexedElem });
     prunedElementCount++;
     indexMap[assignedIndex] = {
@@ -813,16 +854,54 @@ export function inPageDOMPruner(options?: {
   const activeModal = interactionScope?.activeModal;
   const focusTrapped = interactionScope?.focusTrapped === true;
   const isConfirmationTrap = interactionScope?.isConfirmationTrap === true;
+  const blockingOverlays: NonNullable<PrunedDOMTreeResult['blockingOverlays']> = [];
+  const closeRefIn = (containers: Element[]) => {
+    for (const [control, ref] of reachableControls) {
+      if (
+        containers.some((root) => composedContains(root, control)) &&
+        hasExplicitDismissSemantics(control)
+      )
+        return ref;
+    }
+    return undefined;
+  };
 
   if (activeModal) {
+    const closeRef =
+      isConfirmationTrap || interactionScope?.modalAmbiguous
+        ? undefined
+        : closeRefIn(interactionScope?.roots ?? []);
+    blockingOverlays.push({ kind: 'modal', closeRef });
+    const dismissHint =
+      closeRef !== undefined
+        ? `If nonessential, close with browserpaw click ${closeRef}, then re-observe.`
+        : 'For a nonessential popup only, use browserpaw dismiss --max 1 or browserpaw press Escape, then re-observe.';
     const modalNotice = isConfirmationTrap
-      ? `[Modal Guidance: CRITICAL CONFIRMATION TRAP DETECTED (${activeModal}). A secondary confirmation dialog is open ("Discard / Confirm" / "放弃帖子？"). You MUST dismiss or confirm this dialog (e.g. click "Discard" or "Cancel") before attempting any other actions on the page.]\n`
-      : `[Modal Guidance: Active modal focus trap (${activeModal}). Prioritize interacting with modal elements or dismissing it.]\n`;
+      ? `[Modal Guidance: CRITICAL CONFIRMATION TRAP DETECTED (${activeModal}). A secondary confirmation dialog is open. Do not discard, submit or confirm without authorization.]\n`
+      : `[Modal Guidance: Active modal focus trap (${activeModal}). ${dismissHint}]\n`;
     treeString = modalNotice + treeString;
+  } else {
+    for (const blocker of floatingBlockers) {
+      const closeRef = closeRefIn([blocker]);
+      if (
+        closeRef === undefined &&
+        !/(?:popup|overlay|modal|advert|ad[-_]?(?:banner|container)|promo|cookie|consent)/i.test(
+          `${blocker.id} ${blocker.getAttribute('class') || ''}`,
+        )
+      )
+        continue;
+      blockingOverlays.push({ kind: 'floating', closeRef });
+      const command =
+        closeRef === undefined ? 'browserpaw dismiss --max 1' : `browserpaw click ${closeRef}`;
+      treeString =
+        `[Overlay Blocking Content: If nonessential, use ${command}, then re-observe.]\n` +
+        treeString;
+      if (blockingOverlays.length >= 3) break;
+    }
   }
 
   if (modalIsolated) {
-    const isolateNotice = `[MODAL_ACTIVE: Focus locked to active modal "${activeModal || 'dialog'}". Background page elements pruned to prevent misclicks. Dismiss modal or submit to return to main page.]\n`;
+    const isolateNotice = `[MODAL_ACTIVE: Focus locked to active modal "${activeModal || 'dialog'}". Background page elements pruned to prevent misclicks.]\n`;
     treeString = isolateNotice + treeString;
   }
 
@@ -857,11 +936,13 @@ export function inPageDOMPruner(options?: {
     pages_down,
     scrollInfo,
     activeModal,
+    ...(blockingOverlays.length ? { blockingOverlays } : {}),
     focusTrapped: focusTrapped || undefined,
     isConfirmationTrap: isConfirmationTrap || undefined,
     selectorMatched:
       options?.selector !== undefined || options?.scope !== undefined ? selectorMatched : undefined,
     modalIsolated: modalIsolated || undefined,
+    ...(modalIsolated ? { modalContainsFrame: modalContainsFrame(roots) } : {}),
     virtualizedCount: virtualizedCount > 0 ? virtualizedCount : undefined,
     virtualizedSummary: virtualizedSummary.length > 0 ? virtualizedSummary : undefined,
     flattenedCardCount: flattenedCardCount > 0 ? flattenedCardCount : undefined,

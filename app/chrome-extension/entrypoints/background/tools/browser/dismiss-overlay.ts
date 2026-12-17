@@ -101,7 +101,7 @@ export class DismissOverlayTool extends BaseBrowserToolExecutor {
         const closeTargets = async (canClickPhysically: boolean) => {
           for (const { overlay, targetId } of targets) {
             const escape = overlay.action === 'escape_ready';
-            const physical = canClickPhysically && !escape;
+            const physical = canClickPhysically && (!escape || overlay.topLayer === true);
             let state: DismissOverlayTargetState | undefined;
             try {
               state = await probe(targetId, !physical);
@@ -115,7 +115,24 @@ export class DismissOverlayTool extends BaseBrowserToolExecutor {
             }
 
             if (!escape) Object.assign(overlay, state.point);
-            if (physical) {
+            if (physical && escape) {
+              const key = {
+                key: 'Escape',
+                code: 'Escape',
+                windowsVirtualKeyCode: 27,
+                nativeVirtualKeyCode: 27,
+              };
+              overlay.action = 'dispatched_escape';
+              try {
+                await raceCdp(targetTabId, 'Input.dispatchKeyEvent', {
+                  ...key,
+                  type: 'rawKeyDown',
+                });
+                overlay.isTrusted = true;
+              } finally {
+                await raceCdp(targetTabId, 'Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+              }
+            } else if (physical) {
               overlay.action = 'physical_attempted_still_present';
               await dispatchMousePressRelease(
                 (params) => raceCdp(targetTabId, 'Input.dispatchMouseEvent', params),
@@ -144,7 +161,11 @@ export class DismissOverlayTool extends BaseBrowserToolExecutor {
         if (targets.length > 0) {
           let attached = false;
           try {
-            if (targets.some(({ overlay }) => overlay.action === 'close_control_ready')) {
+            if (
+              targets.some(
+                ({ overlay }) => overlay.action === 'close_control_ready' || overlay.topLayer,
+              )
+            ) {
               try {
                 await cdpSessionManager.withSession(targetTabId, 'dismiss-overlay', async () => {
                   attached = true;

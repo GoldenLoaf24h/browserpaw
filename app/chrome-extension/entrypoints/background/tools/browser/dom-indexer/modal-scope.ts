@@ -1173,6 +1173,12 @@ export function buildScopedScrollInfo(
   };
 }
 
+export function modalContainsFrame(roots: Element[]): boolean {
+  return roots.some(
+    (root) => root.matches('iframe, frame') || Boolean(querySelectorDeep('iframe, frame', root)),
+  );
+}
+
 export function computeInteractionScope(
   win: Window = window,
   options?: { explicitScope?: boolean; includeScrollContainers?: boolean; cache?: DomQueryCache },

@@ -1,6 +1,7 @@
 import { getDeepActiveElement } from './composed-focus';
 import { deepElementFromPoint, describeHitTarget } from './pointer-reachability';
-import { composedContains, composedParent } from './composed-dom';
+import { composedClosest, composedContains, composedParent, getShadowRoot } from './composed-dom';
+import { querySelectorDeep } from './deep-query';
 
 export interface DismissedOverlayInfo {
   id?: string;
@@ -22,6 +23,7 @@ export interface DismissedOverlayInfo {
   dismissed?: boolean;
   needsPhysicalFallback?: boolean;
   isTrusted?: boolean;
+  topLayer?: boolean;
   targetId?: number;
 }
 
@@ -41,19 +43,22 @@ export interface DismissOverlayTargetState {
 
 const clickTargets = new Map<
   number,
-  { container: WeakRef<HTMLElement>; button?: { ref: WeakRef<HTMLElement>; evidence: string } }
+  {
+    container: WeakRef<HTMLElement>;
+    topLayer?: boolean;
+    button?: { ref: WeakRef<Element>; evidence: string };
+  }
 >();
 let nextTargetId = 0;
 const closeClassRegex =
-  /(close|dismiss|btn-close|close-btn|close-icon|headerbtn|modal-close|dialog-close|popup-close|drawer-close|banner-close|toast-close|shut)/i;
+  /(?:^|[\s_-])(?:close|dismiss|headerbtn|shut)(?:$|[\s_-]|btn|button|icon)|(?:modal|dialog|popup|drawer|banner|toast|btn|icon)close/i;
 const dismissTextRegex =
-  /^(关闭|跳过|我知道了|知道啦|我已知晓|放弃优惠|残忍拒绝|稍后再说|暂不参与|收下留情|got it|got it,? thanks|i understand|close|dismiss|skip|not now|later|no thanks|×|✕|✖|✗|x)$/i;
-const consentActionTextRegex = /^(同意|接受|接受全部|accept|accept all|accept cookies|allow all)$/i;
-const consentContextRegex =
-  /(cookie|consent|privacy|gdpr|tracking|存储|隐私|许可|同意管理|我们使用)/i;
-const dismissTextSubstringRegex =
-  /(关闭|跳过|我知道了|残忍拒绝|放弃优惠|稍后再说|暂不参与|close|dismiss|skip)/i;
-const dismissAttributeRegex = /(close|dismiss|关闭|跳过)/i;
+  /^(关闭(?:广告|弹窗|窗口|对话框)?|跳过(?:广告)?|我知道了|知道啦|我已知晓|放弃优惠|残忍拒绝|稍后再说|暂不参与|暂不登录|先逛逛|以后再说|收下留情|got it|got it,? thanks|i understand|close|dismiss|skip(?: ad)?|not now|later|no,? thanks|×|✕|✖|✗|x)$/i;
+const dismissAttributeRegex =
+  /^(?:(?:close|dismiss)(?:[\s_-]+(?:this|the|ad|ads|advertisement|dialog|panel|banner|popup|pop-up|modal|overlay|window|notification|button|menu|search|message|image|icon|btn))*|skip[\s_-]+ad|关闭(?:广告|弹窗|弹框|窗口|对话框|按钮)?|跳过广告)$/i;
+const unsafeAction =
+  /\b(?:accept|agree|allow|consent|confirm|discard|delete|remove|submit|purchase|pay|save|unsubscribe|account|order|permanently|sign in|log in)\b|同意|接受|授权|确认|删除|提交|购买|付款|保存|注销|账户|账号|订单|放弃(?:修改|草稿)/i;
+const ACTION_SELECTOR = 'button, a[href], input, [role="button"], [role="link"]';
 const destructiveConfirmationRegex =
   /(discard|abandon|delete|remove|confirm|overwrite|reset|unsaved|放弃|删除|确认|清空|覆盖|未保存)/i;
 
@@ -144,23 +149,73 @@ function hasProvenOverlayStatus(element: HTMLElement, win: Window): boolean {
   return hit === 'inside';
 }
 
-function hasExplicitDismissSemantics(control: HTMLElement): boolean {
-  const rawText = (control.textContent || (control as HTMLInputElement).value || '').trim();
+function controlText(control: Element): string {
+  const text = (control.textContent || (control as HTMLInputElement).value || '').trim();
+  if (text || control.childElementCount || !/^(button|i|span|div)$/i.test(control.tagName))
+    return text;
+  const view = control.ownerDocument.defaultView;
+  if (view && !/jsdom/i.test(view.navigator.userAgent)) {
+    for (const pseudo of ['::before', '::after']) {
+      const content = view.getComputedStyle(control, pseudo).content?.replace(/^["']|["']$/g, '');
+      if (/^[×✕✖✗]$/.test(content)) return content;
+    }
+  }
+  return '';
+}
+
+function imageCloseIcon(control: Element): boolean {
+  if (control.localName !== 'img') return false;
+  return (
+    dismissAttributeRegex.test(control.getAttribute('alt') || '') ||
+    /(?:^|[/_-])(?:close|dismiss|close[-_]?icon)\.(?:png|svg|gif|webp)(?:[?#]|$)/i.test(
+      control.getAttribute('src') || '',
+    )
+  );
+}
+
+function unsafeDismissControl(control: Element, text: string): boolean {
+  const action = composedClosest(control, ACTION_SELECTOR) ?? control;
+  if (action.matches('a[href]:not([href="#"]):not([href=""]), :disabled, [aria-disabled="true"]'))
+    return true;
+  if (action.localName === 'button' || action.localName === 'input') {
+    const button = action as HTMLButtonElement | HTMLInputElement;
+    const method = button.getAttribute('formmethod') ?? button.form?.method;
+    if (
+      button.type === 'submit' &&
+      (button.form || button.hasAttribute('type')) &&
+      method !== 'dialog'
+    )
+      return true;
+  }
+  return unsafeAction.test(
+    `${action === control ? text : action.textContent} ${action.getAttribute('aria-label') || ''} ${action.getAttribute('title') || ''} ${control.getAttribute('alt') || ''}`,
+  );
+}
+
+export function hasExplicitDismissSemantics(
+  control: Element,
+  rawText = controlText(control),
+): boolean {
+  if (unsafeDismissControl(control, rawText)) return false;
   const ariaLabel = control.getAttribute('aria-label') || '';
   const title = control.getAttribute('title') || '';
-  const className = typeof control.className === 'string' ? control.className : '';
+  const className = control.getAttribute('class') || '';
   if (
     control.hasAttribute('data-dismiss') ||
     control.hasAttribute('data-bs-dismiss') ||
     control.hasAttribute('data-modal-hide') ||
     control.hasAttribute('data-dismiss-target') ||
     control.hasAttribute('data-radix-dialog-close') ||
-    control.getAttribute('popovertargetaction') === 'hide' ||
-    control.getAttribute('formmethod') === 'dialog'
+    control.getAttribute('popovertargetaction') === 'hide'
   ) {
     return true;
   }
-  if (dismissAttributeRegex.test(ariaLabel) || dismissAttributeRegex.test(title)) return true;
+  if (
+    dismissAttributeRegex.test(ariaLabel) ||
+    dismissAttributeRegex.test(title) ||
+    imageCloseIcon(control)
+  )
+    return true;
   if (dismissTextRegex.test(rawText)) return true;
   if (closeClassRegex.test(className)) return true;
   const svg = control.querySelector('svg');
@@ -171,14 +226,6 @@ function hasExplicitDismissSemantics(control: HTMLElement): boolean {
   );
 }
 
-function hasConsentActionSemantics(control: HTMLElement, container: HTMLElement): boolean {
-  const rawText = (control.textContent || (control as HTMLInputElement).value || '').trim();
-  if (!consentActionTextRegex.test(rawText)) return false;
-  return consentContextRegex.test(
-    `${container.getAttribute('aria-label') || ''} ${container.textContent || ''}`,
-  );
-}
-
 function isDestructiveConfirmation(element: HTMLElement): boolean {
   const role = (element.getAttribute('role') || '').toLowerCase();
   if (role === 'alertdialog') return true;
@@ -186,11 +233,15 @@ function isDestructiveConfirmation(element: HTMLElement): boolean {
   return destructiveConfirmationRegex.test(text);
 }
 
-function closeControlEvidence(button: HTMLElement): string {
+function closeControlEvidence(button: Element): string {
   const icon = button.querySelector('svg');
   return JSON.stringify([
-    (button.textContent || (button as HTMLInputElement).value || '').trim(),
+    controlText(button),
     ...[
+      'alt',
+      'src',
+      'formmethod',
+      'popovertargetaction',
       'aria-label',
       'title',
       'role',
@@ -203,7 +254,7 @@ function closeControlEvidence(button: HTMLElement): string {
       'data-dismiss-target',
       'data-radix-dialog-close',
     ].map((name) => button.getAttribute(name)),
-    closeClassRegex.test(button.className),
+    button.getAttribute('class'),
     icon?.getAttribute('aria-label'),
     closeClassRegex.test(icon?.getAttribute('class') || ''),
   ]);
@@ -223,11 +274,11 @@ function overlayIsPresent(container: HTMLElement): boolean {
   return (rect.width || container.offsetWidth) > 0 && (rect.height || container.offsetHeight) > 0;
 }
 
-function getClickPoint(element: HTMLElement): Point | undefined {
+function getClickPoint(element: Element, forEscape = false): Point | undefined {
   if (!element.isConnected || element.matches(':disabled, [aria-disabled="true"]')) return;
   const rect = element.getBoundingClientRect();
-  const width = rect.width || element.offsetWidth;
-  const height = rect.height || element.offsetHeight;
+  const width = rect.width || (element as HTMLElement).offsetWidth || 0;
+  const height = rect.height || (element as HTMLElement).offsetHeight || 0;
   if (width <= 0 || height <= 0) return;
   const x = Math.round(rect.left + width / 2);
   const y = Math.round(rect.top + height / 2);
@@ -237,10 +288,15 @@ function getClickPoint(element: HTMLElement): Point | undefined {
   } catch {
     return;
   }
-  if (composedContains(element, hit)) return { x, y };
+  if (!hit || !composedContains(element, hit)) return;
+  if (!forEscape && hit !== element) {
+    const action = composedClosest(hit, ACTION_SELECTOR);
+    if (action && action !== element && composedContains(element, action)) return;
+  }
+  return { x, y };
 }
 
-function dispatchCloseClick(button: HTMLElement, { x, y }: Point): void {
+function dispatchCloseClick(button: Element, { x, y }: Point): void {
   const eventInit = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y };
   const win = button.ownerDocument.defaultView;
   if (win?.PointerEvent) {
@@ -277,12 +333,23 @@ function probeClickTarget({ targetId, dispatch }: DismissTargetOptions): Dismiss
   if (!target) return {};
   const container = target.container.deref();
   if (!container || !overlayIsPresent(container)) return { dismissed: true };
+  if (target.topLayer && !isTopLayerOverlay(container)) return { dismissed: false };
+  if (!target.button && (isDestructiveConfirmation(container) || !hasModalSemantics(container)))
+    return { dismissed: false };
+  if (querySelectorDeep('input[type="password"]', container)) return { dismissed: false };
   const control = target.button ? target.button.ref.deref() : container;
-  if (target.button && control && closeControlEvidence(control) !== target.button.evidence) {
+  if (
+    target.button &&
+    control &&
+    (unsafeDismissControl(control, controlText(control)) ||
+      closeControlEvidence(control) !== target.button.evidence)
+  ) {
     return { dismissed: false };
   }
   const point =
-    control && composedContains(container, control) ? getClickPoint(control) : undefined;
+    control && composedContains(container, control)
+      ? getClickPoint(control, !target.button)
+      : undefined;
   if (!dispatch || !point || !control) return { dismissed: false, point };
   if (target.button) dispatchCloseClick(control, point);
   else dispatchEscape(container);
@@ -351,7 +418,7 @@ export function inPageDismissOverlays(
           const position = view.getComputedStyle(h).position;
           if (position === 'fixed' || position === 'sticky') foundElements.add(h);
         } catch {}
-        const sr = (h as HTMLElement).shadowRoot;
+        const sr = getShadowRoot(h);
         if (sr) queryDeep(sr, depth + 1);
       }
     } catch {}
@@ -399,24 +466,16 @@ export function inPageDismissOverlays(
   interface QualifiedOverlay {
     element: HTMLElement;
     topLayer: boolean;
-    documentOrder: number;
     title?: string;
   }
 
   const qualified: QualifiedOverlay[] = [];
-  const documentOrder = new Map<Element, number>();
-  Array.from(doc.querySelectorAll('*')).forEach((element, index) => {
-    documentOrder.set(element, index);
-  });
 
   for (const el of foundElements) {
     if (!(el instanceof (win as any).HTMLElement)) continue;
     const tag = el.tagName.toLowerCase();
     if (tag === 'body' || tag === 'html') continue;
     if (el.getAttribute('aria-hidden') === 'true') continue;
-
-    // Never dismiss critical authentication/login dialogs containing password inputs
-    if (el.querySelector('input[type="password"]')) continue;
 
     let style: CSSStyleDeclaration;
     try {
@@ -431,6 +490,7 @@ export function inPageDismissOverlays(
 
     const htmlEl = el as HTMLElement;
     if (!hasProvenOverlayStatus(htmlEl, win)) continue;
+    if (querySelectorDeep('input[type="password"]', el)) continue;
 
     const title =
       el.getAttribute('aria-label') ||
@@ -442,7 +502,6 @@ export function inPageDismissOverlays(
     qualified.push({
       element: htmlEl,
       topLayer: isTopLayerOverlay(htmlEl),
-      documentOrder: documentOrder.get(el) ?? -1,
       title: title || undefined,
     });
   }
@@ -452,7 +511,9 @@ export function inPageDismissOverlays(
   // be compared through their local z-index values.
   qualified.sort((a, b) => {
     if (a.topLayer !== b.topLayer) return a.topLayer ? -1 : 1;
-    return b.documentOrder - a.documentOrder;
+    const order = a.element.compareDocumentPosition(b.element);
+    if (order & Node.DOCUMENT_POSITION_DISCONNECTED) return 0;
+    return order & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
   });
 
   const clickedCloseButtons = new Set<Element>();
@@ -477,21 +538,21 @@ export function inPageDismissOverlays(
       continue;
     }
 
-    const candidates: HTMLElement[] = [];
+    const candidates: Element[] = [];
     function findCandidatesDeep(root: ParentNode, depth = 0): void {
       if (depth > 4) return;
       try {
         const found = Array.from(
           root.querySelectorAll(
-            'button, [role="button"], a, input[type="button"], input[type="submit"], i, span, svg, div[class*="close" i], div[class*="btn" i], div[class*="shut" i], [class*="headerbtn" i], [aria-label], [title], [data-testid], [data-dismiss], [data-bs-dismiss], [data-modal-hide], [data-dismiss-target], [data-radix-dialog-close], [popovertargetaction="hide"], [formmethod="dialog"]',
+            'button, [role="button"], a, input[type="button"], input[type="submit"], i, span, svg, img, div[class*="close" i], div[class*="btn" i], div[class*="shut" i], [class*="headerbtn" i], [aria-label], [title], [data-testid], [data-dismiss], [data-bs-dismiss], [data-modal-hide], [data-dismiss-target], [data-radix-dialog-close], [popovertargetaction="hide"], [formmethod="dialog"]',
           ),
-        ) as HTMLElement[];
+        );
         candidates.push(...found);
       } catch {}
       try {
         const hosts = root.querySelectorAll('*');
         for (const h of Array.from(hosts)) {
-          const sr = (h as HTMLElement).shadowRoot;
+          const sr = getShadowRoot(h);
           if (sr) findCandidatesDeep(sr, depth + 1);
         }
       } catch {}
@@ -499,7 +560,7 @@ export function inPageDismissOverlays(
     findCandidatesDeep(container);
 
     interface ScoredCandidate {
-      element: HTMLElement;
+      element: Element;
       score: number;
       buttonText: string;
     }
@@ -508,7 +569,6 @@ export function inPageDismissOverlays(
     const containerIsDestructive = isDestructiveConfirmation(container);
 
     for (const c of candidates) {
-      if (!(c instanceof (win as any).HTMLElement)) continue;
       if (clickedCloseButtons.has(c)) continue;
 
       let cStyle: CSSStyleDeclaration;
@@ -520,20 +580,22 @@ export function inPageDismissOverlays(
       if (
         cStyle.display === 'none' ||
         cStyle.visibility === 'hidden' ||
-        cStyle.pointerEvents === 'none'
+        cStyle.pointerEvents === 'none' ||
+        Number.parseFloat(cStyle.opacity) === 0
       ) {
         continue;
       }
 
       const cRect = c.getBoundingClientRect();
-      const w = cRect.width || c.offsetWidth || 0;
-      const h = cRect.height || c.offsetHeight || 0;
+      const w = cRect.width || (c as HTMLElement).offsetWidth || 0;
+      const h = cRect.height || (c as HTMLElement).offsetHeight || 0;
       if (w === 0 && h === 0) continue;
 
-      const rawText = (c.textContent || (c as HTMLInputElement).value || '').trim();
+      const rawText = controlText(c);
+      if (unsafeDismissControl(c, rawText)) continue;
       const ariaLabel = c.getAttribute('aria-label') || '';
       const title = c.getAttribute('title') || '';
-      const className = typeof c.className === 'string' ? c.className : '';
+      const className = c.getAttribute('class') || '';
       const dataDismiss = c.getAttribute('data-dismiss') || '';
       const dataBsDismiss = c.getAttribute('data-bs-dismiss') || '';
       const dataModalHide = c.getAttribute('data-modal-hide') || '';
@@ -565,8 +627,7 @@ export function inPageDismissOverlays(
         Boolean(dataModalHide) ||
         Boolean(dataDismissTarget) ||
         hasRadixClose ||
-        c.getAttribute('popovertargetaction') === 'hide' ||
-        c.getAttribute('formmethod') === 'dialog'
+        c.getAttribute('popovertargetaction') === 'hide'
       ) {
         score += 100;
         detectedText = ariaLabel || title || rawText || 'dismiss';
@@ -584,9 +645,9 @@ export function inPageDismissOverlays(
           score += 60;
         }
         detectedText = (!isSymbol && rawText) || ariaLabel || title || rawText || 'close';
-      } else if (hasConsentActionSemantics(c, container)) {
-        score += isInteractiveTag ? 90 : isClickable ? 80 : 55;
-        detectedText = rawText;
+      } else if (imageCloseIcon(c)) {
+        score += 80;
+        detectedText = c.getAttribute('alt') || 'close';
       }
 
       // 3. ARIA / Title / TestID match
@@ -628,21 +689,13 @@ export function inPageDismissOverlays(
         }
       }
 
-      // 6. Substring text match (STRICT: ONLY for clickable/interactive elements with short text <= 8 chars)
-      // Never match an informational <span> or <div> like "Limited time offer, check before closing"!
-      if (
-        !isExactText &&
-        isClickable &&
-        rawText.length > 0 &&
-        rawText.length <= 8 &&
-        dismissTextSubstringRegex.test(rawText)
-      ) {
+      if (!isExactText && isClickable && dismissAttributeRegex.test(rawText)) {
         score += isInteractiveTag ? 50 : 35;
         detectedText = detectedText || rawText;
       }
 
       if (score < 40) continue;
-      if (containerIsDestructive && !hasExplicitDismissSemantics(c)) continue;
+      if (containerIsDestructive && !hasExplicitDismissSemantics(c, rawText)) continue;
       if (isInteractiveTag) score += 10;
       scoredCandidates.push({
         element: c,
@@ -652,7 +705,8 @@ export function inPageDismissOverlays(
     }
 
     scoredCandidates.sort((a, b) => b.score - a.score);
-    const bestCandidate = scoredCandidates[0];
+    const bestCandidate =
+      scoredCandidates.find((candidate) => getClickPoint(candidate.element)) ?? scoredCandidates[0];
     const overlay = {
       id: container.id || undefined,
       className: container.className.slice(0, 100),
@@ -693,13 +747,19 @@ export function inPageDismissOverlays(
       }
       result.overlays.push(entry);
     } else if (!escapeDispatched && hasModalSemantics(container) && !containerIsDestructive) {
-      if (!getClickPoint(container)) continue;
+      if (!getClickPoint(container, true)) continue;
       escapeDispatched = true;
       handledContainers.add(container);
       if (collectClickTargets) {
         const targetId = ++nextTargetId;
-        clickTargets.set(targetId, { container: new WeakRef(container) });
-        result.overlays.push({ ...overlay, action: 'escape_ready', targetId, dismissed: false });
+        clickTargets.set(targetId, { container: new WeakRef(container), topLayer: q.topLayer });
+        result.overlays.push({
+          ...overlay,
+          action: 'escape_ready',
+          targetId,
+          dismissed: false,
+          topLayer: q.topLayer,
+        });
       } else {
         dispatchEscape(container);
         const dismissed = !overlayIsPresent(container);

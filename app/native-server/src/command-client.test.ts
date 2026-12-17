@@ -958,7 +958,33 @@ describe('Extension version compatibility and CLI status reporting', () => {
                     status: 'observed',
                     tabId: 12,
                     documentId: 'doc-12',
+                    snapshotId: 'snap-12',
+                    totalElements: 400,
+                    interactiveCount: 42,
+                    changeSummary: '+1 ~1: +[4] alert "Saved"',
+                    treeString: '[1] button "Continue"',
                     data: { detail: true },
+                  },
+                  changeSummary: '+1 ~1: +[4] alert "Saved"',
+                  reindexedCount: 3,
+                  reindexedRanges: '[1..3]->[2..4] +1',
+                  snapshotId: 'snap-top',
+                  blockingOverlays: [{ kind: 'floating', closeRef: 43 }],
+                  tabUrl: 'https://large.example/',
+                  tabTitle: 'Large Example',
+                  interactiveCount: 42,
+                  treeString: '# reindexed: 3 unchanged lines shifted refs\n+[4] alert "Saved"',
+                  diffText: '# reindexed: 3 unchanged lines shifted refs\n+[4] alert "Saved"',
+                  chainedSnapshot: {
+                    urlChanged: true,
+                    currentUrl: 'https://large.example/',
+                    hasActiveModal: false,
+                    blockingOverlays: [{ kind: 'floating', closeRef: 43 }],
+                    deltaSummary: { added: 1, modified: 1, removed: 0 },
+                    reindexedCount: 3,
+                    reindexedRanges: '[1..3]->[2..4] +1',
+                    changeSummary: '+1 ~1: +[4] alert "Saved"',
+                    keyChanges: [{ type: 'added', index: 4, tagName: 'div', text: 'Saved' }],
                   },
                   hasMore: true,
                   nextCursor: 250,
@@ -1010,7 +1036,35 @@ describe('Extension version compatibility and CLI status reporting', () => {
       urlChanged: true,
       resultMeta: { valueType: 'array', structuralTruncated: false },
       navigationAdoption: { status: 'adopted', documentId: 'doc-12' },
-      observation: { status: 'observed', tabId: 12, documentId: 'doc-12' },
+      changeSummary: '+1 ~1: +[4] alert "Saved"',
+      reindexedCount: 3,
+      reindexedRanges: '[1..3]->[2..4] +1',
+      snapshotId: 'snap-top',
+      blockingOverlays: [{ kind: 'floating', closeRef: 43 }],
+      tabUrl: 'https://large.example/',
+      tabTitle: 'Large Example',
+      interactiveCount: 42,
+      treeString: '# reindexed: 3 unchanged lines shifted refs\n+[4] alert "Saved"',
+      chainedSnapshot: {
+        urlChanged: true,
+        currentUrl: 'https://large.example/',
+        hasActiveModal: false,
+        blockingOverlays: [{ kind: 'floating', closeRef: 43 }],
+        deltaSummary: { added: 1, modified: 1, removed: 0 },
+        reindexedCount: 3,
+        reindexedRanges: '[1..3]->[2..4] +1',
+        changeSummary: '+1 ~1: +[4] alert "Saved"',
+      },
+      observation: {
+        status: 'observed',
+        tabId: 12,
+        documentId: 'doc-12',
+        snapshotId: 'snap-12',
+        totalElements: 400,
+        interactiveCount: 42,
+        changeSummary: '+1 ~1: +[4] alert "Saved"',
+        treeString: '[1] button "Continue"',
+      },
       hasMore: true,
       nextCursor: 250,
       totalElements: 400,
@@ -1020,7 +1074,35 @@ describe('Extension version compatibility and CLI status reporting', () => {
       resultPath: expect.any(String),
     });
     expect(receipt.data.items).toBeUndefined();
+    expect(receipt.data.diffText).toBeUndefined();
     expect(receipt.data.observation).not.toHaveProperty('data');
+  });
+
+  it('keeps the first complete observation lines alongside a large tree artifact', async () => {
+    writeFileSync(join(homeDir, 'token'), 'e'.repeat(64), { mode: 0o600 });
+    const treeString =
+      '[Overlay Blocking Content: browserpaw click 42]\n' + '[42] button "关闭广告"\n'.repeat(650);
+    const fakeHost = await startHttpServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          result: { content: [{ type: 'text', text: JSON.stringify({ treeString }) }] },
+        }),
+      );
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid }),
+    );
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+    expect(await runCommands(['observe', '--tab', '12', '--json'])).toBe(0);
+    const { data } = JSON.parse(String(stdout.mock.calls[0]?.[0]));
+    expect(data.treeString.type).toBe('artifact_ref');
+    expect(data.treePreview).toContain('browserpaw click 42');
+    expect(data.treePreview).toMatch(/关闭广告"$/);
+    expect(Buffer.byteLength(data.treePreview)).toBeLessThanOrEqual(2048);
   });
 
   it('refuses to send the bridge token when /ping reports a different instanceId', async () => {
@@ -1227,6 +1309,50 @@ describe('Extension version compatibility and CLI status reporting', () => {
       ['upload', '--click', '--', '#file', resolve('relative-upload.txt')],
       ['download', '--url', 'https://example.test/file', '--out', resolve('relative-download.txt')],
     ]);
+  });
+
+  it('parses inline batch --steps JSON, absolutizes paths, and rejects conflicting FILE operands', async () => {
+    const token = 'e'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    let captured: { input?: unknown } | undefined;
+    const fakeHost = await startHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(chunk as Buffer));
+      req.on('end', () => {
+        captured = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { input?: unknown };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ result: { content: [], structuredContent: { ok: true } } }));
+      });
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+
+    const inlineSteps = JSON.stringify([
+      ['fill', '1', 'hello'],
+      ['upload', '2', 'inline-upload.txt'],
+    ]);
+    expect(await runCommands(['batch', '--steps', inlineSteps, '--task', 'tsk', '--json'])).toBe(0);
+    expect(captured?.input).toEqual([
+      ['fill', '1', 'hello'],
+      ['upload', '--', '2', resolve('inline-upload.txt')],
+    ]);
+
+    expect(
+      await runCommands([
+        'batch',
+        'steps.json',
+        '--steps',
+        '[["click","1"]]',
+        '--task',
+        'tsk',
+        '--json',
+      ]),
+    ).toBe(2);
   });
 
   it('prefers concise error text over raw JSON and redacts query secrets on unknown outcomes', async () => {

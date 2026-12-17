@@ -220,7 +220,11 @@ export class BrowserTaskLease extends BrowserTaskDomain {
 
       let before: BrowserInventory;
       try {
-        before = await this.readInventory(sessionId, signal);
+        before = await this.readInventory(
+          sessionId,
+          signal,
+          this.taskInventoryScope(task, { extraTabIds: [target.tabId], includeRelated: false }),
+        );
       } catch (error) {
         if (cancellationReason()) return cancelledResult(undefined, false, error);
         return blockedMutationResult(error);
@@ -340,7 +344,13 @@ export class BrowserTaskLease extends BrowserTaskDomain {
         if (result.isError && tryParseCallResult(result)?.code === 'domain_policy_blocked')
           return result;
         await this.refreshDownloads(taskId, before, result, target.tabId);
-        let after = await this.readInventory(sessionId, signal);
+        const receiptOpeners = popupReceiptOpeners(result);
+        const includeRelated = !observationOnly || receiptOpeners.size > 0;
+        const afterScope = this.taskInventoryScope(task, {
+          extraTabIds: [target.tabId, ...receiptOpeners.keys()],
+          includeRelated,
+        });
+        let after = await this.readInventory(sessionId, signal, afterScope);
         if (name !== 'chrome_close_tabs') assertTaskPageDomain(task, after, target.tabId);
         if (observingPendingDocument && !pendingIdentityCanBeAdopted(task, target, after)) {
           return blockedMutationResult(
@@ -349,7 +359,6 @@ export class BrowserTaskLease extends BrowserTaskDomain {
             ),
           );
         }
-        const receiptOpeners = popupReceiptOpeners(result);
         let popupSync = await this.syncOwnedPopups(taskId, after, receiptOpeners);
         if (receiptOpeners.size > 0) {
           for (const delayMs of [100, 150, 200]) {
@@ -361,7 +370,14 @@ export class BrowserTaskLease extends BrowserTaskDomain {
             if (signal?.aborted) break;
             await this.delayWithSignal(delayMs, signal);
             if (signal?.aborted) break;
-            after = await this.readInventory(sessionId, signal);
+            after = await this.readInventory(
+              sessionId,
+              signal,
+              this.taskInventoryScope(task, {
+                extraTabIds: [target.tabId, ...receiptOpeners.keys()],
+                includeRelated: true,
+              }),
+            );
             popupSync = await this.syncOwnedPopups(taskId, after, receiptOpeners);
           }
         }
@@ -445,8 +461,12 @@ export class BrowserTaskLease extends BrowserTaskDomain {
           signal?.addEventListener('abort', forwardAbort, { once: true });
           if (signal?.aborted) controller.abort();
           try {
+            const delayedScope = this.taskInventoryScope(task, {
+              extraTabIds: [target.tabId, ...receiptOpeners.keys()],
+              includeRelated,
+            });
             const delayed = await waitForDelayedNavigation(
-              this.readInventory,
+              (sid, sig) => this.readInventory(sid, sig, delayedScope),
               target,
               after,
               sessionId,
@@ -1201,7 +1221,11 @@ export class BrowserTaskLease extends BrowserTaskDomain {
       if (!this.reserveTab(tabId)) throw new Error(`Another command is running on tab ${tabId}.`);
       let inventory: BrowserInventory;
       try {
-        inventory = await this.readInventory(sessionId, signal);
+        inventory = await this.readInventory(
+          sessionId,
+          signal,
+          this.taskInventoryScope(task, { extraTabIds: [tabId], includeRelated: true }),
+        );
       } catch (error) {
         const failure = blockedMutationResult(error);
         return {

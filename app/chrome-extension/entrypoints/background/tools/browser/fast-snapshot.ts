@@ -26,7 +26,12 @@ import {
   setElementSemanticSignature,
 } from './dom-indexer/index-state';
 import { computeSemanticSignatures } from './dom-indexer/semantic-refs';
-import { buildScopedScrollInfo, computeInteractionScope } from './dom-indexer/modal-scope';
+import { isDismissIcon } from './dom-indexer/observation-node-classification';
+import {
+  buildScopedScrollInfo,
+  computeInteractionScope,
+  modalContainsFrame,
+} from './dom-indexer/modal-scope';
 import {
   createDomQueryCache,
   getCachedBoundingClientRect,
@@ -69,6 +74,7 @@ export interface FastSnapshotOptions {
   isolateModal?: boolean;
   limit?: number;
   maxTextLength?: number;
+  includeDetails?: boolean;
 }
 
 export interface FastAction {
@@ -120,6 +126,7 @@ export interface FastSnapshotResult {
   omitted_text?: number;
   activeModal?: string;
   modalIsolated?: boolean;
+  modalContainsFrame?: boolean;
 }
 
 export interface PawFastCache {
@@ -413,7 +420,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       if (tag === 'A' && el.hasAttribute('href')) return true;
       if (el.getAttribute('contenteditable') === 'true') return true;
       const role = el.getAttribute('role');
-      return role !== null && actionRoleSet.has(role);
+      return (role !== null && actionRoleSet.has(role)) || isDismissIcon(el);
     };
     const isCandidateElement = (el: Element): boolean => {
       if (isActionElement(el)) return true;
@@ -431,7 +438,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       const tableRole = getTableObservationRole(e);
       if (tableRole) return tableRole;
       if (isTableStructuralElement(e)) return null;
-      return resolveAriaRole(e) ?? null;
+      return isDismissIcon(e) ? 'button' : (resolveAriaRole(e) ?? null);
     };
 
     const isLiveRegion = (element: Element): boolean => {
@@ -1252,38 +1259,42 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
         }
       }
     });
-    const page_key = cache.pageKey();
+    const includeDetails = options?.includeDetails !== false;
+    const page_key = includeDetails ? cache.pageKey() : [];
     const guards: Record<string | number, any> = {};
-    const closestGuardContainerMemo = new WeakMap<Element, Element | null>();
-    const scopeSummaries = new WeakMap<Element, string>();
+    if (includeDetails) {
+      const closestGuardContainerMemo = new WeakMap<Element, Element | null>();
+      const scopeSummaries = new WeakMap<Element, string>();
 
-    for (const action of actions) {
-      if (typeof action.node !== 'number' || action.node in guards) continue;
-      const element = findIndexedElement(action.node);
-      const semantics = element ? actionNames.get(element) : undefined;
-      if (!element || !semantics) continue;
-      const scope = guardScope(element, closestGuardContainerMemo);
-      let contextText = '';
-      if (scope) {
-        contextText = scopeSummaries.get(scope) ?? scopeText(scope);
-        scopeSummaries.set(scope, contextText);
+      for (const action of actions) {
+        if (typeof action.node !== 'number' || action.node in guards) continue;
+        const element = findIndexedElement(action.node);
+        const semantics = element ? actionNames.get(element) : undefined;
+        if (!element || !semantics) continue;
+        const scope = guardScope(element, closestGuardContainerMemo);
+        let contextText = '';
+        if (scope) {
+          contextText = scopeSummaries.get(scope) ?? scopeText(scope);
+          scopeSummaries.set(scope, contextText);
+        }
+        guards[action.node] = buildGuard(element, semantics.role, semantics.label, contextText);
       }
-      guards[action.node] = buildGuard(element, semantics.role, semantics.label, contextText);
     }
 
-    const semantics = actions.map(({ rect, ...rest }) => rest);
-    const marker = [
-      performance.timeOrigin,
-      location.href,
-      window.scrollX,
-      window.scrollY,
-      window.innerWidth,
-      window.innerHeight,
-      document.title,
-      text,
-      semantics,
-      page_key[6],
-    ];
+    const marker: any[] = includeDetails
+      ? [
+          performance.timeOrigin,
+          location.href,
+          window.scrollX,
+          window.scrollY,
+          window.innerWidth,
+          window.innerHeight,
+          document.title,
+          text,
+          actions.map(({ rect, ...rest }) => rest),
+          page_key[6],
+        ]
+      : [];
     if (scrollInfo.pages_down > 0) {
       actions.push({
         id: 'scroll_down',
@@ -1307,13 +1318,13 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       });
     }
     actions.push({ id: 'wait', kind: 'wait', label: 'Wait for the page to update' });
-    if (interactionScope.activeModal) {
+    if (includeDetails && interactionScope.activeModal) {
       marker.push({
         modal: interactionScope.activeModal,
         isolated: interactionScope.modalIsolated,
       });
     }
-    if (scrollInfo.ambiguous || scrollInfo.backgroundBlocked) {
+    if (includeDetails && (scrollInfo.ambiguous || scrollInfo.backgroundBlocked)) {
       marker.push({ scrollInfo });
     }
 
@@ -1336,7 +1347,9 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       omitted_actions,
       omitted_elements: omittedElements,
       ...(interactionScope.activeModal ? { activeModal: interactionScope.activeModal } : {}),
-      ...(interactionScope.modalIsolated ? { modalIsolated: true } : {}),
+      ...(interactionScope.modalIsolated
+        ? { modalIsolated: true, modalContainsFrame: modalContainsFrame(interactionScope.roots) }
+        : {}),
       ...(selectorMatched !== undefined ? { selectorMatched } : {}),
       ...(hasTextTruncated ? { textTruncated: true, omitted_text: omittedTextChars } : {}),
     };

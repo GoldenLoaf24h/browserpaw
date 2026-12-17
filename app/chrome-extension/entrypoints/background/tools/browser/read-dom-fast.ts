@@ -12,7 +12,7 @@ import { formatErrorForAgent, truncateTextToBytes, type IndexedElement } from 'c
 import { executeInPage } from './in-page-engine';
 import type { FastSnapshotOptions, FastSnapshotResult } from './fast-snapshot';
 import { renderCompactElementLine } from './dom-indexer/compact-renderer';
-import { roundRobinUniqueByFrame } from './dom-indexer/frame-merge';
+import { roundRobinUniqueByFrame, scopedObservationFrames } from './dom-indexer/frame-merge';
 import type { ReadDOMParams } from './read-dom';
 
 export async function readFastDOM(
@@ -55,14 +55,16 @@ export async function readFastDOM(
     isolateModal: args.isolateModal,
     limit: args.limit,
     maxTextLength: args.maxTextLength,
+    includeDetails: Boolean(args.includeDetails),
   };
 
-  const snapRes = await executeInPage<FastSnapshotResult>(
+  const frames = await executeInPage<FastSnapshotResult>(
     { tabId: tab.id, allFrames: true },
     'inPageFastSnapshot',
     [fastOpts],
   );
 
+  const snapRes = scopedObservationFrames(frames);
   const mainFrame = snapRes.find((r) => r.frameId === 0);
   const fastData = mainFrame?.result as any;
   if (fastData?.isErrorPage) {
@@ -94,6 +96,7 @@ export async function readFastDOM(
     );
   }
 
+  const coveragePromise = describeFrameCoverage(tab.id, frames);
   const subFrames = snapRes.filter(
     (r) => r !== mainFrame && r.result && !(r.result as any).isErrorPage,
   );
@@ -281,7 +284,7 @@ export async function readFastDOM(
     .filter((e) => retainedElementIds.has(e.index))
     .sort((a, b) => (priorities.get(b.index) ?? 0) - (priorities.get(a.index) ?? 0));
 
-  const coverage = await describeFrameCoverage(tab.id, snapRes);
+  const coverage = await coveragePromise;
   const snapshot = snapshotCacheManager.setSnapshot(tab.id, {
     url: scrubUrl(tab.url || fastData.url),
     elementCount: pagedElements.length,
@@ -298,6 +301,11 @@ export async function readFastDOM(
   }
 
   const treeLines: string[] = [];
+  if (fastData.modalIsolated) {
+    treeLines.push(
+      '[MODAL_ACTIVE: Focus locked to active modal. For nonessential popups only, use the close control or browserpaw dismiss --max 1, then re-observe.]',
+    );
+  }
   let lastFrameId = 0;
   for (const e of pagedElements) {
     const frameId = e.frameId || 0;
@@ -321,6 +329,7 @@ export async function readFastDOM(
     maxChars: args.maxChars,
     budgetBytes: textBudgetBytes,
     url: scrubbedFastUrl,
+    ...(fastData.modalIsolated ? { modalIsolated: true, activeModal: fastData.activeModal } : {}),
   });
   let textDiffResult: ReturnType<typeof computeTextDiffForTab> | undefined = undefined;
   if (wantsTextDiff) {

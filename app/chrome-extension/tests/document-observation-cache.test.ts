@@ -70,6 +70,20 @@ describe('document observation reuse', () => {
     expect(JSON.stringify(next)).toContain('updated');
   });
 
+  it('reuses large injected styles only while their CSSOM stays unchanged', () => {
+    const style = document.createElement('style');
+    style.textContent = `:root { --sample: "${'a'.repeat(270000)}" }`;
+    document.head.append(style);
+    const collect = vi.fn(() => inPageDOMPruner());
+    cache.read('standard', undefined, collect);
+    cache.read('standard', undefined, collect);
+    expect(cache.reused).toBe(true);
+    style.sheet!.insertRule('button { pointer-events: none; }', 1);
+    cache.read('standard', undefined, collect);
+    expect(cache.reused).toBe(false);
+    expect(collect).toHaveBeenCalledTimes(2);
+  });
+
   it('notices CSSOM edits and layout changes without attribute changes', () => {
     const sheet = document.createElement('style');
     sheet.textContent = 'button { display: block; }';
@@ -245,5 +259,87 @@ describe('document observation reuse', () => {
     expect(cache.read('standard', undefined, collect)).toEqual({ value: 'complete result' });
     cache.read('standard', undefined, collect);
     expect(collect).toHaveBeenCalledTimes(2);
+  });
+
+  it('reuses cached observations on large multi-input forms via root-level pseudo batching', () => {
+    document.body.innerHTML = `<form>${'<input type="text">'.repeat(650)}</form>`;
+    const matchesSpy = vi.spyOn(Element.prototype, 'matches');
+    const collect = vi.fn(() => ({ inputs: 650 }));
+    const first = cache.read('standard', undefined, collect);
+    const second = cache.read('standard', undefined, collect);
+    expect(second).toEqual(first);
+    expect(collect).toHaveBeenCalledTimes(1);
+    expect(cache.reused).toBe(true);
+    expect(matchesSpy.mock.calls.length).toBeLessThan(20);
+  });
+
+  it('invalidates cached observations when a ShadowRoot pictureInPictureElement changes', () => {
+    const prevCss = window.CSS;
+    Object.defineProperty(window, 'CSS', {
+      configurable: true,
+      value: { supports: () => true },
+    });
+    const pipCache = new DocumentObservationCache(document, getShadowRoot);
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'open' });
+    Object.defineProperty(shadow, 'getAnimations', {
+      configurable: true,
+      value: vi.fn(() => []),
+    });
+    const panel = document.createElement('div');
+    shadow.appendChild(panel);
+    document.body.replaceChildren(host);
+
+    let pipTarget: Element | null = null;
+    Object.defineProperty(shadow, 'pictureInPictureElement', {
+      configurable: true,
+      get: () => pipTarget,
+    });
+    const origMatches = panel.matches.bind(panel);
+    vi.spyOn(panel, 'matches').mockImplementation((selector: string) =>
+      selector === ':picture-in-picture' ? pipTarget === panel : origMatches(selector),
+    );
+    const collect = vi.fn(() => ({ pip: pipTarget === panel }));
+    try {
+      expect(pipCache.read('standard', undefined, collect)).toEqual({ pip: false });
+      expect(pipCache.read('standard', undefined, collect)).toEqual({ pip: false });
+      expect(collect).toHaveBeenCalledTimes(1);
+      expect(pipCache.reused).toBe(true);
+
+      pipTarget = panel;
+      expect(pipCache.read('standard', undefined, collect)).toEqual({ pip: true });
+      expect(collect).toHaveBeenCalledTimes(2);
+    } finally {
+      pipCache.dispose();
+      Object.defineProperty(window, 'CSS', { configurable: true, value: prevCss });
+    }
+  });
+
+  it('skips irrelevant root pseudo querySelectorAll scans on static content pages', () => {
+    const prevCss = window.CSS;
+    Object.defineProperty(window, 'CSS', {
+      configurable: true,
+      value: { supports: () => true },
+    });
+    const staticCache = new DocumentObservationCache(document, getShadowRoot);
+    document.body.innerHTML = `<main>${'<p>Article paragraph</p>'.repeat(120)}</main>`;
+    const qsaSpy = vi.spyOn(document, 'querySelectorAll');
+    const collect = vi.fn(() => ({ paragraphs: 120 }));
+    try {
+      staticCache.read('standard', undefined, collect);
+      qsaSpy.mockClear();
+      staticCache.read('standard', undefined, collect);
+      expect(collect).toHaveBeenCalledTimes(1);
+      expect(staticCache.reused).toBe(true);
+      const queriedSelectors = qsaSpy.mock.calls.map(([selector]) => String(selector));
+      expect(queriedSelectors).not.toContain(':not(:defined)');
+      expect(queriedSelectors).not.toContain(':popover-open');
+      expect(queriedSelectors).not.toContain(':modal');
+      expect(queriedSelectors).not.toContain(':user-invalid');
+      expect(queriedSelectors).not.toContain(':open');
+    } finally {
+      staticCache.dispose();
+      Object.defineProperty(window, 'CSS', { configurable: true, value: prevCss });
+    }
   });
 });

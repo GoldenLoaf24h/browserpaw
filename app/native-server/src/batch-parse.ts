@@ -35,3 +35,22 @@ export function batchCommands(input: unknown, options: ParsedCommand['options'])
     };
   });
 }
+
+export function resolveBatchInput(command: ParsedCommand, input: unknown): unknown {
+  const hasInlineSteps = command.options.steps !== undefined;
+  if (hasInlineSteps && command.operands.length > 0) {
+    throw new CommandError('Use either a batch FILE/- operand or --steps JSON, not both.');
+  }
+  if (!hasInlineSteps && command.operands.length !== 1) {
+    throw new CommandError('Provide a batch FILE, -, or --steps JSON.');
+  }
+  if (input !== undefined) return input;
+  if (typeof command.options.steps === 'string') {
+    try {
+      return JSON.parse(command.options.steps) as unknown;
+    } catch {
+      throw new CommandError('Input is not valid JSON.');
+    }
+  }
+  return input;
+}

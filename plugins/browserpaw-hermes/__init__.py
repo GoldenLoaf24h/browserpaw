@@ -742,6 +742,7 @@ def _validate_and_sanitize_argv(
         return None, None, f"Subcommand '{cmd}' is not allowed inside a batch or recipe step."
 
     operands: list[tuple[int, str]] = []
+    batch_steps_option: tuple[int, bool, str] | None = None
     index = rest_start
     while index < len(sanitized):
         token = sanitized[index]
@@ -810,7 +811,15 @@ def _validate_and_sanitize_argv(
         if takes_value and not has_inline:
             if index + 1 >= len(sanitized) or sanitized[index + 1].startswith("--"):
                 return None, None, f"Missing value for option '--{key}'."
+            if cmd == "batch" and key == "steps":
+                if batch_steps_option is not None:
+                    return None, None, "Option '--steps' cannot be specified more than once."
+                batch_steps_option = (index + 1, False, sanitized[index + 1])
             index += 1
+        elif cmd == "batch" and key == "steps" and has_inline:
+            if batch_steps_option is not None:
+                return None, None, "Option '--steps' cannot be specified more than once."
+            batch_steps_option = (index, True, inline_val)
         index += 1
 
     if cmd == "upload":
@@ -820,6 +829,28 @@ def _validate_and_sanitize_argv(
                 return None, None, err
             sanitized[operand_idx] = checked
     elif cmd in FILE_LOAD_COMMANDS:
+        if cmd == "batch" and batch_steps_option is not None:
+            if operands:
+                return None, None, "Use either a batch FILE/- operand or --steps JSON, not both."
+            val_index, has_inline, raw_steps = batch_steps_option
+            if len(raw_steps.encode("utf-8")) > MAX_JSON_INPUT_BYTES:
+                return None, None, "Batch --steps exceeds maximum allowed size (8 MiB)."
+            try:
+                parsed_steps = json.loads(raw_steps)
+            except json.JSONDecodeError:
+                return None, None, "Batch --steps is not valid JSON."
+            if not isinstance(parsed_steps, list) or not parsed_steps:
+                return None, None, "Batch --steps must be a non-empty JSON array of command arrays."
+            sanitized_steps: list[list[str]] = []
+            for step in parsed_steps:
+                if not isinstance(step, list) or not step or not all(isinstance(p, str) for p in step):
+                    return None, None, "Each batch step must be a non-empty array of strings."
+                sanitized_step, _, step_err = _validate_and_sanitize_argv(step, allow_nested=False)
+                if step_err or sanitized_step is None:
+                    return None, None, f"Blocked batch step: {step_err}"
+                sanitized_steps.append(sanitized_step)
+            encoded_steps = json.dumps(sanitized_steps, separators=(",", ":"))
+            sanitized[val_index] = f"--steps={encoded_steps}" if has_inline else encoded_steps
         label = f"{cmd} file"
         for operand_idx, raw_file in operands:
             if cmd == "recipe lint" and RECIPE_ID_PATTERN.fullmatch(raw_file):

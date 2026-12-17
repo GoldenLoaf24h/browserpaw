@@ -41,6 +41,7 @@ export interface ActionReceiptOptions {
 export interface ActionReceiptHandle {
   finish: () => Promise<ActionReceipt>;
   cancel: () => void;
+  markDispatched: (at?: number) => void;
 }
 
 const MAX_TITLE_LEN = 120;
@@ -61,6 +62,7 @@ export function startActionReceipt(
   let state: 'active' | 'settling' | 'done' = 'active';
   let finishPromise: Promise<ActionReceipt> | null = null;
   let cachedReceipt: ActionReceipt = { hasReceipt: false };
+  let dispatchedAt: number | null = null;
 
   const dialogs: DialogReceipt[] = [];
   let dialogSequence = 0;
@@ -203,6 +205,12 @@ export function startActionReceipt(
     cleanup();
   };
 
+  const markDispatched = (at?: number) => {
+    if (state === 'done') return;
+    const ts = typeof at === 'number' && Number.isFinite(at) ? at : Date.now();
+    dispatchedAt = dispatchedAt === null ? ts : Math.max(dispatchedAt, ts);
+  };
+
   const finish = (): Promise<ActionReceipt> => {
     if (state === 'done') return Promise.resolve(cachedReceipt);
     if (finishPromise) return finishPromise;
@@ -210,8 +218,10 @@ export function startActionReceipt(
     finishPromise = (async () => {
       state = 'settling';
       try {
-        if (settleMs > 0) {
-          await new Promise((r) => setTimeout(r, settleMs));
+        const remainingSettleMs =
+          dispatchedAt === null ? settleMs : Math.max(0, settleMs - (Date.now() - dispatchedAt));
+        if (remainingSettleMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, remainingSettleMs));
         }
         const popups = observedPopups.size > 0 ? Array.from(observedPopups.values()) : undefined;
         const receipts = dialogs.length > 0 ? [...dialogs] : undefined;
@@ -236,7 +246,7 @@ export function startActionReceipt(
     return finishPromise;
   };
 
-  return { finish, cancel };
+  return { finish, cancel, markDispatched };
 }
 
 export function attachActionReceipt<T extends object>(result: T, receipt?: ActionReceipt): T {
@@ -279,7 +289,7 @@ export function attachActionReceipt<T extends object>(result: T, receipt?: Actio
 
 export async function withActionReceipt<T extends object>(
   tabId: number,
-  run: () => Promise<T>,
+  run: (receipt: ActionReceiptHandle) => Promise<T>,
   options?: ActionReceiptOptions,
 ): Promise<T> {
   const handle = startActionReceipt(tabId, options);
@@ -288,7 +298,7 @@ export async function withActionReceipt<T extends object>(
   let val: T | undefined;
 
   try {
-    val = await run();
+    val = await run(handle);
   } catch (err) {
     didThrow = true;
     runError = err;

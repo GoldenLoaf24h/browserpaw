@@ -9,6 +9,133 @@ export interface UrlExpectationMatch {
   mode: 'full-url' | 'path' | 'search' | 'glob';
 }
 
+const WAIT_INPAGE_CHUNK_MS = 2500;
+const TRANSIENT_NAV_CONTEXT_ERROR =
+  /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/i;
+
+function buildTextObserverCode(expectedText: string, gone: boolean, chunkMs: number): string {
+  const needle = JSON.stringify(expectedText);
+  const waitMs = Math.max(50, Math.floor(chunkMs));
+  return `return await new Promise((resolve) => {
+    const needle = ${needle};
+    const expectAbsent = ${gone ? 'true' : 'false'};
+    const readHasText = () => {
+      const root = document.body || document.documentElement;
+      if (!root) return false;
+      const text = String(root.innerText || root.textContent || '');
+      return text.includes(needle);
+    };
+    const initialMatched = readHasText();
+    if (initialMatched !== expectAbsent) {
+      resolve({ matched: initialMatched, done: true });
+      return;
+    }
+    let settled = false;
+    let pendingCheck = 0;
+    let observer = null;
+    const cleanup = () => {
+      if (observer) {
+        try { observer.disconnect(); } catch {}
+        observer = null;
+      }
+      if (pendingCheck) {
+        clearTimeout(pendingCheck);
+        pendingCheck = 0;
+      }
+      clearInterval(fallbackTimer);
+      clearTimeout(chunkTimer);
+    };
+    const finish = (matched, done) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ matched, done });
+    };
+    const evaluate = () => {
+      if (settled) return;
+      const matched = readHasText();
+      if (matched !== expectAbsent) finish(matched, true);
+    };
+    const scheduleCheck = () => {
+      if (settled || pendingCheck) return;
+      pendingCheck = setTimeout(() => {
+        pendingCheck = 0;
+        evaluate();
+      }, 16);
+    };
+    try {
+      const targetNode = document.documentElement || document;
+      if (targetNode && typeof MutationObserver === 'function') {
+        observer = new MutationObserver(scheduleCheck);
+        observer.observe(targetNode, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
+        });
+      }
+    } catch {}
+    const fallbackTimer = setInterval(evaluate, 200);
+    const chunkTimer = setTimeout(() => {
+      const matched = readHasText();
+      finish(matched, matched !== expectAbsent);
+    }, ${waitMs});
+  });`;
+}
+
+function buildUrlChangeObserverCode(lastSeenUrl: string, chunkMs: number): string {
+  const previous = JSON.stringify(lastSeenUrl);
+  const waitMs = Math.max(50, Math.floor(chunkMs));
+  return `return await new Promise((resolve) => {
+    const previous = ${previous};
+    if (location.href !== previous) {
+      resolve({ url: location.href, changed: true });
+      return;
+    }
+    let settled = false;
+    const nav = typeof window.navigation === 'object' && window.navigation ? window.navigation : null;
+    const finish = (changed) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('popstate', onUrlEvent);
+      window.removeEventListener('hashchange', onUrlEvent);
+      if (nav && typeof nav.removeEventListener === 'function') {
+        try { nav.removeEventListener('currententrychange', onUrlEvent); } catch {}
+      }
+      clearInterval(pollTimer);
+      clearTimeout(chunkTimer);
+      resolve({ url: location.href, changed });
+    };
+    const onUrlEvent = () => {
+      if (location.href !== previous) finish(true);
+    };
+    window.addEventListener('popstate', onUrlEvent);
+    window.addEventListener('hashchange', onUrlEvent);
+    if (nav && typeof nav.addEventListener === 'function') {
+      try { nav.addEventListener('currententrychange', onUrlEvent); } catch {}
+    }
+    const pollTimer = setInterval(onUrlEvent, 25);
+    const chunkTimer = setTimeout(() => finish(location.href !== previous), ${waitMs});
+  });`;
+}
+
+function isTransientNavigationFailure(result: CallToolResult, hasTask: boolean): boolean {
+  if (hasTask) return false;
+  const data = tryParseCallResult(result);
+  const code = typeof data?.code === 'string' ? data.code : '';
+  if (code === 'domain_policy_blocked' || code === 'blocked' || code === 'cancelled') return false;
+  const textParts = [
+    typeof data?.error === 'string' ? data.error : '',
+    ...(Array.isArray(result.content)
+      ? result.content
+          .filter((item): item is { type: 'text'; text: string } => item?.type === 'text')
+          .map((item) => item.text)
+      : []),
+  ];
+  return TRANSIENT_NAV_CONTEXT_ERROR.test(textParts.join(' '));
+}
+
 function normalizePathname(pathname: string): string {
   if (pathname.length <= 1) return pathname;
   return pathname.replace(/\/+$/, '') || '/';
@@ -143,43 +270,90 @@ export async function dispatchWait(
   }
   const expectedUrl = options.url === undefined ? undefined : String(options.url);
   const expectedText = options.text === undefined ? undefined : String(options.text);
+  const gone = Boolean(options.gone);
+  const hasTask = Boolean(context.taskId);
   const deadlineAt = Date.now() + (timeoutMs ?? 10000);
+  let lastSeenUrl: string | null = null;
   for (;;) {
     signal.throwIfAborted();
     const remaining = deadlineAt - Date.now();
     if (remaining <= 0) break;
-    const result =
+    const chunkMs = Math.min(WAIT_INPAGE_CHUNK_MS, remaining);
+    const startedAt = Date.now();
+    const result: CallToolResult =
       expectedUrl !== undefined
         ? await run('chrome_javascript', {
-            code: 'location.href',
+            code:
+              lastSeenUrl === null
+                ? 'location.href'
+                : buildUrlChangeObserverCode(lastSeenUrl, chunkMs),
             ...(frameId === undefined ? {} : { frameId }),
-            timeoutMs: Math.max(100, remaining),
+            timeoutMs: Math.max(250, Math.min(remaining + 500, chunkMs + 1000)),
           })
         : await run('chrome_javascript', {
-            code: 'String((document.body && (document.body.innerText || document.body.textContent)) || "")',
+            code: buildTextObserverCode(expectedText ?? '', gone, chunkMs),
             ...(frameId === undefined ? {} : { frameId }),
-            timeoutMs: Math.max(100, remaining),
+            timeoutMs: Math.max(250, Math.min(remaining + 500, chunkMs + 1000)),
           });
-    if (commandFailed(result)) return result;
-    const value = String(tryParseCallResult(result)?.result ?? '');
-    const urlMatch =
-      expectedUrl === undefined ? undefined : matchesUrlExpectation(expectedUrl, value);
-    const matched = urlMatch ? urlMatch.matched : value.includes(expectedText ?? '');
-    if (matched !== !!options.gone) {
-      return {
-        content: [],
-        structuredContent: {
-          matched,
-          conditionMet: true,
-          ...(urlMatch
-            ? { actualUrl: value, expectedUrl, matchMode: urlMatch.mode }
-            : { expectedText }),
-        },
-      };
+    if (commandFailed(result)) {
+      if (isTransientNavigationFailure(result, hasTask) && Date.now() < deadlineAt) {
+        lastSeenUrl = null;
+        const backoffMs = Math.min(50, deadlineAt - Date.now());
+        if (backoffMs > 0) await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        continue;
+      }
+      return result;
     }
-    const sleepMs = Math.min(150, deadlineAt - Date.now());
-    if (sleepMs <= 0) break;
-    await new Promise((resolve) => setTimeout(resolve, sleepMs));
+    const rawResult: unknown = tryParseCallResult(result)?.result;
+    if (expectedUrl !== undefined) {
+      const urlValue: string =
+        rawResult &&
+        typeof rawResult === 'object' &&
+        typeof (rawResult as { url?: unknown }).url === 'string'
+          ? String((rawResult as { url: string }).url)
+          : String(rawResult ?? '');
+      lastSeenUrl = urlValue;
+      const urlMatch = matchesUrlExpectation(expectedUrl, urlValue);
+      if (urlMatch.matched !== gone) {
+        return {
+          content: [],
+          structuredContent: {
+            matched: urlMatch.matched,
+            conditionMet: true,
+            actualUrl: urlValue,
+            expectedUrl,
+            matchMode: urlMatch.mode,
+          },
+        };
+      }
+    } else {
+      const structured =
+        rawResult &&
+        typeof rawResult === 'object' &&
+        typeof (rawResult as { matched?: unknown }).matched === 'boolean'
+          ? (rawResult as { matched: boolean; done?: boolean })
+          : null;
+      const matched = structured
+        ? structured.matched
+        : String(rawResult ?? '').includes(expectedText ?? '');
+      if (matched !== gone) {
+        return {
+          content: [],
+          structuredContent: {
+            matched,
+            conditionMet: true,
+            expectedText,
+          },
+        };
+      }
+      if (structured && Date.now() >= deadlineAt) break;
+    }
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs < 20) {
+      const sleepMs = Math.min(50, deadlineAt - Date.now());
+      if (sleepMs <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+    }
   }
   return { content: [{ type: 'text', text: 'Wait timed out.' }], isError: true };
 }

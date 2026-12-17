@@ -6,6 +6,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const packageVersion = JSON.parse(
+  await readFile(resolve(repoRoot, 'package.json'), 'utf8'),
+).version;
 const chromeDefault =
   'C:\\Users\\Lenovo\\.cache\\puppeteer\\chrome\\win64-154.0.8037.57\\chrome-win64\\chrome.exe';
 const extensionDefault = resolve(repoRoot, 'app/chrome-extension/.output/chrome-mv3');
@@ -239,7 +242,7 @@ function buildLearningStatus() {
   };
 }
 
-function buildDiagnostics(version = '5.2.0') {
+function buildDiagnostics(version = packageVersion) {
   const now = Date.parse('2026-12-07T13:28:00.000Z');
   const events = [
     ['open', 'https://github.com/GoldenLoaf24h/browserpaw', true],
@@ -314,7 +317,7 @@ function buildMarketplaceState(catalog) {
   };
 }
 
-function createMockState(theme, edge, version = '5.2.0') {
+function createMockState(theme, edge, version = packageVersion) {
   const insights = buildInsights();
   const learning = buildLearningStatus();
   const diagnostics = buildDiagnostics(version);

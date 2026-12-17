@@ -17,6 +17,39 @@ afterEach(() => {
   else Reflect.deleteProperty(document, 'elementFromPoint');
 });
 describe('dismiss only proven overlays', () => {
+  it.each([
+    '<svg class="icon-close"></svg>',
+    '<img alt="关闭广告">',
+    '<button>暂不登录</button>',
+    '<span style="cursor:pointer">以后再说</span>',
+  ])('recognizes %s in a floating popup', (markup) => {
+    document.body.innerHTML = `<div class="popup" style="position:fixed">${markup}</div>`;
+    const popup = document.querySelector('div')!;
+    const control = popup.firstElementChild!;
+    box(popup, 0, 0, 410, 240);
+    box(control, 370, 10, 20, 20);
+    hitTest(() => control);
+    control.addEventListener('click', () => popup.remove());
+    expect(inPageDismissOverlays().dismissedCount).toBe(1);
+  });
+
+  it.each(['Accept all', '同意', 'Close account', 'Delete', 'Save and close'])(
+    'does not treat %s as dismissal even with a close class and icon',
+    (label) => {
+      document.body.innerHTML = `<div class="cookie-banner" style="position:fixed">Cookie privacy <button class="close-btn">${label}<span>×</span></button></div>`;
+      const popup = document.querySelector('div')!;
+      const control = document.querySelector('button')!;
+      box(popup, 0, 0, 410, 240);
+      box(control, 370, 10, 20, 20);
+      box(control.firstElementChild!, 370, 10, 20, 20);
+      hitTest(() => control.firstElementChild);
+      const click = vi.fn();
+      control.addEventListener('click', click);
+      expect(inPageDismissOverlays().overlays).toHaveLength(0);
+      expect(click).not.toHaveBeenCalled();
+    },
+  );
+
   it('never clicks Cancel inside a normal in-flow banner', () => {
     document.body.innerHTML =
       '<div class="banner" style="width:500px;height:80px"><span>Newsletter</span><button class="close-btn">Cancel</button></div>';

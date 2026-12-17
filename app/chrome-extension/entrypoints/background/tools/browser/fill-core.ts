@@ -286,7 +286,7 @@ export async function performPhysicalFill(
   try {
     const result = await runBrowserAction(
       options.tabId,
-      () => runPhysicalFill(options, handoverTracker),
+      (receipt) => runPhysicalFill(options, handoverTracker, receipt),
       true,
     );
     return { ...result, interaction: inferFillInteraction(result) };
@@ -318,6 +318,7 @@ export async function performPhysicalFill(
 async function runPhysicalFill(
   options: PhysicalFillOptions,
   handoverTracker: ReturnType<typeof sessionTabAffinity.startHandoverTracking> | null,
+  receipt?: import('@/utils/action-receipt').ActionReceiptHandle,
 ): Promise<PhysicalFillResult> {
   const { tabId, target, preferComposer } = options;
   const textToFill = String(options.selectValues?.[0] ?? options.text ?? '');
@@ -843,10 +844,14 @@ async function runPhysicalFill(
           options.taskId,
         );
       }
+      receipt?.markDispatched();
       if (handoverTracker) {
-        const handover = await handoverTracker.waitForHandover(
-          Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800)),
-        );
+        const handoverWindowMs = resObj.autoSubmitHandled
+          ? 0
+          : Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800));
+        const handover =
+          (await handoverTracker.waitForHandover(handoverWindowMs)) ??
+          resObj.submitResult?.tabHandover;
         if (handover) {
           resObj.tabHandover = handover;
         }
@@ -892,10 +897,14 @@ async function runPhysicalFill(
         options.taskId,
       );
     }
+    receipt?.markDispatched();
     if (handoverTracker) {
-      const handover = await handoverTracker.waitForHandover(
-        Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800)),
-      );
+      const handoverWindowMs = resObj.autoSubmitHandled
+        ? 0
+        : Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800));
+      const handover =
+        (await handoverTracker.waitForHandover(handoverWindowMs)) ??
+        resObj.submitResult?.tabHandover;
       if (handover) {
         resObj.tabHandover = handover;
       }
@@ -944,7 +953,7 @@ async function runPhysicalFill(
     throwIfAborted(signal, 'before CDP focus click');
     assertBudget(deadlineAt, 'before CDP focus click');
     const fillNote = formatAgentCursorAction('fill', coords);
-    await animateAgentCursor(tabId, targetX, targetY, {
+    let cursorArrival: Promise<void> | null = animateAgentCursor(tabId, targetX, targetY, {
       waitForArrival: true,
       timeoutMs: 350,
       actionNote: fillNote,
@@ -1014,7 +1023,7 @@ async function runPhysicalFill(
         if (targetX !== occX || targetY !== occY) {
           targetX = occX;
           targetY = occY;
-          await animateAgentCursor(tabId, occX, occY, {
+          cursorArrival = animateAgentCursor(tabId, occX, occY, {
             waitForArrival: true,
             timeoutMs: 350,
             immediate: false,
@@ -1033,7 +1042,7 @@ async function runPhysicalFill(
           if (targetX !== freshLoc.x || targetY !== freshLoc.y) {
             targetX = freshLoc.x;
             targetY = freshLoc.y;
-            await animateAgentCursor(tabId, targetX, targetY, {
+            cursorArrival = animateAgentCursor(tabId, targetX, targetY, {
               waitForArrival: true,
               timeoutMs: 350,
               immediate: false,
@@ -1044,6 +1053,10 @@ async function runPhysicalFill(
       } catch {}
     }
 
+    if (cursorArrival) {
+      await cursorArrival;
+      cursorArrival = null;
+    }
     try {
       throwIfAborted(signal, 'before CDP fill mutation');
       assertBudget(deadlineAt, 'before CDP fill mutation');
@@ -1501,10 +1514,13 @@ async function runPhysicalFill(
     );
   }
 
+  receipt?.markDispatched();
   if (handoverTracker) {
-    const handover = await handoverTracker.waitForHandover(
-      Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800)),
-    );
+    const handoverWindowMs = resObj.autoSubmitHandled
+      ? 0
+      : Math.min(800, Math.max(0, remainingBudget(deadlineAt) ?? 800));
+    const handover =
+      (await handoverTracker.waitForHandover(handoverWindowMs)) ?? resObj.submitResult?.tabHandover;
     if (handover) {
       resObj.tabHandover = handover;
     }

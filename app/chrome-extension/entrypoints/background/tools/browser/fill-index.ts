@@ -155,12 +155,10 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
         const previousUrl = tab.url || '';
         tabFaviconManager.markTabActive(targetTabId);
 
-        const preSignature = await sampleActionSignature(targetTabId, { readOnly: true });
-
-        await ensureSnapshotBaseline(
-          targetTabId,
-          !args.expectedGuard && args.includeDelta !== false,
-        );
+        const [preSignature] = await Promise.all([
+          sampleActionSignature(targetTabId, { readOnly: true }),
+          ensureSnapshotBaseline(targetTabId, !args.expectedGuard && args.includeDelta !== false),
+        ]);
 
         // D3 (TESTING-NOTES #19): surface active-tab fallback in the response.
         const fillIdxAffinityWarning =
@@ -253,14 +251,21 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
           (outcome as any).affinityWarning = fillIdxAffinityWarning;
         }
 
-        const observation =
+        const fillSnapshotDelayMs = shouldWaitSettle ? 0 : 30;
+        const [observation, updatedTab, postSignature, goalObservation] = await Promise.all([
           !args.expectedGuard && args.includeDelta !== false
-            ? await captureChainedSnapshot(targetTabId, previousUrl, {
+            ? captureChainedSnapshot(targetTabId, previousUrl, {
                 maxItems: 10,
-                delayMs: 80,
-                frameId: args.frameId,
+                delayMs: fillSnapshotDelayMs,
+                ...(args.frameId !== undefined ? { frameId: args.frameId } : {}),
               })
-            : undefined;
+            : Promise.resolve(undefined),
+          chrome.tabs.get(targetTabId).catch(() => null),
+          sampleActionSignature(targetTabId),
+          args.expectedGuard
+            ? captureGoalObservation(targetTabId, args.sessionId || args.sessionContext)
+            : Promise.resolve(undefined),
+        ]);
         const chainedSnapshot = observation?.summary;
         const delta = args.includeDelta === true ? observation?.delta : undefined;
         if (chainedSnapshot) {
@@ -270,11 +275,7 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
           (outcome as any).delta = delta;
         }
 
-        let currentUrl = previousUrl;
-        try {
-          const updatedTab = await chrome.tabs.get(targetTabId);
-          currentUrl = updatedTab.url || previousUrl;
-        } catch {}
+        const currentUrl = updatedTab?.url || previousUrl;
         const urlChanged = Boolean(previousUrl && currentUrl && previousUrl !== currentUrl);
 
         // Submission belongs to fill-core; an unchanged URL does not prove Enter failed.
@@ -285,16 +286,12 @@ export class FillIndexTool extends BaseBrowserToolExecutor {
         (outcome as any).previousUrl = scrubUrl(previousUrl);
         (outcome as any).currentUrl = scrubUrl(currentUrl);
 
-        const postSignature = await sampleActionSignature(targetTabId);
         const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
         if (perceptiveDelta) {
           (outcome as any).perceptiveDelta = perceptiveDelta;
         }
-        if (args.expectedGuard) {
-          outcome.goalObservation = await captureGoalObservation(
-            targetTabId,
-            args.sessionId || args.sessionContext,
-          );
+        if (goalObservation) {
+          outcome.goalObservation = goalObservation;
         }
 
         (outcome as any).pressEnter = args.pressEnter === true;

@@ -69,15 +69,28 @@ export function pendingIdentityCanBeAdopted(
   );
 }
 
+export interface BrowserInventoryScope {
+  tabIds?: readonly number[];
+  relatedToTabIds?: readonly number[];
+}
+
 export async function readBrowserInventory(
   call: BrowserCall,
   sessionId?: string,
   signal?: AbortSignal,
+  scope?: BrowserInventoryScope,
 ): Promise<BrowserInventory> {
+  const queryArgs: Record<string, unknown> = {};
+  if (scope?.tabIds && scope.tabIds.length > 0) {
+    queryArgs.tabIds = [...new Set(scope.tabIds)];
+  }
+  if (scope?.relatedToTabIds && scope.relatedToTabIds.length > 0) {
+    queryArgs.relatedToTabIds = [...new Set(scope.relatedToTabIds)];
+  }
   const payload = parseCallResult(
     signal
-      ? await call('get_windows_and_tabs', {}, sessionId, signal)
-      : await call('get_windows_and_tabs', {}, sessionId),
+      ? await call('get_windows_and_tabs', queryArgs, sessionId, signal)
+      : await call('get_windows_and_tabs', queryArgs, sessionId),
   );
   const browserInstanceId = requiredString(
     payload.browserInstanceId,

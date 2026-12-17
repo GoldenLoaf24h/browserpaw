@@ -30,6 +30,30 @@ function result(elements: IndexedElement[] = []): PrunedDOMTreeResult {
 }
 
 describe('frame-merge', () => {
+  it.each([true, false])(
+    'merges child controls and assets only if the isolated modal can contain frames: %s',
+    (modalContainsFrame) => {
+      const main = {
+        frameId: 0,
+        result: { ...result([element(1)]), modalIsolated: true, modalContainsFrame },
+      };
+      const child = {
+        frameId: 7,
+        result: {
+          ...result([element(2)]),
+          assets: [{ index: 1, kind: 'img' as const, rect: { x: 1, y: 1, width: 10, height: 10 } }],
+        },
+      };
+      const merged = mergeStandardFrames([main, child], main, 'compact', () => 'background');
+      expect(merged.standardFrameBuckets.map((bucket) => bucket.frameId)).toEqual(
+        modalContainsFrame ? [0, 7] : [0],
+      );
+      expect(merged.mergedData.elementCount).toBe(modalContainsFrame ? 2 : 1);
+      expect(merged.assetRoutes.size).toBe(modalContainsFrame ? 1 : 0);
+      expect(merged.subframeLines.includes('background')).toBe(modalContainsFrame);
+    },
+  );
+
   it('preserves frame ownership, counts, asset routes and rendering', () => {
     const main = element(1, 'main-button');
     const child = element(2, 'child-button');

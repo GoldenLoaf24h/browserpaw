@@ -272,7 +272,13 @@ describe('explicit frame routing', () => {
       expect(baseline).toHaveBeenCalledTimes(1);
       expect(baseline).toHaveBeenCalledWith(tab.id, true);
       expect(capture).toHaveBeenCalledTimes(1);
-      expect(capture).toHaveBeenCalledWith(tab.id, tab.url, { maxItems: 10, delayMs: 80 });
+      expect(capture).toHaveBeenCalledWith(tab.id, tab.url, {
+        maxItems: 10,
+        delayMs: expect.any(Number),
+      });
+      const captureOptions = capture.mock.calls[0]?.[2];
+      expect(captureOptions?.delayMs).toBeGreaterThanOrEqual(0);
+      expect(captureOptions?.delayMs).toBeLessThanOrEqual(80);
       const payload = JSON.parse((result.content[0] as any).text);
       expect(payload.chainedSnapshot).toEqual(matches ? summary : undefined);
       expect(payload.delta).toBeUndefined();
@@ -306,7 +312,7 @@ describe('explicit frame routing', () => {
     expect(baseline).toHaveBeenCalledTimes(1);
     expect(baseline).toHaveBeenCalledWith(tab.id, true);
     expect(capture).toHaveBeenCalledTimes(1);
-    expect(capture).toHaveBeenCalledWith(tab.id, tab.url, { maxItems: 10, delayMs: 80 });
+    expect(capture).toHaveBeenCalledWith(tab.id, tab.url, { maxItems: 10, delayMs: 30 });
     const payload = JSON.parse((result.content[0] as any).text);
     expect(payload.chainedSnapshot).toEqual(summary);
     expect(payload.delta).toBeUndefined();

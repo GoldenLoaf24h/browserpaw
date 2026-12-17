@@ -147,6 +147,7 @@
     "state",
     "status",
     "step",
+    "steps",
     "tab",
     "task",
     "text",
@@ -235,7 +236,7 @@
     "yes"
   ],
   "POSITIONAL_PATH_COMMAND_OPTIONS": {
-    "batch": { "help": false, "json": false, "tab": true, "task": true },
+    "batch": { "help": false, "json": false, "steps": true, "tab": true, "task": true },
     "recipe install": { "help": false, "json": false },
     "recipe lint": { "help": false, "json": false },
     "recipe patch": { "help": false, "json": false, "step": true },
@@ -251,7 +252,7 @@
   },
   "COMMAND_OPTIONS": {
     "ask-human": { "help": false, "json": false, "tab": true, "task": true, "timeout": true },
-    "batch": { "help": false, "json": false, "tab": true, "task": true },
+    "batch": { "help": false, "json": false, "steps": true, "tab": true, "task": true },
     "bookmark add": { "folder": true, "help": false, "json": false, "title": true },
     "bookmark dedupe": { "apply": false, "folder": true, "help": false, "json": false },
     "bookmark export": {
@@ -450,7 +451,7 @@
       "tab": true,
       "task": true
     },
-    "nav": { "help": false, "json": false, "tab": true, "task": true },
+    "nav": { "help": false, "json": false, "observe": false, "tab": true, "task": true },
     "network clear": { "help": false, "json": false, "tab": true, "task": true },
     "network list": {
       "filter": true,
@@ -508,7 +509,14 @@
       "text-diff": false,
       "viewport": false
     },
-    "open": { "foreground": false, "help": false, "json": false, "tab": true, "task": true },
+    "open": {
+      "foreground": false,
+      "help": false,
+      "json": false,
+      "observe": false,
+      "tab": true,
+      "task": true
+    },
     "pdf": {
       "footer": false,
       "header": false,

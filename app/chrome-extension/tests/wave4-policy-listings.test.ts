@@ -450,4 +450,50 @@ describe('wave4 site-policy policy-hardening regressions', () => {
     expect(payload.groups[0].tabs[0].url).toBe('https://allowed.test/page?token=REDACTED');
     expect(JSON.stringify(payload)).not.toContain('super-secret');
   });
+
+  it('uses direct tab/window lookups without chrome.windows.getAll for tabIds-only narrow queries', async () => {
+    const getAll = vi.fn().mockResolvedValue([]);
+    const tabGet = vi.fn().mockResolvedValue({
+      id: 42,
+      windowId: 7,
+      url: 'https://allowed.test/dashboard',
+      title: 'Dashboard',
+      active: true,
+      status: 'complete',
+    });
+    const windowGet = vi.fn().mockResolvedValue({
+      id: 7,
+      focused: true,
+      state: 'normal',
+      left: 0,
+      top: 0,
+      width: 1280,
+      height: 800,
+    });
+    const getFrame = vi.fn().mockResolvedValue({ documentId: 'doc-42' });
+    vi.stubGlobal('chrome', {
+      windows: { getAll, get: windowGet },
+      tabs: { get: tabGet },
+      webNavigation: { getFrame },
+    });
+    vi.spyOn(tabGroupManager, 'ensureStorageLoaded').mockResolvedValue(undefined);
+    vi.spyOn(tabGroupManager, 'isAgentTab').mockReturnValue(false);
+    vi.spyOn(downloadsWatchdog, 'ensureReady').mockResolvedValue(undefined);
+    vi.spyOn(downloadsWatchdog, 'sourceTrackingAvailable', 'get').mockReturnValue(false);
+    vi.spyOn(browserIdentity, 'getBrowserInstanceId').mockResolvedValue('browser-1');
+
+    const payload = textPayload(
+      await windowTool.execute({ tabIds: [42] }, { agentSitePolicy: allowlist }),
+    );
+    expect(getAll).not.toHaveBeenCalled();
+    expect(tabGet).toHaveBeenCalledWith(42);
+    expect(windowGet).toHaveBeenCalledWith(7);
+    expect(getFrame).toHaveBeenCalledWith({ tabId: 42, frameId: 0 });
+    expect(payload.tabCount).toBe(1);
+    expect(payload.windows[0].tabs[0]).toMatchObject({
+      tabId: 42,
+      documentId: 'doc-42',
+      url: 'https://allowed.test/dashboard',
+    });
+  });
 });

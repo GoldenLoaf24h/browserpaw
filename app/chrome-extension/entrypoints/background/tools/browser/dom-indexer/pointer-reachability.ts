@@ -204,8 +204,7 @@ export function isNativeCheckable(
   element: Element,
 ): element is HTMLInputElement & { type: 'checkbox' | 'radio' } {
   return (
-    element instanceof HTMLInputElement &&
-    (element.type === 'checkbox' || element.type === 'radio')
+    element instanceof HTMLInputElement && (element.type === 'checkbox' || element.type === 'radio')
   );
 }
 
@@ -311,6 +310,7 @@ export function probeTargetPoint(
   if (label ? isLabelControlFor(hit, target, label) : hitBelongsToTarget(hit, target)) {
     return { status: 'reachable', blockers: [], top: hit };
   }
+  if (composedContains(hit, target)) return { status: 'unknown', blockers: [], top: hit };
 
   const blockers: Element[] = [];
   const stack = budget ? budget.stackAt(x, y) : getHitStackAt(x, y, doc);
@@ -424,6 +424,21 @@ export function probeElementPointerReachability(
     if (probe.status === 'unknown') {
       result.unknownSamples++;
       if (options?.budget?.exhausted) break;
+      if (result.sampled === 1 && probe.top && !options?.label) {
+        const fragments = target.getClientRects?.();
+        if (fragments?.length > 1) {
+          const start = queue.length;
+          for (let index = 0; index < fragments.length && queue.length - start < 6; index++) {
+            const fragment = fragments[index];
+            const xMin = Math.max(left, fragment.left);
+            const xMax = Math.min(right, fragment.right);
+            const yMin = Math.max(top, fragment.top);
+            const yMax = Math.min(bottom, fragment.bottom);
+            if (xMin < xMax && yMin < yMax) enqueue((xMin + xMax) / 2, (yMin + yMax) / 2);
+          }
+          queue.unshift(...queue.splice(start));
+        }
+      }
       continue;
     }
 

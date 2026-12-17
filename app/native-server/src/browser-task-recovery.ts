@@ -468,7 +468,11 @@ export class BrowserTaskRecovery extends BrowserTaskLease {
       this.assertRequestActive(signal);
       this.requireActiveTask(task);
       const page = this.resolvePage(task, tabId);
-      const before = await this.readInventory(sessionId, signal);
+      const observeScope = this.taskInventoryScope(task, {
+        extraTabIds: [tabId],
+        includeRelated: false,
+      });
+      const before = await this.readInventory(sessionId, signal, observeScope);
       const verify = (inventory: BrowserInventory) => {
         this.requireActiveTask(task);
         this.assertRequestActive(signal);
@@ -494,7 +498,7 @@ export class BrowserTaskRecovery extends BrowserTaskLease {
           page.ownership === 'owned',
         ),
       );
-      verify(await this.readInventory(sessionId, signal));
+      verify(await this.readInventory(sessionId, signal, observeScope));
       return { status: 'observed', tabId, documentId: page.documentId, data };
     } catch (error) {
       return { status: 'unavailable', tabId, error: errorMessage(error).slice(0, 500) };

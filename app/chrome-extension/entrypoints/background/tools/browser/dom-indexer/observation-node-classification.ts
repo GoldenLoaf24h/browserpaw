@@ -1,10 +1,11 @@
 import {
+  composedChildNodes,
   composedChildren,
   extractComposedVisibleText,
   getShadowRoot,
   isCustomElement,
 } from './composed-dom';
-import { querySelectorAllDeep } from './deep-query';
+import { hasExplicitDismissSemantics } from './dismiss-overlays';
 import {
   getCachedBoundingClientRect,
   getCachedComputedStyle,
@@ -41,14 +42,36 @@ const INTERACTIVE_ROLES = new Set([
   'spinbutton',
 ]);
 
-const PROPAGATING_ELEMENTS = new Set([
-  'p',
-  'span',
+export const INLINE_TEXT_TAGS = new Set([
+  'abbr',
   'b',
-  'strong',
-  'i',
+  'bdi',
+  'bdo',
+  'cite',
+  'code',
+  'del',
+  'dfn',
   'em',
+  'i',
+  'ins',
+  'kbd',
+  'mark',
+  'q',
+  's',
+  'samp',
   'small',
+  'span',
+  'strong',
+  'sub',
+  'sup',
+  'time',
+  'u',
+  'var',
+]);
+
+const PROPAGATING_ELEMENTS = new Set([
+  ...INLINE_TEXT_TAGS,
+  'p',
   'label',
   'h1',
   'h2',
@@ -60,9 +83,28 @@ const PROPAGATING_ELEMENTS = new Set([
   'li',
   'td',
   'th',
-  'sub',
-  'sup',
 ]);
+
+export function isDismissIcon(el: Element): boolean {
+  if (!/^(span|div|i|img|svg)$/.test(el.localName)) return false;
+  const hint = el.getAttribute('class') || '';
+  if (
+    !/(?:close|dismiss|headerbtn|shut)/i.test(hint) &&
+    !el.hasAttribute('data-dismiss') &&
+    !el.hasAttribute('data-bs-dismiss') &&
+    !/(?:close|dismiss|关闭|跳过)/i.test(
+      el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || '',
+    ) &&
+    !(el.localName === 'img' && /close|dismiss/i.test(el.getAttribute('src') || ''))
+  ) {
+    if (el.childElementCount || !/^[×✕✖✗]$/.test(el.textContent?.trim() || '')) return false;
+    if (!el.closest('dialog, [role="dialog"], [aria-modal="true"], [popover]')) {
+      const view = el.ownerDocument.defaultView;
+      if (!view || view.getComputedStyle(el).cursor !== 'pointer') return false;
+    }
+  }
+  return !el.closest('button, a[href], [role="button"]') && hasExplicitDismissSemantics(el);
+}
 
 export function isInteractive(
   el: Element,
@@ -149,6 +191,7 @@ export function isInteractive(
   if (isInteractiveSvgNode(el, style, parentHasPointer)) {
     return true;
   }
+  if (isDismissIcon(el)) return true;
   // Web Component icon buttons and action triggers (e.g. Reddit faceplate-tracker, faceplate-button, shreddit action rows)
   if (
     (el.hasAttribute('aria-label') || el.hasAttribute('title')) &&
@@ -190,14 +233,14 @@ export function isInteractive(
 }
 
 export function isAdOrTrackingElement(el: Element, domCache: DomQueryCache): boolean {
-  const tag = el.tagName?.toLowerCase() || '';
-  if (tag === 'ins' && el.classList?.contains?.('adsbygoogle')) return true;
-  const idAndClass = `${el.id || ''} ${(el as HTMLElement).className || ''}`.toLowerCase();
+  const idAndClass = `${el.id || ''} ${el.getAttribute('class') || ''}`;
   const adIdentity =
     /(^|[\s_-])(adsbygoogle|google[-_]?ads?|ad[-_]?banner|ad[-_]?wrapper|ad[-_]?container|taboola|outbrain|sponsored[-_]?post|advertisement)([\s_-]|$)/i.test(
       idAndClass,
     );
   if (!adIdentity) return false;
+  const position = getCachedComputedStyle(el, window, domCache)?.position;
+  if (position === 'fixed' || position === 'sticky' || position === 'absolute') return false;
 
   const isVisibleControl = (control: Element): boolean => {
     if (
@@ -231,20 +274,31 @@ export function isAdOrTrackingElement(el: Element, domCache: DomQueryCache): boo
   // inside it. A visible control at or below the node keeps the subtree.
   const controlSelector =
     'button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="textbox"], [role="slider"], [role="spinbutton"], [role="menuitem"], [role="option"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [tabindex]:not([tabindex="-1"])';
-  try {
-    if (el.matches(controlSelector) && isVisibleControl(el)) return false;
-  } catch {}
-  const controls = querySelectorAllDeep(controlSelector, el);
-  for (const control of controls) {
-    if (control === el) continue;
-    if (isVisibleControl(control)) return false;
+  const pending = [el];
+  const visited = new Set<Element>();
+  while (pending.length) {
+    const control = pending.pop()!;
+    if (visited.has(control)) continue;
+    visited.add(control);
+    if (
+      isVisibleControl(control) &&
+      (control.matches(controlSelector) ||
+        getCachedComputedStyle(control, window, domCache)?.cursor === 'pointer' ||
+        hasExplicitDismissSemantics(control))
+    )
+      return false;
+    for (const child of composedChildren(control)) pending.push(child);
   }
   return true;
 }
 
-export function isInformationalNode(el: Element, domCache: DomQueryCache): boolean {
+export function isInformationalNode(
+  el: Element,
+  domCache: DomQueryCache,
+  children?: Element[],
+): boolean {
   const tag = el.tagName?.toLowerCase() || '';
-  if (/^h[1-6]$/.test(tag) || tag === 'th') return true;
+  if (/^(h[1-6]|th|pre|code)$/.test(tag)) return true;
   const role = (el.getAttribute('role') || '').toLowerCase();
   if (role === 'alert' || role === 'status' || role === 'heading') return true;
   if (el.hasAttribute('aria-live')) return true;
@@ -252,14 +306,19 @@ export function isInformationalNode(el: Element, domCache: DomQueryCache): boole
   // Fast leaf path: avoids composedChildren(el) allocation while delegating to
   // extractComposedVisibleText's O(1) leaf path + cache so aria-hidden/hidden/opacity are respected.
   if (el.childElementCount === 0 && !getShadowRoot(el) && tag !== 'slot') {
+    if (children) return el.hasChildNodes() || Object.hasOwn(el, 'innerText');
     return extractComposedVisibleText(el, { maxLen: 16, cache: domCache }).length > 0;
   }
-  // Text budgets truncate long leaves during serialization instead of hiding their content.
+  const nested = children ?? composedChildren(el);
+  const directText = composedChildNodes(el).some(
+    (child) => child.nodeType === 3 && /\S/.test(child.nodeValue || ''),
+  );
+  if (!directText && !/^(p|blockquote|dd|dt|figcaption|legend|caption)$/.test(tag)) return false;
   if (
-    composedChildren(el).length === 0 &&
-    extractComposedVisibleText(el, { maxLen: 16, cache: domCache }).length > 0
-  ) {
-    return true;
-  }
-  return false;
+    !directText &&
+    nested.length === 1 &&
+    nested[0].matches('a[href], button, [role="link"], [role="button"]')
+  )
+    return false;
+  return true;
 }

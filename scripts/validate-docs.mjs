@@ -232,6 +232,17 @@ export function checkPackageVersions(repoRoot) {
   }
 
   if (canonicalVersion) {
+    const versionMatch = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(canonicalVersion);
+    if (!versionMatch) {
+      results.matched = false;
+      results.errors.push(`Invalid canonical version: ${canonicalVersion}`);
+    } else if (Number.parseInt(versionMatch[1], 10) > 9) {
+      results.matched = false;
+      results.errors.push(
+        `Canonical version ${canonicalVersion} uses a double-digit major; keep MAJOR single-digit (0-9) per docs/VERSIONING.md`,
+      );
+    }
+
     const versionFile = 'packages/shared/src/version.ts';
     try {
       const source = fs.readFileSync(path.join(repoRoot, versionFile), 'utf8');
@@ -255,6 +266,53 @@ export function checkPackageVersions(repoRoot) {
     } catch (err) {
       results.matched = false;
       results.errors.push(`Failed to read ${versionFile}: ${err.message}`);
+    }
+
+    const dshManifestFile = 'plugins/browserpaw-dsh/package.json';
+    const dshManifestPath = path.join(repoRoot, dshManifestFile);
+    if (fs.existsSync(dshManifestPath)) {
+      try {
+        const dshManifest = JSON.parse(fs.readFileSync(dshManifestPath, 'utf8'));
+        const dependency = dshManifest?.dependencies?.browserpaw;
+        if (dependency !== `^${canonicalVersion}`) {
+          results.matched = false;
+          results.errors.push(
+            `Version mismatch in ${dshManifestFile}: dependencies.browserpaw is ${dependency ?? 'missing'}, expected ^${canonicalVersion}`,
+          );
+        }
+      } catch (err) {
+        results.matched = false;
+        results.errors.push(`Failed to parse ${dshManifestFile}: ${err.message}`);
+      }
+    }
+
+    const catalogFile = 'skills/browserpaw/assets/marketplace/catalog.json';
+    const catalogPath = path.join(repoRoot, catalogFile);
+    if (!fs.existsSync(catalogPath)) {
+      results.matched = false;
+      results.errors.push(`Marketplace catalog missing: ${catalogFile}`);
+    } else {
+      try {
+        const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+        if (catalog?.appVersion !== canonicalVersion) {
+          results.matched = false;
+          results.errors.push(
+            `Version mismatch in ${catalogFile}: appVersion is ${catalog?.appVersion ?? 'missing'}, expected ${canonicalVersion}`,
+          );
+        }
+        const entries = Array.isArray(catalog?.plugins) ? catalog.plugins : [];
+        for (const entry of entries) {
+          if (entry?.version !== canonicalVersion) {
+            results.matched = false;
+            results.errors.push(
+              `Version mismatch in ${catalogFile}: plugin ${entry?.id ?? '<unknown>'} version is ${entry?.version ?? 'missing'}, expected ${canonicalVersion}`,
+            );
+          }
+        }
+      } catch (err) {
+        results.matched = false;
+        results.errors.push(`Failed to parse ${catalogFile}: ${err.message}`);
+      }
     }
 
     const pluginReadmes = [

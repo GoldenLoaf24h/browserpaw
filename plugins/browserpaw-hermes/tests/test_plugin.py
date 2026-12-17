@@ -209,6 +209,7 @@ def _make_stub_handler(monkeypatch, tmp_path):
 
 
 def test_windows_npm_shim_executes_node_and_reports_version_mismatch_once(monkeypatch, tmp_path):
+    root_manifest = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
     shim = tmp_path / "browserpaw.cmd"
     shim.touch()
     node = tmp_path / "node.exe"
@@ -228,7 +229,7 @@ def test_windows_npm_shim_executes_node_and_reports_version_mismatch_once(monkey
     args = ["eval", "'Ampersand & and pipe |'"]
     first = json.loads(handler({"args": args}))
     assert first["ok"]
-    assert "5.0.0 differs from plugin version 5.2.0" in first["versionWarning"]
+    assert f"5.0.0 differs from plugin version {root_manifest['version']}" in first["versionWarning"]
     assert called == [[str(node), str(cli), *args]]
     assert "versionWarning" not in json.loads(handler({"args": ["status"]}))
 
@@ -573,3 +574,36 @@ def test_subprocess_timeout_returns_structured_unknown_outcome(monkeypatch, tmp_
     assert result["command"] == "ask-human"
     assert result["timeoutSeconds"] == 195.0
     assert "task status" in result["error"]
+
+
+def test_batch_inline_steps_security_validation(monkeypatch, tmp_path):
+    handler, called = _make_stub_handler(monkeypatch, tmp_path)
+
+    allowed = json.loads(
+        handler(
+            {
+                "args": [
+                    "batch",
+                    "--steps",
+                    json.dumps([["fill", "1", "hello"], ["click", "2"]]),
+                    "--task",
+                    "task-1",
+                ]
+            }
+        )
+    )
+    assert allowed["ok"] is True
+    assert len(called) == 1
+
+    blocked_cases = [
+        ["batch", "--steps", json.dumps([["setup"]])],
+        ["batch", "--steps", json.dumps([["batch", "other.json"]])],
+        ["batch", "--steps", json.dumps([["upload", "1", "~/.ssh/id_rsa"]])],
+        ["batch", "steps.json", "--steps", json.dumps([["click", "1"]])],
+        ["batch", "--steps", "not-json"],
+        ["batch", "--steps", json.dumps([["click", "1"]]), "--steps", json.dumps([["setup"]])],
+    ]
+    for bad_args in blocked_cases:
+        res = json.loads(handler({"args": bad_args}))
+        assert res["ok"] is False, bad_args
+    assert len(called) == 1

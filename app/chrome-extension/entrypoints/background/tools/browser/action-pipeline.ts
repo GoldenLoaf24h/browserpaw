@@ -1,5 +1,5 @@
 import type { RecordedLocator } from 'chrome-mcp-shared';
-import { withActionReceipt } from '@/utils/action-receipt';
+import { withActionReceipt, type ActionReceiptHandle } from '@/utils/action-receipt';
 import { waitForPageSettle, type WaitForPageSettleOptions } from '@/utils/action-watchdog';
 import {
   createMousePressGuard,
@@ -12,7 +12,7 @@ import type { PerceptiveSignature } from './dom-indexer/perceptive-signature';
 
 export function runBrowserAction<Result extends object>(
   tabId: number,
-  run: () => Promise<Result>,
+  run: (receipt: ActionReceiptHandle) => Promise<Result>,
   alreadySerialized = false,
 ): Promise<Result> {
   const withReceipt = () => withActionReceipt(tabId, run);

@@ -69,8 +69,16 @@ function writeVersionSources(root, version = '5.0.0', overrides = {}) {
     'app/chrome-extension/package.json': JSON.stringify({ version }),
     'plugins/browserpaw/plugin.json': JSON.stringify({ version }),
     'plugins/browserpaw-claude/.claude-plugin/plugin.json': JSON.stringify({ version }),
-    'plugins/browserpaw-dsh/package.json': JSON.stringify({ version }),
+    'plugins/browserpaw-dsh/package.json': JSON.stringify({
+      version,
+      dependencies: { browserpaw: `^${version}` },
+    }),
     'plugins/browserpaw-hermes/plugin.yaml': `version: '${version}'\n`,
+    'skills/browserpaw/assets/marketplace/catalog.json': JSON.stringify({
+      version: 1,
+      appVersion: version,
+      plugins: [{ id: 'demo', version }],
+    }),
     'packages/shared/src/version.ts': [
       `export const CURRENT_VERSION = '${version}';`,
       `export const LATEST_EXTENSION_VERSION = '${version}';`,

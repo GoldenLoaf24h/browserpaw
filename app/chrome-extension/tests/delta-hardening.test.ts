@@ -57,6 +57,13 @@ describe('Delta Hardening (Anti-Explosion & Noise Gating)', () => {
     });
 
     it('preserves user input and form elements even with noisy classes', () => {
+      expect(
+        isNoiseElement({
+          tagName: 'span',
+          isInteractive: true,
+          attributes: { id: 'ad-banner-close' },
+        }),
+      ).toBe(false);
       expect(isNoiseElement({ tagName: 'input', attributes: { class: 'feed-item' } })).toBe(false);
       expect(
         isNoiseElement({ tagName: 'textarea', attributes: { id: 'recommend-feedback' } }),

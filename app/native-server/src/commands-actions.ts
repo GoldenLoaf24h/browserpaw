@@ -1,5 +1,6 @@
 import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
 import { tryParseCallResult } from './browser-tasks';
+import { isIntermediateBatchStep } from './commands-batch';
 import type { CommandContext, Fields } from './command-context';
 import { argumentCount, CommandError, integer, parseTarget } from './command-utils';
 
@@ -71,6 +72,7 @@ export function dispatchActions(
   const { name, options } = command;
   const [first, second] = command.operands;
   const { run, frameId, target, selector, indexOrSelector, batchAction } = context;
+  const intermediateDeltaOpt = isIntermediateBatchStep(command) ? { includeDelta: false } : {};
   const networkOptions = () => {
     const timeout = options['network-timeout'];
     if (timeout !== undefined && options['wait-network'] !== true)
@@ -94,12 +96,19 @@ export function dispatchActions(
         ...fields,
         action,
         ...network,
+        ...intermediateDeltaOpt,
         captureId: options.capture,
         coordinateSpace: 'screenshot',
         autoSnap: false,
       });
     }
-    if (fields.index) return run('chrome_interact_index', { ...fields, action, ...network });
+    if (fields.index)
+      return run('chrome_interact_index', {
+        ...fields,
+        action,
+        ...network,
+        ...intermediateDeltaOpt,
+      });
     return run('chrome_batch_actions', { actions: [{ type: action, ...fields }], ...network });
   };
   switch (name) {
@@ -194,7 +203,7 @@ export function dispatchActions(
       const fill = { ...fields, clear: !options.append };
       const network = networkOptions();
       return fields.index
-        ? run('chrome_fill_index', { ...fill, text, ...network })
+        ? run('chrome_fill_index', { ...fill, text, ...network, ...intermediateDeltaOpt })
         : run('chrome_batch_actions', {
             actions: [{ type: 'fill', ...fill, value: text }],
             ...network,
@@ -211,6 +220,7 @@ export function dispatchActions(
             ...fields,
             text: second,
             selectValues,
+            ...intermediateDeltaOpt,
           })
         : batchAction({ type: 'fill', ...fields, value: second, selectValues });
     }
@@ -254,6 +264,7 @@ export function dispatchActions(
         ...start,
         end,
         action: 'drag',
+        ...intermediateDeltaOpt,
         ...(options.capture ? { captureId: options.capture, coordinateSpace: 'screenshot' } : {}),
       });
     }

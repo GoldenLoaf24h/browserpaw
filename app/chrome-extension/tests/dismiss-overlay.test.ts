@@ -221,6 +221,40 @@ describe('chrome_dismiss_overlay verifies the original target', () => {
     });
   });
 
+  it('sends a single trusted Escape pair for a native top-layer dialog and verifies closure', async () => {
+    const dialog = document.createElement('dialog');
+    dialog.open = true;
+    document.body.append(dialog);
+    dialog.getBoundingClientRect = () => new DOMRect(10, 10, 400, 200);
+    const matches = dialog.matches.bind(dialog);
+    vi.spyOn(dialog, 'matches').mockImplementation(
+      (selector) => selector === ':modal' || matches(selector),
+    );
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => dialog,
+    });
+    const keydown = vi.fn();
+    dialog.addEventListener('keydown', keydown);
+    const send = vi
+      .spyOn(raceCdpModule, 'raceCdp')
+      .mockImplementation(async (_tab, method, params) => {
+        expect(method).toBe('Input.dispatchKeyEvent');
+        if (params?.type === 'rawKeyDown') dialog.remove();
+        return {} as any;
+      });
+    const { data } = await dismiss();
+    expect(send.mock.calls.map((call) => call[2])).toMatchObject([
+      { type: 'rawKeyDown', key: 'Escape' },
+      { type: 'keyUp', key: 'Escape' },
+    ]);
+    expect(keydown).not.toHaveBeenCalled();
+    expect(data).toMatchObject({
+      dismissedCount: 1,
+      overlays: [{ isTrusted: true, dismissed: true, action: 'dispatched_escape' }],
+    });
+  });
+
   it('keeps a no-overlay page a non-error result', async () => {
     const { response, data } = await dismiss();
     expect(response.isError).toBe(false);

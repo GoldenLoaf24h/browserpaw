@@ -60,6 +60,59 @@ afterEach(() => {
 });
 
 describe('browser-truth pointer reachability', () => {
+  it('finds a wrapped inline fragment without counting parent whitespace as a blocker', () => {
+    document.body.innerHTML = '<p><a href="/">Wrapped text</a></p>';
+    const link = document.querySelector('a')!;
+    box(link, 0, 0, 200, 40);
+    vi.spyOn(link, 'getClientRects').mockReturnValue([
+      new DOMRect(170, 0, 30, 20),
+      new DOMRect(0, 20, 30, 20),
+    ] as unknown as DOMRectList);
+    hitTest((left, top) => (left === 185 && top === 10 ? link : link.parentElement!));
+    const probe = probeElementPointerReachability(link, link.getBoundingClientRect());
+    expect(probe).toMatchObject({
+      status: 'reachable',
+      point: { x: 185, y: 10 },
+      blockedSamples: 0,
+    });
+    expect(probe.occludedBy).toBeUndefined();
+  });
+
+  it('does not invent a click point when only the shadow host is hit', () => {
+    const host = document.createElement('custom-button');
+    document.body.append(host);
+    const button = document.createElement('button');
+    host.attachShadow({ mode: 'open' }).append(button);
+    box(button, 0, 0, 80, 32);
+    hitTest(() => host);
+    const probe = probeElementPointerReachability(button, button.getBoundingClientRect());
+    expect(probe.status).toBe('unknown');
+    expect(probe.point).toBeUndefined();
+    expect(probe.occludedBy).toBeUndefined();
+  });
+
+  it('points to a reachable ad dismiss ref without clicking or exposing the covered action', () => {
+    document.body.innerHTML =
+      '<button id="covered">Covered</button><div class="ad-container" style="position:fixed"><span class="close">×</span></div>';
+    const popup = document.querySelector('div')!;
+    const close = document.querySelector('span')!;
+    box(document.querySelector('button')!, 10, 80, 80, 30);
+    box(popup, 0, 0, 270, 140);
+    box(close, 230, 5, 30, 30);
+    const clicked = vi.fn();
+    close.addEventListener('click', clicked);
+    hitTest((left, top) => (left >= 230 && top < 35 ? close : popup));
+    const result = inPageDOMPruner();
+    const ref = result.indexedElements?.find(
+      (item) => item.text === '×' && item.isInteractive,
+    )?.index;
+    expect(ref).toBeDefined();
+    expect(result.blockingOverlays).toEqual([{ kind: 'floating', closeRef: ref }]);
+    expect(result.treeString).toContain(`browserpaw click ${ref}`);
+    expect(result.treeString).not.toContain('Covered');
+    expect(clicked).not.toHaveBeenCalled();
+  });
+
   it('returns an already reachable edge control without scrolling', () => {
     document.body.innerHTML = '<button id="edge">Edge action</button>';
     const button = document.getElementById('edge')!;

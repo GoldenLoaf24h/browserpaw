@@ -6216,4 +6216,43 @@ describe('BrowserTaskManager', () => {
     });
     expect(listed.pruneHint).toContain('--include-stale-active --dry-run');
   });
+
+  it('avoids global relatedToTabIds inventory scans after read-only observation tools while retaining them for mutations', async () => {
+    const storageDir = testDir('observation-scoped-inventory');
+    const inventoryCalls: Array<Record<string, unknown>> = [];
+    const call = jest.fn<BrowserCall>(async (name, args) => {
+      if (name === 'chrome_navigate') return opened(160, String(args.url));
+      if (name === 'get_windows_and_tabs') {
+        inventoryCalls.push({ ...args });
+        return live([tab(160, 'https://observe-fast.example/', true, 'doc-160')]);
+      }
+      if (name === 'browserpaw_set_owned_viewport') return viewport();
+      if (name === 'chrome_read_dom') {
+        return result({ success: true, treeString: '[1] button "Go"' });
+      }
+      if (name === 'chrome_interact_index') {
+        return result({ success: true, tabId: 160 });
+      }
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir });
+    const { task } = await manager.execute({ action: 'start', name: 'Read-only scope test' });
+    await manager.execute({
+      action: 'open',
+      taskId: task!.id,
+      url: 'https://observe-fast.example/',
+    });
+
+    inventoryCalls.length = 0;
+    await manager.callTool(task!.id, 'chrome_read_dom', {});
+    expect(inventoryCalls).toHaveLength(2);
+    expect(inventoryCalls[0]).toEqual({ tabIds: [160] });
+    expect(inventoryCalls[1]).toEqual({ tabIds: [160] });
+
+    inventoryCalls.length = 0;
+    await manager.callTool(task!.id, 'chrome_interact_index', { action: 'click', index: 1 });
+    expect(inventoryCalls).toHaveLength(2);
+    expect(inventoryCalls[0]).toEqual({ tabIds: [160] });
+    expect(inventoryCalls[1]).toEqual({ tabIds: [160], relatedToTabIds: [160] });
+  });
 });

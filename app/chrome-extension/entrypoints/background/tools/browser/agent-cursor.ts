@@ -353,17 +353,21 @@ export async function animateAgentCursorClick(
   actionNote?: string,
 ): Promise<void> {
   if (typeof tabId !== 'number' || tabId <= 0) return;
+  await loadCursorMode();
+  if (cachedCursorMode === 'off') return;
   if (typeof x === 'number' && typeof y === 'number') {
     const currentPos = { x: Math.round(x), y: Math.round(y), timestamp: Date.now() };
     lastTabCursorPositions.set(tabId, currentPos);
     lastGlobalCursorPosition = currentPos;
   }
   try {
-    await chrome.tabs.sendMessage(tabId, {
-      type: 'AGENT_CURSOR_CLICK',
-      x: typeof x === 'number' ? Math.round(x) : undefined,
-      y: typeof y === 'number' ? Math.round(y) : undefined,
-      actionNote,
-    });
+    void chrome.tabs
+      .sendMessage(tabId, {
+        type: 'AGENT_CURSOR_CLICK',
+        x: typeof x === 'number' ? Math.round(x) : undefined,
+        y: typeof y === 'number' ? Math.round(y) : undefined,
+        actionNote,
+      })
+      .catch(() => {});
   } catch {}
 }

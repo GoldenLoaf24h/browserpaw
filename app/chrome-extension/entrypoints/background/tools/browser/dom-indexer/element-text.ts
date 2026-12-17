@@ -16,6 +16,7 @@ export function extractCleanElementText(
   el: Element,
   maxLen = 120,
   domCache?: DomQueryCache,
+  exclude?: (element: Element) => boolean,
 ): string {
   if (!el) return '';
   const tag = (el.tagName || '').toLowerCase();
@@ -24,8 +25,10 @@ export function extractCleanElementText(
   if (tag === 'select') {
     const selectEl = el as HTMLSelectElement;
     text = (selectEl.selectedOptions?.[0]?.text || selectEl.value || '').trim();
+  } else if (tag === 'img') {
+    text = el.getAttribute('aria-label')?.trim() || el.getAttribute('alt')?.trim() || '';
   } else {
-    text = extractComposedVisibleText(el, { maxLen, cache: domCache });
+    text = extractComposedVisibleText(el, { maxLen: maxLen + 1, cache: domCache, exclude });
   }
 
   if (!text) {
@@ -171,5 +174,11 @@ export function extractCleanElementText(
     .replace(/\s+/g, ' ')
     .trim();
 
-  return sanitized.slice(0, maxLen);
+  return truncateElementText(sanitized, maxLen);
+}
+
+export function truncateElementText(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const end = /[\uD800-\uDBFF]/.test(text[maxLen - 1]) ? maxLen - 1 : maxLen;
+  return `${text.slice(0, end).trimEnd()}…`;
 }

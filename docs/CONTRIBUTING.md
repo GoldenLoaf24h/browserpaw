@@ -4,7 +4,7 @@ Thank you for your interest in contributing to BrowserPaw! This document provide
 
 The authoritative acceptance contract is [QUALITY.md](./QUALITY.md). Run `pnpm verify` before delivery; individual test commands below are development checks. Extension delivery additionally requires `pnpm build:deploy`, `pnpm verify:delivery`, and runtime identity confirmation after manual reload.
 
-Document ownership and repository layout are defined in [DOCUMENTATION](./DOCUMENTATION.md). Release preparation follows [RELEASING](./releases/RELEASING.md).
+Document ownership and repository layout are defined in [DOCUMENTATION](./DOCUMENTATION.md). Version numbers follow [VERSIONING](./VERSIONING.md). Release preparation follows [RELEASING](./releases/RELEASING.md).
 
 Before editing, read [development boundaries and current release work](./development/DEVELOPMENT.md). Use focused checks while iterating and the complete gate before release. Preserve existing worktree changes; do not clean runtime data or deploy during a documentation-only task.
 

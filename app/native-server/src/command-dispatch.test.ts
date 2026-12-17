@@ -560,4 +560,116 @@ describe('BrowserPaw CLI dispatch regressions', () => {
     expect(existsSync(join(recipes, 'zero-find.json'))).toBe(false);
     expect(existsSync(candidatePath)).toBe(true);
   });
+
+  it('runs inline batch --steps, skips intermediate chained snapshots, and validates input errors', async () => {
+    mockedBrowserCall
+      .mockResolvedValueOnce(result({ success: true }))
+      .mockResolvedValueOnce(result({ success: true }));
+
+    const response = await dispatchCommand(
+      parseCommand(['batch', '--steps', '[["fill","1","hello"],["click","2"]]', '--tab', '7']),
+      new AbortController().signal,
+    );
+
+    expect(response.isError).toBe(false);
+    expect(response.structuredContent).toMatchObject({ completedSteps: 2, totalSteps: 2 });
+    expect(mockedBrowserCall).toHaveBeenNthCalledWith(
+      1,
+      'chrome_fill_index',
+      { tabId: 7, index: 1, clear: true, text: 'hello', includeDelta: false },
+      'cli-tab:7',
+      expect.any(AbortSignal),
+    );
+    expect(mockedBrowserCall).toHaveBeenNthCalledWith(
+      2,
+      'chrome_interact_index',
+      { tabId: 7, index: 2, action: 'click' },
+      'cli-tab:7',
+      expect.any(AbortSignal),
+    );
+
+    await expect(
+      dispatchCommand(
+        parseCommand(['batch', 'steps.json', '--steps', '[["click","1"]]', '--tab', '7']),
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/either a batch FILE\/- operand or --steps JSON/i);
+
+    await expect(
+      dispatchCommand(parseCommand(['batch', '--tab', '7']), new AbortController().signal),
+    ).rejects.toThrow(/Provide a batch FILE, -, or --steps JSON/i);
+
+    await expect(
+      dispatchCommand(
+        parseCommand(['batch', '--steps', '{not-json', '--tab', '7']),
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/not valid JSON/i);
+  });
+
+  it('attaches immediate observation on open --observe and nav --observe without failing navigation on observe error', async () => {
+    const id = '00000000-0000-4000-8000-000000000099';
+    mockedBrowserCall
+      .mockResolvedValueOnce(result({ ok: true, tabId: 42, url: 'https://example.test/' }))
+      .mockResolvedValueOnce(
+        result({ snapshotId: 'snap-42', treeString: '[1] button "Start"', totalElements: 1 }),
+      );
+
+    const opened = await dispatchCommand(
+      parseCommand(['open', 'https://example.test/', '--task', id, '--observe']),
+      new AbortController().signal,
+    );
+    expect(opened.isError).not.toBe(true);
+    expect(opened.structuredContent).toMatchObject({
+      ok: true,
+      tabId: 42,
+      created: true,
+      observation: { snapshotId: 'snap-42', treeString: '[1] button "Start"', totalElements: 1 },
+    });
+    expect(mockedBrowserCall).toHaveBeenNthCalledWith(
+      2,
+      'chrome_read_dom',
+      { taskId: id, tabId: 42 },
+      `browserpaw-cli:${id}`,
+      expect.any(AbortSignal),
+    );
+
+    mockedBrowserCall.mockClear();
+    mockedBrowserCall
+      .mockResolvedValueOnce(result({ success: true, tabId: 42, url: 'https://example.test/next' }))
+      .mockResolvedValueOnce(result({ error: 'restricted frame' }, true));
+
+    const navigated = await dispatchCommand(
+      parseCommand(['nav', 'https://example.test/next', '--tab', '42', '--observe']),
+      new AbortController().signal,
+    );
+    expect(navigated.isError).not.toBe(true);
+    expect(navigated.structuredContent).toMatchObject({
+      success: true,
+      tabId: 42,
+      observationError: 'restricted frame',
+    });
+    expect(navigated.structuredContent).not.toHaveProperty('observation');
+
+    mockedBrowserCall.mockClear();
+    mockedBrowserCall.mockResolvedValueOnce(result({ error: 'navigation blocked' }, true));
+    const failedNav = await dispatchCommand(
+      parseCommand(['nav', 'https://blocked.test/', '--tab', '42', '--observe']),
+      new AbortController().signal,
+    );
+    expect(failedNav.isError).toBe(true);
+    expect(mockedBrowserCall).toHaveBeenCalledTimes(1);
+
+    mockedBrowserCall.mockClear();
+    mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
+    const unidentified = await dispatchCommand(
+      parseCommand(['open', 'https://example.test/', '--observe']),
+      new AbortController().signal,
+    );
+    expect(unidentified.structuredContent).toMatchObject({
+      success: true,
+      observationError: expect.stringContaining('tab ID'),
+    });
+    expect(mockedBrowserCall).toHaveBeenCalledTimes(1);
+  });
 });

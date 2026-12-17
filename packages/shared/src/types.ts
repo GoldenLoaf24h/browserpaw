@@ -173,6 +173,8 @@ export interface PrunedDOMTreeResult {
   selectorMatched?: boolean;
   /** True if DOM indexing was scoped to an active modal and its whitelisted containers */
   modalIsolated?: boolean;
+  modalContainsFrame?: boolean;
+  blockingOverlays?: Array<{ kind: 'modal' | 'floating'; closeRef?: number; frameId?: number }>;
   /** Total number of repetitive off-viewport nodes pruned/folded into virtualized summaries */
   virtualizedCount?: number;
   /** Summary of virtualized clusters folded during viewport pruning */

@@ -22,6 +22,7 @@ export function flattenCompositeCards(
     rect: DOMRect;
     isFile: boolean;
     isInteractive: boolean;
+    text?: string;
     inShadowDom?: boolean;
     isClosedShadowHost?: boolean;
     isCard?: boolean;
@@ -32,6 +33,7 @@ export function flattenCompositeCards(
   }>,
   maxTextLength: number = 120,
   domCache?: DomQueryCache,
+  exclude?: (element: Element) => boolean,
 ): number {
   if (!candidates || candidates.length < 3) return 0;
 
@@ -131,7 +133,7 @@ export function flattenCompositeCards(
       // Exclude action buttons, checkboxes, radios from the card description
       if (isDescriptionBlockingControl(it.node)) continue;
 
-      const t = extractCleanElementText(it.node, maxTextLength, domCache);
+      const t = it.text ?? extractCleanElementText(it.node, maxTextLength, domCache, exclude);
       if (t) {
         // Avoid duplicate or substring text
         const isRedundant = infoTexts.some(
@@ -164,7 +166,8 @@ export function flattenCompositeCards(
     }
 
     // Aggregate clean structured summary (joined by " | ")
-    const cardSummary = infoTexts.join(' | ').slice(0, Math.max(maxTextLength * 2, 200));
+    const cardSummary = infoTexts.join(' | ');
+    if (cardSummary.length > Math.max(maxTextLength * 2, 200)) continue;
 
     primaryCandidate.isCard = true;
     primaryCandidate.cardRole = 'card';
@@ -231,7 +234,7 @@ export function flattenCompositeCards(
         (it as any).isActionTrigger = true;
         (it as any).actionTriggerType = trigger.type;
         it.isInteractive = true;
-      } else if (isControl) {
+      } else if (isControl || it.isInteractive) {
         (it as any).isActionTrigger = true;
         (it as any).actionTriggerType = 'control';
         it.isInteractive = true;

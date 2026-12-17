@@ -1,5 +1,6 @@
 import { createErrorResponse, type ToolResult } from '@/common/tool-handler';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { formatDeltaChangeSummary } from '@/utils/delta-helper';
 import { snapshotCacheManager, snapshotObservationKey } from '@/utils/snapshot-cache-manager';
 import {
   computeTextDiffForTab,
@@ -17,9 +18,19 @@ import {
   rebuildTreeAfterAxFusion,
   roundRobinUniqueByFrame,
   mergeStandardFrames,
+  scopedObservationFrames,
 } from './dom-indexer/frame-merge';
-import { fuseAccessibilityTreeIntoElements } from './read-dom-ax';
+import { fuseAccessibilityTreeIntoElements, needsAxFusion } from './read-dom-ax';
 import type { ReadDOMParams } from './read-dom';
+
+const axFusionReuseCache = new Map<number, { key: string; nodes: any[] }>();
+if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved?.addListener) {
+  try {
+    chrome.tabs.onRemoved.addListener((closedTabId: number) => {
+      axFusionReuseCache.delete(closedTabId);
+    });
+  } catch {}
+}
 
 /**
  * Group every indexed line with the `~` omission/continuation lines that
@@ -74,13 +85,14 @@ export async function readStandardDOM(
 
   // allFrames is the coverage contract: a failed broadcast must not silently
   // degrade into a main-frame-only snapshot.
-  const results = await executeInPage({ tabId: tab.id, allFrames: true }, 'inPageDOMPruner', [
+  const frames = await executeInPage({ tabId: tab.id, allFrames: true }, 'inPageDOMPruner', [
     prunerOpts,
   ]);
 
-  if (!results || results.length === 0) {
+  if (!frames || frames.length === 0) {
     return createErrorResponse('Failed to execute DOM pruning and indexing');
   }
+  const results = scopedObservationFrames(frames);
 
   // Handle Chrome native error page (chrome-error://chromewebdata/) gracefully
   const errorPageResult = results.find((r) => r.frameId === 0 && (r?.result as any)?.isErrorPage);
@@ -124,7 +136,7 @@ export async function readStandardDOM(
     args.format,
     renderCompactElementLine,
   );
-  const standardCoverage = await describeFrameCoverage(tab.id, results);
+  const standardCoveragePromise = describeFrameCoverage(tab.id, frames);
   let totalCandidates = 0;
   let omittedCandidates = 0;
   let occlusionBudgetExhausted = false;
@@ -136,15 +148,34 @@ export async function readStandardDOM(
   }
 
   // Dual-track CDP Accessibility Tree alignment & fusion (Task B5)
-  if (tab.id && !omittedCandidates && !occlusionBudgetExhausted) {
+  if (
+    tab.id &&
+    !omittedCandidates &&
+    !occlusionBudgetExhausted &&
+    needsAxFusion(mergedData.indexedElements, mergedData.indexMap)
+  ) {
     try {
-      const axRes: any = await cdpSessionManager.sendCommand(
-        tab.id,
-        'Accessibility.getFullAXTree',
-        {},
-      );
-      if (axRes && Array.isArray(axRes.nodes)) {
-        const treeChanged = fuseAccessibilityTreeIntoElements(mergedData, axRes.nodes);
+      const allFramesReused =
+        results.length > 0 &&
+        results.every((frame) => !frame.error && (frame.result as any)?.observationReused === true);
+      const axReuseKey = JSON.stringify([
+        tab.url || '',
+        standardObservationKey,
+        results.map((frame) => [frame.frameId, frame.documentId || '']),
+      ]);
+      const cachedAx = allFramesReused ? axFusionReuseCache.get(tab.id) : undefined;
+      if (!allFramesReused) {
+        axFusionReuseCache.delete(tab.id);
+      }
+      const axNodes: any[] | undefined =
+        cachedAx && cachedAx.key === axReuseKey
+          ? cachedAx.nodes
+          : await cdpSessionManager
+              .sendCommand(tab.id, 'Accessibility.getFullAXTree', {})
+              .then((res: any) => (res && Array.isArray(res.nodes) ? res.nodes : undefined));
+      if (axNodes) {
+        axFusionReuseCache.set(tab.id, { key: axReuseKey, nodes: axNodes });
+        const treeChanged = fuseAccessibilityTreeIntoElements(mergedData, axNodes);
         if (treeChanged && args.format !== 'html') {
           subframeLines.splice(
             0,
@@ -157,6 +188,7 @@ export async function readStandardDOM(
       // Graceful fallback when CDP is unavailable or not attached
     }
   }
+  const standardCoverage = await standardCoveragePromise;
 
   const fairStandardElements = roundRobinUniqueByFrame(
     standardFrameBuckets,
@@ -210,19 +242,21 @@ export async function readStandardDOM(
         content: [
           {
             type: 'text',
-            text: JSON.stringify(
-              {
-                success: true,
-                unchanged: true,
-                revision: diff.revision,
-                totalElements: diff.totalCurrent,
-                coverage: standardCoverage,
-                message:
-                  'Page DOM unchanged since last snapshot. No new or modified interactive elements.',
-              },
-              null,
-              2,
-            ),
+            text: JSON.stringify({
+              success: true,
+              unchanged: true,
+              ...(mergedData.blockingOverlays
+                ? { blockingOverlays: mergedData.blockingOverlays }
+                : {}),
+              revision: diff.revision,
+              totalElements: diff.totalCurrent,
+              ...(diff.reindexedCount ? { reindexedCount: diff.reindexedCount } : {}),
+              ...(diff.reindexedRanges ? { reindexedRanges: diff.reindexedRanges } : {}),
+              changeSummary: formatDeltaChangeSummary(diff),
+              coverage: standardCoverage,
+              message:
+                'Page DOM unchanged since last snapshot. No new or modified interactive elements.',
+            }),
           },
         ],
         isError: false,
@@ -234,30 +268,33 @@ export async function readStandardDOM(
         content: [
           {
             type: 'text',
-            text: JSON.stringify(
-              {
-                success: true,
-                isDelta: true,
-                revision: diff.revision,
-                addedCount: diff.added.length,
-                modifiedCount: diff.modified.length,
-                removedIndices: diff.removed,
-                added: diff.added,
-                modified: diff.modified,
-                coverage: standardCoverage,
-                ...(diff.truncated
-                  ? {
-                      truncated: true,
-                      totalAdded: diff.totalAdded,
-                      totalModified: diff.totalModified,
-                      totalRemoved: diff.totalRemoved,
-                      summary: diff.summary,
-                    }
-                  : {}),
-              },
-              null,
-              2,
-            ),
+            text: JSON.stringify({
+              success: true,
+              isDelta: true,
+              ...(mergedData.blockingOverlays
+                ? { blockingOverlays: mergedData.blockingOverlays }
+                : {}),
+              revision: diff.revision,
+              changeSummary: formatDeltaChangeSummary(diff),
+              addedCount: diff.added.length,
+              modifiedCount: diff.modified.length,
+              removedIndices: diff.removed,
+              ...(diff.removedDetails ? { removedDetails: diff.removedDetails } : {}),
+              ...(diff.reindexedCount ? { reindexedCount: diff.reindexedCount } : {}),
+              ...(diff.reindexedRanges ? { reindexedRanges: diff.reindexedRanges } : {}),
+              added: diff.added,
+              modified: diff.modified,
+              coverage: standardCoverage,
+              ...(diff.truncated
+                ? {
+                    truncated: true,
+                    totalAdded: diff.totalAdded,
+                    totalModified: diff.totalModified,
+                    totalRemoved: diff.totalRemoved,
+                    summary: diff.summary,
+                  }
+                : {}),
+            }),
           },
         ],
         isError: false,

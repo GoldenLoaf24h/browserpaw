@@ -5,6 +5,7 @@ import {
   composedClosest,
   composedParent,
   extractComposedVisibleText,
+  isBlockLikeElement,
 } from './composed-dom';
 import {
   createDomQueryCache,
@@ -12,6 +13,8 @@ import {
   getCachedComputedStyle,
   type DomQueryCache,
 } from './dom-cache';
+import { truncateElementText } from './element-text';
+import { INLINE_TEXT_TAGS } from './observation-node-classification';
 import { getNativeChoiceLabels } from './pointer-reachability';
 
 export interface SamplingCandidate {
@@ -54,7 +57,9 @@ export interface PageSamplingOptions {
     parentHasPointer?: boolean,
   ) => boolean;
   isAdOrTrackingElement: (element: Element) => boolean;
-  isInformationalNode: (element: Element) => boolean;
+  isInformationalNode: (element: Element, children: Element[]) => boolean;
+  maxTextLength: number;
+  excludeText?: (element: Element) => boolean;
   getShadowRoot: (node: Node | null | undefined) => ShadowRoot | null;
   isInteractiveSvgNode: (
     element: Element,
@@ -118,6 +123,14 @@ const VIRTUALIZATION_PROTECTED_ROLES = new Set([
 const FORM_CONTROL_TAGS = new Set(['input', 'select', 'textarea', 'button']);
 const FORM_WRAPPER_TAGS = new Set(['label', 'span', 'div']);
 const NATIVE_SHADOW_SKIP_TAGS = new Set(['input', 'textarea', 'select']);
+
+function hasFormControlDescendant(children: Element[], depth: number): boolean {
+  return children.some(
+    (child) =>
+      FORM_CONTROL_TAGS.has(child.tagName.toLowerCase()) ||
+      (depth > 1 && hasFormControlDescendant(composedChildren(child), depth - 1)),
+  );
+}
 
 const INTERACTIVE_CONTROL_SELECTOR = [
   'a[href]',
@@ -304,7 +317,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
     src?: string,
     alt?: string,
   ) => {
-    if (rect.width < 8 || rect.height < 8) return;
+    if (rect.width < 8 || rect.height < 8 || /^(chrome|moz)-extension:/i.test(src ?? '')) return;
     if (
       rect.bottom < 0 ||
       rect.right < 0 ||
@@ -331,7 +344,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
 
   function traverse(
     node: Element,
-    propagatingParentRect?: DOMRect | null,
+    textCovered = false,
     parentHasPointer = false,
     insideShadow = false,
     insideProtectedLandmark = false,
@@ -348,7 +361,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
       const nextProtected = insideProtectedLandmark || isProtectedLandmarkNode(node);
       for (const child of composedChildren(node)) {
         const childInShadow = insideShadow || child.getRootNode?.()?.nodeType === 11;
-        traverse(child, propagatingParentRect, nextPointer, childInShadow, nextProtected);
+        traverse(child, textCovered, nextPointer, childInShadow, nextProtected);
       }
       return;
     }
@@ -399,7 +412,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
           : composedChildren(node);
         for (const child of hiddenChildren) {
           const childInShadow = child.getRootNode?.()?.nodeType === 11 || (insideShadow && !isSlot);
-          traverse(child, propagatingParentRect, hiddenNextPointer, childInShadow);
+          traverse(child, textCovered, hiddenNextPointer, childInShadow, insideProtectedLandmark);
         }
         return;
       }
@@ -462,36 +475,34 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
 
     const currentHasPointer = style.cursor === 'pointer';
     const interactive = options.isInteractive(node, style, parentHasPointer);
-    const informational = !interactive && options.isInformationalNode(node);
+    const coveredInline =
+      textCovered &&
+      INLINE_TEXT_TAGS.has(tag) &&
+      !node.hasAttribute('role') &&
+      !node.hasAttribute('aria-live');
+    const informational =
+      !interactive &&
+      !coveredInline &&
+      !isZeroSize &&
+      options.isInformationalNode(node, rawChildren);
     const tableRole = options.getTableObservationRole(node);
-
-    if (propagatingParentRect && !interactive && !isFile && !informational && tableRole === null) {
-      const overlapWidth = Math.max(
-        0,
-        Math.min(rect.right, propagatingParentRect.right) -
-          Math.max(rect.left, propagatingParentRect.left),
-      );
-      const overlapHeight = Math.max(
-        0,
-        Math.min(rect.bottom, propagatingParentRect.bottom) -
-          Math.max(rect.top, propagatingParentRect.top),
-      );
-      const childArea = rect.width * rect.height;
-      if (childArea > 0 && (overlapWidth * overlapHeight) / childArea >= 0.99) {
-        const nextPointer = currentHasPointer || parentHasPointer;
-        for (const child of rawChildren) {
-          const childInShadow =
-            Boolean(shadowRoot) ||
-            child.getRootNode?.()?.nodeType === 11 ||
-            (effectiveInShadow && !isSlot);
-          traverse(child, propagatingParentRect, nextPointer, childInShadow);
-        }
-        return;
-      }
-    }
-
-    const hasInformationalText =
-      informational && extractComposedVisibleText(node, { maxLen: 16, cache: domCache }).length > 0;
+    const ownInlineText =
+      informational && rawChildren.length > 0 && !/^(pre|code|h[1-6]|th)$/.test(tag);
+    const text = informational
+      ? truncateElementText(
+          extractComposedVisibleText(node, {
+            maxLen: options.maxTextLength + 1,
+            cache: domCache,
+            exclude: ownInlineText
+              ? (child) =>
+                  Boolean(options.excludeText?.(child)) ||
+                  (composedParent(child) === node &&
+                    isBlockLikeElement(child, window, undefined, domCache))
+              : options.excludeText,
+          }),
+          options.maxTextLength,
+        )
+      : undefined;
     const isClosedShadowHost =
       options.isCustomElement(node) &&
       shadowRoot === null &&
@@ -500,30 +511,16 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
         node.hasAttribute('aria-label') ||
         node.hasAttribute('role') ||
         (node as HTMLElement).tabIndex >= 0);
-    const hasFormControlDescendant = (element: Element, maxDepth = 2): boolean => {
-      if (maxDepth <= 0) return false;
-      for (const child of composedChildren(element)) {
-        const childTag = (child.tagName || '').toLowerCase();
-        if (FORM_CONTROL_TAGS.has(childTag)) return true;
-        if (hasFormControlDescendant(child, maxDepth - 1)) return true;
-      }
-      return false;
-    };
-    const isWrapperOverFormControl =
-      FORM_WRAPPER_TAGS.has(tag) && hasFormControlDescendant(node, 2);
-
-    if (
+    const indexed =
       !isZeroSize &&
-      !isWrapperOverFormControl &&
-      (interactive ||
-        isFile ||
-        (informational && hasInformationalText) ||
-        isClosedShadowHost ||
-        tableRole !== null)
-    ) {
+      (interactive || isFile || Boolean(text) || isClosedShadowHost || tableRole !== null) &&
+      !(interactive && FORM_WRAPPER_TAGS.has(tag) && hasFormControlDescendant(rawChildren, 2));
+
+    if (indexed) {
       candidates.push({
         node,
         tag,
+        text,
         rect,
         isFile,
         isInteractive: interactive || isFile || isClosedShadowHost,
@@ -561,15 +558,26 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
       }
     }
 
-    const nextPropagatingRect =
-      !isZeroSize && interactive && (tag === 'button' || tag === 'a')
-        ? rect
-        : propagatingParentRect;
+    const nextTextCovered =
+      coveredInline ||
+      (indexed &&
+        (Boolean(text) ||
+          tableRole !== null ||
+          tag === 'a' ||
+          tag === 'button' ||
+          tag === 'summary' ||
+          /^(button|link|tab|menuitem)$/.test(node.getAttribute('role') ?? '')));
     const nextPointer = currentHasPointer || parentHasPointer;
     const nextProtectedLandmark = insideProtectedLandmark || isProtectedLandmarkNode(node);
     let childrenToTraverse = rawChildren;
 
-    if (options.shouldVirtualize && !nextProtectedLandmark && rawChildren.length >= 4) {
+    if (
+      options.shouldVirtualize &&
+      !nextProtectedLandmark &&
+      tag !== 'pre' &&
+      tag !== 'code' &&
+      rawChildren.length >= 4
+    ) {
       let containerRect: DOMRect | null = null;
       try {
         const inlineStyle = (node as HTMLElement).style;
@@ -582,6 +590,16 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
       // Phase 1: O(1) structural grouping without walking subtrees.
       const structuralGroups = new Map<string, Element[]>();
       for (const child of rawChildren) {
+        const childTag = child.tagName.toLowerCase();
+        if (
+          DROPPED_TAGS.has(childTag) ||
+          /^(br|hr|wbr)$/.test(childTag) ||
+          (nextTextCovered && INLINE_TEXT_TAGS.has(childTag)) ||
+          child.hasAttribute('hidden') ||
+          child.hasAttribute('inert') ||
+          child.getAttribute('aria-hidden') === 'true'
+        )
+          continue;
         const structural = structuralChildSignature(child);
         const group = structuralGroups.get(structural);
         if (group) group.push(child);
@@ -603,6 +621,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
             continue;
           }
           const childRect = getCachedBoundingClientRect(item, domCache);
+          if (childRect.width <= 0 || childRect.height <= 0) continue;
           const insideContainer =
             !containerRect ||
             (childRect.bottom >= containerRect.top - 60 &&
@@ -687,7 +706,10 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
         Boolean(shadowRoot) ||
         child.getRootNode?.()?.nodeType === 11 ||
         (effectiveInShadow && !isSlot);
-      traverse(child, nextPropagatingRect, nextPointer, childInShadow, nextProtectedLandmark);
+      const covered =
+        nextTextCovered &&
+        !(ownInlineText && isBlockLikeElement(child, window, undefined, domCache));
+      traverse(child, covered, nextPointer, childInShadow, nextProtectedLandmark);
     }
   }
 
@@ -695,7 +717,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
     if (!options.isExcluded(root, true)) {
       const rootInShadow = root.getRootNode?.()?.nodeType === 11;
       const rootProtected = Boolean(composedClosest(root, PROTECTED_LANDMARK_SELECTOR));
-      traverse(root, null, false, rootInShadow, rootProtected);
+      traverse(root, false, false, rootInShadow, rootProtected);
     }
   }
 

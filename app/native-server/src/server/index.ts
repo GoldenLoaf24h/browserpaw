@@ -12,7 +12,12 @@ import {
   type ParsedCommand,
 } from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
-import { batchCommands, CommandError, dispatchCommand } from '../command-dispatch';
+import {
+  batchCommands,
+  CommandError,
+  dispatchCommand,
+  resolveBatchInput,
+} from '../command-dispatch';
 import { commandTabReservation } from '../command-tab-reservation';
 import { captureCliLearning } from '../learning-cli-capture';
 import { tryParseCallResult } from '../browser-tasks';
@@ -515,7 +520,10 @@ export class Server {
     } catch (error) {
       throw new CommandError(error instanceof Error ? error.message : String(error));
     }
-    const batch = command.name === 'batch' ? batchCommands(input, command.options) : undefined;
+    const batch =
+      command.name === 'batch'
+        ? batchCommands(resolveBatchInput(command, input), command.options)
+        : undefined;
     if (this.requests.has(requestId))
       return send(reply, 409, {
         code: 'busy',

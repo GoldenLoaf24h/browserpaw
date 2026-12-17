@@ -385,7 +385,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
       const tabId = tab.id;
       tabFaviconManager.markTabActive(tabId);
 
-      return await runBrowserAction(tabId, async () => {
+      return await runBrowserAction(tabId, async (receipt) => {
         const executionGuard = context?.taskExecutionGuard;
         const trackDocument =
           executionGuard !== undefined ||
@@ -456,9 +456,10 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
         let recordedLocator: RecordedLocator | undefined;
         let recordedClickDelivered = false;
 
-        const preSignature = await sampleActionSignature(tabId, { readOnly: true });
-
-        await ensureSnapshotBaseline(tabId, args.includeDelta);
+        const [preSignature] = await Promise.all([
+          sampleActionSignature(tabId, { readOnly: true }),
+          ensureSnapshotBaseline(tabId, args.includeDelta),
+        ]);
 
         const batchNetCapture = startActionNetworkObservation(tabId, args, signal);
         disposeBatchCapture = batchNetCapture.dispose;
@@ -1592,6 +1593,11 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
           }
         }
 
+        const lastStepDispatchedAt = completedSteps > 0 ? Date.now() : null;
+        if (lastStepDispatchedAt !== null) {
+          receipt.markDispatched(lastStepDispatchedAt);
+        }
+
         const { networkSettled, settleResult: batchSettle } = await settleBrowserAction(
           tabId,
           interruptedReason ? { waitForQuiet: () => undefined } : batchNetCapture,
@@ -1600,32 +1606,29 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
             : undefined,
         );
 
-        const delta =
-          interruptionCode || dialogInterrupt
-            ? undefined
-            : await captureDeltaIfRequested(tabId, args.includeDelta);
-
-        let currentUrl = initialUrl;
-        try {
-          const updatedTab = await chrome.tabs.get(tabId);
-          currentUrl = updatedTab.url || initialUrl;
-        } catch {}
-        const urlChanged = Boolean(initialUrl && currentUrl && initialUrl !== currentUrl);
-
         if (interruptedReason) {
           batchNetCapture.dispose();
         }
-        const [batchNetResult, initialHandover] = await Promise.all([
+        const handoverWaitMs =
+          lastStepDispatchedAt === null
+            ? 150
+            : Math.max(0, 150 - (Date.now() - lastStepDispatchedAt));
+        const [delta, batchNetResult, initialHandover, postSignature] = await Promise.all([
+          interruptionCode || dialogInterrupt
+            ? Promise.resolve(undefined)
+            : captureDeltaIfRequested(tabId, args.includeDelta, batchSettle ? 0 : 150),
           batchNetCapture.waitForResult(),
           handoverTracker && !interruptedReason && !dialogInterrupt
-            ? handoverTracker.waitForHandover(150)
+            ? handoverTracker.waitForHandover(handoverWaitMs)
             : Promise.resolve(null),
+          interruptionCode || dialogInterrupt || cdpSessionManager.getPendingDialog(tabId)
+            ? Promise.resolve(null)
+            : sampleActionSignature(tabId),
         ]);
 
-        const postSignature =
-          interruptionCode || dialogInterrupt || cdpSessionManager.getPendingDialog(tabId)
-            ? null
-            : await sampleActionSignature(tabId);
+        const updatedTab = await chrome.tabs.get(tabId).catch(() => null);
+        const currentUrl = updatedTab?.url || initialUrl;
+        const urlChanged = Boolean(initialUrl && currentUrl && initialUrl !== currentUrl);
         const perceptiveDelta = computePerceptiveDelta(preSignature, postSignature);
         const tabHandover: TabHandoverInfo | null =
           initialHandover ??

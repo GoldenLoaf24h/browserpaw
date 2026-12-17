@@ -723,6 +723,101 @@ function assertManagedDeploymentTarget(targetDir) {
   }
 }
 
+export function unpackedExtensionId(manifestPath, installDir) {
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch {
+    throw new Error(`Cannot determine the extension ID from manifest.json: ${manifestPath}`);
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error(`Invalid manifest.json: ${manifestPath}`);
+  }
+
+  let identity;
+  if (Object.hasOwn(manifest, 'key')) {
+    const rawKey = typeof manifest.key === 'string' ? manifest.key : '';
+    const pem = /^-----BEGIN (PUBLIC|PRIVATE) KEY-----([\s\S]+)-----END \1 KEY-----\s*$/.exec(
+      rawKey,
+    );
+    const key = (pem?.[2] ?? rawKey).replace(/[\t\n\f\r ]/g, '');
+    const decoded = Buffer.from(key, 'base64');
+    const canonicalKey = decoded.toString('base64');
+    if (!key || (canonicalKey !== key && canonicalKey.replace(/=+$/, '') !== key)) {
+      throw new Error(
+        `Cannot determine the extension ID from an invalid manifest key: ${manifestPath}`,
+      );
+    }
+    identity = decoded;
+  } else {
+    const windows = process.platform === 'win32';
+    const normalizedPath = windows
+      ? installDir.replace(/^[a-z]:/, (drive) => drive.toUpperCase())
+      : installDir;
+    identity = Buffer.from(normalizedPath, windows ? 'utf16le' : 'utf8');
+  }
+
+  return sha256Buffer(identity)
+    .slice(0, 32)
+    .replace(/[\da-f]/g, (digit) => String.fromCharCode(97 + Number.parseInt(digit, 16)));
+}
+
+function assertStableDeploymentId(stageDir, targetDir) {
+  const installDir = resolveRealSafe(targetDir);
+  const nextId = unpackedExtensionId(join(stageDir, 'manifest.json'), installDir);
+  const targetManifest = join(targetDir, 'manifest.json');
+  if (existsSync(targetManifest)) {
+    const currentId = unpackedExtensionId(targetManifest, installDir);
+    if (currentId !== nextId) {
+      throw new Error(
+        `Extension ID would change in ${targetDir}: ${currentId} -> ${nextId}. Deploy to a fresh directory and uninstall the old extension in chrome://extensions when migrating IDs.`,
+      );
+    }
+  } else if (existsSync(join(targetDir, 'browserpaw-build.json'))) {
+    throw new Error(
+      `Cannot verify the existing extension ID: manifest.json is missing in ${targetDir}`,
+    );
+  }
+  assertChromeRegistrationId(installDir, nextId);
+  return nextId;
+}
+
+function assertChromeRegistrationId(installDir, extensionId) {
+  const localAppData = process.env.LOCALAPPDATA;
+  if (process.platform !== 'win32' || !localAppData) return;
+  const userData = join(localAppData, 'Google', 'Chrome', 'User Data');
+  if (!existsSync(userData)) return;
+
+  const conflicts = new Set();
+  for (const profile of readdirSync(userData, { withFileTypes: true })) {
+    if (!profile.isDirectory()) continue;
+    if (profile.name !== 'Default' && !profile.name.startsWith('Profile ')) continue;
+    for (const fileName of ['Preferences', 'Secure Preferences']) {
+      const filePath = join(userData, profile.name, fileName);
+      let preferences;
+      try {
+        preferences = JSON.parse(readFileSync(filePath, 'utf8'));
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw new Error(`Cannot check Chrome extension registrations in ${filePath}`, {
+          cause: error,
+        });
+      }
+      for (const [id, entry] of Object.entries(preferences?.extensions?.settings ?? {})) {
+        if (id === extensionId || !/^[a-p]{32}$/.test(id)) continue;
+        if (typeof entry?.path !== 'string' || !isAbsolute(entry.path)) continue;
+        if (relative(installDir, entry.path) === '') conflicts.add(`${id} (${profile.name})`);
+      }
+    }
+  }
+
+  if (conflicts.size > 0) {
+    throw new Error(
+      `Chrome has conflicting extension IDs for ${installDir}: expected ${extensionId}, found ${[...conflicts].join(', ')}. Remove the stale entries in chrome://extensions or deploy to a fresh directory.`,
+    );
+  }
+}
+
 export async function getCanonicalVerificationEvidence(root = repoRoot, packAssetsOverride) {
   const packAssets = packAssetsOverride || (await loadPackAssets(root));
   const { evidence } = await packAssets.inspectNativePackage(root);
@@ -819,6 +914,7 @@ export async function deploy(options = {}) {
   const artifactEntries = Object.keys(provenance.artifacts).sort();
   const expectedEntries = [...artifactEntries, 'browserpaw-build.json'];
   const expectedSet = new Set(expectedEntries);
+  let extensionId;
   let backupCreated = false;
   let hadTarget = false;
   let previousFiles = [];
@@ -833,6 +929,7 @@ export async function deploy(options = {}) {
     }
     copyFileSync(sourceProvFile, join(stageDir, 'browserpaw-build.json'));
     verifyDirectory(stageDir, provenance, evidence.extensionProvenanceDigest, 'Staging directory');
+    extensionId = assertStableDeploymentId(stageDir, targetDir);
 
     // 4. Sync in place so targetDir itself keeps its directory identity/handle.
     // Moving or replacing the loaded unpacked directory causes Chrome on Windows
@@ -903,6 +1000,7 @@ export async function deploy(options = {}) {
     targetDir,
     buildId: provenance.buildId,
     artifactDigest: evidence.extensionArtifactDigest,
+    extensionId,
   };
 }
 
@@ -982,11 +1080,15 @@ export async function checkDeployment(options = {}) {
   }
 
   await assertVerificationReceipt(root, evidence, { canonicalEvidence: evidence });
+  const installDir = resolveRealSafe(targetDir);
+  const extensionId = unpackedExtensionId(targetManifestPath, installDir);
+  assertChromeRegistrationId(installDir, extensionId);
   return {
     valid: true,
     targetDir,
     buildId: sourceProvenance.buildId,
     artifactDigest: evidence.extensionArtifactDigest,
+    extensionId,
   };
 }
 
@@ -1083,12 +1185,14 @@ async function runCli() {
     } else if (arg === '--deploy') {
       const res = await deploy();
       console.log(
-        `[DEPLOY] Succeeded: synced and verified buildId=${res.buildId} to ${res.targetDir}`,
+        `[DEPLOY] Succeeded: synced and verified buildId=${res.buildId} extensionId=${res.extensionId} to ${res.targetDir}`,
       );
       process.exit(0);
     } else if (arg === '--check-deployment') {
       const res = await checkDeployment();
-      console.log(`[CHECK-DEPLOYMENT] Passed: verified buildId=${res.buildId} in ${res.targetDir}`);
+      console.log(
+        `[CHECK-DEPLOYMENT] Passed: verified buildId=${res.buildId} extensionId=${res.extensionId} in ${res.targetDir}`,
+      );
       process.exit(0);
     } else {
       console.error(`Unknown argument: ${arg}. ${usage}`);

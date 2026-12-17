@@ -3,7 +3,7 @@ import { createCommandContext } from './command-context';
 import { argumentCount, CommandError, integer, isOfflineRecipeCommand } from './command-utils';
 import { dispatchActions, truncateTextResult } from './commands-actions';
 import { dispatchAdvanced } from './commands-advanced';
-import { batchCommands, runBatch } from './commands-batch';
+import { batchCommands, resolveBatchInput, runBatch } from './commands-batch';
 import { dispatchData } from './commands-data';
 import { dispatchDebug } from './commands-debug';
 import { dispatchNavigation } from './commands-navigation';
@@ -19,7 +19,7 @@ import { runOfflineRecipeCommand } from './recipe-offline';
 import { dispatchRecipeRecording, recordCompletedRecipeStep } from './recipe-recording';
 
 export { CommandError, integer, parseTarget } from './command-utils';
-export { batchCommands } from './commands-batch';
+export { batchCommands, resolveBatchInput } from './commands-batch';
 export { matchesUrlExpectation, type UrlExpectationMatch } from './commands-wait';
 
 export function ensureTextContentFallback(result: CallToolResult): CallToolResult {
@@ -86,8 +86,12 @@ async function dispatch(
   }
 
   if (name === 'batch') {
-    argumentCount(command, 1);
-    return runBatch(dispatchCommand, preparedBatch ?? batchCommands(input, options), signal);
+    argumentCount(command, 0, 1);
+    return runBatch(
+      dispatchCommand,
+      preparedBatch ?? batchCommands(resolveBatchInput(command, input), options),
+      signal,
+    );
   }
   if (name === 'wait') return dispatchWait(command, context, signal);
   if (name === 'recipe record' || name === 'recipe record start' || name === 'recipe record stop') {

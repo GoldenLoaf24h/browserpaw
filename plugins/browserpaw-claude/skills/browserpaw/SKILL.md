@@ -23,16 +23,17 @@ For public search or reading without cookies/UI, run `websearch QUERY --fetch 3 
 
 ```text
 browserpaw task start research --json
-browserpaw open https://example.com --task TASK_ID
-browserpaw observe --task TASK_ID --json
+browserpaw open https://example.com --task TASK_ID --observe --json
 browserpaw click REF --task TASK_ID
-browserpaw observe --task TASK_ID
+browserpaw observe --text-diff --task TASK_ID
 browserpaw task finish --task TASK_ID
 ```
 
 Keep the returned task ID throughout. A task owns opened pages and preserves borrowed pages. For an existing page, pick its ID from `browserpaw tabs`, then pass `--tab ID` or `task borrow ID --task TASK_ID` (`task release` hands it back).
 
 Cut noise with `observe --main --viewport --exclude CSS`; use `observe --delta` or `--text-diff` (`--delta-format unified`) for incremental diffs (`--cursor` requires full observation and cannot combine with `--delta`/`--text-diff`).
+
+Read `treePreview` as partial; use `text REF` for clipped prose. For a blocking ad, check `blockingOverlays`, click the verified `closeRef` or use `dismiss --max 1`, then check the returned changes before retrying. Never infer consent or discard edits.
 
 Use current refs or strict CSS/text/role/label targets; pass `--frame ID` when known. Re-observe after navigation, DOM replacement, or ambiguity. For multiline input, use `fill TARGET --input FILE` or `-- LITERAL`.
 
@@ -48,5 +49,5 @@ Verify business effects after writes and check page state before `task finish`. 
 
 When navigation leaves a pending document, inspect `task status` and `observe --tab ID`, then adopt with `task resume --task TASK_ID --adopt --observe`. For expected same-origin script navigation, `eval --allow-navigation` renews identity when policy permits.
 
-Use `batch FILE` (JSON arrays of command args, stop-on-error) for deterministic sequences. For scripts, pass `--json`, read `data` (`data.resultValue` for structured `eval`, `data.resultPath` for large output), and page stable full snapshots with `observe --cursor N` via `data.nextCursor`. Prune stale tasks via `task prune --older-than 1 --include-stale-active --dry-run`.
+Use `open URL --observe` or `nav URL --observe` to combine navigation with the initial observation in one command, and `batch --steps '[["fill","1","query"],["click","2"]]'` (or `batch FILE`) for deterministic stop-on-error sequences. For scripts, pass `--json`, read `data` (`data.resultValue` for structured `eval`, `data.resultPath` for large output), and page stable full snapshots with `observe --cursor N` via `data.nextCursor`. Prune stale tasks via `task prune --older-than 1 --include-stale-active --dry-run`.
 See [commands](references/commands.md) and [recipes](references/recipe-contract.md).

@@ -43,6 +43,10 @@ describe('Shadow DOM & Modal Focus Trap Enhancements', () => {
     expect(res.focusTrapped).toBe(true);
     expect(res.activeModal).toContain('Flair Selection');
     expect(res.treeString).toContain('Modal Guidance: Active modal focus trap');
+    expect(res.treeString).toContain('browserpaw press Escape');
+    expect(res.modalContainsFrame).toBe(false);
+    dlg.appendChild(document.createElement('iframe'));
+    expect(inPageDOMPruner().modalContainsFrame).toBe(true);
   });
 
   it('detects captcha container using inPageCheckCaptcha', () => {
