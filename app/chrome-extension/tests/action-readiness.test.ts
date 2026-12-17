@@ -142,6 +142,45 @@ describe('inPageWaitForMutationStability', () => {
       (globalThis as any).MutationObserver = RealObserver;
     }
   });
+
+  it('settles via the external poll hook even when page setTimeout is throttled', async () => {
+    const nowSpy = vi.spyOn(Date, 'now');
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation((() => 999) as any);
+    const clearTimeoutSpy = vi
+      .spyOn(globalThis, 'clearTimeout')
+      .mockImplementation((() => {}) as any);
+    try {
+      let now = 10_000;
+      nowSpy.mockImplementation(() => now);
+      const pending = inPageWaitForMutationStability({ quietMs: 100, maxWaitMs: 600 });
+      const poll = (pending as any)[Symbol.for('__mcp_inpage_poll__')];
+      expect(typeof poll).toBe('function');
+
+      now = 10_050;
+      expect(poll()).toBeUndefined();
+
+      document.body.appendChild(document.createElement('div'));
+      now = 10_060;
+      expect(poll()).toBeUndefined();
+
+      now = 10_140;
+      expect(poll()).toBeUndefined();
+
+      now = 10_170;
+      const polled = poll();
+      expect(polled).toEqual({
+        settled: true,
+        mutations: 1,
+        durationMs: 170,
+        timedOut: false,
+      });
+      await expect(pending).resolves.toEqual(polled);
+    } finally {
+      nowSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
+  });
 });
 
 describe('isTabBackground', () => {

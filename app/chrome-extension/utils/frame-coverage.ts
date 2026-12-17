@@ -52,7 +52,9 @@ export async function describeFrameCoverage(
         successful.filter((frame) => !expectedIds.has(frame.frameId)).map((frame) => frame.frameId),
       );
     const failedFrameCount = new Set([
-      ...results.filter((frame) => !successful.includes(frame)).map((frame) => frame.frameId),
+      ...results
+        .filter((frame) => frame.error || !frame.result || frame.result.isErrorPage)
+        .map((frame) => frame.frameId),
       ...missingFrameIds,
       ...changedFrameIds,
     ]).size;

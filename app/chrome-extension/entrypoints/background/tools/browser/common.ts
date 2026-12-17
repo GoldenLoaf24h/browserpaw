@@ -463,7 +463,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
             })
             .catch(() => {});
         }
-        if (!scoped) await tabFaviconManager.setAgentFavicon(targetTabId).catch(() => {});
+        if (!scoped) void tabFaviconManager.setAgentFavicon(targetTabId).catch(() => {});
 
         if (args.dismissOverlays && !scoped) {
           try {
@@ -817,7 +817,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
               })
               .catch(() => {});
           }
-          if (!scoped) await tabFaviconManager.setAgentFavicon(existingTab.id).catch(() => {});
+          if (!scoped) void tabFaviconManager.setAgentFavicon(existingTab.id).catch(() => {});
 
           if (args.dismissOverlays && !scoped) {
             try {
@@ -921,7 +921,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
                 })
                 .catch(() => {});
             }
-            if (!scoped) await tabFaviconManager.setAgentFavicon(firstTab.id).catch(() => {});
+            if (!scoped) void tabFaviconManager.setAgentFavicon(firstTab.id).catch(() => {});
             if (!sitePolicy) await this.waitForTabNavigationComplete(firstTab.id, scoped);
             if (args.dismissOverlays && !scoped) {
               try {
@@ -1015,7 +1015,7 @@ class NavigateTool extends BaseBrowserToolExecutor {
                 })
                 .catch(() => {});
             }
-            if (!scoped) await tabFaviconManager.setAgentFavicon(newTab.id).catch(() => {});
+            if (!scoped) void tabFaviconManager.setAgentFavicon(newTab.id).catch(() => {});
             if (!sitePolicy) await this.waitForTabNavigationComplete(newTab.id, scoped);
             if (args.dismissOverlays && !scoped) {
               try {

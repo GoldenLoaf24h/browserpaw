@@ -75,19 +75,97 @@ const INLINE_DISPLAY_VALUES = new Set([
   'contents',
 ]);
 
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+// Per WHATWG DOM attachShadow(), only these HTML elements and custom elements
+// (tag containing '-') can host an author open/closed ShadowRoot.
+const SHADOW_HOST_TAGS = new Set([
+  'ARTICLE',
+  'ASIDE',
+  'BLOCKQUOTE',
+  'BODY',
+  'DIV',
+  'FOOTER',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'HEADER',
+  'MAIN',
+  'NAV',
+  'P',
+  'SECTION',
+  'SPAN',
+  'article',
+  'aside',
+  'blockquote',
+  'body',
+  'div',
+  'footer',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'main',
+  'nav',
+  'p',
+  'section',
+  'span',
+]);
+
+let activeShadowRootCache: WeakMap<Element, ShadowRoot | null> | null = null;
+
+/**
+ * Memoize `getShadowRoot` lookups across a single synchronous DOM walk so
+ * `chrome.dom.openOrClosedShadowRoot` is not crossed repeatedly for the same host.
+ */
+export function withShadowRootCache<T>(fn: () => T): T {
+  if (activeShadowRootCache) return fn();
+  activeShadowRootCache = new WeakMap<Element, ShadowRoot | null>();
+  try {
+    return fn();
+  } finally {
+    activeShadowRootCache = null;
+  }
+}
+
 /**
  * Pierce open or closed ShadowRoot using chrome.dom.openOrClosedShadowRoot when available,
  * falling back to native el.shadowRoot.
  */
 export function getShadowRoot(node: Node | null | undefined): ShadowRoot | null {
-  if (!node || (typeof Element !== 'undefined' && !(node instanceof Element))) return null;
-  try {
-    if (typeof chrome !== 'undefined' && chrome?.dom?.openOrClosedShadowRoot) {
-      const sr = chrome.dom.openOrClosedShadowRoot(node as HTMLElement);
-      if (sr) return sr;
-    }
-  } catch {}
-  return (node as Element).shadowRoot || null;
+  if (!node || node.nodeType !== 1) return null;
+  const element = node as Element;
+  if (activeShadowRootCache) {
+    const cached = activeShadowRootCache.get(element);
+    if (cached !== undefined) return cached;
+  }
+  const openRoot = element.shadowRoot;
+  if (openRoot) {
+    activeShadowRootCache?.set(element, openRoot);
+    return openRoot;
+  }
+  let resolved: ShadowRoot | null = null;
+  const tag = element.tagName || '';
+  const namespace = element.namespaceURI;
+  if (
+    (!namespace || namespace === HTML_NAMESPACE) &&
+    (SHADOW_HOST_TAGS.has(tag) || tag.indexOf('-') !== -1)
+  ) {
+    try {
+      const openOrClosed =
+        typeof chrome !== 'undefined' ? chrome?.dom?.openOrClosedShadowRoot : undefined;
+      if (openOrClosed) {
+        resolved = openOrClosed(element as HTMLElement) || null;
+      }
+    } catch {}
+  }
+  activeShadowRootCache?.set(element, resolved);
+  return resolved;
 }
 
 /**

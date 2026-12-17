@@ -135,6 +135,11 @@ export async function executeInPage<R = any>(
     throw new DialogOpenedError(pendingDialog, 'before');
   }
   const observing = ['inPageDOMPruner', 'inPageFastSnapshot'].includes(fnName);
+  const immediate =
+    observing ||
+    fnName === 'inPageProbeReadiness' ||
+    fnName === 'inPageWaitForMutationStability' ||
+    fnName === 'inPageWaitForActionable';
   // Observe documents independently: one stalled child renderer must not discard readable frames.
   if (target.allFrames && observing) {
     let frames: chrome.webNavigation.GetAllFrameResultDetails[] | null = null;
@@ -233,7 +238,7 @@ export async function executeInPage<R = any>(
           chrome.scripting.executeScript({
             target,
             files: ['inpage-engine.js'],
-            injectImmediately: observing,
+            injectImmediately: immediate,
           }),
           'injection',
         );
@@ -254,7 +259,7 @@ export async function executeInPage<R = any>(
               raceInjection(
                 chrome.scripting.executeScript({
                   target: { tabId: target.tabId, documentIds: [frame.documentId] },
-                  injectImmediately: observing,
+                  injectImmediately: immediate,
                   func: (base: number) => {
                     const engine = (globalThis as any).__MCP_INPAGE__;
                     return engine?.inPageSetIndexNamespace(base) === true;
@@ -354,11 +359,17 @@ export async function executeInPage<R = any>(
       chrome.scripting
         .executeScript({
           target: tgt || effectiveTarget,
-          injectImmediately: observing,
+          injectImmediately: immediate,
           func: (k: string) => {
             const g = globalThis as any;
             if (g && g[k]) {
               g[k].abandoned = true;
+              const cancel = g[k].promise?.[Symbol.for('__mcp_inpage_cancel__')];
+              if (typeof cancel === 'function') {
+                try {
+                  cancel();
+                } catch {}
+              }
               delete g[k];
             }
           },
@@ -377,7 +388,7 @@ export async function executeInPage<R = any>(
     let abandoned = false;
     const startPromise = chrome.scripting.executeScript({
       target,
-      injectImmediately: observing,
+      injectImmediately: immediate,
       func: (ns: string, name: string, fnArgs: unknown[], sKey: string) => {
         const g = globalThis as any;
         const engine = g[ns];
@@ -648,11 +659,28 @@ export async function executeInPage<R = any>(
       const pollResults = (await raceInjection(
         chrome.scripting.executeScript({
           target: pollTarget,
-          injectImmediately: observing,
+          injectImmediately: immediate,
           func: (slotKey: string) => {
             const g = globalThis as any;
             const box = g[slotKey];
             if (!box) return { done: true, missing: true };
+            if (
+              !box.settled &&
+              typeof box.promise?.[Symbol.for('__mcp_inpage_poll__')] === 'function'
+            ) {
+              try {
+                const polled = box.promise[Symbol.for('__mcp_inpage_poll__')]();
+                if (polled !== undefined) {
+                  box.value = polled;
+                  box.settled = true;
+                }
+              } catch (err) {
+                box.error = String(
+                  err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : err,
+                );
+                box.settled = true;
+              }
+            }
             if (box.settled) {
               box.abandoned = true;
               delete g[slotKey];
@@ -739,7 +767,7 @@ export async function executeInPage<R = any>(
         }
       }
       await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
-      pollDelayMs = pollDelayMs < 5 ? 5 : 10;
+      pollDelayMs = pollDelayMs < 5 ? 5 : pollDelayMs < 10 ? 10 : 20;
     }
 
     let results: chrome.scripting.InjectionResult<R>[];
@@ -755,7 +783,7 @@ export async function executeInPage<R = any>(
       const remainingResults = (await raceInjection(
         chrome.scripting.executeScript({
           target: pollTarget,
-          injectImmediately: observing,
+          injectImmediately: immediate,
           func: (slotKey: string, timeoutMs: number) => {
             const g = globalThis as any;
             const box = g[slotKey];

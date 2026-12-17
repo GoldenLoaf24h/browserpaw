@@ -5,6 +5,7 @@ import {
   composedParent,
   getShadowRoot,
   isCustomElement,
+  withShadowRootCache,
 } from './composed-dom';
 import { getDeepActiveElement } from './composed-focus';
 import { flattenCompositeCards } from './composite-cards';
@@ -130,6 +131,10 @@ export function inPageDOMPruner(options?: {
   virtualizeViewport?: boolean;
   flattenCards?: boolean;
 }): PrunedDOMTreeResult {
+  return withShadowRootCache(() => runInPageDOMPruner(options));
+}
+
+function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): PrunedDOMTreeResult {
   const isActiveViewportOnly =
     options?.activeViewportOnly === true || (options?.activeViewportOnly as any) === 'true';
   const isViewportOnly =
@@ -718,8 +723,13 @@ export function inPageDOMPruner(options?: {
             options?.exclude ? baseIsExcluded : undefined,
           ));
     const editorSemantics = detectEditorSemantics(cand.node);
+    const reflectedRole =
+      typeof (cand.node as { role?: unknown }).role === 'string'
+        ? (cand.node as { role?: string }).role
+        : undefined;
     let role =
-      tableObservation?.role || (isCard ? 'card' : cand.node.getAttribute('role') || undefined);
+      tableObservation?.role ||
+      (isCard ? 'card' : cand.node.getAttribute('role') || reflectedRole || undefined);
     if (tableObservation) Object.assign(attributes, tableObservation.attributes);
 
     // Task B4: Virtual select option text and role
@@ -917,6 +927,11 @@ export function inPageDOMPruner(options?: {
   }
 
   (globalThis as any)[Symbol.for('__browser_use_page_assets__')] = assetRegistry;
+  const lightNodeCount =
+    typeof document.getElementsByTagName === 'function'
+      ? document.getElementsByTagName('*').length
+      : 0;
+  const documentNodeCount = Math.max(totalOriginalNodes, lightNodeCount);
 
   return {
     treeString,
@@ -924,6 +939,7 @@ export function inPageDOMPruner(options?: {
     totalCandidates,
     ...(omittedCandidates > 0 ? { omittedCandidates } : {}),
     ...(pointerBudget.exhausted ? { occlusionBudgetExhausted: true } : {}),
+    ...(documentNodeCount > 0 ? { documentNodeCount } : {}),
     // Informational nodes (h1-h6, th, role=alert/status/heading, aria-live) are
     // indexed with isInteractive:false, so counting every indexed element here
     // made interactiveCount identical to elementCount and told the agent nothing.

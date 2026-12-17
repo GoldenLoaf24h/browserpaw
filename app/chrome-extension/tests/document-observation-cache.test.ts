@@ -342,4 +342,45 @@ describe('document observation reuse', () => {
       Object.defineProperty(window, 'CSS', { configurable: true, value: prevCss });
     }
   });
+
+  it('ignores tracked isolated-world favicon links but invalidates on untracked lookalikes', () => {
+    const linksSymbol = Symbol.for('__browserpaw_agent_favicon_links__');
+    const originalsSymbol = Symbol.for('__browserpaw_agent_favicon_originals__');
+    const tracked = new WeakSet<Node>();
+    const originals = new WeakSet<Node>();
+    const prevLinks = (globalThis as any)[linksSymbol];
+    const prevOriginals = (globalThis as any)[originalsSymbol];
+    (globalThis as any)[linksSymbol] = tracked;
+    (globalThis as any)[originalsSymbol] = originals;
+    const original = document.createElement('link');
+    original.rel = 'icon';
+    original.href = 'https://example.com/favicon.ico';
+    document.head.append(original);
+    const collect = vi.fn(() => ({ ok: true }));
+    try {
+      cache.read('standard', undefined, collect);
+      const injected = document.createElement('link');
+      injected.rel = 'icon';
+      injected.setAttribute('data-browserpaw-injected', 'true');
+      tracked.add(injected);
+      originals.add(original);
+      original.rel = 'alternate icon';
+      document.head.insertBefore(injected, original);
+      cache.read('standard', undefined, collect);
+      expect(collect).toHaveBeenCalledTimes(1);
+      expect(cache.reused).toBe(true);
+
+      const lookalike = document.createElement('link');
+      lookalike.rel = 'icon';
+      lookalike.setAttribute('data-browserpaw-injected', 'true');
+      document.head.append(lookalike);
+      cache.read('standard', undefined, collect);
+      expect(collect).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevLinks === undefined) delete (globalThis as any)[linksSymbol];
+      else (globalThis as any)[linksSymbol] = prevLinks;
+      if (prevOriginals === undefined) delete (globalThis as any)[originalsSymbol];
+      else (globalThis as any)[originalsSymbol] = prevOriginals;
+    }
+  });
 });

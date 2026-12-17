@@ -164,30 +164,28 @@ async function verifyOwnedPage(payload: TaskPageControlPayload): Promise<string 
     return `Tab ${payload.tabId} is not registered as an agent-owned tab`;
   }
 
-  let tab: chrome.tabs.Tab;
-  try {
-    tab = await chrome.tabs.get(payload.tabId);
-  } catch {
-    return `Tab ${payload.tabId} no longer exists`;
-  }
+  const [tab, frame, browserInstanceResult] = await Promise.all([
+    chrome.tabs.get(payload.tabId).catch(() => null),
+    typeof chrome.webNavigation?.getFrame === 'function'
+      ? Promise.resolve(chrome.webNavigation.getFrame({ tabId: payload.tabId, frameId: 0 })).catch(
+          () => null,
+        )
+      : Promise.resolve(null),
+    getBrowserInstanceId().then(
+      (id) => ({ ok: true as const, id }),
+      (error) => ({ ok: false as const, error }),
+    ),
+  ]);
   if (!tab?.id) return `Tab ${payload.tabId} no longer exists`;
-
-  let documentId: string | undefined;
-  try {
-    documentId = (await chrome.webNavigation.getFrame({ tabId: payload.tabId, frameId: 0 }))
-      ?.documentId;
-  } catch {}
+  const documentId = frame?.documentId;
   if (!documentId || documentId !== payload.documentId) {
     return `Tab ${payload.tabId} document identity does not match`;
   }
-
-  let browserInstanceId: string;
-  try {
-    browserInstanceId = await getBrowserInstanceId();
-  } catch (error) {
+  if (!browserInstanceResult.ok) {
+    const error = browserInstanceResult.error;
     return `Browser identity unavailable: ${error instanceof Error ? error.message : String(error)}`;
   }
-  if (browserInstanceId !== payload.browserInstanceId) {
+  if (browserInstanceResult.id !== payload.browserInstanceId) {
     return `Browser instance identity does not match`;
   }
   return null;

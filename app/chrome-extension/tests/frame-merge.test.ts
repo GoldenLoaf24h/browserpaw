@@ -30,6 +30,16 @@ function result(elements: IndexedElement[] = []): PrunedDOMTreeResult {
 }
 
 describe('frame-merge', () => {
+  it('scores each unique candidate once and retires exhausted frames without mutating them', () => {
+    const priority = vi.fn((value: number) => value % 2);
+    const buckets = [
+      { frameId: 0, items: [1, 2, 3, 4] },
+      { frameId: 8, items: [5, 2] },
+    ];
+    expect(roundRobinUniqueByFrame(buckets, (value) => value, priority)).toEqual([1, 5, 3, 2, 4]);
+    expect(priority).toHaveBeenCalledTimes(5);
+    expect(buckets[1].items).toEqual([5, 2]);
+  });
   it.each([true, false])(
     'merges child controls and assets only if the isolated modal can contain frames: %s',
     (modalContainsFrame) => {
@@ -45,6 +55,7 @@ describe('frame-merge', () => {
         },
       };
       const merged = mergeStandardFrames([main, child], main, 'compact', () => 'background');
+      expect(merged.mergedData.interactiveCount).toBe(modalContainsFrame ? 2 : 1);
       expect(merged.standardFrameBuckets.map((bucket) => bucket.frameId)).toEqual(
         modalContainsFrame ? [0, 7] : [0],
       );

@@ -277,19 +277,27 @@ export async function animateAgentCursor(
   const sendImmediate = options.immediate === true;
 
   let isBackground = tabActiveState.get(tabId) === false;
-  if (tabActiveState.get(tabId) === undefined) {
+  if (shouldWait && !sendImmediate && !isBackground) {
     try {
       if (typeof chrome !== 'undefined' && chrome.tabs?.get) {
         const tab = await chrome.tabs.get(tabId).catch(() => null);
         if (tab) {
-          isBackground = !tab.active;
+          isBackground = tab.active === false;
           tabActiveState.set(tabId, Boolean(tab.active));
-          if (typeof tab.windowId === 'number' && tab.active) {
-            const previousActive = activeTabByWindow.get(tab.windowId);
-            if (previousActive !== undefined && previousActive !== tabId) {
-              tabActiveState.set(previousActive, false);
+          if (typeof tab.windowId === 'number') {
+            if (tab.active) {
+              const previousActive = activeTabByWindow.get(tab.windowId);
+              if (previousActive !== undefined && previousActive !== tabId) {
+                tabActiveState.set(previousActive, false);
+              }
+              activeTabByWindow.set(tab.windowId, tabId);
             }
-            activeTabByWindow.set(tab.windowId, tabId);
+            if (!isBackground && typeof chrome.windows?.get === 'function') {
+              const win = await chrome.windows.get(tab.windowId).catch(() => null);
+              if (win && (win.focused === false || win.state === 'minimized')) {
+                isBackground = true;
+              }
+            }
           }
         }
       }

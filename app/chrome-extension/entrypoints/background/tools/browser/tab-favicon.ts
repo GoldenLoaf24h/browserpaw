@@ -22,10 +22,20 @@ export const AGENT_FAVICON_DATA_URL = 'data:image/svg+xml,' + encodeURIComponent
 import { isRestrictedChromeUrl } from '@/utils/restricted-url';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 
+function isAgentFaviconUrl(url?: string | null): boolean {
+  return Boolean(url && (url === AGENT_FAVICON_DATA_URL || url.includes('cursor-halo')));
+}
+
+const AGENT_FAVICON_LINKS_KEY = '__browserpaw_agent_favicon_links__';
+const AGENT_FAVICON_ORIGINALS_KEY = '__browserpaw_agent_favicon_originals__';
+
 export class TabFaviconManager {
   private static instance: TabFaviconManager | null = null;
   // Map of tabId -> original favicon URL (or null if the page had no favicon)
   private originalFavicons: Map<number, string | null> = new Map();
+  private appliedUrls: Map<number, string> = new Map();
+  private inFlight: Map<number, Promise<boolean>> = new Map();
+  private generations: Map<number, number> = new Map();
   private listenersRegistered = false;
   private static readonly STORAGE_KEY = 'tab_favicon_manager_original_favicons';
 
@@ -80,6 +90,10 @@ export class TabFaviconManager {
     this.listenersRegistered = true;
 
     if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
+      const bumpGeneration = (tabId: number) => {
+        this.generations.set(tabId, (this.generations.get(tabId) ?? 0) + 1);
+      };
+
       chrome.tabs.onRemoved.addListener((tabId) => {
         const timer = this.idleTimers.get(tabId);
         if (timer) {
@@ -87,21 +101,32 @@ export class TabFaviconManager {
           this.idleTimers.delete(tabId);
         }
         this.originalFavicons.delete(tabId);
+        this.appliedUrls.delete(tabId);
+        this.inFlight.delete(tabId);
+        this.generations.delete(tabId);
         void this.saveToStorage();
       });
 
       chrome.tabs?.onUpdated?.addListener?.((tabId, changeInfo) => {
+        if (changeInfo.status === 'loading' || changeInfo.url !== undefined) {
+          this.appliedUrls.delete(tabId);
+          bumpGeneration(tabId);
+        }
         if (this.originalFavicons.has(tabId)) {
-          if (
-            changeInfo.favIconUrl &&
-            changeInfo.favIconUrl !== AGENT_FAVICON_DATA_URL &&
-            !changeInfo.favIconUrl.includes('cursor-halo') &&
-            !this.originalFavicons.get(tabId)
-          ) {
-            this.originalFavicons.set(tabId, changeInfo.favIconUrl);
-            void this.saveToStorage();
+          const hasNonAgentIcon = Boolean(
+            changeInfo.favIconUrl && !isAgentFaviconUrl(changeInfo.favIconUrl),
+          );
+          if (hasNonAgentIcon) {
+            if (!this.originalFavicons.get(tabId)) {
+              this.originalFavicons.set(tabId, changeInfo.favIconUrl!);
+              void this.saveToStorage();
+            }
+            this.appliedUrls.delete(tabId);
           }
-          if (changeInfo.status === 'complete' || changeInfo.favIconUrl) {
+          if (
+            (changeInfo.status === 'complete' && !this.appliedUrls.has(tabId)) ||
+            hasNonAgentIcon
+          ) {
             void this.setAgentFavicon(tabId);
           }
         }
@@ -119,7 +144,24 @@ export class TabFaviconManager {
     if (cdpSessionManager.getPendingDialog(tabId)) {
       return false;
     }
+    if (this.appliedUrls.has(tabId)) {
+      return true;
+    }
+    const existing = this.inFlight.get(tabId);
+    if (existing) {
+      return existing;
+    }
+    const generation = this.generations.get(tabId) ?? 0;
+    const pending = this.applyAgentFavicon(tabId, generation).finally(() => {
+      if (this.inFlight.get(tabId) === pending) {
+        this.inFlight.delete(tabId);
+      }
+    });
+    this.inFlight.set(tabId, pending);
+    return pending;
+  }
 
+  private async applyAgentFavicon(tabId: number, generation: number): Promise<boolean> {
     try {
       const tab = await chrome.tabs.get(tabId);
       if (!tab || !tab.url || isRestrictedChromeUrl(tab.url)) {
@@ -128,11 +170,7 @@ export class TabFaviconManager {
 
       // If not yet recorded or recorded as null, record original favicon if available
       if (!this.originalFavicons.has(tabId) || !this.originalFavicons.get(tabId)) {
-        if (
-          tab.favIconUrl &&
-          tab.favIconUrl !== AGENT_FAVICON_DATA_URL &&
-          !tab.favIconUrl.includes('cursor-halo')
-        ) {
+        if (tab.favIconUrl && !isAgentFaviconUrl(tab.favIconUrl)) {
           this.originalFavicons.set(tabId, tab.favIconUrl);
           void this.saveToStorage();
         } else if (!this.originalFavicons.has(tabId)) {
@@ -141,34 +179,78 @@ export class TabFaviconManager {
         }
       }
 
+      if (isAgentFaviconUrl(tab.favIconUrl)) {
+        if ((this.generations.get(tabId) ?? 0) === generation) {
+          this.appliedUrls.set(tabId, tab.url);
+        }
+        return true;
+      }
+
       const agentDataUrl = AGENT_FAVICON_DATA_URL;
 
       await chrome.scripting.executeScript({
         target: { tabId },
-        func: (dataUrl: string) => {
+        injectImmediately: true,
+        func: (dataUrl: string, linksKey: string, originalsKey: string) => {
           try {
             const head = document.head || document.documentElement;
+            if (!head) return;
             const links = Array.from(
               document.querySelectorAll<HTMLLinkElement>(
                 "link[rel~='icon'], link[rel='shortcut icon'], link[rel='alternate icon'], link[rel='apple-touch-icon']",
               ),
             );
+            const injectedLinks: HTMLLinkElement[] = [];
+            let hasActiveOtherIcon = false;
             for (const link of links) {
               if (link.getAttribute('data-browserpaw-injected') === 'true') {
-                link.remove();
-                continue;
+                injectedLinks.push(link);
+              } else if (link.rel !== 'alternate icon') {
+                hasActiveOtherIcon = true;
               }
+            }
+            if (
+              injectedLinks.length === 1 &&
+              injectedLinks[0].getAttribute('href') === dataUrl &&
+              injectedLinks[0].rel === 'icon' &&
+              !hasActiveOtherIcon
+            ) {
+              return;
+            }
+            const scope = globalThis as Record<PropertyKey, unknown>;
+            const linksSymbol = Symbol.for(linksKey);
+            const originalsSymbol = Symbol.for(originalsKey);
+            let trackedInjected = scope[linksSymbol] as WeakSet<Node> | undefined;
+            if (!trackedInjected) {
+              trackedInjected = new WeakSet<Node>();
+              scope[linksSymbol] = trackedInjected;
+            }
+            let trackedOriginals = scope[originalsSymbol] as WeakSet<Node> | undefined;
+            if (!trackedOriginals) {
+              trackedOriginals = new WeakSet<Node>();
+              scope[originalsSymbol] = trackedOriginals;
+            }
+            for (const link of injectedLinks) {
+              trackedInjected.add(link);
+              link.remove();
+            }
+            for (const link of links) {
+              if (link.getAttribute('data-browserpaw-injected') === 'true') continue;
+              trackedOriginals.add(link);
               if (!link.dataset.browserpawOriginalFavicon) {
                 link.dataset.browserpawOriginalFavicon = link.href;
                 link.dataset.browserpawOriginalRel = link.rel;
               }
-              link.rel = 'alternate icon';
+              if (link.rel !== 'alternate icon') {
+                link.rel = 'alternate icon';
+              }
             }
             const link = document.createElement('link');
             link.rel = 'icon';
             link.type = 'image/svg+xml';
             link.setAttribute('data-browserpaw-injected', 'true');
             link.href = dataUrl;
+            trackedInjected.add(link);
             if (head.firstChild) {
               head.insertBefore(link, head.firstChild);
             } else {
@@ -176,8 +258,12 @@ export class TabFaviconManager {
             }
           } catch {}
         },
-        args: [agentDataUrl],
+        args: [agentDataUrl, AGENT_FAVICON_LINKS_KEY, AGENT_FAVICON_ORIGINALS_KEY],
       });
+
+      if ((this.generations.get(tabId) ?? 0) === generation && tab.status !== 'loading') {
+        this.appliedUrls.set(tabId, tab.url);
+      }
 
       return true;
     } catch (error) {
@@ -202,11 +288,15 @@ export class TabFaviconManager {
 
     const origUrl = this.originalFavicons.get(tabId);
     this.originalFavicons.delete(tabId);
+    this.appliedUrls.delete(tabId);
+    this.inFlight.delete(tabId);
+    this.generations.set(tabId, (this.generations.get(tabId) ?? 0) + 1);
     void this.saveToStorage();
 
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
+        injectImmediately: true,
         func: (originalHref: string | null) => {
           try {
             const injected = document.querySelectorAll('link[data-browserpaw-injected="true"]');
@@ -266,6 +356,9 @@ export class TabFaviconManager {
     }
     this.idleTimers.clear();
     this.originalFavicons.clear();
+    this.appliedUrls.clear();
+    this.inFlight.clear();
+    this.generations.clear();
   }
 }
 

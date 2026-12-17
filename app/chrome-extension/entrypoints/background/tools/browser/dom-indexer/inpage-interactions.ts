@@ -183,52 +183,25 @@ function getActionableBlockReason(
   return null;
 }
 
-function waitForNextTick(): Promise<'raf' | 'timer'> {
-  return new Promise((resolve) => {
-    const isDocHidden = typeof document !== 'undefined' && document.hidden;
-    const hasRaf = typeof requestAnimationFrame === 'function';
-    if (isDocHidden || !hasRaf) {
-      setTimeout(() => resolve('timer'), 16);
-      return;
-    }
-    let settled = false;
-    let timerId: ReturnType<typeof setTimeout> | null = null;
-    const rafId = requestAnimationFrame(() => {
-      if (!settled) {
-        settled = true;
-        if (timerId) clearTimeout(timerId);
-        resolve('raf');
-      }
-    });
-    timerId = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
-        resolve('timer');
-      }
-    }, 50);
-  });
-}
-
 /**
  * Actionability pre-flight and 2-frame geometry stability watchdog.
  * Direct drop-in replacement for inPageGetElementCoordinates on user action paths.
  * Returns spread coordinate metadata on success, and distinguishes notFound: true vs false on errors.
  */
-export async function inPageWaitForActionable(
+export function inPageWaitForActionable(
   refOrIndex: number | string,
   action: string = 'click',
   timeoutMs = 1000,
 ): Promise<ActionableResult> {
   const parsed = parseElementIndex(refOrIndex);
   if (!parsed) {
-    return {
+    return Promise.resolve({
       success: false,
       actionable: false,
       notFound: true,
       reason: 'not_found',
       error: `Invalid index: ${refOrIndex}`,
-    };
+    });
   }
   const index = parsed.numericIndex;
   const entry = getIsolatedIndexMap().get(index);
@@ -238,146 +211,224 @@ export async function inPageWaitForActionable(
       ? rawEl
       : (resolveIndexedElementWithSemanticRecovery(index).element ?? rawEl);
   if (!el || !(el instanceof Element)) {
-    return {
+    return Promise.resolve({
       success: false,
       actionable: false,
       notFound: true,
       reason: 'not_found',
       error: `Element with index [${index}] not found in active DOM index map. ${DIAGNOSTIC_REFRESH_GUIDANCE}`,
-    };
+    });
   }
 
   let blockReason = getActionableBlockReason(el, action, { checkClipping: false });
   if (blockReason) {
-    return {
+    return Promise.resolve({
       success: false,
       actionable: false,
       notFound: false,
       reason: blockReason,
       error: `Element [${index}] is not actionable (${blockReason})`,
-    };
+    });
   }
 
   // Pre-scroll and initial coordinates resolution
   const initialCoords = inPageGetElementCoordinates(refOrIndex);
   if (!initialCoords?.success) {
-    return {
+    return Promise.resolve({
       ...initialCoords,
       actionable: false,
       notFound: Boolean(initialCoords?.notFound),
       error: initialCoords?.error || `Failed to resolve coords for [${index}]`,
-    };
+    });
   }
 
   // <option> elements have no separate layout box; delegate to select and bypass stability loop
   const isOption = el instanceof HTMLOptionElement || el.tagName.toLowerCase() === 'option';
   if (isOption) {
-    return {
+    return Promise.resolve({
       ...initialCoords,
       success: true,
       actionable: true,
       notFound: false,
-    };
+    });
   }
 
   const STABILITY_THRESHOLD = 0.25;
+  const POLL_MIN_INTERVAL_MS = 20;
   const startTime = performance.now();
   let prevRect = el.getBoundingClientRect();
   // Verify clipping after scrolling the target into view so scrollable offscreen controls
   // succeed while permanently clipped elements still report out_of_view.
   const win = el.ownerDocument?.defaultView || window;
   if (isClippedOutOfView(el, prevRect, win)) {
-    return {
+    return Promise.resolve({
       ...initialCoords,
       success: false,
       actionable: false,
       notFound: false,
       reason: 'out_of_view',
       error: `Element [${index}] is not actionable (out_of_view)`,
-    };
+    });
   }
-  let stableFrames = 0;
-  let everUsedTimer = false;
 
-  while (true) {
-    const tickMethod = await waitForNextTick();
-    if (tickMethod === 'timer') everUsedTimer = true;
+  let pollFn: (() => ActionableResult | undefined) | undefined;
+  let cancelFn: (() => void) | undefined;
 
-    // Re-verify actionable state immediately after tick
-    blockReason = getActionableBlockReason(el, action);
-    if (blockReason) {
-      return {
-        ...initialCoords,
-        success: false,
-        actionable: false,
-        notFound: false,
-        reason: blockReason,
-        error: `Element [${index}] became non-actionable (${blockReason}) during stability wait`,
-        durationMs: Math.round(performance.now() - startTime),
-        method: everUsedTimer ? 'timer' : 'raf',
-      };
-    }
+  const promise = new Promise<ActionableResult>((resolve) => {
+    let stableFrames = 0;
+    let everUsedTimer = false;
+    let done = false;
+    let settledResult: ActionableResult | undefined;
+    let lastSampleAt = startTime;
+    let rafId: number | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
 
-    const currRect = el.getBoundingClientRect();
-    const dx = Math.abs(currRect.left - prevRect.left);
-    const dy = Math.abs(currRect.top - prevRect.top);
-    const dw = Math.abs(currRect.width - prevRect.width);
-    const dh = Math.abs(currRect.height - prevRect.height);
-
-    if (
-      dx <= STABILITY_THRESHOLD &&
-      dy <= STABILITY_THRESHOLD &&
-      dw <= STABILITY_THRESHOLD &&
-      dh <= STABILITY_THRESHOLD
-    ) {
-      stableFrames++;
-      if (stableFrames >= 2) {
-        // Final check before success return
-        blockReason = getActionableBlockReason(el, action);
-        if (blockReason) {
-          return {
-            ...initialCoords,
-            success: false,
-            actionable: false,
-            notFound: false,
-            reason: blockReason,
-            error: `Element [${index}] became non-actionable (${blockReason}) during stability wait`,
-            durationMs: Math.round(performance.now() - startTime),
-            method: everUsedTimer ? 'timer' : 'raf',
-          };
-        }
-
-        // Compute live safe point & fresh metadata with scrolling disabled
-        const finalCoords = extractElementLocationDetails(el, false);
-        return {
-          ...finalCoords,
-          success: true,
-          actionable: true,
-          notFound: false,
-          stableFrames,
-          durationMs: Math.round(performance.now() - startTime),
-          method: everUsedTimer ? 'timer' : 'raf',
-        };
+    const clearScheduled = () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
       }
-    } else {
-      stableFrames = 0;
-    }
+      rafId = null;
+      if (timerId !== null) clearTimeout(timerId);
+      timerId = null;
+    };
 
-    prevRect = currRect;
+    const finish = (result: ActionableResult): ActionableResult => {
+      if (done && settledResult) return settledResult;
+      done = true;
+      clearScheduled();
+      settledResult = result;
+      resolve(result);
+      return result;
+    };
 
-    if (performance.now() - startTime >= timeoutMs) {
-      return {
+    const scheduleNext = () => {
+      if (done) return;
+      const isDocHidden = typeof document !== 'undefined' && document.hidden;
+      const hasRaf = typeof requestAnimationFrame === 'function';
+      if (isDocHidden || !hasRaf) {
+        timerId = setTimeout(() => step('timer'), 16);
+        return;
+      }
+      rafId = requestAnimationFrame(() => step('raf'));
+      timerId = setTimeout(() => step('timer'), 50);
+    };
+
+    const step = (tickMethod: 'raf' | 'timer'): ActionableResult | undefined => {
+      if (done) return settledResult;
+      clearScheduled();
+      lastSampleAt = performance.now();
+      if (tickMethod === 'timer') everUsedTimer = true;
+
+      // Re-verify actionable state immediately after tick
+      blockReason = getActionableBlockReason(el, action);
+      if (blockReason) {
+        return finish({
+          ...initialCoords,
+          success: false,
+          actionable: false,
+          notFound: false,
+          reason: blockReason,
+          error: `Element [${index}] became non-actionable (${blockReason}) during stability wait`,
+          durationMs: Math.round(lastSampleAt - startTime),
+          method: everUsedTimer ? 'timer' : 'raf',
+        });
+      }
+
+      const currRect = el.getBoundingClientRect();
+      const dx = Math.abs(currRect.left - prevRect.left);
+      const dy = Math.abs(currRect.top - prevRect.top);
+      const dw = Math.abs(currRect.width - prevRect.width);
+      const dh = Math.abs(currRect.height - prevRect.height);
+
+      if (
+        dx <= STABILITY_THRESHOLD &&
+        dy <= STABILITY_THRESHOLD &&
+        dw <= STABILITY_THRESHOLD &&
+        dh <= STABILITY_THRESHOLD
+      ) {
+        stableFrames++;
+        if (stableFrames >= 2) {
+          // Final check before success return
+          blockReason = getActionableBlockReason(el, action);
+          if (blockReason) {
+            return finish({
+              ...initialCoords,
+              success: false,
+              actionable: false,
+              notFound: false,
+              reason: blockReason,
+              error: `Element [${index}] became non-actionable (${blockReason}) during stability wait`,
+              durationMs: Math.round(lastSampleAt - startTime),
+              method: everUsedTimer ? 'timer' : 'raf',
+            });
+          }
+
+          // Compute live safe point & fresh metadata with scrolling disabled
+          const finalCoords = extractElementLocationDetails(el, false);
+          return finish({
+            ...finalCoords,
+            success: true,
+            actionable: true,
+            notFound: false,
+            stableFrames,
+            durationMs: Math.round(lastSampleAt - startTime),
+            method: everUsedTimer ? 'timer' : 'raf',
+          });
+        }
+      } else {
+        stableFrames = 0;
+      }
+
+      prevRect = currRect;
+
+      if (lastSampleAt - startTime >= timeoutMs) {
+        return finish({
+          ...initialCoords,
+          success: false,
+          actionable: false,
+          notFound: false,
+          reason: 'unstable',
+          error: `Element [${index}] geometry did not stabilize within ${timeoutMs}ms (dx=${dx.toFixed(2)}, dy=${dy.toFixed(2)})`,
+          durationMs: Math.round(lastSampleAt - startTime),
+          method: everUsedTimer ? 'timer' : 'raf',
+        });
+      }
+
+      scheduleNext();
+      return undefined;
+    };
+
+    // Exposed on the returned promise so the unthrottled service-worker poller
+    // advances frame-spaced stability checks when Chrome pauses rAF and clamps
+    // timers in background/occluded tabs (including with focus emulation enabled).
+    pollFn = (): ActionableResult | undefined => {
+      if (done) return settledResult;
+      const now = performance.now();
+      if (now - startTime >= timeoutMs) return step('timer');
+      if (now - lastSampleAt < POLL_MIN_INTERVAL_MS) return undefined;
+      return step('timer');
+    };
+    cancelFn = () => {
+      if (done) return;
+      finish({
         ...initialCoords,
         success: false,
         actionable: false,
         notFound: false,
         reason: 'unstable',
-        error: `Element [${index}] geometry did not stabilize within ${timeoutMs}ms (dx=${dx.toFixed(2)}, dy=${dy.toFixed(2)})`,
+        error: `Element [${index}] stability wait cancelled`,
         durationMs: Math.round(performance.now() - startTime),
         method: everUsedTimer ? 'timer' : 'raf',
-      };
-    }
-  }
+      });
+    };
+
+    scheduleNext();
+  });
+
+  const hookedPromise = promise as unknown as Record<symbol, unknown>;
+  hookedPromise[Symbol.for('__mcp_inpage_poll__')] = pollFn;
+  hookedPromise[Symbol.for('__mcp_inpage_cancel__')] = cancelFn;
+  return promise;
 }
 
 /**

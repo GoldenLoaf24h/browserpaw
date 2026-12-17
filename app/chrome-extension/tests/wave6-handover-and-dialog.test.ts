@@ -209,6 +209,66 @@ describe('Wave 6: fast compensating release and dialog-aware mouse movement', ()
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ type: 'mouseMoved', x: 200, y: 300 });
   });
+
+  it.each([
+    { label: 'unfocused window', win: { id: 1, focused: false, state: 'normal' } },
+    { label: 'minimized window', win: { id: 1, focused: true, state: 'minimized' } },
+  ])('treats active tab in $label as background for mouseMoved', async ({ win }) => {
+    (globalThis as any).chrome = {
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id, active: true, windowId: win.id })),
+      },
+      windows: {
+        get: vi.fn(async () => win),
+      },
+    };
+    vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(undefined);
+    const sent: Array<Record<string, unknown>> = [];
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(
+      async (_tabId, _method, params) => {
+        sent.push(params as Record<string, unknown>);
+        return {};
+      },
+    );
+
+    await dispatchMouseMovement(78, 200, 300, 0, false);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'mouseMoved', x: 200, y: 300 });
+  });
+
+  it('skips mouseMoved on background tabs when skipWhenBackground is enabled and still checks dialogs', async () => {
+    (globalThis as any).chrome = {
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id, active: false, windowId: 1 })),
+      },
+    };
+    const dialogSpy = vi.spyOn(cdpSessionManager, 'getPendingDialog').mockReturnValue(undefined);
+    const sent: Array<Record<string, unknown>> = [];
+    vi.spyOn(cdpSessionManager, 'sendCommand').mockImplementation(
+      async (_tabId, _method, params) => {
+        sent.push(params as Record<string, unknown>);
+        return {};
+      },
+    );
+
+    await dispatchMouseMovement(78, 200, 300, 0, false, undefined, { skipWhenBackground: true });
+    await dispatchMouseMovement(78, 200, 300, 0, true, undefined, { skipWhenBackground: true });
+    expect(sent).toHaveLength(0);
+
+    const dialog = {
+      dialogId: 'dialog-78-1',
+      type: 'alert',
+      message: 'Blocked',
+      defaultPrompt: '',
+    };
+    dialogSpy.mockReturnValue(dialog);
+    const err = await dispatchMouseMovement(78, 200, 300, 0, false, undefined, {
+      skipWhenBackground: true,
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(DialogOpenedError);
+    expect((err as DialogOpenedError).dispatchStage).toBe('before');
+    expect(sent).toHaveLength(0);
+  });
 });
 
 describe('Wave 6: dialog zero-block finalization in batchActionsTool and interactIndexTool', () => {

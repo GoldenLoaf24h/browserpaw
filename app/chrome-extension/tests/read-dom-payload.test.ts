@@ -353,6 +353,7 @@ describe('chrome_read_dom payload shape', () => {
         title: 'X',
       });
 
+      const attachedSpy = vi.spyOn(cdpSessionManager, 'isAttached').mockReturnValue(true);
       const cdpSpy = vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({
         nodes: [
           {
@@ -393,6 +394,7 @@ describe('chrome_read_dom payload shape', () => {
       expect(input4.value).toBeUndefined();
 
       cdpSpy.mockRestore();
+      attachedSpy.mockRestore();
       spy.mockRestore();
     });
   });

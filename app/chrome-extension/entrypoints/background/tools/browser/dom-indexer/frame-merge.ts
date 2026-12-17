@@ -45,25 +45,36 @@ export function roundRobinUniqueByFrame<T>(
   limit = Number.POSITIVE_INFINITY,
 ): T[] {
   const seen = new Set<string | number>();
-  const ordered: T[] = [];
+  const byPriority = new Map<number, T[]>();
+  const active = buckets.filter((bucket) => bucket.items.length);
   let offset = 0;
 
-  while (true) {
-    let progressed = false;
-    for (const bucket of buckets) {
+  while (active.length) {
+    let remaining = 0;
+    for (const bucket of active) {
       const item = bucket.items[offset];
+      if (offset + 1 < bucket.items.length) active[remaining++] = bucket;
       if (item === undefined) continue;
-      progressed = true;
       const key = keyOf(item);
       if (seen.has(key)) continue;
       seen.add(key);
-      ordered.push(item);
+      const priority = priorityOf(item);
+      const group = byPriority.get(priority);
+      if (group) group.push(item);
+      else byPriority.set(priority, [item]);
     }
-    if (!progressed) break;
+    active.length = remaining;
     offset++;
   }
 
-  return ordered.sort((a, b) => priorityOf(b) - priorityOf(a)).slice(0, limit);
+  const ordered: T[] = [];
+  for (const priority of [...byPriority.keys()].sort((left, right) => right - left)) {
+    for (const item of byPriority.get(priority)!) {
+      if (ordered.length >= limit) return ordered;
+      ordered.push(item);
+    }
+  }
+  return ordered;
 }
 
 export function mergeStandardFrames(
@@ -125,6 +136,7 @@ export function mergeStandardFrames(
       );
     }
     mergedData.elementCount += subData.elementCount;
+    mergedData.interactiveCount += subData.interactiveCount ?? 0;
 
     if (typeof subData.virtualizedCount === 'number' && subData.virtualizedCount > 0) {
       mergedData.virtualizedCount = (mergedData.virtualizedCount || 0) + subData.virtualizedCount;

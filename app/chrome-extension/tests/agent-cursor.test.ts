@@ -534,4 +534,29 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     expect(resolved).toBe(true);
     await waitPromise;
   });
+
+  it('does not block waiting for arrival when the tab window is unfocused or minimized', async () => {
+    const sent: any[] = [];
+    (globalThis as any).chrome = {
+      runtime: { onMessage: { addListener: vi.fn() } },
+      tabs: {
+        get: vi.fn().mockResolvedValue({ id: 502, active: true, windowId: 7 }),
+        sendMessage: vi.fn().mockImplementation(async (_tabId, msg) => {
+          sent.push(msg);
+          return { ok: true };
+        }),
+      },
+      windows: {
+        get: vi.fn().mockResolvedValue({ id: 7, focused: false, state: 'minimized' }),
+      },
+    };
+
+    const start = Date.now();
+    await animateAgentCursor(502, 220, 310, { waitForArrival: true, timeoutMs: 350 });
+    const elapsed = Date.now() - start;
+
+    expect(elapsed).toBeLessThan(150);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].type).toBe('AGENT_CURSOR_MOVE');
+  });
 });

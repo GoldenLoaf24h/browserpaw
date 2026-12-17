@@ -1,5 +1,6 @@
+import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
-import { raceCdp } from '@/utils/race-cdp';
+import { DialogOpenedError, raceCdp } from '@/utils/race-cdp';
 
 /**
  * Track last known cursor position per tab for smooth humanized trajectories
@@ -36,11 +37,30 @@ export function recordMousePosition(tabId: number, position: { x: number; y: num
 export async function isTabActiveForMotion(tabId: number): Promise<boolean> {
   try {
     const tab = await chrome.tabs?.get?.(tabId);
-    if (tab && typeof tab.active === 'boolean') {
-      return tab.active;
+    if (!tab) return true;
+    if (typeof tab.active === 'boolean' && !tab.active) {
+      return false;
+    }
+    if (typeof tab.windowId === 'number' && typeof chrome.windows?.get === 'function') {
+      try {
+        const win = await chrome.windows.get(tab.windowId);
+        if (win && (win.focused === false || win.state === 'minimized')) {
+          return false;
+        }
+      } catch {}
     }
   } catch {}
   return true;
+}
+
+export interface DispatchMouseMovementOptions {
+  /**
+   * Skip dispatching `mouseMoved` when the tab is backgrounded or its window is
+   * unfocused/minimized. Safe when the caller immediately sends `mousePressed`
+   * at the same coordinates; leave false for `hover`, where `mouseMoved` is the
+   * action itself.
+   */
+  skipWhenBackground?: boolean;
 }
 
 /**
@@ -54,10 +74,19 @@ export async function dispatchMouseMovement(
   modifierMask: number,
   humanize = false,
   onDispatched?: () => void,
+  options?: DispatchMouseMovementOptions,
 ): Promise<void> {
   const tabActive = await isTabActiveForMotion(tabId);
 
   if (!tabActive) {
+    if (options?.skipWhenBackground) {
+      const pending = cdpSessionManager.getPendingDialog(tabId);
+      if (pending) {
+        throw new DialogOpenedError(pending, 'before');
+      }
+      lastMousePosMap.set(tabId, { x: targetX, y: targetY });
+      return;
+    }
     // Background tab: Chromium throttles mouseMoved to ~1Hz, so dispatching a
     // multi-point trajectory adds seconds of latency. A single direct point at
     // the target is enough to keep the pointer state coherent.

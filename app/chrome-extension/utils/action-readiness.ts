@@ -283,9 +283,12 @@ export async function waitForReadiness(
       mutations: number;
       durationMs: number;
       timedOut: boolean;
-    }>({ tabId, frameIds: [0] }, 'inPageWaitForMutationStability', [
-      { quietMs, maxWaitMs: remainingStableBudget },
-    ]);
+    }>(
+      { tabId, frameIds: [0] },
+      'inPageWaitForMutationStability',
+      [{ quietMs, maxWaitMs: remainingStableBudget }],
+      remainingStableBudget + 300,
+    );
     throwIfDialogPending(tabId);
     const res = results?.[0]?.result;
     if (!res || typeof res.settled !== 'boolean') {

@@ -90,6 +90,45 @@ class StateHasher {
 
 const EMPTY_ELEMENT_SET: ReadonlySet<Element> = new Set<Element>();
 
+const AGENT_OVERLAY_SYMBOL = Symbol.for('__browserpaw_agent_overlay__');
+const AGENT_FAVICON_LINKS_SYMBOL = Symbol.for('__browserpaw_agent_favicon_links__');
+const AGENT_FAVICON_ORIGINALS_SYMBOL = Symbol.for('__browserpaw_agent_favicon_originals__');
+
+export function isIgnoredAgentNode(node: Node): boolean {
+  // The cursor supplies its actual closed-shadow node in this extension's isolated world.
+  const overlay = (globalThis as any)[AGENT_OVERLAY_SYMBOL] as Element | undefined;
+  return Boolean(overlay?.contains(node));
+}
+
+export function isIgnoredAgentMutation(record: MutationRecord): boolean {
+  if (isIgnoredAgentNode(record.target)) return true;
+  if (record.type === 'childList') {
+    const injected = (globalThis as any)[AGENT_FAVICON_LINKS_SYMBOL] as WeakSet<Node> | undefined;
+    if (!injected || record.addedNodes.length + record.removedNodes.length === 0) return false;
+    for (let index = 0; index < record.addedNodes.length; index++) {
+      if (!injected.has(record.addedNodes[index])) return false;
+    }
+    for (let index = 0; index < record.removedNodes.length; index++) {
+      if (!injected.has(record.removedNodes[index])) return false;
+    }
+    return true;
+  }
+  if (record.type === 'attributes') {
+    const originals = (globalThis as any)[AGENT_FAVICON_ORIGINALS_SYMBOL] as
+      WeakSet<Node> | undefined;
+    if (!originals?.has(record.target)) return false;
+    const attr = record.attributeName;
+    if (attr === 'data-browserpaw-original-favicon' || attr === 'data-browserpaw-original-rel') {
+      return true;
+    }
+    if (attr === 'rel') {
+      const rel = (record.target as HTMLLinkElement).rel || '';
+      return !/\bstylesheet\b/i.test(rel);
+    }
+  }
+  return false;
+}
+
 function queryPseudoSet(root: Root, selector: string): ReadonlySet<Element> | null {
   try {
     const list = root.querySelectorAll(selector);
@@ -131,7 +170,7 @@ export class DocumentObservationCache {
       ':autofill',
     ].filter((selector) => doc.defaultView?.CSS?.supports?.(`selector(${selector})`));
     this.observer = new MutationObserver((records) => {
-      if (records.some((record) => !this.ignored(record.target))) {
+      if (records.some((record) => !isIgnoredAgentMutation(record))) {
         this.dirty = true;
         this.entry = undefined;
       }
@@ -139,14 +178,11 @@ export class DocumentObservationCache {
   }
 
   private ignored(node: Node): boolean {
-    // The cursor supplies its actual closed-shadow node in this extension's isolated world.
-    const overlay = (globalThis as any)[Symbol.for('__browserpaw_agent_overlay__')] as
-      Element | undefined;
-    return Boolean(overlay?.contains(node));
+    return isIgnoredAgentNode(node);
   }
 
   private changed(): boolean {
-    return this.observer.takeRecords().some((record) => !this.ignored(record.target));
+    return this.observer.takeRecords().some((record) => !isIgnoredAgentMutation(record));
   }
 
   dispose(): void {

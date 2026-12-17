@@ -660,5 +660,43 @@ describe('inPageWaitForActionable pre-flight & stability watchdog', () => {
       expect(result.success).toBe(true);
       expect(result.actionable).toBe(true);
     });
+
+    it('settles via external poll hook when rAF and setTimeout are throttled, respecting minimum frame spacing', async () => {
+      const button = document.createElement('button');
+      button.textContent = 'Throttled Target';
+      attachBox(button, 100, 36, 40, 60);
+      document.body.append(button);
+
+      let now = 100;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      vi.spyOn(globalThis, 'setTimeout').mockImplementation((() => 999) as any);
+      vi.spyOn(globalThis, 'clearTimeout').mockImplementation((() => {}) as any);
+      if (typeof globalThis.requestAnimationFrame === 'function') {
+        vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 888);
+        vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+      }
+
+      const idx = indexElement(button);
+      const pending = inPageWaitForActionable(idx, 'click', 500);
+      const poll = (pending as any)[Symbol.for('__mcp_inpage_poll__')] as () => any;
+      expect(typeof poll).toBe('function');
+
+      now = 105;
+      expect(poll()).toBeUndefined();
+      now = 120;
+      expect(poll()).toBeUndefined();
+      now = 130;
+      expect(poll()).toBeUndefined();
+      now = 140;
+      const polled = poll();
+      expect(polled).toMatchObject({
+        success: true,
+        actionable: true,
+        stableFrames: 2,
+        method: 'timer',
+      });
+      const resolved = await pending;
+      expect(resolved).toEqual(polled);
+    });
   });
 });

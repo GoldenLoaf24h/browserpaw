@@ -24,6 +24,7 @@ import { fuseAccessibilityTreeIntoElements, needsAxFusion } from './read-dom-ax'
 import type { ReadDOMParams } from './read-dom';
 
 const axFusionReuseCache = new Map<number, { key: string; nodes: any[] }>();
+const AX_FUSION_MAX_DOCUMENT_NODES = 500;
 if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved?.addListener) {
   try {
     chrome.tabs.onRemoved.addListener((closedTabId: number) => {
@@ -140,18 +141,25 @@ export async function readStandardDOM(
   let totalCandidates = 0;
   let omittedCandidates = 0;
   let occlusionBudgetExhausted = false;
+  let documentNodeCount = 0;
   for (const frame of results) {
     if (frame.error || !frame.result || frame.result.isErrorPage) continue;
     totalCandidates += frame.result.totalCandidates ?? frame.result.elementCount;
     omittedCandidates += frame.result.omittedCandidates ?? 0;
     occlusionBudgetExhausted ||= frame.result.occlusionBudgetExhausted === true;
+    documentNodeCount += frame.result.documentNodeCount ?? 0;
   }
 
-  // Dual-track CDP Accessibility Tree alignment & fusion (Task B5)
+  // Dual-track CDP Accessibility Tree alignment & fusion (Task B5).
+  // Reuse an already-attached CDP session only on bounded documents; never
+  // force-attach the debugger or serialize multi-thousand-node full AX trees
+  // (which cost hundreds of ms even for scoped/delta observations).
   if (
     tab.id &&
     !omittedCandidates &&
     !occlusionBudgetExhausted &&
+    documentNodeCount <= AX_FUSION_MAX_DOCUMENT_NODES &&
+    cdpSessionManager.isAttached(tab.id) &&
     needsAxFusion(mergedData.indexedElements, mergedData.indexMap)
   ) {
     try {

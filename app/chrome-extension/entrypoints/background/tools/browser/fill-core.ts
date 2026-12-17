@@ -16,7 +16,7 @@ import {
 import { projectFramePoint } from '@/utils/frame-coordinates';
 import type { ActionReceipt } from '@/utils/action-receipt';
 import { computeHumanizedPoints } from '@/utils/mouse-trajectory';
-import { isTabActiveForMotion } from './interact-mouse';
+import { isTabActiveForMotion, recordMousePosition } from './interact-mouse';
 import { resolveTargetLocation } from './unified-locator';
 import { sessionTabAffinity, type TabHandoverInfo } from '@/utils/session-tab-affinity';
 import { formatErrorForAgent } from 'chrome-mcp-shared';
@@ -1066,11 +1066,7 @@ async function runPhysicalFill(
         // direct point to avoid multi-second latency.
         const tabActive = await isTabActiveForMotion(tabId);
         if (!tabActive) {
-          await raceInput(tabId, 'Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x: Math.round(targetX!),
-            y: Math.round(targetY!),
-          });
+          recordMousePosition(tabId, { x: targetX!, y: targetY! });
         } else {
           const startX = Math.max(0, targetX! - (15 + Math.floor(Math.random() * 15)));
           const startY = Math.max(0, targetY! - (10 + Math.floor(Math.random() * 12)));

@@ -259,6 +259,7 @@ describe('W8 DOM Representation & Robustness (FUNC04 - FUNC07)', () => {
       );
 
       // Mock CDP sendCommand to return AX tree that turns div into a button
+      vi.spyOn(cdpSessionManager, 'isAttached').mockReturnValue(true);
       vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValue({
         nodes: [
           {

@@ -2,6 +2,7 @@ import { describeAssetSource } from './asset-source';
 import { getFrameViewportOffset } from './frame-offset';
 import { findIndexedElement } from './index-state';
 import { describeHitTarget, interceptingElementAtPoint } from './pointer-reachability';
+import { isIgnoredAgentMutation } from '@/utils/document-observation-cache';
 
 export async function inPageGetAssetImage(assetIndex: number): Promise<{
   success: boolean;
@@ -377,9 +378,14 @@ export function inPageWaitForMutationStability(options?: {
   const quietMs = Math.max(20, requestedQuiet);
   const maxWaitMs = Math.max(quietMs, requestedMax);
 
-  return new Promise<InPageMutationStabilityResult>((resolve) => {
+  let pollFn: (() => InPageMutationStabilityResult | undefined) | undefined;
+  let cancelFn: (() => void) | undefined;
+
+  const promise = new Promise<InPageMutationStabilityResult>((resolve) => {
     let mutations = 0;
     let done = false;
+    let settledResult: InPageMutationStabilityResult | undefined;
+    let lastMutationAt = start;
     let quietTimer: any = null;
     let maxTimer: any = null;
     let observer: MutationObserver | null = null;
@@ -401,16 +407,43 @@ export function inPageWaitForMutationStability(options?: {
       }
     };
 
-    const finish = (settled: boolean, timedOut: boolean) => {
-      if (done) return;
+    const finish = (settled: boolean, timedOut: boolean): InPageMutationStabilityResult => {
+      if (done && settledResult) return settledResult;
       done = true;
       cleanup();
-      resolve({ settled, mutations, durationMs: Date.now() - start, timedOut });
+      settledResult = { settled, mutations, durationMs: Date.now() - start, timedOut };
+      resolve(settledResult);
+      return settledResult;
+    };
+
+    const recordMutations = (records: MutationRecord[]): boolean => {
+      let relevant = 0;
+      for (let index = 0; index < records.length; index++) {
+        if (!isIgnoredAgentMutation(records[index])) relevant++;
+      }
+      if (relevant === 0) return false;
+      mutations += relevant;
+      lastMutationAt = Date.now();
+      return true;
     };
 
     const armQuiet = () => {
       if (quietTimer) clearTimeout(quietTimer);
       quietTimer = setTimeout(() => finish(true, false), quietMs);
+    };
+
+    // Exposed on the returned promise so the unthrottled service-worker poller
+    // can settle background tabs on schedule even when Chrome clamps page timers to >= 1s.
+    pollFn = (): InPageMutationStabilityResult | undefined => {
+      if (done) return settledResult;
+      if (observer) recordMutations(observer.takeRecords());
+      const now = Date.now();
+      if (now - lastMutationAt >= quietMs) return finish(true, false);
+      if (now - start >= maxWaitMs) return finish(false, true);
+      return undefined;
+    };
+    cancelFn = () => {
+      if (!done) finish(false, true);
     };
 
     maxTimer = setTimeout(() => finish(false, true), maxWaitMs);
@@ -423,7 +456,7 @@ export function inPageWaitForMutationStability(options?: {
       }
       observer = new MutationObserver((records) => {
         if (done) return;
-        mutations += records.length;
+        if (!recordMutations(records)) return;
         armQuiet();
       });
       observer.observe(root, {
@@ -447,4 +480,8 @@ export function inPageWaitForMutationStability(options?: {
       finish(true, false);
     }
   });
+
+  (promise as any)[Symbol.for('__mcp_inpage_poll__')] = pollFn;
+  (promise as any)[Symbol.for('__mcp_inpage_cancel__')] = cancelFn;
+  return promise;
 }

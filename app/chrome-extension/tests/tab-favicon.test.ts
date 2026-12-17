@@ -189,5 +189,30 @@ describe('TabFaviconManager (Glowing Agent Favicon & Clean Restoration)', () => 
     // Browser fires onUpdated when the injected SVG link changes the tab favicon
     updatedListener?.(99, { favIconUrl: AGENT_FAVICON_DATA_URL });
     expect(manager.getOriginalFavicon(99)).toBeNull();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(executedScriptArgs.length).toBe(1);
+  });
+
+  it('deduplicates repeated activation on the same document and re-applies after reload', async () => {
+    document.head.innerHTML = '<link rel="icon" href="https://example.com/favicon.ico">';
+    (chrome.scripting.executeScript as any).mockImplementation(async (opts: any) => {
+      executedScriptArgs.push(opts);
+      opts.func(...opts.args);
+      return [{ result: true }];
+    });
+
+    try {
+      await Promise.all([manager.setAgentFavicon(12), manager.setAgentFavicon(12)]);
+      await manager.setAgentFavicon(12);
+      expect(executedScriptArgs.length).toBe(1);
+      expect(executedScriptArgs[0].injectImmediately).toBe(true);
+
+      updatedListener?.(12, { status: 'loading' });
+      updatedListener?.(12, { status: 'complete' });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(executedScriptArgs.length).toBe(2);
+    } finally {
+      document.head.innerHTML = '';
+    }
   });
 });

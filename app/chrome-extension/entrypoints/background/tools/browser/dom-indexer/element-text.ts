@@ -9,7 +9,7 @@ import {
   getShadowRoot,
   isCustomElement,
 } from './composed-dom';
-import { querySelectorDeep } from './deep-query';
+import { querySelectorAllDeep } from './deep-query';
 import { type DomQueryCache } from './dom-cache';
 
 export function extractCleanElementText(
@@ -96,38 +96,24 @@ export function extractCleanElementText(
             text = ariaDesc;
           } else if (el.childElementCount > 0 || getShadowRoot(el)) {
             // 3. Inner accessible children ([role="img"][aria-label], [aria-label], SVG titles)
-            // Lazy short-circuit avoids running 5 full deep queries on empty/void elements.
             try {
-              const innerRoleImg = querySelectorDeep('[role="img"][aria-label]', el)
-                ?.getAttribute('aria-label')
-                ?.trim();
-              if (innerRoleImg) {
-                text = innerRoleImg;
-              } else {
-                const svgAria = querySelectorDeep('svg[aria-label]', el)
+              const candidates = querySelectorAllDeep('[aria-label], title, desc, use', el);
+              const label = (selector: string) =>
+                candidates
+                  .find((node) => node.matches(selector) && node.getAttribute('aria-label')?.trim())
                   ?.getAttribute('aria-label')
                   ?.trim();
-                if (svgAria) {
-                  text = svgAria;
-                } else {
-                  const svgTitle = querySelectorDeep(
-                    'svg title, svg desc',
-                    el,
-                  )?.textContent?.trim();
-                  if (svgTitle) {
-                    text = svgTitle;
-                  } else {
-                    const anyInnerAria = querySelectorDeep('[aria-label]', el)
-                      ?.getAttribute('aria-label')
-                      ?.trim();
-                    if (anyInnerAria) {
-                      text = anyInnerAria;
-                    } else {
-                      text = getReferencedSvgName(querySelectorDeep('svg use', el), domCache);
-                    }
-                  }
-                }
-              }
+              text =
+                label('[role="img"]') ||
+                label('svg') ||
+                candidates
+                  .find((node) => node.matches('svg title, svg desc') && node.textContent?.trim())
+                  ?.textContent?.trim() ||
+                label('[aria-label]') ||
+                getReferencedSvgName(
+                  candidates.find((node) => node.matches('svg use')) ?? null,
+                  domCache,
+                );
             } catch {}
           }
         }

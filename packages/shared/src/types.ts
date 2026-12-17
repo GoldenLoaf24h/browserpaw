@@ -151,6 +151,8 @@ export interface PrunedDOMTreeResult {
   totalCandidates?: number;
   omittedCandidates?: number;
   occlusionBudgetExhausted?: boolean;
+  /** Approximate total DOM nodes in the observed frame, used to bound full-tree CDP AX fusion. */
+  documentNodeCount?: number;
   interactiveCount: number;
   compressionRatio: number;
   indexMap: Record<

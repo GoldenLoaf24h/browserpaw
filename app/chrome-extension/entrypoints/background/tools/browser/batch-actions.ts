@@ -69,7 +69,7 @@ import {
   makeInteractionOutcome,
 } from '@/utils/interaction-outcome';
 import { pressBatchKey } from './batch-key-actions';
-import { isTabActiveForMotion } from './interact-mouse';
+import { isTabActiveForMotion, recordMousePosition } from './interact-mouse';
 import { scrubUrl } from '@/utils/url-sanitizer';
 import {
   captureRecordedLocator,
@@ -783,12 +783,16 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                     };
                     const tabActive = await isTabActiveForMotion(tabId);
                     if (!tabActive) {
-                      await raceCdpBatch(tabId, 'Input.dispatchMouseEvent', {
-                        type: 'mouseMoved',
-                        x: Math.round(targetX),
-                        y: Math.round(targetY),
-                      });
-                      noteHoverMovement();
+                      if (item.type === 'hover') {
+                        await raceCdpBatch(tabId, 'Input.dispatchMouseEvent', {
+                          type: 'mouseMoved',
+                          x: Math.round(targetX),
+                          y: Math.round(targetY),
+                        });
+                        noteHoverMovement();
+                      } else {
+                        recordMousePosition(tabId, { x: targetX, y: targetY });
+                      }
                     } else {
                       const startX = Math.max(0, targetX - (15 + Math.floor(Math.random() * 15)));
                       const startY = Math.max(0, targetY - (10 + Math.floor(Math.random() * 12)));

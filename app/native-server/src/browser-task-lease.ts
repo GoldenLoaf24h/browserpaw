@@ -695,11 +695,17 @@ export class BrowserTaskLease extends BrowserTaskDomain {
         task: BrowserTaskInventory;
       };
       try {
-        let inventory = await this.readInventory(sessionId, signal);
+        const openScope = this.taskInventoryScope(task, {
+          extraTabIds: [tabId],
+          includeRelated: false,
+        });
+        const readOpenInventory = (sid?: string, sig?: AbortSignal) =>
+          this.readInventory(sid, sig, openScope);
+        let inventory = await readOpenInventory(sessionId, signal);
         let observed = inventory.tabs.find((tab) => tab.tabId === tabId);
         if (isInitialOpenNavigationPending(observed)) {
           inventory = await waitForInitialOpenNavigation(
-            this.readInventory,
+            readOpenInventory,
             tabId,
             inventory,
             sessionId,

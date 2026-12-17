@@ -1042,6 +1042,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                       // as not_dispatched.
                       if (action === 'hover') actionDispatched = true;
                     },
+                    { skipWhenBackground: action !== 'hover' },
                   );
                 } catch (movementErr) {
                   // An unacknowledged movement may still land. Treat it as

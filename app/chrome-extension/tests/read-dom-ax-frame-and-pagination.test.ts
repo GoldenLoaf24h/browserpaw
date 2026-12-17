@@ -26,6 +26,7 @@ async function runReadDom(
   const pageSpy = vi
     .spyOn(engine, 'executeInPage')
     .mockResolvedValue([{ frameId: 0, result: { ...sample } }] as any);
+  const attachedSpy = vi.spyOn(cdpSessionManager, 'isAttached').mockReturnValue(true);
   const cdpSpy = vi
     .spyOn(cdpSessionManager, 'sendCommand')
     .mockResolvedValue({ nodes: axNodes } as any);
@@ -37,6 +38,7 @@ async function runReadDom(
 
   const res = await mod.readDOMTool.execute(args as any);
   pageSpy.mockRestore();
+  attachedSpy.mockRestore();
   cdpSpy.mockRestore();
   return JSON.parse(res.content[0].text as string);
 }
@@ -144,6 +146,87 @@ describe('chrome_read_dom AX fusion frame identity', () => {
     const payload = await runReadDom({ includeDetails: true }, sample, axNodes);
     expect(payload.indexedElements[0].role).toBe('button');
     expect(payload.indexedElements[0].isInteractive).toBe(true);
+  });
+
+  it('does not force-attach CDP for AX fusion when no debugger session is attached', async () => {
+    const mod = await import('../entrypoints/background/tools/browser/read-dom');
+    const engine = await import('../entrypoints/background/tools/browser/in-page-engine');
+    const { cdpSessionManager } = await import('../utils/cdp-session-manager');
+    const sample = buildSample({
+      treeString: '[1] div "Only Here"',
+      elementCount: 1,
+      interactiveCount: 0,
+      indexMap: { 1: { selector: 'div', tagName: 'div' } },
+      indexedElements: [
+        {
+          index: 1,
+          tagName: 'div',
+          text: 'Only Here',
+          attributes: {},
+          rect: { x: 0, y: 0, width: 10, height: 10 },
+          isInteractive: false,
+        },
+      ],
+    });
+    const pageSpy = vi
+      .spyOn(engine, 'executeInPage')
+      .mockResolvedValue([{ frameId: 0, result: sample }] as any);
+    const attachedSpy = vi.spyOn(cdpSessionManager, 'isAttached').mockReturnValue(false);
+    const cdpSpy = vi.spyOn(cdpSessionManager, 'sendCommand');
+    (mod.readDOMTool as any).resolveAffinityTab = async () => ({
+      id: 1,
+      url: 'https://x.test',
+      title: 'X',
+    });
+
+    const res = await mod.readDOMTool.execute({ includeDetails: true } as any);
+    pageSpy.mockRestore();
+    attachedSpy.mockRestore();
+    expect(cdpSpy).not.toHaveBeenCalled();
+    cdpSpy.mockRestore();
+    const payload = JSON.parse(res.content[0].text as string);
+    expect(payload.indexedElements[0].role).toBeUndefined();
+  });
+
+  it('skips full-tree CDP AX fusion on large documents even when CDP is attached', async () => {
+    const mod = await import('../entrypoints/background/tools/browser/read-dom');
+    const engine = await import('../entrypoints/background/tools/browser/in-page-engine');
+    const { cdpSessionManager } = await import('../utils/cdp-session-manager');
+    const sample = buildSample({
+      treeString: '[1] span "JavaScript"',
+      elementCount: 1,
+      interactiveCount: 0,
+      documentNodeCount: 2500,
+      indexMap: { 1: { selector: 'span', tagName: 'span' } },
+      indexedElements: [
+        {
+          index: 1,
+          tagName: 'span',
+          text: 'JavaScript',
+          attributes: {},
+          rect: { x: 0, y: 0, width: 10, height: 10 },
+          isInteractive: false,
+        },
+      ],
+    });
+    const pageSpy = vi
+      .spyOn(engine, 'executeInPage')
+      .mockResolvedValue([{ frameId: 0, result: sample }] as any);
+    const attachedSpy = vi.spyOn(cdpSessionManager, 'isAttached').mockReturnValue(true);
+    const cdpSpy = vi.spyOn(cdpSessionManager, 'sendCommand');
+    (mod.readDOMTool as any).resolveAffinityTab = async () => ({
+      id: 1,
+      url: 'https://en.wikipedia.org/wiki/JavaScript',
+      title: 'JavaScript',
+    });
+
+    const res = await mod.readDOMTool.execute({ includeDetails: true } as any);
+    pageSpy.mockRestore();
+    attachedSpy.mockRestore();
+    expect(cdpSpy).not.toHaveBeenCalled();
+    cdpSpy.mockRestore();
+    const payload = JSON.parse(res.content[0].text as string);
+    expect(payload.indexedElements[0].role).toBeUndefined();
   });
 });
 
