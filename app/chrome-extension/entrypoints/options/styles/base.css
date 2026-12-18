@@ -191,10 +191,100 @@ fieldset {
   border: 1px solid var(--line);
   border-radius: var(--r-card);
   background: var(--surface-raised);
-  box-shadow: inset 0 1px 0 var(--specular-line);
+  box-shadow:
+    inset 0 1px 0 var(--specular-line),
+    var(--shadow-card);
   transition:
     background-color var(--duration-quick) var(--ease-smooth-out),
-    border-color var(--duration-quick) var(--ease-smooth-out);
+    border-color var(--duration-quick) var(--ease-smooth-out),
+    box-shadow var(--duration-fast) var(--ease-smooth-out);
+}
+
+/* Number pop-in utility (transitions.dev number-pop-in) */
+@keyframes bp-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.pop-in-text {
+  display: inline-flex;
+  align-items: baseline;
+  animation: bp-pop-in 320ms var(--ease-smooth-out) both;
+}
+
+/* Learn More Hover (transitions.dev learn-more-hover: symmetric 350ms, 2px shift, 8deg spread) */
+.learn-hover-btn {
+  --learn-shift: 2px;
+  --learn-spread: 8deg;
+}
+
+.learn-hover-btn .learn-arrow {
+  display: inline-flex;
+  align-items: center;
+  transition: transform 350ms var(--ease-smooth-out);
+}
+
+.learn-hover-btn .learn-arrow-shaft,
+.learn-hover-btn .learn-arrow-top,
+.learn-hover-btn .learn-arrow-bottom {
+  transition: transform 350ms var(--ease-smooth-out);
+  transform-box: fill-box;
+  transform-origin: right center;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .learn-hover-btn:hover:not(:disabled) .learn-arrow {
+    transform: translateX(var(--learn-shift));
+  }
+  .learn-hover-btn:hover:not(:disabled) .learn-arrow-top {
+    transform: rotate(calc(var(--learn-spread) * -1));
+  }
+  .learn-hover-btn:hover:not(:disabled) .learn-arrow-bottom {
+    transform: rotate(var(--learn-spread));
+  }
+}
+
+/* Card Resize disclosure (transitions.dev card-resize: 300ms smooth enter/exit) */
+.card-resize-disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-4px) scale(0.985);
+  transition:
+    grid-template-rows 300ms var(--ease-smooth-out),
+    opacity 240ms var(--ease-smooth-out),
+    transform 300ms var(--ease-smooth-out);
+}
+
+.card-resize-disclosure[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.card-resize-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pop-in-text {
+    animation: none;
+  }
+  .learn-hover-btn .learn-arrow,
+  .learn-hover-btn .learn-arrow-shaft,
+  .learn-hover-btn .learn-arrow-top,
+  .learn-hover-btn .learn-arrow-bottom,
+  .card-resize-disclosure {
+    transition: none;
+    transform: none;
+  }
 }
 
 .surface-card > .card-heading:first-child {

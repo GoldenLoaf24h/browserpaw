@@ -8,7 +8,7 @@ import path from 'node:path';
 import { parseCommand } from 'chrome-mcp-shared';
 import type { SkillDefinition } from './browser-skills';
 import { appendEventLog, computeInsights, readRecentEvents } from './event-log';
-import { handleManagementOperation } from './management-service';
+import { handleManagementOperation, parseInstallerProgress } from './management-service';
 import { NativeMessagingHost } from './native-messaging-host';
 import { BrowserType, getBrowserConfig } from './scripts/browser-config';
 import { manageInstallation } from './cli-setup';
@@ -19,7 +19,7 @@ import {
   writeNativePreferences,
 } from './preferences';
 import { DOM_EXTRACTION_OUTPUT_SCHEMA, createDomExtractionStep } from './skill-read-program';
-import { loadLearnedWorkflows, syncLearnedRouting } from './learned-recipes';
+import { loadLearnedWorkflows, resolvePluginRoute, syncLearnedRouting } from './learned-recipes';
 
 jest.mock('./scripts/browser-config', () => {
   const actual = jest.requireActual<typeof import('./scripts/browser-config')>(
@@ -143,7 +143,7 @@ function skillRecord(homeDir: string, id: string): Record<string, unknown> {
   >;
 }
 
-function mockMirror(body: string | Buffer, statusCode = 200) {
+function mockMirror(body: string | Buffer | ((url: string) => string), statusCode = 200) {
   return jest.spyOn(https, 'request').mockImplementation(((
     url: string,
     options: unknown,
@@ -167,7 +167,8 @@ function mockMirror(body: string | Buffer, statusCode = 200) {
         response.statusCode = statusCode;
         response.resume = () => {};
         callback(response);
-        if (statusCode === 200) response.emit('data', Buffer.from(body));
+        if (statusCode === 200)
+          response.emit('data', Buffer.from(typeof body === 'function' ? body(url) : body));
         response.emit('end');
       });
     };
@@ -356,6 +357,30 @@ describe('Native management backend', () => {
     });
   });
 
+  it('reports only measured package transfers or explicit installer stages', () => {
+    expect(parseInstallerProgress('Progress 123 of 400')).toEqual({
+      stage: 'downloading',
+      percent: 30,
+    });
+    expect(parseInstallerProgress('512 KB / 1 MB')).toEqual({ stage: 'downloading', percent: 50 });
+    expect(parseInstallerProgress('1 MiB\x1b[0m / 4 MiB')).toEqual({
+      stage: 'downloading',
+      percent: 25,
+    });
+    expect(parseInstallerProgress('Progress 100 of 100')).toEqual({
+      stage: 'downloading',
+      percent: 100,
+    });
+    expect(parseInstallerProgress('Progress 1 of 0')).toBeUndefined();
+    expect(parseInstallerProgress('Progress 101 of 100')).toBeUndefined();
+    expect(parseInstallerProgress('Successfully downloaded yt-dlp')).toBeUndefined();
+    expect(parseInstallerProgress('resolving package...')).toEqual({ stage: 'resolving' });
+    expect(parseInstallerProgress('Installing collected packages: yt-dlp')).toEqual({
+      stage: 'installing',
+    });
+    expect(parseInstallerProgress('still busy')).toBeUndefined();
+  });
+
   it('requires a dedicated consent and a known reader for optional export tools', async () => {
     for (const params of [
       { id: 'youtube-video-read' },
@@ -399,6 +424,169 @@ describe('Native management backend', () => {
 
     const context = () => ({ homeDir, catalogPath, bundledDir });
 
+    it('checks submitted community rows and digests through the same installer as the marketplace', async () => {
+      const root = path.resolve(__dirname, '../../..');
+      const directory = path.join(root, 'skills/browserpaw/assets/marketplace');
+      const community = JSON.parse(
+        fs.readFileSync(path.join(directory, 'community-catalog.json'), 'utf8'),
+      );
+      mockMirror((url) =>
+        fs.readFileSync(path.join(root, new URL(url).pathname.split('/main/')[1]), 'utf8'),
+      );
+      const response = await handleManagementOperation(
+        { action: 'marketplace_refresh' },
+        { homeDir },
+      );
+      expect(response.data).toMatchObject({ stale: false });
+      for (const entry of community.plugins) {
+        const result = await handleManagementOperation(
+          {
+            action: 'marketplace_install',
+            params: { id: entry.id, sha256: entry.sha256 },
+          },
+          { homeDir },
+        );
+        expect(result.data).toMatchObject({
+          plugin: { id: entry.id, trustTier: 'reviewed-third-party' },
+        });
+      }
+    });
+
+    it('refreshes both feeds independently of the app version and installs reviewed content by digest', async () => {
+      const body = JSON.stringify(definitionFor('community-reader'));
+      const official = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+      const community = {
+        version: 1,
+        plugins: [
+          {
+            ...official.plugins[0],
+            id: 'community-reader',
+            recipePath: 'skills/browserpaw/assets/community/community-reader.json',
+            author: 'Contributor',
+            sourceUrl: 'https://github.com/demo/reader',
+            sha256: sha256(body),
+            trustTier: 'official',
+          },
+        ],
+      };
+      const network = mockMirror((url) =>
+        url.endsWith('/community-reader.json')
+          ? body
+          : JSON.stringify(url.endsWith('/community-catalog.json') ? community : official),
+      );
+      const refresh = () =>
+        handleManagementOperation({ action: 'marketplace_refresh' }, { homeDir });
+      expect(await refresh()).toMatchObject({
+        ok: true,
+        data: {
+          stale: false,
+          state: {
+            plugins: [
+              { id: 'demo-skill', trustTier: 'official' },
+              { id: 'community-reader', trustTier: 'reviewed-third-party' },
+            ],
+          },
+        },
+      });
+      await refresh();
+      expect(network).toHaveBeenCalledTimes(2);
+      expect(
+        await handleManagementOperation(
+          { action: 'marketplace_install', params: { id: 'community-reader' } },
+          { homeDir },
+        ),
+      ).toMatchObject({ ok: true, data: { installSource: 'github' } });
+      expect(network).toHaveBeenCalledTimes(3);
+      network.mockRestore();
+      mockMirror('{"version":1,"plugins":[{"id":"invalid"}]}');
+      const stale = await handleManagementOperation(
+        { action: 'marketplace_refresh', params: { force: true } },
+        { homeDir },
+      );
+      expect(stale).toMatchObject({
+        data: {
+          stale: true,
+          state: { plugins: [{ id: 'demo-skill' }, { id: 'community-reader', installed: true }] },
+        },
+      });
+      const mismatch = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'demo-skill' } },
+        { homeDir, bundledDir },
+      );
+      expect(mismatch.ok).toBe(false);
+      expect(fs.existsSync(path.join(homeDir, 'skills', 'demo-skill.json'))).toBe(false);
+    });
+
+    it('reports partial refreshes consistently during backoff without retrying either feed', async () => {
+      const network = mockMirror((url) =>
+        url.endsWith('/community-catalog.json') ? '{}' : fs.readFileSync(catalogPath, 'utf8'),
+      );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await handleManagementOperation(
+          { action: 'marketplace_refresh' },
+          { homeDir },
+        );
+        expect(result.data).toMatchObject({ stale: true, staleFeeds: ['community'] });
+      }
+      expect(network).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the selected release active when a newer candidate exists', async () => {
+      const install = () =>
+        handleManagementOperation(
+          { action: 'marketplace_install', params: { id: definition.id } },
+          context(),
+        );
+      expect((await install()).ok).toBe(true);
+      const record = skillRecord(homeDir, definition.id);
+      const versions = record.versions as Array<Record<string, unknown>>;
+      const pending = { ...definition, name: 'Pending' };
+      versions.push({
+        version: 2,
+        status: 'candidate',
+        hash: sha256(JSON.stringify(pending)),
+        definition: pending,
+        evidence: [],
+      });
+      fs.writeFileSync(
+        path.join(homeDir, 'skills', `${definition.id}.json`),
+        JSON.stringify(record),
+      );
+      expect((await install()).ok).toBe(true);
+      for (const enabled of [false, true]) {
+        const result = await handleManagementOperation(
+          { action: 'marketplace_toggle', params: { id: definition.id, enabled } },
+          context(),
+        );
+        expect(result.ok).toBe(true);
+        expect(skillRecord(homeDir, definition.id)).toMatchObject({
+          activeVersion: 1,
+          versions: [{ status: enabled ? 'active' : 'disabled' }, { status: 'candidate' }],
+        });
+      }
+    });
+
+    it('updates a personal declarative reader and only dispatches it by explicit ID', async () => {
+      const reader = definitionFor('personal-reader');
+      reader.source.type = 'agent';
+      for (const name of ['Initial', 'Revised']) {
+        const result = await handleManagementOperation(
+          {
+            action: 'marketplace_import',
+            params: { jsonText: JSON.stringify({ ...reader, name }) },
+          },
+          context(),
+        );
+        expect(result.data).toMatchObject({ plugin: { name } });
+      }
+      const url = 'https://example.com/?q=hello';
+      expect(resolvePluginRoute(url, [], undefined, homeDir).args).toBeUndefined();
+      expect(resolvePluginRoute(url, [], reader.id, homeDir).args).toEqual([
+        reader.id,
+        'query=hello',
+      ]);
+    });
+
     it('installs from the bundled fallback when the mirror is disabled', async () => {
       const response = await handleManagementOperation(
         { action: 'marketplace_install', params: { id: 'demo-skill' } },
@@ -431,6 +619,37 @@ describe('Native management backend', () => {
         'https://gh-proxy.com/',
         'https://cdn.jsdelivr.net/',
       ]);
+    });
+
+    it('falls back to the GitHub contents API and rejects private imports shadowing catalog IDs', async () => {
+      const network = mockMirror('unavailable', 503);
+      await handleManagementOperation({ action: 'marketplace_refresh' }, { homeDir });
+      expect(
+        network.mock.calls.some(([url]) =>
+          String(url).startsWith('https://api.github.com/repos/GoldenLoaf24h/browserpaw/contents/'),
+        ),
+      ).toBe(true);
+      await handleManagementOperation(
+        {
+          action: 'marketplace_preview_import',
+          params: {
+            githubUrl:
+              'https://github.com/demo/project/blob/stable/reader.json?ignored=private#demo',
+          },
+        },
+        context(),
+      );
+      expect(network.mock.calls.slice(-2).map(([url]) => url)).toEqual([
+        'https://raw.githubusercontent.com/demo/project/stable/reader.json',
+        'https://api.github.com/repos/demo/project/contents/reader.json?ref=stable',
+      ]);
+      for (const action of ['marketplace_preview_import', 'marketplace_import'] as const) {
+        const result = await handleManagementOperation(
+          { action, params: { jsonText: JSON.stringify(definition) } },
+          context(),
+        );
+        expect(result).toMatchObject({ ok: false, code: 'reserved_plugin_id' });
+      }
     });
 
     it('rejects mirror payloads with a mismatched SHA-256 and falls back', async () => {
@@ -586,6 +805,7 @@ describe('Native management backend', () => {
         context(),
       );
       expect(importedRecipe.ok).toBe(true);
+      expect(importedRecipe.data).toMatchObject({ plugin: { domains: ['example.com'] } });
       expect(fs.existsSync(path.join(homeDir, 'recipes', 'demo-recipe.json'))).toBe(true);
 
       const importedIds = loadLearnedWorkflows(homeDir, {
@@ -932,6 +1152,177 @@ describe('Native management backend', () => {
           }),
         }),
       );
+    });
+  });
+
+  describe('ecosystem, mirror racing, import preview, and site icons', () => {
+    let catalogPath: string;
+    let bundledDir: string;
+    let definition: SkillDefinition;
+
+    beforeEach(() => {
+      definition = definitionFor('race-skill', 'Race skill');
+      bundledDir = path.join(homeDir, 'bundled-race');
+      writeBundledSkill(bundledDir, definition);
+      catalogPath = writeCatalog(path.join(homeDir, 'host', 'marketplace-race'), [
+        { id: 'race-skill', sha256: sha256(JSON.stringify(definition)) },
+      ]);
+    });
+
+    it('does not trigger network probes on marketplace_list and races mirrors on install', async () => {
+      writeNativePreferences(homeDir, { mirrorEnabled: true });
+      const spy = jest.spyOn(https, 'request');
+      const listed = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(listed.ok).toBe(true);
+      expect(spy).not.toHaveBeenCalled();
+
+      const body = JSON.stringify(definition);
+      const seenUrls: string[] = [];
+      spy.mockImplementation(((url: any, _options: any, callback: any) => {
+        const urlText = String(url);
+        seenUrls.push(urlText);
+        const request = new EventEmitter() as any;
+        let timer: NodeJS.Timeout | undefined;
+        request.destroy = (error?: Error) => {
+          if (timer) clearTimeout(timer);
+          if (error) request.emit('error', error);
+        };
+        request.end = () => {
+          const delay = urlText.includes('gh-proxy.com') ? 5 : 40;
+          timer = setTimeout(() => {
+            const response = new EventEmitter() as any;
+            response.statusCode = 200;
+            response.headers = { 'content-type': 'application/json' };
+            response.resume = () => {};
+            callback(response);
+            response.emit('data', Buffer.from(body));
+            response.emit('end');
+          }, delay);
+        };
+        return request;
+      }) as never);
+
+      const installed = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'race-skill' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(installed.ok).toBe(true);
+      expect(installed.data).toMatchObject({ installSource: 'mirror' });
+      expect(seenUrls.length).toBeGreaterThanOrEqual(2);
+    });
+
+    it('previews imports, enforces expectedSha256, and restricts GitHub URLs', async () => {
+      const jsonText = JSON.stringify(definitionFor('third-party-demo', 'Third Party Demo'));
+      const preview = await handleManagementOperation(
+        { action: 'marketplace_preview_import', params: { jsonText } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(preview.ok).toBe(true);
+      expect(preview.data).toMatchObject({
+        valid: true,
+        id: 'third-party-demo',
+        trustTier: 'imported-third-party',
+        sha256: sha256(jsonText),
+      });
+
+      const mismatch = await handleManagementOperation(
+        {
+          action: 'marketplace_import',
+          params: { jsonText, expectedSha256: '0'.repeat(64) },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(mismatch).toMatchObject({ ok: false, code: 'checksum_mismatch' });
+
+      const badHost = await handleManagementOperation(
+        {
+          action: 'marketplace_preview_import',
+          params: { githubUrl: 'https://evil.example.com/plugin.json' },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(badHost).toMatchObject({ ok: false, code: 'invalid_source_url' });
+
+      const badExt = await handleManagementOperation(
+        {
+          action: 'marketplace_preview_import',
+          params: { githubUrl: 'https://github.com/owner/repo/blob/main/index.js' },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(badExt).toMatchObject({ ok: false, code: 'invalid_source_url' });
+    });
+
+    it('fetches verified site icons only for declared plugin domains and rejects unsafe SVG', async () => {
+      const blocked = await handleManagementOperation(
+        { action: 'site_icon_fetch', params: { domain: 'unlisted.invalid' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(blocked).toMatchObject({ ok: false, code: 'domain_not_allowed' });
+
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+      const unsafeSvg = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+      );
+      jest.spyOn(https, 'request').mockImplementation(((url: any, _options: any, callback: any) => {
+        const urlText = String(url);
+        const request = new EventEmitter() as any;
+        request.destroy = (error?: Error) => {
+          if (error) request.emit('error', error);
+        };
+        request.end = () => {
+          setImmediate(() => {
+            const response = new EventEmitter() as any;
+            response.statusCode = 200;
+            response.resume = () => {};
+            if (urlText === 'https://example.com/') {
+              response.headers = { 'content-type': 'text/html' };
+              callback(response);
+              response.emit(
+                'data',
+                Buffer.from(
+                  '<head><link rel="icon" href="/bad.svg"><link rel="apple-touch-icon" sizes="180x180" href="/icon.png"></head>',
+                ),
+              );
+            } else if (urlText.endsWith('/bad.svg')) {
+              response.headers = { 'content-type': 'image/svg+xml' };
+              callback(response);
+              response.emit('data', unsafeSvg);
+            } else {
+              response.headers = { 'content-type': 'image/png' };
+              callback(response);
+              response.emit('data', pngBytes);
+            }
+            response.emit('end');
+          });
+        };
+        return request;
+      }) as never);
+
+      const fetched = await handleManagementOperation(
+        { action: 'site_icon_fetch', params: { domain: 'example.com' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(fetched.ok).toBe(true);
+      expect(fetched.data).toMatchObject({
+        domain: 'example.com',
+        mimeType: 'image/png',
+        source: 'homepage',
+      });
+      expect((fetched.data as { dataUrl?: string }).dataUrl).toMatch(/^data:image\/png;base64,/);
+    });
+
+    it('probes optional media tools via marketplace_media_status', async () => {
+      const result = await handleManagementOperation(
+        { action: 'marketplace_media_status' },
+        { homeDir },
+      );
+      expect(result.ok).toBe(true);
+      const tools = (result.data as { tools: Array<{ tool: string; installed: boolean }> }).tools;
+      expect(tools.map((item) => item.tool)).toEqual(['yt-dlp', 'ffmpeg', 'gallery-dl']);
     });
   });
 });

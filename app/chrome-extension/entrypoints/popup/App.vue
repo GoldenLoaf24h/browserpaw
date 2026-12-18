@@ -57,31 +57,8 @@ const controlsDisabled = computed(() => !preferences.value || saving.value);
 const hasUpdate = ref(false);
 // Stay still until the stored state is painted, so indicators do not slide in from defaults.
 const settled = ref(false);
-interface DiscoveredResource {
-  id: string;
-  kind: 'video' | 'audio' | 'stream' | 'subtitle' | 'image' | 'canvas' | 'document';
-  url: string;
-  title?: string;
-  width?: number;
-  height?: number;
-  durationSec?: number;
-  selector?: string;
-  drmProtected?: boolean;
-  downloadableDirectly: boolean;
-  recommendedAction: string;
-  suggestedFilename: string;
-  cliHint?: string;
-}
-const resourcesOpen = ref(false);
-const resourcesLoading = ref(false);
-const resourcesError = ref('');
-const resourcesGuidance = ref('');
-const resources = ref<DiscoveredResource[]>([]);
-const resourceNotice = ref('');
-const activeTabId = ref<number | undefined>(undefined);
 let preferencesRead = 0;
 let settleTimer: ReturnType<typeof setTimeout> | undefined;
-let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
 async function copyRepairCommand() {
   try {
@@ -178,126 +155,11 @@ onMounted(() => {
   void checkForUpdate();
 });
 
-function showResourceNotice(message: string) {
-  resourceNotice.value = message;
-  if (noticeTimer !== undefined) clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => {
-    resourceNotice.value = '';
-    noticeTimer = undefined;
-  }, 2000);
-}
-
-async function scanPageResources() {
-  if (resourcesLoading.value) return;
-  resourcesLoading.value = true;
-  resourcesError.value = '';
-  resourcesGuidance.value = '';
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !/^https?:/i.test(tab.url || '')) {
-      resources.value = [];
-      resourcesError.value = t('popupResourceError');
-      return;
-    }
-    activeTabId.value = tab.id;
-    const response = await chrome.runtime.sendMessage({
-      type: 'call_tool',
-      name: 'chrome_inspect_media',
-      args: { tabId: tab.id, discover: true, limit: 25 },
-    });
-    const rawText = response?.result?.content?.[0]?.text;
-    if (!response?.success || response?.result?.isError || typeof rawText !== 'string') {
-      resources.value = [];
-      resourcesError.value = t('popupResourceError');
-      return;
-    }
-    const parsed = JSON.parse(rawText) as {
-      resources?: DiscoveredResource[];
-      guidance?: string;
-    };
-    resources.value = Array.isArray(parsed.resources) ? parsed.resources : [];
-    resourcesGuidance.value = parsed.guidance || '';
-  } catch {
-    resources.value = [];
-    resourcesError.value = t('popupResourceError');
-  } finally {
-    resourcesLoading.value = false;
-  }
-}
-
-function toggleResources() {
-  resourcesOpen.value = !resourcesOpen.value;
-  if (resourcesOpen.value && resources.value.length === 0 && !resourcesLoading.value) {
-    void scanPageResources();
-  }
-}
-
-function resourceMeta(item: DiscoveredResource): string {
-  const parts: string[] = [];
-  if (item.width && item.height) parts.push(`${item.width}×${item.height}`);
-  if (item.durationSec) {
-    const mins = Math.floor(item.durationSec / 60);
-    const secs = String(item.durationSec % 60).padStart(2, '0');
-    parts.push(`${mins}:${secs}`);
-  }
-  return parts.join(' · ');
-}
-
-async function handleResourceAction(item: DiscoveredResource) {
-  if (item.drmProtected) return;
-  if (item.downloadableDirectly) {
-    try {
-      const response = await chrome.runtime.sendMessage({
-        type: 'call_tool',
-        name: 'chrome_handle_download',
-        args: {
-          directUrl: item.url,
-          filename: item.suggestedFilename,
-          waitForComplete: false,
-        },
-      });
-      if (response?.success && !response?.result?.isError) {
-        showResourceNotice(t('popupDownloadStarted'));
-        return;
-      }
-    } catch {}
-  }
-  if (item.kind === 'canvas' && item.selector && activeTabId.value !== undefined) {
-    try {
-      const response = await chrome.runtime.sendMessage({
-        type: 'call_tool',
-        name: 'chrome_inspect_media',
-        args: { tabId: activeTabId.value, selector: item.selector },
-      });
-      const imgPart = response?.result?.content?.find((c: any) => c.type === 'image');
-      if (imgPart?.data) {
-        await chrome.downloads.download({
-          url: `data:${imgPart.mimeType || 'image/png'};base64,${imgPart.data}`,
-          filename: item.suggestedFilename,
-          conflictAction: 'uniquify',
-          saveAs: false,
-        });
-        showResourceNotice(t('popupDownloadStarted'));
-        return;
-      }
-    } catch {}
-  }
-  const textToCopy = item.cliHint || item.url;
-  try {
-    await navigator.clipboard.writeText(textToCopy);
-    showResourceNotice(t('copied'));
-  } catch {}
-}
-
 onUnmounted(() => {
   chrome.storage.onChanged.removeListener(handleStorageChange);
   if (settleTimer !== undefined) {
     clearTimeout(settleTimer);
     settleTimer = undefined;
-  }
-  if (noticeTimer !== undefined) {
-    clearTimeout(noticeTimer);
-    noticeTimer = undefined;
   }
 });
 </script>
@@ -409,83 +271,6 @@ onUnmounted(() => {
     <p v-if="saveFailed || preferences === null" class="error" role="alert">
       {{ saveFailed ? t('saveFailed') : t('settingsUnavailable') }}
     </p>
-
-    <section class="resources-section">
-      <button
-        type="button"
-        class="resources-toggle"
-        :aria-expanded="resourcesOpen"
-        @click="toggleResources"
-      >
-        <span>{{ t('popupResourcesTitle') }}</span>
-        <span class="resources-badge" v-if="resources.length">{{ resources.length }}</span>
-        <i-lucide-chevron-down
-          class="resources-chevron"
-          :class="{ open: resourcesOpen }"
-          aria-hidden="true"
-        />
-      </button>
-      <div class="resources-disclosure" :data-open="resourcesOpen">
-        <div class="resources-disclosure-inner">
-          <div class="resources-toolbar">
-            <button
-              type="button"
-              class="resources-scan-btn"
-              :disabled="resourcesLoading"
-              @click="scanPageResources"
-            >
-              {{ resourcesLoading ? t('popupScanningResources') : t('popupScanResources') }}
-            </button>
-            <span v-if="resourceNotice" class="resources-notice" role="status">{{
-              resourceNotice
-            }}</span>
-          </div>
-          <p v-if="resourcesError" class="resources-empty">{{ resourcesError }}</p>
-          <p v-else-if="!resourcesLoading && resources.length === 0" class="resources-empty">
-            {{ resourcesGuidance || t('popupNoResources') }}
-          </p>
-          <ul v-else-if="resources.length" class="resources-list">
-            <li v-for="item in resources" :key="item.id" class="resource-row">
-              <div class="resource-info">
-                <span class="resource-kind" :data-kind="item.kind">{{ item.kind }}</span>
-                <span class="resource-name" :title="item.url">{{
-                  item.title || item.suggestedFilename
-                }}</span>
-                <span v-if="resourceMeta(item)" class="resource-meta">{{
-                  resourceMeta(item)
-                }}</span>
-              </div>
-              <span v-if="item.drmProtected" class="resource-drm">{{
-                t('popupDrmProtected')
-              }}</span>
-              <button
-                v-else
-                type="button"
-                class="resource-action"
-                :title="item.cliHint || item.url"
-                @click="handleResourceAction(item)"
-              >
-                {{
-                  item.downloadableDirectly
-                    ? t('popupDirectDownload')
-                    : item.kind === 'canvas'
-                      ? t('popupExtractCanvas')
-                      : t('popupCopyCli')
-                }}
-              </button>
-            </li>
-          </ul>
-          <a
-            class="resources-hint-link"
-            href="/options.html#marketplace"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {{ t('popupResourcesInstallHint') }}
-          </a>
-        </div>
-      </div>
-    </section>
 
     <footer class="footer">
       <a

@@ -41,6 +41,7 @@ export function selectedRange(start: number | null, end: number | null, days: nu
   return [Math.min(start, end), Math.max(start, end)] as const;
 }
 
-export function successRate(commands: number, successes: number): number | null {
-  return commands > 0 ? Math.round((successes / commands) * 100) : null;
+export function successRate(commands: number, successes: number, tasks = 0): number | null {
+  const attempts = commands + tasks;
+  return attempts > 0 ? Math.round((successes / attempts) * 100) : null;
 }

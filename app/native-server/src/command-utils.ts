@@ -40,6 +40,7 @@ const STANDALONE_COMMANDS = new Set([
   'uninstall',
   'help',
   'search',
+  'route',
   'batch',
   'task resume',
 ]);

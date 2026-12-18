@@ -1,11 +1,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { COMMANDS, commandContext, parseCommand, type CommandSpec } from 'chrome-mcp-shared';
+import {
+  COMMANDS,
+  commandContext,
+  parseCommand,
+  searchCommands,
+  type CommandSpec,
+} from 'chrome-mcp-shared';
 import { BUNDLED_RECIPE_ROUTES } from './bundled-recipe-routes';
 import { assertBatchStep, CommandError } from './command-utils';
 import {
   DOM_EXTRACTION_PROGRAM_ALIAS,
+  PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS,
   PUBLISHED_READ_ONLY_PROGRAMS,
   programHash,
 } from './skill-read-program';
@@ -48,6 +55,7 @@ export interface WorkflowRoute {
   pathname: string;
   queryKeys: string[];
   queryValues?: Record<string, string>;
+  queryTemplates?: Record<string, string>;
   excludedFirstSegments?: readonly string[];
 }
 
@@ -102,14 +110,15 @@ const READ_ONLY_SKILL_TOOLS = new Set([
   'chrome_screenshot',
 ]);
 
-function isTrustedBundledReadOnlySkill(raw: unknown): boolean {
+function isTrustedBundledReadOnlySkill(raw: unknown, active = false, explicit = false): boolean {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const def = raw as {
     id?: unknown;
     source?: { type?: unknown };
     steps?: Array<{ tool?: unknown; args?: Record<string, unknown> }>;
   };
-  if (typeof def.id !== 'string' || def.source?.type !== 'builtin') return false;
+  const personal = explicit && active && def.source?.type === 'agent';
+  if (typeof def.id !== 'string' || (!personal && def.source?.type !== 'builtin')) return false;
   if (!Array.isArray(def.steps) || def.steps.length < 1 || def.steps.length > 20) return false;
   for (const step of def.steps) {
     if (!step || typeof step !== 'object' || typeof step.tool !== 'string') return false;
@@ -124,9 +133,13 @@ function isTrustedBundledReadOnlySkill(raw: unknown): boolean {
         if (args.program !== DOM_EXTRACTION_PROGRAM_ALIAS) return false;
         continue;
       }
-      if (!hasCode) return false;
-      const expectedHash = PUBLISHED_READ_ONLY_PROGRAMS[def.id];
-      if (!expectedHash || programHash(args.code as string) !== expectedHash) return false;
+      if (!hasCode || personal) return false;
+      const digest = programHash(args.code as string);
+      if (
+        digest !== PUBLISHED_READ_ONLY_PROGRAMS[def.id] &&
+        !(active && PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS[def.id]?.includes(digest))
+      )
+        return false;
     }
   }
   return true;
@@ -148,6 +161,13 @@ const TARGET_ARGUMENTS = new Map<string, readonly number[]>([
 
 const QUERY_ALIASES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
   [/推特|推文/i, ['twitter', 'x']],
+  [
+    /(?:\bx\b|twitter|推特)\s*(?:帖子|推文|post\b|tweet\b)/i,
+    ['tweet detail', '推特帖子', '推文详情', 'x-post-detail'],
+  ],
+  [/小红书/i, ['xiaohongshu']],
+  [/知乎/i, ['zhihu']],
+  [/豆瓣/i, ['douban']],
   [/搜索|查找|搜一下|搜一搜|检索|热搜/i, ['search', 'find', 'query']],
   [/帖子|动态|话题|讨论串?|串/i, ['post', 'posts', 'thread', 'discussion', 'topic']],
   [/版本|发布|发行版|更新日志/i, ['releases', 'release', 'version']],
@@ -857,7 +877,7 @@ export function assertSafeRegexPattern(pattern: string): void {
   }
 }
 
-function inferDomainsFromSteps(steps: string[][]): string[] {
+export function inferDomainsFromSteps(steps: string[][]): string[] {
   const domains = new Set<string>();
   for (const step of steps) {
     for (const part of step) {
@@ -1127,6 +1147,9 @@ function routeFromUrlTemplate(value: string, declared = false): WorkflowRoute | 
           ),
         )
       : undefined;
+    const queryTemplates = Object.fromEntries(
+      [...url.searchParams].filter(([, parameter]) => ANY_PLACEHOLDER_PATTERN.test(parameter)),
+    );
     return {
       host,
       pathname: normalizeRoutePath(url.pathname).replace(
@@ -1134,6 +1157,7 @@ function routeFromUrlTemplate(value: string, declared = false): WorkflowRoute | 
         '{{$1}}',
       ),
       queryKeys: [...new Set(url.searchParams.keys())],
+      ...(Object.keys(queryTemplates).length ? { queryTemplates } : {}),
       ...(queryValues && Object.keys(queryValues).length ? { queryValues } : {}),
     };
   } catch {
@@ -1151,6 +1175,7 @@ function uniqueRoutes(routes: Array<WorkflowRoute | undefined>): WorkflowRoute[]
       route.pathname,
       route.queryKeys,
       route.queryValues,
+      route.queryTemplates,
       route.excludedFirstSegments,
     ]);
     if (seen.has(key)) continue;
@@ -1180,25 +1205,35 @@ function recipeRoutes(recipe: SavedRecipe): WorkflowRoute[] {
   return uniqueRoutes((recipe.sourceUrls ?? []).map((source) => routeFromUrlTemplate(source)));
 }
 
-function skillRoutes(definition: {
-  id?: string;
-  startUrl?: string;
-  source?: { type?: string; urls?: string[] };
-}): WorkflowRoute[] {
-  const declared = definition.id ? BUNDLED_RECIPE_ROUTES[definition.id] : undefined;
-  if (declared && isTrustedBundledReadOnlySkill(definition)) {
-    const routes = uniqueRoutes(
-      declared.flatMap(({ hosts, paths, excludedFirstSegments }) =>
-        hosts.flatMap((host) =>
-          paths.map((pathname) => {
-            const route = routeFromUrlTemplate(`https://${host}${pathname}`, true);
-            return (
-              route && { ...route, ...(excludedFirstSegments ? { excludedFirstSegments } : {}) }
-            );
-          }),
-        ),
+function declaredSkillRoutes(id: string): WorkflowRoute[] {
+  const declared = BUNDLED_RECIPE_ROUTES[id];
+  if (!Array.isArray(declared)) return [];
+  return uniqueRoutes(
+    declared.flatMap(({ hosts, paths, excludedFirstSegments }) =>
+      hosts.flatMap((host: string) =>
+        paths.map((pathname: string) => {
+          const route = routeFromUrlTemplate(`https://${host}${pathname}`, true);
+          return route && { ...route, ...(excludedFirstSegments ? { excludedFirstSegments } : {}) };
+        }),
       ),
-    );
+    ),
+  );
+}
+
+function skillRoutes(
+  definition: {
+    id?: string;
+    startUrl?: string;
+    source?: { type?: string; urls?: string[] };
+  },
+  active = false,
+): WorkflowRoute[] {
+  if (
+    definition.id &&
+    BUNDLED_RECIPE_ROUTES[definition.id] &&
+    isTrustedBundledReadOnlySkill(definition, active)
+  ) {
+    const routes = declaredSkillRoutes(definition.id);
     const start = definition.startUrl && routeFromUrlTemplate(definition.startUrl, true);
     if (
       start &&
@@ -1209,7 +1244,9 @@ function skillRoutes(definition: {
     return routes;
   }
   return uniqueRoutes([
-    ...(typeof definition.startUrl === 'string' ? [routeFromUrlTemplate(definition.startUrl)] : []),
+    ...(typeof definition.startUrl === 'string'
+      ? [routeFromUrlTemplate(definition.startUrl, true)]
+      : []),
     ...(Array.isArray(definition.source?.urls)
       ? definition.source.urls
           .filter((source) => typeof source === 'string')
@@ -1249,8 +1286,8 @@ function routePathSpecificity(route: WorkflowRoute, pathname: string): number | 
 
 type RankedRoute = Pick<MatchedWorkflow, 'score' | 'urlMatch' | 'confidence'>;
 
-function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL): RankedRoute | undefined {
-  let best: RankedRoute | undefined;
+function bestUrlRoute(entry: LearnedWorkflowSummary, actual: URL) {
+  let best: { rank: RankedRoute; route: WorkflowRoute } | undefined;
   const targetHost = actual.hostname.toLowerCase().replace(/\.$/, '');
   for (const route of entry.routes) {
     if (!domainMatchesHost(targetHost, route.host)) continue;
@@ -1259,22 +1296,194 @@ function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL): RankedRoute 
     if (route.queryKeys.some((key) => !actual.searchParams.get(key))) continue;
     if (
       Object.entries(route.queryValues ?? {}).some(
-        ([key, value]) => actual.searchParams.get(key) !== value,
+        ([key, value]) =>
+          actual.searchParams.getAll(key).length !== 1 || actual.searchParams.get(key) !== value,
       )
     ) {
       continue;
     }
     const hasQuery = route.queryKeys.length > 0;
     const score = 60 + pathScore + route.queryKeys.length * 4 + (route.host === targetHost ? 1 : 0);
-    if (!best || score > best.score) {
+    if (!best || score > best.rank.score) {
       best = {
-        score,
-        urlMatch: { specificity: hasQuery ? 'query' : 'path', matchedQueryKeys: route.queryKeys },
-        confidence: hasQuery ? 0.9 : 0.75,
+        route,
+        rank: {
+          score,
+          urlMatch: { specificity: hasQuery ? 'query' : 'path', matchedQueryKeys: route.queryKeys },
+          confidence: hasQuery ? 0.9 : 0.75,
+        },
       };
     }
   }
   return best;
+}
+
+function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL): RankedRoute | undefined {
+  return bestUrlRoute(entry, actual)?.rank;
+}
+
+export function routableWorkflows(homeDir = browserPawHome()) {
+  return loadLearnedWorkflows(homeDir, {
+    includeBundled: !readNativePreferences(homeDir).pureCore,
+  });
+}
+
+function indexedWorkflows(homeDir: string, hostname: string) {
+  const index = readJsonSafe(path.join(homeDir, 'learned-index.json')) as
+    { version: number; workflows: LearnedWorkflowSummary[] } | undefined;
+  if (index?.version !== 1 || !Array.isArray(index.workflows)) return routableWorkflows(homeDir);
+  const { pureCore } = readNativePreferences(homeDir);
+  return index.workflows
+    .filter(({ status }) => status === 'active' || (!pureCore && status === 'bundled'))
+    .map((entry) => {
+      if (entry.kind !== 'skill' || !BUNDLED_RECIPE_ROUTES[entry.id]) return entry;
+      const needsTemplates = entry.routes.some(
+        (route) =>
+          route.host === hostname &&
+          route.queryKeys.some(
+            (key) =>
+              route.queryValues?.[key] === undefined && route.queryTemplates?.[key] === undefined,
+          ),
+      );
+      return needsTemplates ? { ...entry, routes: declaredSkillRoutes(entry.id) } : entry;
+    });
+}
+
+export function indexedRouteMatches(url: string, homeDir = browserPawHome()) {
+  const actual = new URL(url);
+  if (!/^https?:$/.test(actual.protocol) || actual.username || actual.password || actual.port)
+    return [];
+  return matchLearnedWorkflows(indexedWorkflows(homeDir, actual.hostname), { url })
+    .flatMap((entry) => {
+      if (!entry.urlMatch || entry.urlMatch.specificity === 'host') return [];
+      const route = bestUrlRoute(entry, actual)?.route;
+      if (!route || route.host !== actual.hostname) return [];
+      if (entry.kind !== 'skill')
+        return [{ ...entry, command: formatRunCommand(entry.id, entry.inputs) }];
+      try {
+        const inputs = captureRouteInputs(route, actual, entry);
+        if (!inputs) return [];
+        if (!Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, entry.id)) {
+          return [{ ...entry, command: formatRunCommand(entry.id, entry.inputs) }];
+        }
+        coerceWorkflowInputs(inputs, entry.inputs);
+        return [{ ...entry, command: routeCommand(entry.id) }];
+      } catch {
+        return [];
+      }
+    })
+    .slice(0, 3);
+}
+
+export function indexedRouteHints(url: string, homeDir = browserPawHome()) {
+  return indexedRouteMatches(url, homeDir)
+    .slice(0, 2)
+    .map(({ id, command }) => ({ id, command }));
+}
+
+function routeCommand(id: string) {
+  return `browserpaw route URL --id ${id} --run`;
+}
+
+function captureRouteInputs(route: WorkflowRoute, actual: URL, entry: LearnedWorkflowSummary) {
+  const inputs: Record<string, string> = Object.create(null);
+  const capture = (template: string, value: string) => {
+    const match = /^(.*?)\{\{([a-zA-Z0-9_-]+)\}\}(.*?)$/.exec(template);
+    if (!match || !Object.prototype.hasOwnProperty.call(entry.inputs, match[2])) return false;
+    const [, prefix, key, suffix] = match;
+    if (!value.startsWith(prefix) || !value.endsWith(suffix)) return false;
+    const part = value.slice(prefix.length, value.length - suffix.length);
+    if (!part || (inputs[key] !== undefined && inputs[key] !== part))
+      throw new CommandError(`Ambiguous URL input: ${key}.`);
+    inputs[key] = part;
+    return true;
+  };
+  const segments = normalizeRoutePath(actual.pathname).split('/');
+  for (const [index, template] of route.pathname.split('/').entries()) {
+    if (!ANY_PLACEHOLDER_PATTERN.test(template)) continue;
+    const segment = decodeURIComponent(segments[index]);
+    if (/[\\/]/.test(segment)) throw new CommandError('Invalid encoded path segment.');
+    if (!capture(template, segment)) return undefined;
+  }
+  for (const [key, template] of Object.entries(route.queryTemplates ?? {})) {
+    const values = actual.searchParams.getAll(key);
+    if (values.length !== 1) throw new CommandError(`Ambiguous URL parameter: ${key}.`);
+    if (!capture(template, values[0])) return undefined;
+  }
+  if (entry.id === 'reddit-subreddit-posts' && /\/(new|hot|top)$/.test(route.pathname)) {
+    inputs.sort = route.pathname.slice(route.pathname.lastIndexOf('/') + 1);
+  }
+  if (
+    entry.id === 'v2ex-node-topics' &&
+    /^\/api\/topics\/(hot|latest)\.json$/.test(route.pathname)
+  ) {
+    inputs.node = route.pathname.endsWith('latest.json') ? 'latest' : 'hot';
+  }
+  return inputs;
+}
+
+export function resolvePluginRoute(
+  url: string,
+  operands: string[],
+  id?: string,
+  homeDir = browserPawHome(),
+) {
+  if (!URL.canParse(url)) throw new CommandError('Usage: browserpaw route URL [--run].');
+  const actual = new URL(url);
+  if (!/^https?:$/.test(actual.protocol) || actual.username || actual.password)
+    throw new CommandError('Use an HTTP(S) URL without credentials.');
+  const matches = matchLearnedWorkflows(routableWorkflows(homeDir), { url }).filter(
+    (entry) => entry.urlMatch && entry.urlMatch.specificity !== 'host' && (!id || entry.id === id),
+  );
+  const fallback = 'browserpaw open URL --observe';
+  const choices = matches
+    .slice(0, 3)
+    .map((entry) =>
+      entry.kind === 'skill' &&
+      Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, entry.id)
+        ? routeCommand(entry.id)
+        : entry.command,
+    );
+  const selected = matches[0];
+  if (!selected || matches[1]?.score === selected.score) {
+    return { preview: { reason: selected ? 'choose --id' : 'no match', choices, fallback } };
+  }
+  const route = bestUrlRoute(selected, actual)!.route;
+  const trusted =
+    selected.kind === 'skill' &&
+    isTrustedBundledReadOnlySkill(
+      readWorkflowDefinition(selected),
+      selected.status === 'active',
+      !!id,
+    ) &&
+    route.host === actual.hostname &&
+    !actual.port &&
+    (Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, selected.id) ||
+      (id && selected.status === 'active' && selected.routes[0] === route));
+  if (!trusted) return { preview: { reason: 'review with recipe show first', choices, fallback } };
+  const inputs = captureRouteInputs(route, actual, selected);
+  if (!inputs) return { preview: { reason: 'reader does not cover this URL', fallback } };
+  const overrides = parseRecipeKeyValues(operands);
+  for (const [key, value] of Object.entries(overrides)) {
+    if (
+      !Object.prototype.hasOwnProperty.call(selected.inputs, key) ||
+      (inputs[key] !== undefined && inputs[key] !== value)
+    )
+      throw new CommandError(`Unknown input or conflict with URL: ${key}.`);
+    inputs[key] = value;
+  }
+  const missing = Object.entries(selected.inputs)
+    .filter(
+      ([key, spec]) => spec.required !== false && spec.default === undefined && !(key in inputs),
+    )
+    .map(([key]) => key);
+  const preview = { id: selected.id, inputs: Object.keys(inputs), missing, fallback };
+  if (missing.length) return { preview: { ...preview, reason: 'supply missing KEY=VALUE inputs' } };
+  coerceWorkflowInputs(inputs, selected.inputs);
+  return {
+    preview: { ...preview, command: routeCommand(selected.id) },
+    args: [selected.id, ...Object.entries(inputs).map(([key, value]) => `${key}=${value}`)],
+  };
 }
 
 const RECIPE_FILE_PATTERN = /^[a-z][a-z0-9-]{0,63}(?:\.candidate)?\.json$/;
@@ -1390,6 +1599,10 @@ export function loadLearnedWorkflows(
       if (hasUserOwnedVersion || isDisabledByUser) {
         suppressedBundledIds.add(record.id);
       }
+      if (record.userDisabled || active?.userDisabled) {
+        suppressedBundledIds.add(record.id);
+        continue;
+      }
       const latestCandidate = [...versions].reverse().find((item) => item.status === 'candidate');
       const autoDiscoverableBundled =
         !active &&
@@ -1416,7 +1629,7 @@ export function loadLearnedWorkflows(
         description: def.description || '',
         domains: Array.isArray(def.domains) ? def.domains : [],
         keywords: Array.isArray(def.keywords) ? def.keywords : [],
-        routes: skillRoutes(def),
+        routes: skillRoutes(def, chosen.status === 'active'),
         inputs,
         command: formatRunCommand(record.id, inputs),
         sourcePath: fullPath,
@@ -1484,7 +1697,7 @@ function recipeTermPattern(term: string): RegExp {
 }
 
 function extractQuerySignals(query: string): { tokens: string[]; domains: string[]; raw: string } {
-  const raw = query.trim().toLowerCase();
+  const raw = query.trim().normalize('NFKC').toLowerCase();
   const tokens = new Set<string>();
   const domains = new Set<string>();
 
@@ -1509,6 +1722,39 @@ function extractQuerySignals(query: string): { tokens: string[]; domains: string
     }
   }
   return { tokens: [...tokens], domains: [...domains], raw };
+}
+
+function mentionsSite(entry: LearnedWorkflowSummary, tokens: Set<string>) {
+  return entry.domains.some((domain) => tokens.has(domain.toLowerCase().split('.').at(-2) ?? ''));
+}
+
+export function briefSearchResults(query: string, homeDir = browserPawHome()) {
+  if (/^https?:\/\/\S+$/i.test(query) && URL.canParse(query)) {
+    return [
+      ...indexedRouteMatches(query, homeDir).map(({ command }) => command),
+      'browserpaw open URL --observe',
+    ];
+  }
+  const signals = extractQuerySignals(query);
+  const tokens = new Set(signals.tokens);
+  const native = searchCommands(query);
+  const exact = native.filter(({ name }) => {
+    const { keywords } = COMMANDS[name] as CommandSpec;
+    return (
+      name === signals.raw || keywords?.some((keyword) => keyword.toLowerCase() === signals.raw)
+    );
+  });
+  const commands = (exact.length ? exact : native).map(({ usage }) => usage);
+  const matches = matchLearnedWorkflows(routableWorkflows(homeDir), { query });
+  const named = matches.filter((entry) => mentionsSite(entry, tokens));
+  const readers = (named.length ? named : matches).map(({ command }) => command);
+  if (!commands.length && tokens.has('download')) {
+    const discovery = tokens.has('video') || tokens.has('media') ? ['browserpaw text --media'] : [];
+    return [...discovery, `browserpaw ${COMMANDS.download.usage}`, ...readers];
+  }
+  if (!commands.length) return readers;
+  if (named.length && tokens.has('search')) return [readers[0], ...commands, ...readers.slice(1)];
+  return [commands[0], ...readers, ...commands.slice(1)];
 }
 
 export function matchLearnedWorkflows(
@@ -1550,6 +1796,7 @@ export function matchLearnedWorkflows(
   }
 
   const signals = extractQuerySignals(query);
+  const siteNames = new Set(signals.tokens);
   const phrasePattern = recipeTermPattern(signals.raw);
   const tokenPatterns = signals.tokens.map((token) => ({
     token,
@@ -1565,6 +1812,7 @@ export function matchLearnedWorkflows(
     const keywordsLower = entry.keywords.map((item) => item.toLowerCase());
     const domainsLower = entry.domains.map((item) => item.toLowerCase());
 
+    if (mentionsSite(entry, siteNames)) score += 100;
     if (idLower === signals.raw) score += 100;
     else if (nameLower === signals.raw || keywordsLower.includes(signals.raw)) score += 60;
     else if (
@@ -1931,6 +2179,10 @@ export function inspectLearnedWorkflow(
       (item) => item.id === id,
     );
   if (!summary) return undefined;
+  return { summary, definition: readWorkflowDefinition(summary) };
+}
+
+function readWorkflowDefinition(summary: LearnedWorkflowSummary): unknown {
   const raw = readJsonSafe(summary.sourcePath);
   if (
     summary.kind === 'skill' &&
@@ -1946,9 +2198,9 @@ export function inspectLearnedWorkflow(
     const selected =
       versions.find((item) => item.version === record.activeVersion) ??
       versions[versions.length - 1];
-    return { summary, definition: selected?.definition ?? raw };
+    return selected?.definition ?? raw;
   }
-  return { summary, definition: raw };
+  return raw;
 }
 
 export function patchSavedRecipe(

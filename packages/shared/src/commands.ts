@@ -78,10 +78,18 @@ export const COMMANDS = {
     ...metadata({}, {}),
   },
   search: {
-    usage: 'search KEYWORD... [--limit N]',
-    summary: 'Find CLI commands offline by name, purpose, option, or English and Chinese keywords.',
+    usage: 'search KEYWORD... [--limit N] [--brief]',
+    summary:
+      'Find commands offline by name, option or English/Chinese intent. --brief includes site plugins and returns syntax only.',
     keywords: ['tool search', 'command discovery', '查找命令', '搜索工具'],
-    ...metadata({}, { limit: 'value' }),
+    ...metadata({}, { limit: 'value', brief: 'flag' }),
+  },
+  route: {
+    usage: 'route URL [--id ID] [KEY=VALUE...] [--run]',
+    summary:
+      'Match a site plugin offline and infer inputs. --run dispatches one unambiguous trusted reader; use --id to choose. Native commands never require plugins.',
+    keywords: ['automatic plugin routing', 'site reader', '自动路由', '插件路由', '网站插件'],
+    ...metadata({ task: true }, { id: 'value', run: 'flag' }),
   },
   open: {
     usage: 'open URL [--foreground] [--observe]',
@@ -97,11 +105,13 @@ export const COMMANDS = {
   'tab focus': {
     usage: 'tab focus ID',
     summary: 'Bring the selected tab to the foreground.',
+    keywords: ['switch tab', '切换标签页', '激活标签页'],
     ...metadata({}, {}),
   },
   'tab close': {
     usage: 'tab close ID...',
     summary: 'Close explicitly named tabs.',
+    keywords: ['关闭标签页'],
     ...metadata({}, {}),
   },
   observe: {
@@ -109,7 +119,16 @@ export const COMMANDS = {
       'observe [--scope CSS|--selector CSS] [--exclude CSS]... [--viewport] [--main] [--delta] [--text-diff] [--delta-format json|unified] [--max N] [--max-chars N] [--cursor N]',
     summary:
       'Read page structure, frame IDs, and actionable refs. Use --main/--viewport/--exclude to cut page chrome noise.',
-    keywords: ['DOM snapshot', 'inspect elements', '网页结构', '元素定位'],
+    keywords: [
+      'DOM snapshot',
+      'inspect elements',
+      '网页结构',
+      '元素定位',
+      '增量变化',
+      '网页差异',
+      'iframe',
+      'shadow DOM',
+    ],
     ...metadata(
       { task: true, tab: true },
       {
@@ -130,6 +149,7 @@ export const COMMANDS = {
   find: {
     usage: 'find PATTERN [--regex] [--scroll]',
     summary: 'Find matching elements in the page.',
+    keywords: ['查找元素', '查找文字', '页面内搜索'],
     ...metadata({ task: true, tab: true }, { regex: 'flag', scroll: 'flag' }),
   },
   webfetch: {
@@ -295,6 +315,7 @@ export const COMMANDS = {
     usage:
       'wait [TARGET] [--text TEXT|--url URL|--response PATTERN] [--status CODE] [--gone] [--timeout MS]',
     summary: 'Wait for a target, page text, URL, or tab-scoped HTTP response.',
+    keywords: ['等待元素', '等待页面加载', '等待响应'],
     ...metadata(
       { task: true, tab: true, frame: true },
       {
@@ -311,6 +332,7 @@ export const COMMANDS = {
     usage:
       'click TARGET [--double|--right] [--capture ID] [--wait-network [--network-timeout MS]] [--capture-network]',
     summary: 'Click the target from the current observation or capture.',
+    keywords: ['点击按钮', '坐标点击', '双击', '右键'],
     ...metadata(
       { task: true, tab: true, frame: true },
       {
@@ -327,7 +349,7 @@ export const COMMANDS = {
     usage:
       'fill TARGET TEXT [--append] [--input FILE|-] [--wait-network [--network-timeout MS]] [--capture-network]',
     summary: 'Replace or append text. Use -- before option-like text.',
-    keywords: ['form input', 'type into a field'],
+    keywords: ['form input', 'type into a field', '填写表单', '输入文字'],
     ...metadata(
       { task: true, tab: true, frame: true },
       {
@@ -347,7 +369,7 @@ export const COMMANDS = {
   press: {
     usage: 'press KEYS [TARGET]',
     summary: 'Send a key sequence, optionally to a strict target.',
-    keywords: ['keyboard shortcut', 'hotkey'],
+    keywords: ['keyboard shortcut', 'hotkey', '快捷键', '键盘按键'],
     ...metadata({ task: true, tab: true, frame: true }, {}),
   },
   drag: {
@@ -358,7 +380,7 @@ export const COMMANDS = {
   upload: {
     usage: 'upload TARGET FILE... [--click]',
     summary: 'Choose local files for a file input or trigger button.',
-    keywords: ['file chooser', 'attachment', 'setInputFiles'],
+    keywords: ['file chooser', 'attachment', 'setInputFiles', '上传文件', '上传附件'],
     ...metadata({ task: true, tab: true, frame: true }, { click: 'flag' }),
   },
   dialog: {
@@ -368,6 +390,7 @@ export const COMMANDS = {
   },
   download: {
     usage: 'download [TARGET] [--url URL] [--out DIR] [--timeout MS]',
+    keywords: ['下载文件', '下载视频', '直链下载', '保存图片'],
     summary:
       'Trigger and wait for a verified download from this page. --out FILE only applies with --url URL; a <ref> download returns its receipt without a destination path.',
     ...metadata(
@@ -478,6 +501,7 @@ export const COMMANDS = {
   'recipe find': {
     usage: 'recipe find [QUERY...] [--url URL] [--all]',
     summary: 'Match learned skills and workflows by intent or URL.',
+    keywords: ['search plugins', '查找插件', '搜索插件', '技能搜索'],
     ...metadata({}, { url: 'value', all: 'flag' }),
   },
   'recipe show': {
@@ -888,6 +912,7 @@ export const TARGET_HELP =
 
 const examples: Partial<Record<CommandName, readonly string[]>> = {
   search: [
+    'search github readme --brief --limit 3',
     'search network response body',
     'search network throttling',
     'search 导出书签 --limit 3 --json',
@@ -977,6 +1002,10 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
     'websearch typescript handbook --limit 5',
     'websearch "chrome mv3 debugger" --fetch 3 --fetch-chars 4000',
   ],
+  route: [
+    'route https://github.com/vuejs/core --run',
+    'route https://x.com/example/status/123 --id x-post-detail --run',
+  ],
   context: ['context --json', 'context --limit 8 --no-browser'],
   'context memory': [
     'context memory --json',
@@ -1020,7 +1049,7 @@ export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
   data: ['history', 'bookmark', 'downloads', 'storage', 'cookies'],
   debug: ['console', 'network', 'perf', 'emulate', 'pdf', 'eval', 'fetch', 'cdp'],
   task: ['task'],
-  recipe: ['recipe'],
+  recipe: ['route', 'recipe'],
   learn: [
     'context clear',
     'context learn start',
@@ -1035,6 +1064,8 @@ export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
 const commandTopics = COMMAND_TOPICS;
 const helpTopicAliases: Readonly<Record<string, string>> = {
   recipes: 'recipe',
+  plugins: 'recipe',
+  routing: 'route',
   tasks: 'task',
   learning: 'learn',
 };
@@ -1226,7 +1257,7 @@ export function commandHelp(topic?: string): string {
       `browserpaw ${spec.usage}`,
       spec.summary,
       resolvedTopic === 'search'
-        ? 'Returns 8 matches by default. Use --limit 1–50 to change the count, --json for structured results, and -- before an option used as a keyword.'
+        ? 'Returns 8 matches by default. Use --brief --limit 3 with an intent or URL for compact suggestions, --json for data, and -- before option keywords. Limits range from 1 to 50.'
         : resolvedTopic === 'emulate'
           ? '--timezone and --locale are not supported by the extension and are ignored in extension mode.'
           : `Common options: ${common}`,
@@ -1252,13 +1283,13 @@ export function commandHelp(topic?: string): string {
   return [
     'BrowserPaw CLI — control Chrome through the BrowserPaw extension.',
     'Run browserpaw status to verify the connection, or browserpaw setup to install.',
-    'Workflow: task start → open --task ID → observe --task ID → act → verify → task finish --task ID.',
+    'Site reader: route URL [--run]. Native: task start → open URL --observe --task ID → act → observe --text-diff → task finish --task ID.',
     'Use --tab ID to select an existing tab, or --task ID for a task page. For scripts, use --json and read the command result under data.',
     'Set BROWSERPAW_TASK=ID to use a task page by default for page commands.',
     'Run browserpaw --version or -V to print the CLI version.',
     'Long commands print a stage heartbeat to stderr after 5 seconds. Pass --progress to start after 1 second, or --quiet to suppress it.',
     exitHelp,
-    'Run browserpaw search KEYWORD to find commands by name, purpose, or option.',
+    'Run browserpaw search KEYWORD --brief for commands and plugins; omit --brief for command explanations.',
     'Run browserpaw help GROUP for a list, help COMMAND for usage, or help targets for locator syntax.',
     '',
     ...Object.entries(commandTopics).map(

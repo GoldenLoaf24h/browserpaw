@@ -99,6 +99,11 @@ describe('structured command metadata', () => {
   });
 
   it('validates context command metadata and bilingual discovery', () => {
+    expect(searchCommands('自动路由')[0]?.name).toBe('route');
+    expect(searchCommands('切换标签页')[0]?.name).toBe('tab focus');
+    expect(searchCommands('下载视频')[0]?.name).toBe('download');
+    expect(searchCommands('资源探测')[0]?.name).toBe('text');
+    expect(commandHelp('routing')).toContain('route URL');
     expect(commandContext('context')).toEqual({ task: true, tab: true });
     expect(commandContext('context memory')).toEqual({});
     expect(commandContext('context clear')).toEqual({});

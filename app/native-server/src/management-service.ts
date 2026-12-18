@@ -1,28 +1,41 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { createInterface } from 'node:readline';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import fs from 'node:fs';
 import https from 'node:https';
+import os from 'node:os';
 import path from 'node:path';
 import {
   CURRENT_VERSION,
+  GITHUB_REPO_NAME,
+  GITHUB_REPO_OWNER,
   NativeMessageType,
   TOOL_NAMES,
+  normalizeLearningHost,
+  pluginMediaToolsFor,
   type BackupImportResult,
   type BackupPreviewPayload,
   type BrowserPawBackupBundle,
   type CleanOutResultPayload,
+  type DiagnosticsDoctorPayload,
   type DiagnosticsSummaryPayload,
   type ExtensionSettingsBackup,
   type MarketplaceCatalogEntry,
   type MarketplaceCategory,
+  type MarketplaceImportPreviewPayload,
   type MarketplaceMutationPayload,
   type MarketplacePluginView,
   type MarketplaceStatePayload,
+  type MarketplaceTrustTier,
   type ManagementRequestPayload,
   type ManagementResponseEnvelope,
   type MediaDependencyTool,
+  type MediaInstallProgress,
+  type MediaToolStatusItem,
+  type MediaToolsStatusPayload,
   type NativePreferences,
+  type SiteIconFetchPayload,
 } from 'chrome-mcp-shared';
 import type { Server } from './server';
 import type { NativeMessagingHost } from './native-messaging-host';
@@ -42,6 +55,7 @@ import { safeLookup } from './file-handler';
 import {
   assertNoStoredCredentials,
   browserPawHome,
+  inferDomainsFromSteps,
   loadLearnedWorkflows,
   recipesDirectory,
   removeSavedRecipe,
@@ -63,14 +77,32 @@ const MAX_SKILL_BYTES = 256 * 1024;
 const MAX_RECIPE_BYTES = 256 * 1024;
 const MAX_BACKUP_BYTES = 2 * 1024 * 1024;
 const MAX_CATALOG_BYTES = 1024 * 1024;
+const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_MIRROR_BYTES = 256 * 1024;
 const MIRROR_TIMEOUT_MS = 4000;
+const MIRROR_WINNER_TTL_MS = 60_000;
+const MAX_ICON_HTML_BYTES = 192 * 1024;
+const MAX_ICON_BYTES = 128 * 1024;
+const ICON_FETCH_TIMEOUT_MS = 3500;
 const MAX_LISTED_CUSTOM_ITEMS = 200;
 const EXTENSION_PROBE_TTL_MS = 2000;
 const SKILL_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
-const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/GoldenLoaf24h/browserpaw/main/';
+const GITHUB_PROJECT = `${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`;
+const GITHUB_RAW_BASE = `https://raw.githubusercontent.com/${GITHUB_PROJECT}/main/`;
 const MIRROR_CHAIN = ['https://ghfast.top/', 'https://gh-proxy.com/', 'https://cdn.jsdelivr.net/'];
+const PYPI_MIRROR_CHAIN = [
+  'https://pypi.tuna.tsinghua.edu.cn/simple',
+  'https://mirrors.aliyun.com/pypi/simple',
+];
+const FEATURED_PLUGIN_IDS = new Set([
+  'x-post-detail',
+  'github-repo-overview',
+  'bilibili-video-detail',
+  'youtube-video-read',
+  'zhihu-question-read',
+  'xiaohongshu-visible-search',
+]);
 const CATALOG_CATEGORIES = new Set<MarketplaceCategory>([
   'social',
   'code',
@@ -85,10 +117,26 @@ const bundledCatalog = require('../../../skills/browserpaw/assets/marketplace/ca
   plugins: unknown[];
 };
 
+const bundledCommunityCatalog =
+  require('../../../skills/browserpaw/assets/marketplace/community-catalog.json') as {
+    version: number;
+    appVersion: string;
+    plugins: unknown[];
+  };
+
+interface ExtendedCatalogEntry extends MarketplaceCatalogEntry {
+  remote?: boolean;
+  author?: string;
+  sourceUrl?: string;
+  featured?: boolean;
+  trustTier?: MarketplaceTrustTier;
+}
+
 interface MarketplaceCatalog {
+  updatedAt?: number;
   version?: number;
   appVersion?: string;
-  entries: MarketplaceCatalogEntry[];
+  entries: ExtendedCatalogEntry[];
 }
 
 interface SkillRecordLike {
@@ -177,6 +225,14 @@ function catalogCandidates(homeDir: string, override?: string): string[] {
   ];
 }
 
+function communityCatalogCandidates(homeDir: string, override?: string): string[] {
+  return [
+    ...(override ? [path.join(path.dirname(override), 'community-catalog.json')] : []),
+    path.join(__dirname, 'marketplace', 'community-catalog.json'),
+    path.join(homeDir, 'host', 'marketplace', 'community-catalog.json'),
+  ];
+}
+
 function isCatalogEntry(value: unknown): value is MarketplaceCatalogEntry {
   if (!isRecord(value)) return false;
   if (typeof value.id !== 'string' || !SKILL_ID_PATTERN.test(value.id)) return false;
@@ -201,7 +257,111 @@ function isCatalogEntry(value: unknown): value is MarketplaceCatalogEntry {
   return true;
 }
 
-function readCatalog(homeDir: string, override?: string): MarketplaceCatalog {
+function parseCommunityEntry(value: unknown): ExtendedCatalogEntry | undefined {
+  if (!isCatalogEntry(value)) return undefined;
+  const raw = value as unknown as Record<string, unknown>;
+  return {
+    ...value,
+    ...(typeof raw.author === 'string' && raw.author.trim() ? { author: raw.author.trim() } : {}),
+    ...(typeof raw.sourceUrl === 'string' && /^https:\/\//i.test(raw.sourceUrl.trim())
+      ? { sourceUrl: raw.sourceUrl.trim() }
+      : {}),
+    ...(raw.featured === true ? { featured: true } : {}),
+    trustTier: 'reviewed-third-party',
+  };
+}
+
+type CatalogFile = 'catalog.json' | 'community-catalog.json';
+
+function parseRemoteCatalog(raw: unknown, file: CatalogFile): ExtendedCatalogEntry[] {
+  const community = file === 'community-catalog.json';
+  if (
+    !isRecord(raw) ||
+    raw.version !== 1 ||
+    !Array.isArray(raw.plugins) ||
+    (!community && !raw.plugins.length) ||
+    raw.plugins.length > 500
+  ) {
+    throw new Error('Invalid marketplace catalog format.');
+  }
+  const ids = new Set<string>();
+  return raw.plugins.map((item) => {
+    if (
+      !isCatalogEntry(item) ||
+      ids.has(item.id) ||
+      !item.domains.length ||
+      item.domains.some((host) => !sanitizeHost(host)) ||
+      item.recipePath !==
+        `skills/browserpaw/assets/${community ? 'community' : 'recipes'}/${item.id}.json`
+    ) {
+      throw new Error('Invalid marketplace catalog entry.');
+    }
+    ids.add(item.id);
+    const entry: ExtendedCatalogEntry = item;
+    if (
+      community &&
+      (typeof entry.author !== 'string' ||
+        !entry.author.trim() ||
+        typeof entry.sourceUrl !== 'string' ||
+        !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/|$)/i.test(entry.sourceUrl))
+    )
+      throw new Error('Missing community plugin attribution.');
+    return { ...entry, remote: true, trustTier: community ? 'reviewed-third-party' : 'official' };
+  });
+}
+
+function cachedCatalog(homeDir: string, file: CatalogFile): MarketplaceCatalog | undefined {
+  const raw = readJsonRegular(
+    path.join(homeDir, 'marketplace-cache', file),
+    MAX_CATALOG_BYTES + 1024,
+  );
+  if (!isRecord(raw) || typeof raw.updatedAt !== 'number') return undefined;
+  try {
+    return { updatedAt: raw.updatedAt, entries: parseRemoteCatalog(raw, file) };
+  } catch {
+    return undefined;
+  }
+}
+
+const catalogRequests = new Map<string, Promise<void>>();
+const catalogRetryAt = new Map<string, number>();
+
+async function refreshCatalog(homeDir: string, file: CatalogFile, force: boolean) {
+  const directory = path.join(homeDir, 'marketplace-cache');
+  const target = path.join(directory, file);
+  const updatedAt = cachedCatalog(homeDir, file)?.updatedAt ?? 0;
+  if (!force && Date.now() - updatedAt < CATALOG_TTL_MS) return;
+  const pending = catalogRequests.get(target);
+  if (pending) return pending;
+  if (!force && Date.now() < (catalogRetryAt.get(target) ?? 0)) {
+    throw new Error('Catalog refresh is in backoff.');
+  }
+  const refresh = downloadGitHubFile(
+    `${GITHUB_RAW_BASE}skills/browserpaw/assets/marketplace/${file}`,
+    MAX_CATALOG_BYTES,
+  )
+    .then(({ body }) => {
+      const raw = JSON.parse(body.toString('utf8'));
+      parseRemoteCatalog(raw, file);
+      ensureDirectory(directory);
+      atomicWrite(
+        target,
+        JSON.stringify({ version: 1, updatedAt: Date.now(), plugins: raw.plugins }),
+      );
+      catalogRetryAt.delete(target);
+    })
+    .catch((error) => {
+      catalogRetryAt.set(target, Date.now() + 5 * 60_000);
+      throw error;
+    })
+    .finally(() => catalogRequests.delete(target));
+  catalogRequests.set(target, refresh);
+  return refresh;
+}
+
+function readCatalog(homeDir: string, override?: string, localOnly = false): MarketplaceCatalog {
+  const cached = !override && !localOnly && cachedCatalog(homeDir, 'catalog.json');
+  if (cached) return cached;
   for (const candidate of catalogCandidates(homeDir, override)) {
     const raw = readJsonRegular(candidate, MAX_CATALOG_BYTES);
     if (!isRecord(raw) || !Array.isArray(raw.plugins)) continue;
@@ -220,8 +380,35 @@ function readCatalog(homeDir: string, override?: string): MarketplaceCatalog {
   };
 }
 
+function readCommunityCatalog(homeDir: string, override?: string): MarketplaceCatalog {
+  const cached = !override && cachedCatalog(homeDir, 'community-catalog.json');
+  if (cached) return cached;
+  for (const candidate of communityCatalogCandidates(homeDir, override)) {
+    const raw = readJsonRegular(candidate, MAX_CATALOG_BYTES);
+    if (!isRecord(raw) || !Array.isArray(raw.plugins)) continue;
+    const entries = raw.plugins
+      .map(parseCommunityEntry)
+      .filter((entry): entry is ExtendedCatalogEntry => Boolean(entry));
+    return {
+      ...(typeof raw.version === 'number' ? { version: raw.version } : {}),
+      ...(typeof raw.appVersion === 'string' ? { appVersion: raw.appVersion } : {}),
+      entries,
+    };
+  }
+  return {
+    version: bundledCommunityCatalog.version,
+    appVersion: bundledCommunityCatalog.appVersion,
+    entries: bundledCommunityCatalog.plugins
+      .map(parseCommunityEntry)
+      .filter((entry): entry is ExtendedCatalogEntry => Boolean(entry)),
+  };
+}
+
 function catalogEntryFor(homeDir: string, id: string, catalogPath?: string) {
-  return readCatalog(homeDir, catalogPath).entries.find((entry) => entry.id === id);
+  return (
+    readCatalog(homeDir, catalogPath).entries.find((entry) => entry.id === id) ??
+    readCommunityCatalog(homeDir, catalogPath).entries.find((entry) => entry.id === id)
+  );
 }
 
 function bundledRecipesDir(homeDir: string, bundledDir?: string): string | undefined {
@@ -317,7 +504,13 @@ function installedState(homeDir: string, id: string, prefer: 'catalog' | 'custom
   };
 }
 
-function pluginView(entry: MarketplaceCatalogEntry, state: InstalledState): MarketplacePluginView {
+function pluginView(
+  entry: ExtendedCatalogEntry,
+  state: InstalledState,
+  defaultTrustTier: MarketplaceTrustTier = 'official',
+): MarketplacePluginView {
+  const trustTier = entry.trustTier ?? defaultTrustTier;
+  const mediaTools = pluginMediaToolsFor(entry.id, entry.category);
   return {
     id: entry.id,
     name: entry.name,
@@ -333,6 +526,11 @@ function pluginView(entry: MarketplaceCatalogEntry, state: InstalledState): Mark
     active: state.active,
     disabled: state.disabled,
     sourceType: state.sourceType ?? 'builtin',
+    trustTier,
+    author: entry.author ?? (trustTier === 'official' ? 'BrowserPaw' : undefined),
+    ...(entry.sourceUrl ? { sourceUrl: entry.sourceUrl } : {}),
+    featured: entry.featured === true || FEATURED_PLUGIN_IDS.has(entry.id),
+    ...(mediaTools.length ? { mediaTools } : {}),
   };
 }
 
@@ -355,11 +553,20 @@ function customPluginView(
       ? readJsonRegular(path.join(recipesDirectory(homeDir), `${id}.json`), MAX_RECIPE_BYTES)
       : undefined;
   const recipeDomains =
-    isRecord(recipe) && Array.isArray(recipe.domains)
+    isRecord(recipe) && Array.isArray(recipe.domains) && recipe.domains.length
       ? recipe.domains.filter((item): item is string => typeof item === 'string')
-      : [];
+      : isRecord(recipe) && Array.isArray(recipe.steps)
+        ? inferDomainsFromSteps(recipe.steps.filter(Array.isArray))
+        : [];
   const name =
     state.name ?? (isRecord(recipe) && typeof recipe.name === 'string' ? recipe.name : id);
+  const author =
+    (def && typeof def.author === 'string' ? def.author : undefined) ??
+    (isRecord(recipe) && typeof recipe.author === 'string' ? recipe.author : undefined);
+  const sourceUrl =
+    (def && typeof def.sourceUrl === 'string' ? def.sourceUrl : undefined) ??
+    (isRecord(recipe) && typeof recipe.sourceUrl === 'string' ? recipe.sourceUrl : undefined);
+  const mediaTools = pluginMediaToolsFor(id);
   return {
     id,
     name,
@@ -379,15 +586,27 @@ function customPluginView(
     active: state.active,
     disabled: state.disabled,
     sourceType: state.sourceType ?? 'agent',
+    trustTier: 'imported-third-party',
+    ...(author ? { author } : {}),
+    ...(sourceUrl ? { sourceUrl } : {}),
+    ...(mediaTools.length ? { mediaTools } : {}),
   };
 }
 
 function marketplaceState(homeDir: string, catalogPath?: string): MarketplaceStatePayload {
   const catalog = readCatalog(homeDir, catalogPath);
+  const community = readCommunityCatalog(homeDir, catalogPath);
   const plugins: MarketplacePluginView[] = catalog.entries.map((entry) =>
-    pluginView(entry, installedState(homeDir, entry.id, 'catalog')),
+    pluginView(entry, installedState(homeDir, entry.id, 'catalog'), 'official'),
   );
   const catalogIds = new Set(catalog.entries.map((entry) => entry.id));
+  for (const entry of community.entries) {
+    if (catalogIds.has(entry.id)) continue;
+    catalogIds.add(entry.id);
+    plugins.push(
+      pluginView(entry, installedState(homeDir, entry.id, 'catalog'), 'reviewed-third-party'),
+    );
+  }
   for (const id of jsonDirectoryIds(skillsDirectory(homeDir))) {
     if (catalogIds.has(id)) continue;
     const state = skillState(homeDir, id);
@@ -404,6 +623,7 @@ function marketplaceState(homeDir: string, catalogPath?: string): MarketplaceSta
   }
   return {
     preferences: readNativePreferences(homeDir),
+    catalogUpdatedAt: catalog.updatedAt,
     plugins,
     mirrorChain: [...MIRROR_CHAIN],
   };
@@ -441,30 +661,35 @@ async function validateAndStoreSkillDefinition(
       root: skillsDirectory(homeDir),
       browser: unusedSkillBrowser(),
     });
-    const loaded = await store.loadBundledSkill(staging, id);
-    if (!loaded)
+    if (definition.source?.type === 'agent') {
+      await store.propose(definition);
+    } else if (!(await store.loadBundledSkill(staging, id))) {
       throw new ManagementError(`Skill ${id} could not be validated.`, 'invalid_definition');
+    }
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
-  activateStoredSkill(homeDir, id);
+  activateStoredSkill(homeDir, id, serialized);
 }
 
-function activateStoredSkill(homeDir: string, id: string): void {
+function activateStoredSkill(homeDir: string, id: string, serializedDefinition: string): void {
   const file = path.join(skillsDirectory(homeDir), `${id}.json`);
   const raw = readJsonRegular(file, 4 * 1024 * 1024);
   if (!isRecord(raw) || !Array.isArray(raw.versions) || !raw.versions.length)
     throw new ManagementError(`Skill ${id} record is missing or invalid.`, 'install_failed');
   const record = raw as Record<string, unknown> & SkillRecordLike;
-  const latest = latestSkillVersion(record);
-  if (!latest) throw new ManagementError(`Skill ${id} has no versions.`, 'install_failed');
-  latest.status = 'active';
-  latest.verifiedAt = new Date().toISOString();
-  delete latest.userDisabled;
-  delete latest.degraded;
-  delete latest.lastError;
-  delete latest.failureCount;
-  record.activeVersion = latest.version;
+  const selected = skillVersions(record)
+    .reverse()
+    .find((item) => JSON.stringify(item.definition) === serializedDefinition);
+  if (!selected)
+    throw new ManagementError(`Skill ${id} conflicts with a local version.`, 'install_failed');
+  selected.status = 'active';
+  selected.verifiedAt = new Date().toISOString();
+  delete selected.userDisabled;
+  delete selected.degraded;
+  delete selected.lastError;
+  delete selected.failureCount;
+  record.activeVersion = selected.version;
   delete record.userDisabled;
   delete record.autoUpdatePolicy;
   const serialized = JSON.stringify(record);
@@ -477,13 +702,47 @@ function sha256(value: Buffer | string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function downloadHttps(url: string, maxBytes: number, timeoutMs: number): Promise<Buffer> {
+interface HttpsDownloadResult {
+  body: Buffer;
+  contentType: string;
+  finalUrl: string;
+}
+
+interface HttpsDownloadOptions {
+  maxBytes: number;
+  timeoutMs: number;
+  accept?: string;
+  signal?: AbortSignal;
+  maxRedirects?: number;
+}
+
+function downloadHttps(
+  url: string,
+  options: HttpsDownloadOptions,
+  redirectsRemaining = options.maxRedirects ?? 0,
+): Promise<HttpsDownloadResult> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    return Promise.reject(new Error('Invalid HTTPS URL'));
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    return Promise.reject(new Error('Only HTTPS URLs are permitted'));
+  }
+  if (options.signal?.aborted) {
+    return Promise.reject(new Error('Request aborted'));
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
+    const onAbort = () => {
+      request.destroy(new Error('Request aborted'));
+    };
     function settle(operation: () => void) {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
+      options.signal?.removeEventListener('abort', onAbort);
       operation();
     }
     function fail(error: Error) {
@@ -494,40 +753,100 @@ function downloadHttps(url: string, maxBytes: number, timeoutMs: number): Promis
       {
         method: 'GET',
         lookup: safeLookup as never,
-        timeout: timeoutMs,
+        timeout: options.timeoutMs,
         headers: {
-          accept: 'application/json',
+          accept: options.accept ?? 'application/json',
           'user-agent': `BrowserPaw/${CURRENT_VERSION}`,
         },
       },
       (response) => {
-        if (response.statusCode !== 200) {
+        const status = response.statusCode ?? 0;
+        const headers = response.headers ?? {};
+        const location = typeof headers.location === 'string' ? headers.location : undefined;
+        if (
+          location &&
+          redirectsRemaining > 0 &&
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)
+        ) {
           response.resume();
-          fail(new Error(`Mirror responded with HTTP ${response.statusCode}`));
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(location, parsedUrl);
+          } catch {
+            fail(new Error('Invalid redirect URL'));
+            return;
+          }
+          if (nextUrl.protocol !== 'https:') {
+            fail(new Error('Redirect to non-HTTPS URL refused'));
+            return;
+          }
+          settle(() => {
+            downloadHttps(nextUrl.toString(), options, redirectsRemaining - 1).then(
+              resolve,
+              reject,
+            );
+          });
+          return;
+        }
+        if (status !== 200) {
+          response.resume();
+          fail(new Error(`Remote responded with HTTP ${status}`));
           return;
         }
         const chunks: Buffer[] = [];
         let total = 0;
         response.on('data', (chunk: Buffer) => {
           total += chunk.length;
-          if (total > maxBytes) {
-            request.destroy(new Error('Mirror response exceeded the 256 KiB limit'));
+          if (total > options.maxBytes) {
+            request.destroy(new Error(`Response exceeded ${options.maxBytes} byte limit`));
             return;
           }
           chunks.push(chunk);
         });
-        response.on('end', () => settle(() => resolve(Buffer.concat(chunks))));
+        const rawContentType = headers['content-type'];
+        const contentType = Array.isArray(rawContentType)
+          ? (rawContentType[0] ?? '')
+          : (rawContentType ?? '');
+        response.on('end', () =>
+          settle(() =>
+            resolve({
+              body: Buffer.concat(chunks),
+              contentType,
+              finalUrl: url,
+            }),
+          ),
+        );
         response.on('error', fail);
       },
     );
     const deadline = setTimeout(
-      () => request.destroy(new Error('Mirror request timed out')),
-      timeoutMs,
+      () => request.destroy(new Error('Request timed out')),
+      options.timeoutMs,
     );
-    request.on('timeout', () => request.destroy(new Error('Mirror request timed out')));
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    request.on('timeout', () => request.destroy(new Error('Request timed out')));
     request.on('error', fail);
     request.end();
   });
+}
+
+async function downloadGitHubFile(rawUrl: string, maxBytes: number, signal?: AbortSignal) {
+  const options = { maxBytes, timeoutMs: MIRROR_TIMEOUT_MS, signal };
+  try {
+    return await downloadHttps(rawUrl, options);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    const match = /^\/([\w.-]+)\/([\w.-]+)\/([^/]+)\/(.+)$/.exec(new URL(rawUrl).pathname);
+    if (!match) throw error;
+    const [, owner, repo, ref, file] = match;
+    const api = new URL(`https://api.github.com/repos/${owner}/${repo}/contents/${file}`);
+    api.searchParams.set('ref', decodeURIComponent(ref));
+    return downloadHttps(api.href, {
+      ...options,
+      timeoutMs: 8000,
+      accept: 'application/vnd.github.raw+json',
+    });
+  }
 }
 
 function joinedMirrorBase(base: string, relative: string): string {
@@ -535,28 +854,119 @@ function joinedMirrorBase(base: string, relative: string): string {
   return `${normalized}${relative.replace(/^\/+/, '')}`;
 }
 
+interface MirrorCandidate {
+  url: string;
+  source: 'mirror' | 'github';
+  routeKey: string;
+  custom?: boolean;
+}
+
+let recentMirrorWinner: { routeKey: string; at: number } | undefined;
+
 function mirrorCandidates(
   entry: MarketplaceCatalogEntry,
   customMirrorBase?: string,
-): Array<{ url: string; source: 'mirror' | 'github' }> {
+): MirrorCandidate[] {
   const relative = entry.recipePath.replace(/\\/g, '/').replace(/^\/+/, '');
   const raw = `${GITHUB_RAW_BASE}${relative}`;
-  const candidates: Array<{ url: string; source: 'mirror' | 'github' }> = [];
+  const candidates: MirrorCandidate[] = [];
   if (customMirrorBase)
-    candidates.push({ url: joinedMirrorBase(customMirrorBase, relative), source: 'mirror' });
-  candidates.push({ url: `https://ghfast.top/${raw}`, source: 'mirror' });
-  candidates.push({ url: `https://gh-proxy.com/${raw}`, source: 'mirror' });
+    candidates.push({
+      url: joinedMirrorBase(customMirrorBase, relative),
+      source: 'mirror',
+      routeKey: `custom:${customMirrorBase}`,
+      custom: true,
+    });
+  candidates.push({
+    url: `https://ghfast.top/${raw}`,
+    source: 'mirror',
+    routeKey: 'https://ghfast.top/',
+  });
+  candidates.push({
+    url: `https://gh-proxy.com/${raw}`,
+    source: 'mirror',
+    routeKey: 'https://gh-proxy.com/',
+  });
   candidates.push({
     url: `https://cdn.jsdelivr.net/gh/GoldenLoaf24h/browserpaw@main/${relative}`,
     source: 'mirror',
+    routeKey: 'https://cdn.jsdelivr.net/',
   });
-  candidates.push({ url: raw, source: 'github' });
+  candidates.push({
+    url: raw,
+    source: 'github',
+    routeKey: 'https://raw.githubusercontent.com/',
+  });
   return candidates;
+}
+
+async function fetchVerifiedCandidate(
+  candidate: MirrorCandidate,
+  entry: MarketplaceCatalogEntry,
+  signal?: AbortSignal,
+): Promise<{ definition: SkillDefinition; candidate: MirrorCandidate }> {
+  const { body } =
+    candidate.source === 'github'
+      ? await downloadGitHubFile(candidate.url, MAX_MIRROR_BYTES, signal)
+      : await downloadHttps(candidate.url, {
+          maxBytes: MAX_MIRROR_BYTES,
+          timeoutMs: MIRROR_TIMEOUT_MS,
+          signal,
+        });
+  const digest = sha256(body);
+  if (digest.toLowerCase() !== entry.sha256.toLowerCase()) {
+    throw new Error(`Checksum mismatch from ${new URL(candidate.url).host}`);
+  }
+  const definition = JSON.parse(body.toString('utf8')) as SkillDefinition;
+  if (!definition || definition.id !== entry.id) {
+    throw new Error(`Mirror returned a different plugin than ${entry.id}`);
+  }
+  return { definition, candidate };
+}
+
+async function raceMirrorCandidates(
+  candidates: MirrorCandidate[],
+  entry: MarketplaceCatalogEntry,
+  warnings: string[],
+): Promise<{ definition: SkillDefinition; candidate: MirrorCandidate } | undefined> {
+  if (!candidates.length) return undefined;
+  const controllers = candidates.map(() => new AbortController());
+  return new Promise((resolve) => {
+    let settled = false;
+    let remaining = candidates.length;
+    candidates.forEach((candidate, index) => {
+      fetchVerifiedCandidate(candidate, entry, controllers[index].signal).then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          controllers.forEach((controller, idx) => {
+            if (idx !== index) controller.abort();
+          });
+          resolve(result);
+        },
+        (error) => {
+          if (!settled) {
+            const msg = errorMessage(error);
+            warnings.push(
+              msg.startsWith('Checksum mismatch') || msg.startsWith('Mirror returned')
+                ? msg
+                : `${new URL(candidate.url).host}: ${msg}`,
+            );
+          }
+          remaining -= 1;
+          if (remaining === 0 && !settled) {
+            settled = true;
+            resolve(undefined);
+          }
+        },
+      );
+    });
+  });
 }
 
 async function installPlugin(
   homeDir: string,
-  entry: MarketplaceCatalogEntry,
+  entry: ExtendedCatalogEntry,
   options: {
     bundledDir?: string;
   },
@@ -564,27 +974,83 @@ async function installPlugin(
   const warnings: string[] = [];
   const preferences = readNativePreferences(homeDir);
   if (preferences.mirrorEnabled) {
-    for (const candidate of mirrorCandidates(entry, preferences.customMirrorBase)) {
+    const candidates = mirrorCandidates(entry, preferences.customMirrorBase);
+    const customCandidate = candidates.find((item) => item.custom);
+    const builtinCandidates = candidates.filter((item) => !item.custom);
+
+    if (customCandidate) {
       try {
-        const bytes = await downloadHttps(candidate.url, MAX_MIRROR_BYTES, MIRROR_TIMEOUT_MS);
-        const digest = sha256(bytes);
-        if (digest.toLowerCase() !== entry.sha256.toLowerCase()) {
-          warnings.push(`Checksum mismatch from ${new URL(candidate.url).host}`);
-          continue;
-        }
-        const definition = JSON.parse(bytes.toString('utf8')) as SkillDefinition;
-        if (!definition || definition.id !== entry.id) {
-          warnings.push(`Mirror returned a different plugin than ${entry.id}`);
-          continue;
-        }
-        await validateAndStoreSkillDefinition(homeDir, definition);
-        return { installSource: candidate.source, warnings };
+        const winner = await fetchVerifiedCandidate(customCandidate, entry);
+        await validateAndStoreSkillDefinition(homeDir, winner.definition);
+        return { installSource: winner.candidate.source, warnings };
       } catch (error) {
-        warnings.push(`${new URL(candidate.url).host}: ${errorMessage(error)}`);
+        const msg = errorMessage(error);
+        warnings.push(
+          msg.startsWith('Checksum mismatch') || msg.startsWith('Mirror returned')
+            ? msg
+            : `${new URL(customCandidate.url).host}: ${msg}`,
+        );
       }
+    }
+
+    let toRace = builtinCandidates;
+    if (recentMirrorWinner && Date.now() - recentMirrorWinner.at < MIRROR_WINNER_TTL_MS) {
+      const preferred = builtinCandidates.find(
+        (item) => item.routeKey === recentMirrorWinner?.routeKey,
+      );
+      if (preferred) {
+        try {
+          const winner = await fetchVerifiedCandidate(preferred, entry);
+          recentMirrorWinner = { routeKey: preferred.routeKey, at: Date.now() };
+          await validateAndStoreSkillDefinition(homeDir, winner.definition);
+          return { installSource: winner.candidate.source, warnings };
+        } catch (error) {
+          recentMirrorWinner = undefined;
+          const msg = errorMessage(error);
+          warnings.push(
+            msg.startsWith('Checksum mismatch') || msg.startsWith('Mirror returned')
+              ? msg
+              : `${new URL(preferred.url).host}: ${msg}`,
+          );
+          toRace = builtinCandidates.filter((item) => item.routeKey !== preferred.routeKey);
+        }
+      }
+    }
+
+    const raced = await raceMirrorCandidates(toRace, entry, warnings);
+    if (raced) {
+      recentMirrorWinner = { routeKey: raced.candidate.routeKey, at: Date.now() };
+      await validateAndStoreSkillDefinition(homeDir, raced.definition);
+      return { installSource: raced.candidate.source, warnings };
     }
   }
   const bundled = readBundledDefinition(homeDir, entry.id, options.bundledDir);
+  const bundledDir = bundledRecipesDir(homeDir, options.bundledDir);
+  const needsDownload = entry.remote || entry.trustTier === 'reviewed-third-party';
+  if (
+    needsDownload &&
+    (!bundled ||
+      !bundledDir ||
+      sha256(fs.readFileSync(path.join(bundledDir, `${entry.id}.json`))) !==
+        entry.sha256.toLowerCase())
+  ) {
+    if (preferences.mirrorEnabled) {
+      throw new ManagementError(
+        'No verified copy is available. Refresh the catalog or retry.',
+        'plugin_unavailable',
+      );
+    }
+    const { definition } = await fetchVerifiedCandidate(
+      {
+        url: `${GITHUB_RAW_BASE}${entry.recipePath}`,
+        source: 'github',
+        routeKey: GITHUB_RAW_BASE,
+      },
+      entry,
+    );
+    await validateAndStoreSkillDefinition(homeDir, definition);
+    return { installSource: 'github', warnings };
+  }
   if (!isRecord(bundled)) {
     throw new ManagementError(
       `Plugin ${entry.id} is unavailable offline and no bundled recipe was found.`,
@@ -606,19 +1072,21 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
   const skillRaw = readJsonRegular(skillFile, 4 * 1024 * 1024);
   if (isRecord(skillRaw) && Array.isArray(skillRaw.versions)) {
     const record = skillRaw as Record<string, unknown> & SkillRecordLike;
-    const latest = latestSkillVersion(record);
-    if (!latest) throw new ManagementError(`Skill ${id} has no versions.`, 'state_failed');
+    const selected =
+      skillVersions(record).find((item) => item.version === record.activeVersion) ??
+      latestSkillVersion(record);
+    if (!selected) throw new ManagementError(`Skill ${id} has no versions.`, 'state_failed');
     if (enabled) {
-      latest.status = 'active';
-      delete latest.userDisabled;
-      delete latest.degraded;
-      delete latest.lastError;
-      delete latest.failureCount;
-      record.activeVersion = latest.version;
+      selected.status = 'active';
+      delete selected.userDisabled;
+      delete selected.degraded;
+      delete selected.lastError;
+      delete selected.failureCount;
+      record.activeVersion = selected.version;
       delete record.userDisabled;
     } else {
-      latest.status = 'disabled';
-      latest.userDisabled = true;
+      selected.status = 'disabled';
+      selected.userDisabled = true;
       record.userDisabled = true;
     }
     atomicWrite(skillFile, `${JSON.stringify(record, null, 2)}\n`);
@@ -760,7 +1228,7 @@ function collectCustomRecipes(
 }
 
 function exportBackup(homeDir: string, params: Record<string, unknown>): BrowserPawBackupBundle {
-  const catalog = readCatalog(homeDir);
+  const catalog = readCatalog(homeDir, undefined, true);
   const catalogIds = new Set(catalog.entries.map((entry) => entry.id));
   const installedSkillIds = catalog.entries
     .filter((entry) => installedState(homeDir, entry.id, 'catalog').installed)
@@ -1110,6 +1578,7 @@ function restoreCustomRecipe(
 
 export interface ManagementContext {
   host?: NativeMessagingHost | null;
+  onMediaProgress?: (progress: MediaInstallProgress) => void;
   server?: Server | null;
   homeDir?: string;
   catalogPath?: string;
@@ -1143,22 +1612,8 @@ type ManagementHandler = (
 ) => Promise<ManagementResponseEnvelope> | ManagementResponseEnvelope;
 
 const runPython = promisify(execFile);
-const mediaInstallations = new Map<MediaDependencyTool, Promise<void>>();
-
-const MEDIA_CAPABLE_PLUGINS: Record<string, readonly MediaDependencyTool[]> = {
-  'youtube-video-read': ['yt-dlp', 'ffmpeg'],
-  'youtube-search-videos': ['yt-dlp', 'ffmpeg'],
-  'bilibili-video-detail': ['yt-dlp', 'ffmpeg'],
-  'bilibili-popular-videos': ['yt-dlp', 'ffmpeg'],
-  'x-post-detail': ['yt-dlp', 'gallery-dl'],
-  'xiaohongshu-visible-search': ['gallery-dl', 'yt-dlp'],
-};
-
-const MEDIA_TOOL_COMMAND_HINT: Record<MediaDependencyTool, string> = {
-  'yt-dlp': 'python -m yt_dlp --skip-download --write-subs "URL"',
-  ffmpeg: 'ffmpeg -i "STREAM_URL" -c copy output.mp4',
-  'gallery-dl': 'python -m gallery_dl "URL"',
-};
+const mediaInstallations = new Map<MediaDependencyTool, Promise<MediaToolStatusItem>>();
+const ALL_MEDIA_TOOLS: readonly MediaDependencyTool[] = ['yt-dlp', 'ffmpeg', 'gallery-dl'];
 
 function resolveMediaTool(
   id: string,
@@ -1166,124 +1621,791 @@ function resolveMediaTool(
   homeDir: string,
   catalogPath?: string,
 ): MediaDependencyTool | null {
-  const knownTools: readonly MediaDependencyTool[] = ['yt-dlp', 'ffmpeg', 'gallery-dl'];
   if (requestedTool !== undefined) {
     if (
       typeof requestedTool !== 'string' ||
-      !knownTools.includes(requestedTool as MediaDependencyTool)
+      !ALL_MEDIA_TOOLS.includes(requestedTool as MediaDependencyTool)
     ) {
       return null;
     }
   }
   const entry = catalogEntryFor(homeDir, id, catalogPath);
-  const allowed =
-    MEDIA_CAPABLE_PLUGINS[id] ??
-    (entry?.category === 'video' ? (['yt-dlp', 'ffmpeg'] as const) : undefined);
-  if (!allowed) return null;
+  const allowed = pluginMediaToolsFor(id, entry?.category);
+  if (!allowed.length) return null;
   const tool = (requestedTool as MediaDependencyTool | undefined) ?? allowed[0];
   return allowed.includes(tool) ? tool : null;
 }
 
-async function installMediaTool(tool: MediaDependencyTool): Promise<void> {
+function firstLine(value: string): string | undefined {
+  const line = value
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .find(Boolean);
+  return line ? line.slice(0, 120) : undefined;
+}
+
+function findWindowsWingetFfmpeg(): string | undefined {
+  if (process.platform !== 'win32') return undefined;
+  const localAppData = process.env.LOCALAPPDATA;
+  if (!localAppData) return undefined;
+  const directLink = path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe');
+  if (fs.existsSync(directLink)) return directLink;
+  const packagesRoot = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
+  try {
+    if (!fs.existsSync(packagesRoot)) return undefined;
+    for (const pkg of fs.readdirSync(packagesRoot)) {
+      if (!/^gyan\.ffmpeg/i.test(pkg)) continue;
+      const pkgDir = path.join(packagesRoot, pkg);
+      const directBin = path.join(pkgDir, 'bin', 'ffmpeg.exe');
+      if (fs.existsSync(directBin)) return directBin;
+      for (const child of fs.readdirSync(pkgDir)) {
+        const nestedBin = path.join(pkgDir, child, 'bin', 'ffmpeg.exe');
+        if (fs.existsSync(nestedBin)) return nestedBin;
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function findUserLocalBinExe(binaryName: string): string | undefined {
+  const fileName = process.platform === 'win32' ? `${binaryName}.exe` : binaryName;
+  const candidate = path.join(os.homedir(), '.local', 'bin', fileName);
+  try {
+    if (fs.existsSync(candidate)) return candidate;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+async function probeMediaTool(tool: MediaDependencyTool): Promise<MediaToolStatusItem> {
   const python = process.platform === 'win32' ? 'python' : 'python3';
-  const options = { windowsHide: true, timeout: 90000 };
+  const probeOpts = { windowsHide: true, timeout: 8000 };
 
   if (tool === 'ffmpeg') {
     try {
-      await runPython('ffmpeg', ['-version'], { windowsHide: true, timeout: 10000 });
-      return;
+      const { stdout } = await runPython('ffmpeg', ['-version'], probeOpts);
+      return {
+        tool,
+        installed: true,
+        version: firstLine(String(stdout ?? '')),
+        executable: 'ffmpeg',
+        source: 'system',
+      };
     } catch {
-      try {
-        await runPython(
-          python,
-          ['-P', '-c', 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())'],
-          { windowsHide: true, timeout: 10000 },
-        );
-        return;
-      } catch {
-        if (process.platform === 'win32') {
-          try {
-            await runPython(
-              'winget',
-              [
-                'install',
-                '--id',
-                'Gyan.FFmpeg',
-                '-e',
-                '--accept-package-agreements',
-                '--accept-source-agreements',
-                '--silent',
-              ],
-              options,
-            );
-            return;
-          } catch {
-            // Fall through to pip imageio-ffmpeg fallback
-          }
-        }
+      const wingetExe = findWindowsWingetFfmpeg();
+      if (wingetExe) {
         try {
-          await runPython(
-            python,
-            [
-              '-I',
-              '-m',
-              'pip',
-              '--isolated',
-              'install',
-              '--user',
-              '--only-binary=:all:',
-              '--disable-pip-version-check',
-              '--no-input',
-              'imageio-ffmpeg',
-            ],
-            options,
-          );
-          return;
+          const { stdout } = await runPython(wingetExe, ['-version'], probeOpts);
+          return {
+            tool,
+            installed: true,
+            version: firstLine(String(stdout ?? '')),
+            executable: wingetExe,
+            source: 'winget',
+          };
         } catch {
-          throw new ManagementError(
-            process.platform === 'win32'
-              ? 'Install FFmpeg with: winget install Gyan.FFmpeg (or Python imageio-ffmpeg).'
-              : 'Install ffmpeg via your package manager (brew/apt) or pip install imageio-ffmpeg.',
-            'media_install_failed',
-          );
+          // Continue to Python imageio-ffmpeg probe.
         }
       }
+      try {
+        const { stdout } = await runPython(
+          python,
+          ['-P', '-c', 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())'],
+          probeOpts,
+        );
+        const exe = firstLine(String(stdout ?? ''));
+        if (exe && fs.existsSync(exe)) {
+          return {
+            tool,
+            installed: true,
+            executable: exe,
+            source: 'python',
+          };
+        }
+      } catch {
+        // Not installed.
+      }
+      return { tool, installed: false, source: 'missing' };
     }
   }
 
   const pyModule = tool === 'gallery-dl' ? 'gallery_dl' : 'yt_dlp';
   try {
-    await runPython(python, ['-P', '-m', pyModule, '--version'], options);
-    return;
+    const { stdout } = await runPython(python, ['-P', '-m', pyModule, '--version'], probeOpts);
+    return {
+      tool,
+      installed: true,
+      version: firstLine(String(stdout ?? '')),
+      executable: `${python} -m ${pyModule}`,
+      source: 'python',
+    };
   } catch {
     try {
-      await runPython(
-        python,
-        [
-          '-I',
-          '-m',
-          'pip',
-          '--isolated',
-          'install',
-          '--user',
-          '--only-binary=:all:',
-          '--disable-pip-version-check',
-          '--no-input',
-          tool,
-        ],
-        options,
-      );
-      await runPython(python, ['-P', '-m', pyModule, '--version'], options);
+      const { stdout } = await runPython(tool, ['--version'], probeOpts);
+      return {
+        tool,
+        installed: true,
+        version: firstLine(String(stdout ?? '')),
+        executable: tool,
+        source: 'system',
+      };
     } catch {
-      throw new ManagementError(
-        `Check Python 3.11+ and pip, then run: ${python} -m pip install --user ${tool}`,
-        'media_install_failed',
-      );
+      const localExe = findUserLocalBinExe(tool);
+      if (localExe) {
+        try {
+          const { stdout } = await runPython(localExe, ['--version'], probeOpts);
+          return {
+            tool,
+            installed: true,
+            version: firstLine(String(stdout ?? '')),
+            executable: localExe,
+            source: 'system',
+          };
+        } catch {
+          // Fall through to missing.
+        }
+      }
+      return { tool, installed: false, source: 'missing' };
     }
   }
 }
 
+async function probeAllMediaTools(): Promise<MediaToolsStatusPayload> {
+  const tools = await Promise.all(ALL_MEDIA_TOOLS.map((tool) => probeMediaTool(tool)));
+  return { tools };
+}
+
+function isExternallyManagedPipError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { message?: unknown; stderr?: unknown; stdout?: unknown };
+  const combined = `${String(err.message ?? '')}\n${String(err.stderr ?? '')}\n${String(err.stdout ?? '')}`;
+  return /externally-managed-environment|PEP\s*668/i.test(combined);
+}
+
+type InstallerProgress = Omit<MediaInstallProgress, 'tool'>;
+type InstallRunner = (
+  binary: string,
+  args: string[],
+  installer: NonNullable<InstallerProgress['installer']>,
+) => Promise<void>;
+
+function measuredTransfer(current: number, total: number): InstallerProgress | undefined {
+  if (!Number.isFinite(total) || !(total > 0 && current >= 0 && current <= total)) return;
+  return { stage: 'downloading', percent: Math.floor((100 * current) / total) };
+}
+
+export function parseInstallerProgress(output: string): InstallerProgress | undefined {
+  const line = stripVTControlCharacters(output);
+  const raw = /\bProgress (\d+) of (\d+)/i.exec(line);
+  if (raw) return measuredTransfer(Number(raw[1]), Number(raw[2]));
+  const transfer = /([\d.]+)\s*([KMGT]?)i?B\s*\/\s*([\d.]+)\s*([KMGT]?)i?B/i.exec(line);
+  if (transfer) {
+    const bytes = (amount: string, unit: string) =>
+      Number(amount) * 1024 ** ' KMGT'.indexOf(unit.toUpperCase());
+    return measuredTransfer(bytes(transfer[1], transfer[2]), bytes(transfer[3], transfer[4]));
+  }
+  if (/\b(?:installing|installed|prepared|starting package install)\b/i.test(line))
+    return { stage: 'installing' };
+  if (/\b(?:downloading|fetching)\b/i.test(line)) return { stage: 'downloading' };
+  if (/\b(?:collecting|resolved|resolving)\b/i.test(line)) return { stage: 'resolving' };
+  return undefined;
+}
+
+function createInstallRunner(report: (state: InstallerProgress) => void): InstallRunner {
+  return async (binary, args, installer) => {
+    report({ installer, stage: 'resolving' });
+    const operation = runPython(binary, args, { windowsHide: true, timeout: 90_000 });
+    for (const input of [operation.child.stdout, operation.child.stderr]) {
+      if (!input) continue;
+      createInterface({ input, terminal: false }).on('line', (line) => {
+        const progress = parseInstallerProgress(line);
+        if (progress) report({ installer, ...progress });
+      });
+    }
+    await operation;
+  };
+}
+
+async function uvToolInstallWithMirrors(
+  packageName: string,
+  mirrorEnabled: boolean,
+  install: InstallRunner,
+): Promise<void> {
+  const uvCandidates = ['uv'];
+  const localUv = findUserLocalBinExe('uv');
+  if (localUv) uvCandidates.push(localUv);
+  let uvBin: string | undefined;
+  for (const candidate of uvCandidates) {
+    try {
+      await runPython(candidate, ['--version'], { windowsHide: true, timeout: 5000 });
+      uvBin = candidate;
+      break;
+    } catch {
+      // Try next uv candidate.
+    }
+  }
+  if (!uvBin) {
+    throw new Error('uv is not installed');
+  }
+  const indexUrls: Array<string | undefined> = mirrorEnabled
+    ? [...PYPI_MIRROR_CHAIN, undefined]
+    : [undefined];
+  let lastError: unknown;
+  for (const indexUrl of indexUrls) {
+    const args = indexUrl
+      ? ['tool', 'install', '--default-index', indexUrl, packageName]
+      : ['tool', 'install', packageName];
+    try {
+      await install(uvBin, args, 'uv');
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error(`uv tool install ${packageName} failed`);
+}
+
+async function pipInstallWithMirrors(
+  python: string,
+  packageName: string,
+  mirrorEnabled: boolean,
+  install: InstallRunner,
+): Promise<void> {
+  const pip = async (args: string[]) => {
+    try {
+      await install(python, [...args, '--progress-bar', 'raw'], 'pip');
+    } catch (error) {
+      if (!/invalid choice.*raw|no such option: --progress-bar/i.test(errorMessage(error)))
+        throw error;
+      await install(python, args, 'pip');
+    }
+  };
+  const baseArgs = [
+    '-I',
+    '-m',
+    'pip',
+    '--isolated',
+    'install',
+    '--user',
+    '--only-binary=:all:',
+    '--disable-pip-version-check',
+    '--no-input',
+  ];
+  const indexUrls: Array<string | undefined> = mirrorEnabled
+    ? [...PYPI_MIRROR_CHAIN, undefined]
+    : [undefined];
+  let lastError: unknown;
+  for (const indexUrl of indexUrls) {
+    const args = indexUrl ? [...baseArgs, '-i', indexUrl, packageName] : [...baseArgs, packageName];
+    try {
+      await pip(args);
+      return;
+    } catch (error) {
+      if (isExternallyManagedPipError(error)) {
+        const overrideArgs = indexUrl
+          ? [...baseArgs, '--break-system-packages', '-i', indexUrl, packageName]
+          : [...baseArgs, '--break-system-packages', packageName];
+        try {
+          await pip(overrideArgs);
+          return;
+        } catch (retryError) {
+          lastError = retryError;
+          continue;
+        }
+      }
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error(`pip install ${packageName} failed`);
+}
+
+async function installMediaTool(
+  tool: MediaDependencyTool,
+  homeDir: string,
+  onProgress: ManagementContext['onMediaProgress'],
+): Promise<MediaToolStatusItem> {
+  let previous: InstallerProgress | undefined;
+  const report = (progress: InstallerProgress) => {
+    if (
+      previous?.stage === progress.stage &&
+      previous.installer === progress.installer &&
+      previous.percent === progress.percent
+    )
+      return;
+    previous = progress;
+    onProgress?.({ tool, ...progress });
+  };
+  const install = createInstallRunner(report);
+  const verify = () => {
+    report({ stage: 'verifying' });
+    return probeMediaTool(tool);
+  };
+  report({ stage: 'checking' });
+  const existing = await probeMediaTool(tool);
+  if (existing.installed) return existing;
+
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const { mirrorEnabled } = readNativePreferences(homeDir);
+
+  if (tool === 'ffmpeg') {
+    if (process.platform === 'win32') {
+      try {
+        await install(
+          'winget',
+          [
+            'install',
+            '--id',
+            'Gyan.FFmpeg',
+            '-e',
+            '--accept-package-agreements',
+            '--accept-source-agreements',
+            '--silent',
+          ],
+          'winget',
+        );
+        const verified = await verify();
+        if (verified.installed) return verified;
+      } catch {
+        // Fall through to pip imageio-ffmpeg fallback
+      }
+    }
+    try {
+      await pipInstallWithMirrors(python, 'imageio-ffmpeg', mirrorEnabled, install);
+      const verified = await verify();
+      if (verified.installed) return verified;
+    } catch {
+      // Throw structured message below.
+    }
+    throw new ManagementError(
+      process.platform === 'win32'
+        ? 'Install FFmpeg with: winget install Gyan.FFmpeg (or Python imageio-ffmpeg).'
+        : 'Install ffmpeg via your package manager (brew/apt) or pip install imageio-ffmpeg.',
+      'media_install_failed',
+    );
+  }
+
+  try {
+    await uvToolInstallWithMirrors(tool, mirrorEnabled, install);
+    const verified = await verify();
+    if (verified.installed) return verified;
+  } catch {
+    // Fall through to pip install.
+  }
+
+  try {
+    await pipInstallWithMirrors(python, tool, mirrorEnabled, install);
+    const verified = await verify();
+    if (verified.installed) return verified;
+  } catch {
+    // Throw structured message below.
+  }
+
+  if (tool === 'yt-dlp' && process.platform === 'win32') {
+    try {
+      await install(
+        'winget',
+        [
+          'install',
+          '--id',
+          'yt-dlp.yt-dlp',
+          '-e',
+          '--accept-package-agreements',
+          '--accept-source-agreements',
+          '--silent',
+        ],
+        'winget',
+      );
+      const verified = await verify();
+      if (verified.installed) return verified;
+    } catch {
+      // Throw structured message below.
+    }
+  }
+
+  throw new ManagementError(
+    `Install ${tool} with: uv tool install ${tool} (or ${python} -m pip install --user --break-system-packages ${tool})`,
+    'media_install_failed',
+  );
+}
+
+function resolveGitHubImportUrl(rawUrl: string): { fetchUrl: string; displayUrl: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new ManagementError('GitHub URL is not a valid URL.', 'invalid_source_url');
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+    throw new ManagementError(
+      'Use an HTTPS GitHub URL without credentials or a custom port.',
+      'invalid_source_url',
+    );
+  }
+  parsed.search = '';
+  parsed.hash = '';
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'raw.githubusercontent.com') {
+    if (!/\.json$/i.test(parsed.pathname) || parsed.pathname.includes('..')) {
+      throw new ManagementError(
+        'GitHub import URL must point to a .json file.',
+        'invalid_source_url',
+      );
+    }
+    return { fetchUrl: parsed.toString(), displayUrl: parsed.toString() };
+  }
+  if (host === 'github.com') {
+    const match = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/blob\/([^/]+)\/(.+\.json)$/i.exec(
+      parsed.pathname,
+    );
+    if (!match || match[4].includes('..')) {
+      throw new ManagementError(
+        'GitHub URL must be a raw.githubusercontent.com or github.com/<owner>/<repo>/blob/<ref>/<path>.json file.',
+        'invalid_source_url',
+      );
+    }
+    const [, owner, repo, ref, filePath] = match;
+    return {
+      fetchUrl: `https://raw.githubusercontent.com/${owner}/${repo}/${ref}/${filePath}`,
+      displayUrl: parsed.toString(),
+    };
+  }
+  throw new ManagementError(
+    'Only github.com and raw.githubusercontent.com JSON URLs are allowed.',
+    'invalid_source_url',
+  );
+}
+
+async function resolveImportPayload(params: Record<string, unknown>): Promise<{
+  rawText: string;
+  parsed: Record<string, unknown>;
+  sha256: string;
+  sourceUrl?: string;
+}> {
+  let rawText: string | undefined;
+  let sourceUrl: string | undefined;
+  if (typeof params.githubUrl === 'string' && params.githubUrl.trim()) {
+    const resolved = resolveGitHubImportUrl(params.githubUrl);
+    sourceUrl = resolved.displayUrl;
+    const downloaded = await downloadGitHubFile(resolved.fetchUrl, MAX_SKILL_BYTES);
+    rawText = downloaded.body.toString('utf8');
+  } else if (typeof params.jsonText === 'string') {
+    rawText = params.jsonText;
+  } else if (params.definition !== undefined) {
+    rawText = JSON.stringify(params.definition);
+  }
+  if (!rawText) {
+    throw new ManagementError('jsonText, definition, or githubUrl is required.', 'invalid_params');
+  }
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_SKILL_BYTES) {
+    throw new ManagementError(
+      'Imported definition must not exceed 256 KiB.',
+      'definition_too_large',
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new ManagementError('Imported definition is not valid JSON.', 'invalid_definition');
+  }
+  if (!isRecord(parsed)) {
+    throw new ManagementError('Imported definition must be an object.', 'invalid_definition');
+  }
+  return { rawText, parsed, sha256: sha256(rawText), sourceUrl };
+}
+
+function assertCustomPluginId(
+  parsed: Record<string, unknown>,
+  homeDir: string,
+  catalogPath?: string,
+) {
+  const id = requireId(parsed);
+  if (
+    catalogEntryFor(homeDir, id, catalogPath) ||
+    bundledCatalog.plugins.some((item) => isRecord(item) && item.id === id)
+  ) {
+    throw new ManagementError(
+      'Choose a unique ID. This ID belongs to a marketplace plugin.',
+      'reserved_plugin_id',
+    );
+  }
+}
+
+function buildImportPreview(
+  homeDir: string,
+  parsed: Record<string, unknown>,
+  digest: string,
+  sourceUrl?: string,
+): MarketplaceImportPreviewPayload {
+  const warnings: string[] = [];
+  let id: string;
+  let name: string;
+  let description = '';
+  let version = 'custom';
+  let domains: string[] = [];
+  let kind: 'skill' | 'recipe';
+  let stepCount = 0;
+  let author: string | undefined;
+
+  if (Array.isArray(parsed.steps) && isRecord(parsed.source)) {
+    const def = parsed as unknown as SkillDefinition & Record<string, unknown>;
+    id = requireId({ id: def.id });
+    name = typeof def.name === 'string' && def.name.trim() ? def.name.trim() : id;
+    description = typeof def.description === 'string' ? def.description.trim() : '';
+    version = typeof def.version === 'string' && def.version.trim() ? def.version.trim() : 'custom';
+    domains = Array.isArray(def.domains)
+      ? def.domains.filter((item): item is string => typeof item === 'string')
+      : [];
+    author = typeof def.author === 'string' && def.author.trim() ? def.author.trim() : undefined;
+    kind = 'skill';
+    stepCount = parsed.steps.length;
+  } else if (Array.isArray(parsed.steps)) {
+    const recipe = validateSavedRecipe(parsed);
+    assertNoStoredCredentials(parsed);
+    id = recipe.id;
+    name = recipe.name || recipe.id;
+    description = typeof recipe.description === 'string' ? recipe.description : '';
+    version = typeof parsed.version === 'string' ? String(parsed.version) : 'custom';
+    domains = recipe.domains?.length ? recipe.domains : inferDomainsFromSteps(recipe.steps);
+    author =
+      typeof parsed.author === 'string' && parsed.author.trim() ? parsed.author.trim() : undefined;
+    kind = 'recipe';
+    stepCount = recipe.steps.length;
+  } else {
+    throw new ManagementError('Unsupported import payload.', 'invalid_definition');
+  }
+
+  if (!domains.length) {
+    warnings.push('This definition does not declare any target domains.');
+  }
+  const existing = installedState(homeDir, id, 'custom');
+  const existingPlugin = existing.installed ? customPluginView(homeDir, id, existing) : undefined;
+  if (existing.installed) {
+    warnings.push(`Plugin ${id} is already installed and will be updated.`);
+  }
+  return {
+    valid: true,
+    id,
+    name,
+    description,
+    version,
+    ...(author ? { author } : {}),
+    domains,
+    kind,
+    stepCount,
+    mediaTools: pluginMediaToolsFor(id),
+    trustTier: 'imported-third-party',
+    sha256: digest,
+    ...(sourceUrl ? { sourceUrl } : {}),
+    existingInstalled: existing.installed,
+    ...(existingPlugin?.version ? { existingVersion: existingPlugin.version } : {}),
+    warnings,
+  };
+}
+
+const ICON_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const siteIconCache = new Map<string, { at: number; payload: SiteIconFetchPayload }>();
+
+function allowedPluginDomains(homeDir: string, catalogPath?: string): Set<string> {
+  const domains = new Set<string>();
+  const state = marketplaceState(homeDir, catalogPath);
+  for (const plugin of state.plugins) {
+    for (const rawDomain of plugin.domains) {
+      const normalized = normalizeLearningHost(rawDomain.replace(/^\*\./, ''));
+      if (normalized) domains.add(normalized);
+    }
+  }
+  return domains;
+}
+
+function isDomainAllowedForIcon(domain: string, allowed: Set<string>): boolean {
+  if (allowed.has(domain)) return true;
+  for (const entry of allowed) {
+    if (domain === entry || domain.endsWith(`.${entry}`) || entry.endsWith(`.${domain}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectSafeImageMime(body: Buffer, headerContentType: string): string | undefined {
+  if (!body.length) return undefined;
+  if (
+    body.length >= 8 &&
+    body[0] === 0x89 &&
+    body[1] === 0x50 &&
+    body[2] === 0x4e &&
+    body[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+  if (body.length >= 3 && body[0] === 0xff && body[1] === 0xd8 && body[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    body.length >= 6 &&
+    (body.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+      body.subarray(0, 6).toString('ascii') === 'GIF89a')
+  ) {
+    return 'image/gif';
+  }
+  if (
+    body.length >= 12 &&
+    body.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    body.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  if (
+    body.length >= 4 &&
+    body[0] === 0x00 &&
+    body[1] === 0x00 &&
+    (body[2] === 0x01 || body[2] === 0x02) &&
+    body[3] === 0x00
+  ) {
+    return 'image/x-icon';
+  }
+  const headText = body.subarray(0, Math.min(body.length, 512)).toString('utf8').trimStart();
+  if (
+    /svg/i.test(headerContentType) ||
+    headText.startsWith('<svg') ||
+    (headText.startsWith('<?xml') && /<svg\b/i.test(headText))
+  ) {
+    const fullSvg = body.toString('utf8');
+    if (
+      /<script\b|<foreignObject\b|<iframe\b|<object\b|<embed\b|\son[a-z]+\s*=|javascript:/i.test(
+        fullSvg,
+      )
+    ) {
+      return undefined;
+    }
+    return 'image/svg+xml';
+  }
+  return undefined;
+}
+
+function extractIconCandidatesFromHtml(html: string, baseUrl: string): string[] {
+  const links: Array<{ url: string; score: number }> = [];
+  const tagPattern = /<link\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = tagPattern.exec(html)) !== null) {
+    const tag = match[0];
+    const relMatch = /\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const rel = (relMatch?.[1] ?? relMatch?.[2] ?? relMatch?.[3] ?? '').toLowerCase();
+    if (!/\bicon\b|apple-touch-icon|shortcut/.test(rel)) continue;
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const href = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? '').trim();
+    if (!href || href.startsWith('data:') || href.startsWith('javascript:')) continue;
+    let resolved: URL;
+    try {
+      resolved = new URL(href, baseUrl);
+    } catch {
+      continue;
+    }
+    if (resolved.protocol !== 'https:') continue;
+    let score = 10;
+    if (/apple-touch-icon/.test(rel)) score += 30;
+    if (/\.png(\?|$)/i.test(resolved.pathname)) score += 20;
+    if (/\.svg(\?|$)/i.test(resolved.pathname)) score += 15;
+    const sizesMatch = /\bsizes\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const sizes = sizesMatch?.[1] ?? sizesMatch?.[2] ?? '';
+    const sizeNum = Number.parseInt(sizes.split('x')[0] ?? '', 10);
+    if (Number.isFinite(sizeNum) && sizeNum >= 64) score += Math.min(sizeNum, 256) / 8;
+    links.push({ url: resolved.toString(), score });
+  }
+  links.sort((left, right) => right.score - left.score);
+  const deduped: string[] = [];
+  for (const item of links) {
+    if (!deduped.includes(item.url)) deduped.push(item.url);
+    if (deduped.length >= 4) break;
+  }
+  return deduped;
+}
+
+async function fetchVerifiedSiteIcon(
+  domain: string,
+  homeDir: string,
+  catalogPath?: string,
+): Promise<SiteIconFetchPayload> {
+  const normalized = normalizeLearningHost(domain.replace(/^\*\./, ''));
+  if (!normalized) {
+    throw new ManagementError('Invalid site domain.', 'invalid_domain');
+  }
+  const allowed = allowedPluginDomains(homeDir, catalogPath);
+  if (!isDomainAllowedForIcon(normalized, allowed)) {
+    throw new ManagementError(
+      `Domain ${normalized} is not declared by any marketplace plugin.`,
+      'domain_not_allowed',
+    );
+  }
+  const cached = siteIconCache.get(normalized);
+  if (cached && Date.now() - cached.at < ICON_CACHE_TTL_MS) {
+    return cached.payload;
+  }
+
+  const tryFetchImage = async (
+    url: string,
+    source: 'homepage' | 'favicon',
+  ): Promise<SiteIconFetchPayload | undefined> => {
+    try {
+      const downloaded = await downloadHttps(url, {
+        maxBytes: MAX_ICON_BYTES,
+        timeoutMs: ICON_FETCH_TIMEOUT_MS,
+        accept: 'image/png,image/svg+xml,image/webp,image/x-icon,image/*;q=0.8',
+        maxRedirects: 3,
+      });
+      const mimeType = detectSafeImageMime(downloaded.body, downloaded.contentType);
+      if (!mimeType) return undefined;
+      return {
+        domain: normalized,
+        dataUrl: `data:${mimeType};base64,${downloaded.body.toString('base64')}`,
+        mimeType,
+        source,
+      };
+    } catch {
+      return undefined;
+    }
+  };
+
+  const homepageUrl = `https://${normalized}/`;
+  try {
+    const page = await downloadHttps(homepageUrl, {
+      maxBytes: MAX_ICON_HTML_BYTES,
+      timeoutMs: ICON_FETCH_TIMEOUT_MS,
+      accept: 'text/html,application/xhtml+xml',
+      maxRedirects: 3,
+    });
+    const candidates = extractIconCandidatesFromHtml(page.body.toString('utf8'), page.finalUrl);
+    for (const candidateUrl of candidates) {
+      const found = await tryFetchImage(candidateUrl, 'homepage');
+      if (found) {
+        siteIconCache.set(normalized, { at: Date.now(), payload: found });
+        return found;
+      }
+    }
+  } catch {
+    // Fall through to /favicon.ico.
+  }
+
+  const fallback = await tryFetchImage(`https://${normalized}/favicon.ico`, 'favicon');
+  if (fallback) {
+    siteIconCache.set(normalized, { at: Date.now(), payload: fallback });
+    return fallback;
+  }
+
+  const empty: SiteIconFetchPayload = { domain: normalized, source: 'none' };
+  siteIconCache.set(normalized, { at: Date.now(), payload: empty });
+  return empty;
+}
+
 const managementHandlers: Record<string, ManagementHandler> = {
+  marketplace_media_status: async () => ({
+    ok: true,
+    data: await probeAllMediaTools(),
+  }),
   marketplace_install_media: async (params, homeDir, context) => {
     const id = requireId(params);
     const tool =
@@ -1295,13 +2417,20 @@ const managementHandlers: Record<string, ManagementHandler> = {
     }
     let inflight = mediaInstallations.get(tool);
     if (!inflight) {
-      inflight = installMediaTool(tool).finally(() => {
+      inflight = installMediaTool(tool, homeDir, context.onMediaProgress).finally(() => {
         mediaInstallations.delete(tool);
       });
       mediaInstallations.set(tool, inflight);
     }
-    await inflight;
-    return { ok: true, data: { installed: true, tool, command: MEDIA_TOOL_COMMAND_HINT[tool] } };
+    const status = await inflight;
+    return {
+      ok: true,
+      data: {
+        installed: true,
+        tool,
+        status,
+      },
+    };
   },
   'learning.status': (_params, homeDir) => ({ ok: true, data: getLearningStatus(homeDir) }),
   'learning.configure': (params, homeDir) => {
@@ -1341,10 +2470,32 @@ const managementHandlers: Record<string, ManagementHandler> = {
     ok: true,
     data: marketplaceState(homeDir, context.catalogPath),
   }),
+  marketplace_refresh: async (params, homeDir) => {
+    const results = await Promise.allSettled([
+      refreshCatalog(homeDir, 'catalog.json', params.force === true),
+      refreshCatalog(homeDir, 'community-catalog.json', params.force === true),
+    ]);
+    const staleFeeds = (['official', 'community'] as const).filter(
+      (_, index) => results[index].status === 'rejected',
+    );
+    return {
+      ok: true,
+      data: {
+        state: marketplaceState(homeDir),
+        stale: staleFeeds.length > 0,
+        staleFeeds,
+      },
+    };
+  },
   marketplace_install: async (params, homeDir, context) => {
     const id = requireId(params);
     const entry = catalogEntryFor(homeDir, id, context.catalogPath);
     if (!entry) throw new ManagementError(`Unknown marketplace plugin: ${id}`, 'unknown_plugin');
+    if (params.sha256 !== undefined && params.sha256 !== entry.sha256)
+      throw new ManagementError(
+        'The catalog changed. Review this plugin again.',
+        'checksum_mismatch',
+      );
     const result = await installPlugin(homeDir, entry, {
       bundledDir: context.bundledDir,
     });
@@ -1386,28 +2537,28 @@ const managementHandlers: Record<string, ManagementHandler> = {
       } satisfies MarketplaceMutationPayload,
     };
   },
+  marketplace_preview_import: async (params, homeDir, context) => {
+    const payload = await resolveImportPayload(params);
+    assertCustomPluginId(payload.parsed, homeDir, context.catalogPath);
+    return {
+      ok: true,
+      data: buildImportPreview(homeDir, payload.parsed, payload.sha256, payload.sourceUrl),
+    };
+  },
   marketplace_import: async (params, homeDir, context) => {
-    const rawText =
-      typeof params.jsonText === 'string'
-        ? params.jsonText
-        : params.definition !== undefined
-          ? JSON.stringify(params.definition)
-          : undefined;
-    if (!rawText)
-      throw new ManagementError('jsonText or definition is required.', 'invalid_params');
-    if (Buffer.byteLength(rawText, 'utf8') > MAX_SKILL_BYTES)
+    const payload = await resolveImportPayload(params);
+    if (
+      typeof params.expectedSha256 === 'string' &&
+      params.expectedSha256.trim() &&
+      params.expectedSha256.trim().toLowerCase() !== payload.sha256.toLowerCase()
+    ) {
       throw new ManagementError(
-        'Imported definition must not exceed 256 KiB.',
-        'definition_too_large',
+        'Imported definition changed after preview. Preview again before confirming.',
+        'checksum_mismatch',
       );
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      throw new ManagementError('Imported definition is not valid JSON.', 'invalid_definition');
     }
-    if (!isRecord(parsed))
-      throw new ManagementError('Imported definition must be an object.', 'invalid_definition');
+    const parsed = payload.parsed;
+    assertCustomPluginId(parsed, homeDir, context.catalogPath);
     let importedId: string;
     if (Array.isArray(parsed.steps) && isRecord(parsed.source)) {
       const definition = parsed as unknown as SkillDefinition;
@@ -1435,6 +2586,15 @@ const managementHandlers: Record<string, ManagementHandler> = {
         installSource: 'custom',
         state,
       } satisfies MarketplaceMutationPayload,
+    };
+  },
+  site_icon_fetch: async (params, homeDir, context) => {
+    if (typeof params.domain !== 'string' || !params.domain.trim()) {
+      throw new ManagementError('domain is required.', 'invalid_params');
+    }
+    return {
+      ok: true,
+      data: await fetchVerifiedSiteIcon(params.domain, homeDir, context.catalogPath),
     };
   },
   preferences_get: (_params, homeDir) => ({
@@ -1512,6 +2672,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
   diagnostics_doctor: async (_params, homeDir, context) => {
     if (!context.host?.isConnected)
       throw new ManagementError('Browser extension is disconnected.', 'extension_disconnected');
+    const startedAt = Date.now();
     let doctor: Record<string, unknown> | null = null;
     try {
       const response = await context.host.sendRequestToExtensionAndWait(
@@ -1525,10 +2686,24 @@ const managementHandlers: Record<string, ManagementHandler> = {
       throw new ManagementError(`Doctor failed: ${errorMessage(error)}`, 'doctor_failed');
     }
     if (!doctor) throw new ManagementError('Doctor returned no diagnostics.', 'doctor_failed');
+    const latencyMs = Math.max(1, Date.now() - startedAt);
     extensionProbeCache = { host: context.host, at: Date.now(), value: doctor };
+    const diagnostics = await diagnosticsSummary(homeDir, context);
+    const connectionOk = diagnostics.extensionConnected && diagnostics.hostRunning;
+    const healthy = connectionOk && doctor.ok !== false;
+    const serverStatus: DiagnosticsDoctorPayload['serverStatus'] = diagnostics.hostRunning
+      ? 'connected'
+      : 'offline';
     return {
       ok: true,
-      data: { doctor, diagnostics: await diagnosticsSummary(homeDir, context) },
+      data: {
+        doctor,
+        diagnostics,
+        connectionOk,
+        healthy,
+        latencyMs,
+        serverStatus,
+      } satisfies DiagnosticsDoctorPayload,
     };
   },
 };

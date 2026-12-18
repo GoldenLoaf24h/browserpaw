@@ -24,6 +24,7 @@ export enum NativeMessageType {
   PING_NATIVE = 'ping_native',
   DISCONNECT_NATIVE = 'disconnect_native',
   MANAGEMENT_OPERATION = 'management_operation',
+  MEDIA_INSTALL_PROGRESS = 'media_install_progress',
   MANAGEMENT_OPERATION_RESPONSE = 'management_operation_response',
 }
 

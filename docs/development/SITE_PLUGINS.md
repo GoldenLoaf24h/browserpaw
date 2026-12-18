@@ -42,7 +42,7 @@ Use `dom-extract` for a data-only reader. This example is a **step**, not a whol
 
 Use a unique kebab-case `id`, `name`, `description`, `source` (`type: agent` for personal skills and public example URLs), `domains`, `keywords`, HTTPS `startUrl` with typed placeholders, input and output JSON schemas, `steps`, independent `verification` and at least two `tests`. Validate source identity, not just the presence of a heading. Never persist credentials, session URLs, private data or tab IDs. See [the workflow contract](../../skills/browserpaw/references/recipe-contract.md).
 
-Import the complete JSON in **Options → Marketplace → Custom import**. Inspect the candidate with `browserpaw recipe show ID` and validate with `browserpaw recipe validate ID` on permitted pages before relying on it. A personal definition cannot authorize arbitrary JavaScript. Prefer the reviewed program alias. Bundled programs require source review and an exact code digest.
+Use **Options → Marketplace → Upload plugin**. Select a JSON file, paste JSON, or provide a public GitHub JSON URL. Preview the ID, target domains and SHA-256 before confirming local installation. Review with `browserpaw recipe show ID` and validate with `browserpaw recipe validate ID` on permitted pages before relying on it. A personal definition cannot authorize arbitrary JavaScript. Prefer the reviewed program alias. Bundled programs require source review and an exact code digest.
 
 For example, `browserpaw recipe run x-search-thread query="from:OpenAI release since:2026-01-01 until:2026-02-01" limit=5` requests dated, source-linked results. Use `x-post-detail` for a specific post and `x-visible-thread` for same-author chains. Report partial coverage, authentication and loading errors separately. Do not infer that a missing result does not exist.
 
@@ -71,18 +71,39 @@ browserpaw text --media --url "https://example.com/watch" --limit 40
   present, so the agent does not drown in hundreds of near-identical URLs.
 
 Optional exporters are separate from the reader. Declare them with `pluginMediaTools()` in
-`app/chrome-extension/entrypoints/options/plugin-sites.ts` so the Options UI renders one install
-button per tool and shows the exact command. The native handler `marketplace_install_media`
-supports `yt-dlp`, `ffmpeg` and `gallery-dl`; it verifies an existing install first, then uses
-pip or `winget` on Windows. A recipe may not supply installer commands, package names or shell
-arguments. Keep the basic reader dependency-free and let the explicit button opt into a tool.
+`packages/shared/src/management.ts` (re-exported by `app/chrome-extension/entrypoints/options/plugin-sites.ts`)
+so the Options UI renders opt-in checkboxes per tool alongside a Learn More comparison panel and
+real local probe status (`marketplace_media_status`). Nothing is pre-selected by default. The native
+handler `marketplace_install_media` supports `yt-dlp`, `ffmpeg` and `gallery-dl`; it probes locally,
+then tries supported installers (`uv`, pip or Windows `winget`). Only measured transfers show a
+percentage; other operations show installer stages. Success requires a local verification probe.
+A recipe may not supply installer commands, package names or shell arguments. Keep the
+basic reader dependency-free and let users opt in explicitly.
 
 ## 4. Join the marketplace
 
+BrowserPaw distinguishes three trust tiers in **Options → Marketplace**:
+
+- **Official (`official`)**: bundled in `skills/browserpaw/assets/marketplace/catalog.json` and covered by full contract tests.
+- **Reviewed third-party (`reviewed-third-party`)**: community plugins listed in `skills/browserpaw/assets/marketplace/community-catalog.json` with `author`, `sourceUrl`, and SHA-256 digest.
+- **Imported third-party (`imported-third-party`)**: installed directly by users from a local `.json` file, pasted JSON, or a GitHub URL (`https://github.com/<owner>/<repo>/blob/<ref>/*.json` or `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/*.json`). Before installation, BrowserPaw fetches a preview (`marketplace_preview_import`) showing domains, author metadata, and the computed SHA-256 checksum, and enforces `expectedSha256` on install.
+
+### Publishing a third-party plugin
+
+1. Local imports are private. For community publication, fork the repository and add a validated read-only skill definition at `skills/browserpaw/assets/community/ID.json`. Use a unique ID, declarative DOM extraction and public test cases; do not ship executable downloads, secrets or arbitrary scripts.
+2. Add a row to `skills/browserpaw/assets/marketplace/community-catalog.json` using the official catalog schema (`id`, `name`, `nameZh`, `description`, `descriptionZh`, `category`, `iconKey`, `domains`, `version`, `recipePath`, `sha256`) plus `author` and `sourceUrl` (HTTPS GitHub repository). Set `recipePath` to the exact path from step 1 and compute SHA-256 over the UTF-8 LF file bytes. Run `node scripts/sync-skills.mjs` and `pnpm verify`, then [submit a PR](https://github.com/GoldenLoaf24h/browserpaw/compare) with examples and verification results. The upload dialog does not publish or create a PR on your behalf.
+3. Put the primary website first in `domains`. No custom artwork is required: the Native Host automatically fetches and verifies the site's real icon (`site_icon_fetch`: homepage `<link rel="icon">` / `apple-touch-icon` → `/favicon.ico`) for declared domains, strips unsafe SVG, and caches it locally behind the shared rounded-square mask. Optional local square PNGs go in `app/chrome-extension/public/images/sites/`.
+
+Opening the marketplace uses local data immediately, then refreshes both version-1 catalogs from the repository's `main` branch at most once per six hours after success. Manual refresh bypasses that TTL. The last valid copy of each feed survives network or schema failures. `appVersion` is not an update gate. Refreshing listings never installs or replaces code. Installation checks the selected digest and the host's local program allowlist. New executable programs still require a compatible reviewed host.
+
+Use `browserpaw search INTENT --brief` to test discoverability. Define typed `startUrl` placeholders and useful keywords; `route URL` previews the match without executing it. Native commands remain independent. Test near misses, ambiguous matches and disabled plugins too.
+
+### Submitting an official bundled plugin
+
 1. Add `skills/browserpaw/assets/recipes/ID.json` and a matching entry to `skills/browserpaw/assets/marketplace/catalog.json`. Keep the product version aligned with [versioning policy](../VERSIONING.md). Include both languages, category, `iconKey`, exact domains and the SHA-256 of the UTF-8 LF file. Review the program before registering the SHA-256 of the decoded `steps[0].args.code` in `app/native-server/src/skill-read-program.ts`. Do not confuse these digests.
 2. Add the route to `app/native-server/src/bundled-recipe-routes.ts` and fixture coverage for normal, empty, changed, unrelated and gated pages. Update the catalog, program and build inventories in the corresponding tests.
-3. Put the primary website first in `domains`. The options UI groups by this host (ignoring `www.`); add brand aliases to `app/chrome-extension/entrypoints/options/plugin-sites.ts` when needed. No custom artwork is required. Chrome supplies cached favicons; the category glyph is the offline fallback. Optional local square PNGs go in `app/chrome-extension/public/images/sites/` and use the shared rounded mask.
-4. Keep basic readers dependency-free. YouTube and Bilibili readers can use page captions directly. Optional file export is separate: the explicit button checks Python 3.11+ and installs yt-dlp for the user via pip if needed. To export available subtitles for content you may download, run `python -m yt_dlp --skip-download --write-subs "URL"` (`python3` on Unix). No recipe may supply an installer command, package name or shell arguments. A new dependency requires a reviewed native handler and an explicit action in Options.
+3. Put the primary website first in `domains`. The options UI groups by this host (ignoring `www.`); add brand aliases to `app/chrome-extension/entrypoints/options/plugin-sites.ts` when needed.
+4. Keep basic readers dependency-free. YouTube and Bilibili readers can use page captions directly. Follow the optional export flow in section 3. A new dependency requires a reviewed native handler and an explicit action in Options.
 5. Run `pnpm build:shared`, `node scripts/sync-skills.mjs`, `pnpm verify` and `node scripts/sync-skills.mjs --check`. Submit the canonical recipe, synchronized copies, catalog, hashes and test evidence. Record live site checks separately from fixture runs.
 
 Design references: [scoped X search](https://github.com/kgmkm/muse-grok-x-search), [post and article reading](https://github.com/escape9th/x-post-reader) and [adaptive parsing](https://github.com/D4Vinci/Scrapling/blob/main/docs/parsing/adaptive.md). BrowserPaw uses the current browser and explicit fallback selectors, not external X relays, model credentials or silent fuzzy actions.

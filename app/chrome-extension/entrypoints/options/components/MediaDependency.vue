@@ -1,6 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
-import type { MediaDependencyTool } from 'chrome-mcp-shared';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import {
+  MEDIA_TOOL_DESCRIPTORS,
+  NativeMessageType,
+  type MediaDependencyTool,
+  type MediaInstallProgress,
+  type MediaToolStatusItem,
+  type MediaToolsStatusPayload,
+} from 'chrome-mcp-shared';
 import { useI18n } from '@/common/i18n';
 import { callManagement } from '@/common/management-client';
 
@@ -9,92 +16,279 @@ const props = defineProps<{
   prompt?: boolean;
   tools?: MediaDependencyTool[];
 }>();
-const { t } = useI18n();
+const { t, language } = useI18n();
 const availableTools = computed<MediaDependencyTool[]>(() =>
   props.tools?.length ? props.tools : ['yt-dlp'],
 );
-const selectedTool = ref<MediaDependencyTool>(availableTools.value[0]);
-const phases = ref<Partial<Record<MediaDependencyTool, 'idle' | 'busy' | 'done'>>>({});
-const commands = ref<Partial<Record<MediaDependencyTool, string>>>({});
+const selectedTools = ref<MediaDependencyTool[]>([]);
+const installedTools = ref<Partial<Record<MediaDependencyTool, MediaToolStatusItem>>>({});
+const phase = ref<'idle' | 'busy' | 'done'>('idle');
+const activeInstallTool = ref<MediaDependencyTool | ''>('');
+const showDetails = ref(false);
+const progress = ref<MediaInstallProgress>();
+const queuePosition = ref('');
+const progressLabel = computed(() => {
+  const current = progress.value;
+  if (!current) return '';
+  const stages = {
+    checking: t('mediaChecking'),
+    resolving: t('mediaResolving'),
+    downloading: t('mediaDownloading'),
+    installing: t('mediaInstalling'),
+    verifying: t('mediaVerifying'),
+  };
+  return [
+    queuePosition.value,
+    MEDIA_TOOL_DESCRIPTORS[current.tool].label,
+    current.installer,
+    stages[current.stage],
+  ]
+    .filter(Boolean)
+    .join(' · ');
+});
 const error = ref('');
+
+function receiveProgress(
+  message: { type?: string; payload?: MediaInstallProgress },
+  sender: chrome.runtime.MessageSender,
+) {
+  if (
+    sender.tab ||
+    sender.id !== chrome.runtime.id ||
+    message?.type !== NativeMessageType.MEDIA_INSTALL_PROGRESS
+  )
+    return;
+  const state = message.payload;
+  if (state && phase.value === 'busy' && state.tool === activeInstallTool.value)
+    progress.value = state;
+}
+
+async function refreshMediaStatus() {
+  const response = await callManagement<MediaToolsStatusPayload>('marketplace_media_status');
+  if (response.ok && response.data?.tools && phase.value === 'idle') {
+    const next: Partial<Record<MediaDependencyTool, MediaToolStatusItem>> = {};
+    for (const item of response.data.tools) {
+      next[item.tool] = item;
+    }
+    installedTools.value = next;
+    selectedTools.value = selectedTools.value.filter((tool) => !next[tool]?.installed);
+  }
+}
+
+onMounted(() => {
+  chrome.runtime.onMessage.addListener(receiveProgress);
+  void refreshMediaStatus();
+});
+onUnmounted(() => chrome.runtime.onMessage.removeListener(receiveProgress));
 
 watch(
   availableTools,
   (next) => {
-    if (!next.includes(selectedTool.value)) selectedTool.value = next[0];
+    selectedTools.value = selectedTools.value.filter((tool) => next.includes(tool));
+    error.value = '';
+    if (phase.value === 'done') phase.value = 'idle';
   },
   { immediate: true },
 );
 
-const phase = computed(() => phases.value[selectedTool.value] ?? 'idle');
-const commandHint = computed(() => {
-  if (commands.value[selectedTool.value]) return commands.value[selectedTool.value]!;
-  if (selectedTool.value === 'ffmpeg') return 'ffmpeg -i "STREAM_URL" -c copy output.mp4';
-  if (selectedTool.value === 'gallery-dl') return 'python -m gallery_dl "URL"';
-  return 'python -m yt_dlp --skip-download --write-subs "URL"';
+const uninstalledTools = computed(() =>
+  availableTools.value.filter((tool) => !installedTools.value[tool]?.installed),
+);
+const allReady = computed(
+  () => availableTools.value.length > 0 && uninstalledTools.value.length === 0,
+);
+const allSelected = computed(
+  () =>
+    uninstalledTools.value.length > 0 &&
+    uninstalledTools.value.every((tool) => selectedTools.value.includes(tool)),
+);
+
+const descriptorList = computed(() =>
+  availableTools.value.map((tool) => {
+    const desc = MEDIA_TOOL_DESCRIPTORS[tool];
+    const isZh = language.value === 'zh-CN';
+    return {
+      tool,
+      label: desc.label,
+      summary: isZh ? desc.summaryZh : desc.summary,
+      whenNeeded: isZh ? desc.whenNeededZh : desc.whenNeeded,
+      installed: installedTools.value[tool]?.installed === true,
+    };
+  }),
+);
+
+function toggleTool(tool: MediaDependencyTool) {
+  if (phase.value === 'busy' || installedTools.value[tool]?.installed) return;
+  if (selectedTools.value.includes(tool)) {
+    selectedTools.value = selectedTools.value.filter((item) => item !== tool);
+  } else {
+    selectedTools.value = [...selectedTools.value, tool];
+  }
+  if (phase.value === 'done') phase.value = 'idle';
+}
+
+function toggleSelectAll() {
+  if (phase.value === 'busy') return;
+  selectedTools.value = allSelected.value ? [] : [...uninstalledTools.value];
+  if (phase.value === 'done') phase.value = 'idle';
+}
+
+const installButtonLabel = computed(() => {
+  if (phase.value === 'done' || allReady.value) return t('mediaReady');
+  if (selectedTools.value.length === 1) {
+    return t('mediaInstallTool', { tool: MEDIA_TOOL_DESCRIPTORS[selectedTools.value[0]].label });
+  }
+  return t('mediaInstallSelected', { count: selectedTools.value.length });
 });
 
-async function install() {
-  const tool = selectedTool.value;
-  if ((phases.value[tool] ?? 'idle') !== 'idle') return;
-  phases.value = { ...phases.value, [tool]: 'busy' };
+async function installSelected() {
+  const queue = selectedTools.value.filter((tool) => !installedTools.value[tool]?.installed);
+  if (!queue.length || phase.value === 'busy') return;
+  phase.value = 'busy';
   error.value = '';
-  const response = await callManagement<{ installed: boolean; command?: string }>(
-    'marketplace_install_media',
-    {
+  for (const [index, tool] of queue.entries()) {
+    activeInstallTool.value = tool;
+    queuePosition.value = queue.length > 1 ? `${index + 1}/${queue.length}` : '';
+    progress.value = { tool, stage: 'checking' };
+    const response = await callManagement<{
+      installed: boolean;
+      status?: MediaToolStatusItem;
+    }>('marketplace_install_media', {
       id: props.id,
       tool,
       confirm: true,
-    },
-  );
-  if (response.ok && response.data?.installed) {
-    phases.value = { ...phases.value, [tool]: 'done' };
-    if (response.data.command) {
-      commands.value = { ...commands.value, [tool]: response.data.command };
+    });
+    if (response.ok && response.data?.installed && response.data.status?.installed) {
+      installedTools.value = {
+        ...installedTools.value,
+        [tool]: response.data.status,
+      };
+      selectedTools.value = selectedTools.value.filter((item) => item !== tool);
+    } else {
+      phase.value = 'idle';
+      activeInstallTool.value = '';
+      error.value =
+        response.code === 'media_install_failed'
+          ? t('mediaVerifyFailed', { tool })
+          : response.error || t('installFailed');
+      return;
     }
-  } else {
-    phases.value = { ...phases.value, [tool]: 'idle' };
-    error.value = response.error || t('installFailed');
   }
+
+  activeInstallTool.value = '';
+  phase.value = 'done';
 }
 </script>
 
 <template>
   <div class="media-tools" :class="{ prompt }">
-    <p :role="prompt ? 'status' : undefined">{{ t('mediaExport') }}</p>
-    <div v-if="availableTools.length > 1" class="tool-selector" role="tablist">
+    <div class="media-head">
+      <p :role="prompt ? 'status' : undefined">{{ t('mediaSelectOptional') }}</p>
       <button
-        v-for="tool in availableTools"
-        :key="tool"
         type="button"
-        role="tab"
-        class="tool-chip"
-        :class="{ active: selectedTool === tool, ready: phases[tool] === 'done' }"
-        :aria-selected="selectedTool === tool"
-        @click="selectedTool = tool"
+        class="media-learn-btn learn-hover-btn"
+        :aria-expanded="showDetails"
+        @click="showDetails = !showDetails"
       >
-        <i-lucide-check v-if="phases[tool] === 'done'" aria-hidden="true" />
-        {{ tool }}
+        <span>{{ showDetails ? t('mediaHideDetails') : t('mediaLearnMore') }}</span>
+        <span class="learn-arrow" aria-hidden="true">
+          <svg
+            viewBox="0 0 14 14"
+            width="12"
+            height="12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path class="learn-arrow-shaft" d="M2.5 7h8.5" />
+            <path class="learn-arrow-top" d="M7.5 3.5L11 7" />
+            <path class="learn-arrow-bottom" d="M7.5 10.5L11 7" />
+          </svg>
+        </span>
       </button>
     </div>
-    <button
-      type="button"
-      class="tool-pill"
-      :data-phase="phase"
-      :disabled="phase !== 'idle'"
-      @click="install"
-    >
-      <span
-        v-if="phase === 'busy'"
-        role="progressbar"
-        :aria-label="t('mediaInstallingTool', { tool: selectedTool })"
-      ></span>
-      <template v-else>
-        <i-lucide-check v-if="phase === 'done'" aria-hidden="true" />
-        {{ phase === 'done' ? t('mediaReady') : t('mediaInstallTool', { tool: selectedTool }) }}
-      </template>
-    </button>
-    <code v-if="phase === 'done'" role="status">{{ commandHint }}</code>
+
+    <div class="card-resize-disclosure" :data-open="showDetails" :inert="!showDetails">
+      <div class="card-resize-inner">
+        <ul class="media-compare-list">
+          <li v-for="item in descriptorList" :key="item.tool" class="media-compare-item">
+            <div class="media-compare-head">
+              <strong>{{ item.label }}</strong>
+              <span class="media-compare-summary">{{ item.summary }}</span>
+            </div>
+            <small>{{ item.whenNeeded }}</small>
+          </li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="tool-selector" role="group" :aria-label="t('mediaSelectOptional')">
+      <button
+        v-for="item in descriptorList"
+        :key="item.tool"
+        type="button"
+        class="tool-chip"
+        :class="{
+          active: selectedTools.includes(item.tool),
+          ready: item.installed,
+        }"
+        :aria-pressed="item.installed || selectedTools.includes(item.tool)"
+        :disabled="phase === 'busy' || item.installed"
+        @click="toggleTool(item.tool)"
+      >
+        <i-lucide-check
+          v-if="item.installed || selectedTools.includes(item.tool)"
+          aria-hidden="true"
+        />
+        <span>{{ item.label }}</span>
+        <em v-if="item.installed" class="tool-installed-tag">{{ t('mediaInstalledBadge') }}</em>
+      </button>
+      <button
+        v-if="uninstalledTools.length > 1"
+        type="button"
+        class="tool-select-all"
+        :disabled="phase === 'busy'"
+        @click="toggleSelectAll"
+      >
+        {{ allSelected ? t('mediaClearSelection') : t('mediaSelectAll') }}
+      </button>
+    </div>
+
+    <div class="media-footer">
+      <span v-if="allReady && phase !== 'done'" class="media-ready-pill pop-in-text" role="status">
+        <i-lucide-check aria-hidden="true" />
+        {{ t('mediaAllReady') }}
+      </span>
+      <button
+        v-else-if="selectedTools.length > 0 || phase !== 'idle'"
+        type="button"
+        class="tool-pill"
+        :data-phase="phase"
+        :disabled="phase !== 'idle' || selectedTools.length === 0"
+        @click="installSelected"
+      >
+        <template v-if="phase === 'busy'">
+          <span
+            v-if="progress?.percent !== undefined"
+            class="tool-progress"
+            role="progressbar"
+            :aria-label="progressLabel"
+            :aria-valuenow="progress.percent"
+            :style="{ transform: `scaleX(${progress.percent / 100})` }"
+          ></span>
+          <span class="tool-stage" role="status">{{ progressLabel }}</span>
+          <span v-if="progress?.percent !== undefined" class="tool-percent"
+            >{{ progress.percent }}%</span
+          >
+        </template>
+        <template v-else>
+          <i-lucide-check v-if="phase === 'done'" aria-hidden="true" />
+          <span class="pop-in-text" :key="installButtonLabel">{{ installButtonLabel }}</span>
+        </template>
+      </button>
+    </div>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
   </div>
 </template>
@@ -106,6 +300,7 @@ async function install() {
   align-items: center;
   color: var(--ink-secondary);
   padding: var(--space-3);
+  border: 1px solid var(--line);
   border-radius: var(--r-control);
   background: var(--surface-sunken);
   font-size: var(--text-xs);
@@ -114,19 +309,80 @@ async function install() {
 .prompt {
   background: var(--accent-tint);
 }
+.media-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.media-head p {
+  line-height: 1.45;
+}
+.media-learn-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--surface-raised);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+}
+.media-compare-list {
+  list-style: none;
+  margin: 2px 0 4px;
+  padding: var(--space-2) var(--space-3);
+  display: grid;
+  gap: var(--space-2);
+  border-radius: var(--r-chip);
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+}
+.media-compare-item {
+  display: grid;
+  gap: 2px;
+}
+.media-compare-item + .media-compare-item {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--line);
+}
+.media-compare-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+.media-compare-head strong {
+  color: var(--ink);
+  font-size: 11px;
+}
+.media-compare-summary {
+  color: var(--ink-secondary);
+  font-size: 11px;
+}
+.media-compare-item small {
+  color: var(--ink-tertiary);
+  font-size: 11px;
+  line-height: 1.4;
+}
 .tool-selector {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
 }
 .tool-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 9px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: var(--r-pill);
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line-strong);
   background: var(--surface-raised);
   color: var(--ink-secondary);
   font-size: 11px;
@@ -135,19 +391,63 @@ async function install() {
   transition:
     border-color var(--duration-fast) var(--ease-out),
     background-color var(--duration-fast) var(--ease-out),
-    color var(--duration-fast) var(--ease-out);
+    color var(--duration-fast) var(--ease-out),
+    transform var(--duration-press, 110ms) var(--ease-smooth-out);
+}
+.tool-chip:active:not(:disabled) {
+  transform: scale(0.96);
 }
 .tool-chip.active {
   border-color: var(--accent);
   background: var(--accent-tint);
   color: var(--accent-text);
+  font-weight: var(--weight-semibold);
 }
 .tool-chip.ready {
+  border-color: color-mix(in srgb, var(--success-fill) 35%, transparent);
+  background: var(--success-tint);
   color: var(--success-text);
+  cursor: default;
+}
+.tool-installed-tag {
+  font-style: normal;
+  font-size: 10px;
+  opacity: 0.85;
+}
+.tool-select-all {
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  padding: 2px 6px;
+  border-radius: var(--r-chip);
+  cursor: pointer;
+}
+.tool-select-all:hover:not(:disabled) {
+  background: var(--accent-tint);
+}
+.media-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 28px;
+}
+.media-ready-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  background: var(--success-tint);
+  color: var(--success-text);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
 }
 .tool-pill {
   border: 0;
-  padding: 0;
+  padding: 0 14px;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -155,7 +455,7 @@ async function install() {
   background: var(--accent);
   color: white;
   overflow: hidden;
-  width: min(168px, 100%);
+  width: min(192px, 100%);
   height: 32px;
   font-weight: var(--weight-semibold);
   border-radius: var(--r-pill);
@@ -168,32 +468,33 @@ async function install() {
   opacity: 1;
 }
 [data-phase='busy'] {
-  height: 8px;
+  position: relative;
   width: 100%;
+  justify-content: space-between;
+  color: var(--accent-text);
   background: var(--accent-tint-strong);
 }
-[data-phase='busy'] span {
-  width: 44%;
-  height: 100%;
+.tool-stage,
+.tool-percent {
+  position: relative;
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+}
+.tool-progress {
+  position: absolute;
+  inset: 0;
+  transform-origin: left;
+  opacity: 0.16;
   background: var(--accent);
-  border-radius: inherit;
 }
 [data-phase='done'] {
-  width: 108px;
+  width: 116px;
   color: var(--success-text);
   background: var(--success-tint);
 }
 @media (prefers-reduced-motion: no-preference) {
-  [data-phase='busy'] span {
-    animation: progress var(--duration-scan) var(--ease-in-out) infinite alternate;
-  }
-}
-@keyframes progress {
-  from {
-    transform: translateX(-65%);
-  }
-  to {
-    transform: translateX(65%);
+  .tool-progress {
+    transition: transform 120ms linear;
   }
 }
 </style>

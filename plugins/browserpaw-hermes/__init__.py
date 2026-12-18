@@ -59,7 +59,7 @@ BROWSERPAW_TOOL_SCHEMA: dict[str, Any] = {
     "description": (
         "Run a BrowserPaw v5 CLI command against the user's connected Chrome/Chromium "
         "browser or ~/.browserpaw learned workflows. Pass arguments as an argv list, "
-        "for example ['status'], ['help'], ['recipe', 'find', 'twitter'], "
+        "e.g. ['search', 'INTENT', '--brief'], ['route', 'URL', '--run'] for a site reader, "
         "['task', 'start', 'research', '--json'], ['observe', '--task', 'ID'], or "
         "['screenshot', '--task', 'ID']. Output paths (--out) are confined to "
         "~/.browserpaw/out (omit --out for default managed output), local file reads "
@@ -735,7 +735,7 @@ def _validate_and_sanitize_argv(
         )
     if not allow_nested and (
         cmd in (
-            "batch", "recipe save", "recipe patch", "recipe run", "recipe validate",
+            "batch", "route", "recipe save", "recipe patch", "recipe run", "recipe validate",
             "recipe install", "recipe lint", "recipe export", "recipe record", "recipe rollback",
         ) or cmd.startswith(("recipe record ", "context learn "))
     ):

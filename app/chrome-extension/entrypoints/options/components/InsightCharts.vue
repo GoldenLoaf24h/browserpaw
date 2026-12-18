@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import type { AchievementBadgeView, HeatmapCell, InsightsPayload } from 'chrome-mcp-shared';
+import type { HeatmapCell, InsightsPayload } from 'chrome-mcp-shared';
 import {
   comparisonScales,
   metricValue,
@@ -18,32 +18,33 @@ const props = defineProps<{
 
 const { t, language } = useOptionsI18n();
 
-type ChartShape = 'line' | 'area' | 'bar' | 'step';
+type ChartShape = 'line' | 'bar';
 type ChartOverlay = 'none' | 'compare' | 'trend';
 
 /* ─── Chart geometry ─────────────────────────────────────────────── */
 
-const chartWidth = 760;
-const chartHeight = 240;
-const chartPadding = { top: 20, right: 56, bottom: 32, left: 56 };
+const focusOpen = ref(false);
+const cardWidth = ref(740);
+const chartWidth = computed(() => (focusOpen.value ? 760 : Math.max(360, cardWidth.value)));
+const chartHeight = 214;
+const chartPadding = { top: 14, right: 50, bottom: 30, left: 50 };
 const baseline = chartHeight - chartPadding.bottom;
 const plotLeft = chartPadding.left;
-const plotRight = chartWidth - chartPadding.right;
-const plotWidth = plotRight - plotLeft;
+const plotRight = computed(() => chartWidth.value - chartPadding.right);
+const plotWidth = computed(() => plotRight.value - plotLeft);
 const plotTop = chartPadding.top;
 const plotHeight = baseline - plotTop;
 
 /* ─── State ──────────────────────────────────────────────────────── */
 
 const pulseMetric = ref<ChartMetric>('commands');
-const chartShape = ref<ChartShape>('area');
+const chartShape = ref<ChartShape>('line');
 const chartOverlay = ref<ChartOverlay>('none');
 const compareMetric = ref<ChartMetric>('successes');
 const hoverPoint = ref<number | null>(null);
 const hoverCell = ref<HeatmapCell | null>(null);
 const hoverCategory = ref<string | null>(null);
 const selectedCategory = ref<string | null>(null);
-const focusOpen = ref(false);
 const focusClosing = ref(false);
 const pulseCard = ref<HTMLElement>();
 const restingCardHeight = ref<number>();
@@ -65,9 +66,7 @@ const metricOptions = computed<Array<{ value: ChartMetric; label: string }>>(() 
 
 const shapeOptions = computed<Array<{ value: ChartShape; label: string }>>(() => [
   { value: 'line', label: t('chartShapeLine') },
-  { value: 'area', label: t('chartShapeArea') },
   { value: 'bar', label: t('chartShapeBar') },
-  { value: 'step', label: t('chartShapeStep') },
 ]);
 
 const overlayOptions = computed<Array<{ value: ChartOverlay; label: string }>>(() => [
@@ -117,7 +116,7 @@ function selectOverlay(overlay: ChartOverlay) {
 }
 
 function xFor(index: number, count: number): number {
-  return plotLeft + ((index + 0.5) / count) * plotWidth;
+  return plotLeft + ((index + 0.5) / count) * plotWidth.value;
 }
 
 function yFor(value: number, max: number): number {
@@ -146,7 +145,7 @@ const comparePoints = computed(() => {
 
 const barWidth = computed(() => {
   const count = Math.max(daily.value.length, 1);
-  return Math.min(34, (plotWidth / count) * 0.62);
+  return Math.min(34, (plotWidth.value / count) * 0.62);
 });
 
 function smoothPath(vertices: Array<{ x: number; y: number }>): string {
@@ -162,25 +161,9 @@ function smoothPath(vertices: Array<{ x: number; y: number }>): string {
   return path;
 }
 
-function stepPath(vertices: Array<{ x: number; y: number }>): string {
-  if (!vertices.length) return '';
-  let path = `M ${vertices[0].x} ${vertices[0].y}`;
-  for (let index = 1; index < vertices.length; index += 1) {
-    path += ` L ${vertices[index].x} ${vertices[index - 1].y} L ${vertices[index].x} ${vertices[index].y}`;
-  }
-  return path;
-}
-
 const linePath = computed(() => {
   const vertices = points.value.map(({ x, y }) => ({ x, y }));
-  return chartShape.value === 'step' ? stepPath(vertices) : smoothPath(vertices);
-});
-
-const areaPath = computed(() => {
-  if (!linePath.value || !points.value.length) return '';
-  const first = points.value[0];
-  const last = points.value[points.value.length - 1];
-  return `${linePath.value} L ${last.x} ${baseline} L ${first.x} ${baseline} Z`;
+  return smoothPath(vertices);
 });
 
 const comparePath = computed(() => smoothPath(comparePoints.value.map(({ x, y }) => ({ x, y }))));
@@ -214,7 +197,7 @@ const hoveredDelta = computed(() => {
   return { dir: percent > 0 ? ('up' as const) : ('down' as const), value: Math.abs(percent) };
 });
 
-const tooltipAnchor = computed(() => ((hovered.value?.x ?? 0) / chartWidth) * 100);
+const tooltipAnchor = computed(() => ((hovered.value?.x ?? 0) / chartWidth.value) * 100);
 
 const dateFormatter = computed(
   () =>
@@ -263,7 +246,7 @@ const brushRange = computed(() =>
 const brushRect = computed(() => {
   const range = brushRange.value;
   if (!range) return null;
-  const column = plotWidth / daily.value.length;
+  const column = plotWidth.value / daily.value.length;
   return { x: plotLeft + range[0] * column, width: (range[1] - range[0] + 1) * column };
 });
 
@@ -273,6 +256,7 @@ const brushSummary = computed(() => {
   const slice = daily.value.slice(range[0], range[1] + 1);
   if (!slice.length) return null;
   const commands = slice.reduce((sum, item) => sum + item.commands, 0);
+  const tasks = slice.reduce((sum, item) => sum + item.tasks, 0);
   const successes = slice.reduce((sum, item) => sum + item.successes, 0);
   return {
     from: slice[0].date,
@@ -280,7 +264,7 @@ const brushSummary = computed(() => {
     days: slice.length,
     commands,
     average: Math.round(commands / slice.length),
-    rate: successRate(commands, successes),
+    rate: successRate(commands, successes, tasks),
   };
 });
 
@@ -290,9 +274,9 @@ function pointIndexFromEvent(event: PointerEvent): number | null {
   const rect = svg.getBoundingClientRect();
   if (!rect.width) return null;
   return plotPointIndex(
-    ((event.clientX - rect.left) / rect.width) * chartWidth,
+    ((event.clientX - rect.left) / rect.width) * chartWidth.value,
     plotLeft,
-    plotWidth,
+    plotWidth.value,
     daily.value.length,
   );
 }
@@ -464,25 +448,6 @@ const workflowMax = computed(() =>
   Math.max(1, ...topWorkflows.value.map((workflow) => workflow.count)),
 );
 const domainMax = computed(() => Math.max(1, ...topDomains.value.map((domain) => domain.count)));
-const badges = computed<AchievementBadgeView[]>(() => props.insights?.badges ?? []);
-const unlockedCount = computed(() => badges.value.filter((item) => item.unlocked).length);
-const badgeRingCircumference = 2 * Math.PI * 25;
-
-const badgeMeta = computed<
-  Record<AchievementBadgeView['id'], { label: string; description: string }>
->(() => ({
-  'first-link': { label: t('badgeFirstLink'), description: t('badgeFirstLinkDesc') },
-  centurion: { label: t('badgeCenturion'), description: t('badgeCenturionDesc') },
-  curator: { label: t('badgeCurator'), description: t('badgeCuratorDesc') },
-}));
-
-function badgePercent(badge: AchievementBadgeView): number {
-  return badge.target > 0 ? Math.min(100, Math.round((badge.progress / badge.target) * 100)) : 0;
-}
-
-function badgeRingOffset(badge: AchievementBadgeView): number {
-  return badgeRingCircumference * (1 - badgePercent(badge) / 100);
-}
 
 function rankFill(count: number, max: number): string {
   return Math.max(0, Math.min(1, count / max)).toFixed(3);
@@ -497,7 +462,7 @@ const focusRows = computed(() =>
     commands: point.commands,
     successes: point.successes,
     saved: point.secondsSaved,
-    rate: successRate(point.commands, point.successes),
+    rate: successRate(point.commands, point.successes, point.tasks),
   })),
 );
 
@@ -537,6 +502,7 @@ onMounted(() => {
   if (typeof ResizeObserver === 'undefined') return;
   cardResizeObserver = new ResizeObserver(([entry]) => {
     if (focusOpen.value || !entry) return;
+    cardWidth.value = Math.round(entry.contentRect.width);
     restingCardHeight.value = Math.round(
       entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height,
     );
@@ -549,7 +515,6 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
 
 <template>
   <div class="bento">
-    <!-- ── Activity pulse: four shapes, two overlays, brush ── -->
     <section
       ref="pulseCard"
       class="surface-card bento-activity chart-card"
@@ -561,7 +526,9 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
       <header class="panel-heading compact">
         <div>
           <h2 id="insight-pulse-title">{{ t('last14Days') }}</h2>
-          <p>{{ t('chartActivityHint') }}</p>
+          <p v-if="daily.length" class="period-range">
+            {{ formatDate(daily[0].date) }} – {{ formatDate(daily[daily.length - 1].date) }}
+          </p>
         </div>
         <button
           ref="focusTrigger"
@@ -614,7 +581,7 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
                       {{ option.label }}
                     </button>
                   </div>
-                  <div class="mini-segmented four" role="group" :aria-label="t('chartShapeLabel')">
+                  <div class="mini-segmented two" role="group" :aria-label="t('chartShapeLabel')">
                     <span
                       class="mini-thumb"
                       :style="{ '--thumb-index': shapeIndex }"
@@ -683,7 +650,7 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
               </div>
             </div>
 
-            <div class="chart-legend">
+            <div v-if="chartOverlay !== 'none'" class="chart-legend">
               <span class="legend-item">
                 <i
                   class="legend-swatch"
@@ -796,11 +763,6 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
                       />
                     </template>
                     <template v-else>
-                      <path
-                        v-if="chartShape === 'area' && areaPath"
-                        :d="areaPath"
-                        class="pulse-area"
-                      />
                       <path :d="linePath" class="pulse-line draw-on" pathLength="1" />
                       <g v-for="entry in points" :key="`dot-${entry.index}`">
                         <circle
@@ -927,6 +889,18 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
         <h2 id="insight-heatmap-title">{{ t('heatmap') }}</h2>
         <span class="panel-chip">{{ t('activeDays', { count: activeHeatDays }) }}</span>
       </header>
+      <div class="heat-stats">
+        <div>
+          <i-lucide-calendar aria-hidden="true" />
+          <strong>{{ insights?.companionDays ?? '—' }}</strong>
+          <small>{{ t('metricCompanionDays') }}</small>
+        </div>
+        <div>
+          <i-lucide-flame aria-hidden="true" />
+          <strong>{{ insights?.streakDays ?? '—' }}</strong>
+          <small>{{ t('metricStreak') }}</small>
+        </div>
+      </div>
       <div class="heatmap-wrap">
         <svg
           ref="heatmapRef"
@@ -1049,58 +1023,6 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
             </button>
           </li>
         </ul>
-      </div>
-    </section>
-
-    <!-- ── Badges (flat, tonal) ── -->
-    <section
-      class="surface-card bento-badges chart-card"
-      aria-labelledby="insight-achievements-title"
-    >
-      <header class="panel-heading compact">
-        <h2 id="insight-achievements-title">{{ t('badges') }}</h2>
-        <span class="panel-chip">{{ unlockedCount }} / {{ badges.length }}</span>
-      </header>
-
-      <div class="badge-row">
-        <article
-          v-for="badge in badges"
-          :key="badge.id"
-          class="badge-card"
-          :class="{ unlocked: badge.unlocked }"
-          :title="badgeMeta[badge.id].description"
-        >
-          <div class="badge-ring-wrap">
-            <svg class="badge-ring" viewBox="0 0 56 56" role="img" :aria-label="t('progress')">
-              <circle cx="28" cy="28" r="25" class="badge-ring-track" />
-              <circle
-                cx="28"
-                cy="28"
-                r="25"
-                class="badge-ring-fill"
-                :stroke-dasharray="badgeRingCircumference"
-                :stroke-dashoffset="badgeRingOffset(badge)"
-              />
-            </svg>
-            <span class="badge-glyph" aria-hidden="true">
-              <i-lucide-link-2 v-if="badge.id === 'first-link'" />
-              <i-lucide-award v-else-if="badge.id === 'centurion'" />
-              <i-lucide-layers v-else />
-            </span>
-          </div>
-          <div class="badge-copy">
-            <div class="badge-title-line">
-              <strong>{{ badgeMeta[badge.id].label }}</strong>
-            </div>
-            <div class="badge-meta">
-              <small>{{ badge.progress }} / {{ badge.target }}</small>
-              <span class="badge-state" :class="{ unlocked: badge.unlocked }">
-                <i-lucide-check v-if="badge.unlocked" aria-hidden="true" />
-                {{ badge.unlocked ? t('unlocked') : `${badgePercent(badge)}%` }}
-              </span>
-            </div>
-          </div>
-        </article>
       </div>
     </section>
 

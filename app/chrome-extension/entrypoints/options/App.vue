@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { GITHUB_REPO_URL } from 'chrome-mcp-shared';
 import SettingsSelect from './components/SettingsSelect.vue';
+import ViewStack from './components/ViewStack.vue';
 import WelcomeModal from './components/WelcomeModal.vue';
 import OverviewTab from './components/OverviewTab.vue';
 import ControlPolicyTab from './components/ControlPolicyTab.vue';
@@ -35,11 +36,16 @@ const {
   connectionReason,
   repairCommand,
   copyText,
-  setViewInert,
+  outgoingScroll,
   openWelcome,
   closeWelcome,
   handleWelcomeComplete,
   selectTab,
+  selectMarketplaceView,
+  toggleMarketplaceNav,
+  marketplaceView,
+  marketplaceNavExpanded,
+  installedPluginCount,
   insights,
 } = useOptionsCenter();
 </script>
@@ -59,44 +65,100 @@ const {
           <span class="nav-group-label">{{ group.label }}</span>
           <div class="nav-items">
             <span
-              v-if="group.items.includes(activeTab)"
+              v-if="group.id !== 'ecosystem' && group.items.includes(activeTab)"
               class="nav-active-pill"
               :style="{ '--nav-index': group.items.indexOf(activeTab) }"
               aria-hidden="true"
             ></span>
-            <button
-              v-for="itemId in group.items"
-              :key="itemId"
-              type="button"
-              class="nav-item"
-              :class="{ active: activeTab === itemId }"
-              :aria-current="activeTab === itemId ? 'page' : undefined"
-              @click="selectTab(itemId)"
-            >
-              <span class="icon-tile" :class="navIconTone[itemId]" aria-hidden="true">
-                <i-lucide-layout-dashboard v-if="itemId === 'overview'" />
-                <i-lucide-shield-check v-else-if="itemId === 'control'" />
-                <i-lucide-layers v-else-if="itemId === 'learning'" />
-                <i-lucide-store v-else-if="itemId === 'marketplace'" />
-                <i-lucide-archive v-else-if="itemId === 'backup'" />
-                <i-lucide-activity v-else />
-              </span>
-              <span class="nav-label">{{
-                navItems.find((item) => item.id === itemId)?.label
-              }}</span>
-              <span
-                v-if="itemId === 'marketplace' && (insights?.activePluginsCount ?? 0) > 0"
-                class="nav-badge"
+            <template v-for="itemId in group.items" :key="itemId">
+              <button
+                type="button"
+                class="nav-item"
+                :class="{
+                  active: activeTab === itemId,
+                  'active-card': group.id === 'ecosystem' && activeTab === itemId,
+                }"
+                :aria-current="
+                  activeTab === itemId && itemId !== 'marketplace' ? 'page' : undefined
+                "
+                :aria-expanded="itemId === 'marketplace' ? marketplaceNavExpanded : undefined"
+                @click="itemId === 'marketplace' ? toggleMarketplaceNav() : selectTab(itemId)"
               >
-                {{ insights?.activePluginsCount }}
-              </span>
-              <span
-                v-else-if="itemId === 'diagnostics'"
-                class="nav-dot"
-                :class="connectionStatus"
-                aria-hidden="true"
-              ></span>
-            </button>
+                <span class="icon-tile" :class="navIconTone[itemId]" aria-hidden="true">
+                  <i-lucide-layout-dashboard v-if="itemId === 'overview'" />
+                  <i-lucide-shield-check v-else-if="itemId === 'control'" />
+                  <i-lucide-layers v-else-if="itemId === 'learning'" />
+                  <i-lucide-store v-else-if="itemId === 'marketplace'" />
+                  <i-lucide-archive v-else-if="itemId === 'backup'" />
+                  <i-lucide-activity v-else />
+                </span>
+                <span class="nav-label">{{
+                  navItems.find((item) => item.id === itemId)?.label
+                }}</span>
+                <i-lucide-chevron-down
+                  v-if="itemId === 'marketplace'"
+                  class="nav-chevron"
+                  :class="{ open: marketplaceNavExpanded }"
+                  aria-hidden="true"
+                />
+                <span
+                  v-else-if="itemId === 'diagnostics'"
+                  class="nav-dot"
+                  :class="connectionStatus"
+                  aria-hidden="true"
+                ></span>
+              </button>
+              <div
+                v-if="itemId === 'marketplace'"
+                class="nav-sub-disclosure"
+                :data-open="marketplaceNavExpanded"
+                :inert="!marketplaceNavExpanded"
+              >
+                <div class="nav-sub-inner">
+                  <div class="nav-sub-list">
+                    <button
+                      type="button"
+                      class="nav-sub-item"
+                      :class="{
+                        active: activeTab === 'marketplace' && marketplaceView === 'discover',
+                      }"
+                      :aria-current="
+                        activeTab === 'marketplace' && marketplaceView === 'discover'
+                          ? 'page'
+                          : undefined
+                      "
+                      @click="selectMarketplaceView('discover')"
+                    >
+                      <i-lucide-compass aria-hidden="true" />
+                      <span class="nav-label">{{ t('navMarketplaceDiscover') }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="nav-sub-item"
+                      :class="{
+                        active: activeTab === 'marketplace' && marketplaceView === 'installed',
+                      }"
+                      :aria-current="
+                        activeTab === 'marketplace' && marketplaceView === 'installed'
+                          ? 'page'
+                          : undefined
+                      "
+                      @click="selectMarketplaceView('installed')"
+                    >
+                      <i-lucide-download aria-hidden="true" />
+                      <span class="nav-label">{{ t('navMarketplaceInstalled') }}</span>
+                      <span
+                        v-if="installedPluginCount > 0 || (insights?.activePluginsCount ?? 0) > 0"
+                        class="nav-badge pop-in-text"
+                        :key="installedPluginCount || insights?.activePluginsCount"
+                      >
+                        {{ installedPluginCount || insights?.activePluginsCount }}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </template>
           </div>
         </div>
       </nav>
@@ -130,11 +192,20 @@ const {
 
     <main class="main-content" :inert="welcomeOpen">
       <header class="page-header">
-        <div>
-          <p class="page-kicker">{{ currentGroup?.label }}</p>
-          <h1 id="options-title" tabindex="-1">{{ currentSection.title }}</h1>
-          <p>{{ currentSection.subtitle }}</p>
-        </div>
+        <ViewStack
+          id="options-title"
+          class="page-heading"
+          tabindex="-1"
+          heading
+          :backward="navigationDirection === 'backward'"
+          :scroll-offset="outgoingScroll"
+        >
+          <div :key="activeTab">
+            <p class="page-kicker">{{ currentGroup?.label }}</p>
+            <h1>{{ currentSection.title }}</h1>
+            <p>{{ currentSection.subtitle }}</p>
+          </div>
+        </ViewStack>
         <div class="header-actions">
           <button class="secondary-button" type="button" @click="openWelcome">
             {{ t('welcomeOpenAgain') }}
@@ -160,20 +231,18 @@ const {
         </button>
       </section>
 
-      <div class="workspace-views" :data-direction="navigationDirection">
-        <Transition
-          name="workspace"
-          @before-leave="setViewInert($event, true)"
-          @before-enter="setViewInert($event, false)"
-        >
-          <OverviewTab v-if="activeTab === 'overview'" key="overview" />
-          <ControlPolicyTab v-else-if="activeTab === 'control'" key="control" />
-          <LearningTab v-else-if="activeTab === 'learning'" key="learning" />
-          <MarketplaceTab v-else-if="activeTab === 'marketplace'" key="marketplace" />
-          <BackupTab v-else-if="activeTab === 'backup'" key="backup" />
-          <DiagnosticsTab v-else key="diagnostics" />
-        </Transition>
-      </div>
+      <ViewStack
+        class="workspace-views"
+        :backward="navigationDirection === 'backward'"
+        :scroll-offset="outgoingScroll"
+      >
+        <OverviewTab v-if="activeTab === 'overview'" key="overview" />
+        <ControlPolicyTab v-else-if="activeTab === 'control'" key="control" />
+        <LearningTab v-else-if="activeTab === 'learning'" key="learning" />
+        <MarketplaceTab v-else-if="activeTab === 'marketplace'" key="marketplace" />
+        <BackupTab v-else-if="activeTab === 'backup'" key="backup" />
+        <DiagnosticsTab v-else key="diagnostics" />
+      </ViewStack>
     </main>
 
     <Transition name="toast">

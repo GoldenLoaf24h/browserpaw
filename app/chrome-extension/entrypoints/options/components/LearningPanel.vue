@@ -358,8 +358,12 @@ onMounted(() => void load());
             "
           />
         </div>
-        <div class="disclosure" :data-open="schedule === 'custom'" :inert="schedule !== 'custom'">
-          <div class="disclosure-inner">
+        <div
+          class="card-resize-disclosure"
+          :data-open="schedule === 'custom'"
+          :inert="schedule !== 'custom'"
+        >
+          <div class="card-resize-inner">
             <div class="setting-row">
               <div class="setting-copy">
                 <strong>{{ t('learningCustomTime') }}</strong>
@@ -415,15 +419,19 @@ onMounted(() => void load());
         </div>
         <div class="learning-metrics" :aria-busy="loading || pending === 'run'">
           <div class="learning-metric">
-            <strong>{{ status?.eventCount ?? 0 }}</strong>
+            <strong :key="status?.eventCount ?? 0" class="pop-in-text">{{
+              status?.eventCount ?? 0
+            }}</strong>
             <small>{{ t('learningStatEvents') }}</small>
           </div>
           <div class="learning-metric">
-            <strong>{{ status?.suggestionCount ?? 0 }}</strong>
+            <strong :key="status?.suggestionCount ?? 0" class="pop-in-text">{{
+              status?.suggestionCount ?? 0
+            }}</strong>
             <small>{{ t('learningStatSuggestions') }}</small>
           </div>
           <div class="learning-metric">
-            <strong>{{ lastRunLabel() }}</strong>
+            <strong :key="lastRunLabel()" class="pop-in-text">{{ lastRunLabel() }}</strong>
             <small>{{ t('learningStatLastRun') }}</small>
           </div>
         </div>

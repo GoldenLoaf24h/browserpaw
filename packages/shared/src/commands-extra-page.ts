@@ -3,7 +3,7 @@ export const pageCommands = {
     usage: 'tabs [QUERY...] [--content] [--limit N]',
     summary:
       'List windows and tabs or search titles and URLs. --content also searches loaded pages.',
-    keywords: ['open tabs', 'search across tabs'],
+    keywords: ['open tabs', 'search across tabs', '标签页列表', '搜索标签页'],
   },
   'window list': {
     usage: 'window list',
@@ -50,7 +50,15 @@ export const pageCommands = {
     usage: 'text [TARGET] [--links|--media|--content] [--max-chars N] [--limit N]',
     summary:
       'Read page text, extract the main content, list links, or discover/inspect page media and downloadable resources.',
-    keywords: ['page text extraction', 'extract hyperlinks', 'inspect media'],
+    keywords: [
+      'page text extraction',
+      'extract hyperlinks',
+      'inspect media',
+      '资源探测',
+      '视频资源',
+      '提取正文',
+      '提取链接',
+    ],
   },
   select: {
     usage: 'select TARGET [VALUE...]',

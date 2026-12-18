@@ -5,21 +5,15 @@ description: Control the user's Chrome or Chromium through the BrowserPaw CLI an
 
 # BrowserPaw
 
-Run `browserpaw status` to verify connection, `browserpaw search KEYWORD` to find commands offline, and `browserpaw help COMMAND` for syntax. See [setup](references/SETUP-GUIDE.md) or [troubleshooting](references/TROUBLESHOOTING.md).
+Start with the shortest path that fits. When unsure, run `browserpaw search INTENT --brief --limit 3` offline, then `browserpaw help COMMAND` for one result. `browserpaw help` lists groups.
 
-Use `browserpaw help data` + [browser data](references/browser-data.md) for history/bookmarks/storage, and `browserpaw help debug` + [debugging](references/debugging.md) for network/perf/CDP.
+## Choose a path
 
-## Learned Workflows
+- **Site read** — `browserpaw route URL --run` infers inputs for a unique trusted reader. Omit `--run` to preview. Use `--id ID` for ties. Check `matchedRecipes` on open/observe before searching again. For other workflows use `recipe show ID` then `recipe run ID key=value...`.
+- **Public research** — `websearch QUERY --fetch 3 --json` or `webfetch URL --json` needs no tab. Switch to a browser for `fallbackUrls`, JS, login or interactions.
+- **Current page or UI** — Use native commands directly for existing state, missing data or unsupported URLs. `tabs` identifies an existing `--tab ID`. Readers can open a separate page.
 
-Before browsing manually, run `browserpaw recipe find <query> --url <url>` (bundled read-only recipes sync to `~/.browserpaw`). Inspect inputs with `recipe show ID`, run with `recipe run ID key=value...`, and list candidates via `recipe list --all`.
-
-Save or repair repeatable flows as candidates and validate read-only steps before activation. For opt-in local learning, use `context learn status|start|run|suggest|promote` (configure schedule, retention, click capture, and site exclusions in Options; promote only to inactive candidates). See [recipe contract](references/recipe-contract.md). Never store credentials, tab IDs, or refs in recipes.
-
-## HTTP-First Web Research
-
-For public search or reading without cookies/UI, run `websearch QUERY --fetch 3 --json` or `webfetch URL --json` first; escalate to a browser `task` only for `fallbackUrls`, anti-bot/JS shells, or logged-in actions. Run `context --json` (`--no-browser` for local-only) to inspect tabs, tasks, domains, recipes, and site memory. `network list` redacts secrets/bodies by default; use `--reveal` only intentionally. See [web research](references/web-research.md).
-
-## Interactive Browser Tasks
+## Interactive tasks
 
 ```text
 browserpaw task start research --json
@@ -29,25 +23,19 @@ browserpaw observe --text-diff --task TASK_ID
 browserpaw task finish --task TASK_ID
 ```
 
-Keep the returned task ID throughout. A task owns opened pages and preserves borrowed pages. For an existing page, pick its ID from `browserpaw tabs`, then pass `--tab ID` or `task borrow ID --task TASK_ID` (`task release` hands it back).
+Keep the task ID. `task borrow ID --task TASK_ID` preserves existing pages. Verify writes before `task finish`. Use `ask-human` for challenges, login or confirmation. After exit 4, check `task status` and re-observe before any retry. Cancellation cannot undo dispatched actions.
 
-Cut noise with `observe --main --viewport --exclude CSS`; use `observe --delta` or `--text-diff` (`--delta-format unified`) for incremental diffs (`--cursor` requires full observation and cannot combine with `--delta`/`--text-diff`).
+## Read less and act precisely
 
-Read `treePreview` as partial; use `text REF` for clipped prose. For a blocking ad, check `blockingOverlays`, click the verified `closeRef` or use `dismiss --max 1`, then check the returned changes before retrying. Never infer consent or discard edits.
+- Scope `observe` with `--main --viewport --exclude CSS`. Use `--delta` or `--text-diff` for changes. `treePreview` is partial. Read `text REF` or page full snapshots via `--cursor N` from `data.nextCursor`.
+- Use fresh refs or strict CSS/text/role/label targets, plus `--frame ID` when known. Re-observe after navigation or replacement. For pending navigation inspect the tab, then `task resume --task TASK_ID --adopt --observe`.
+- Check `blockingOverlays` for a verified `closeRef` or use `dismiss --max 1` and inspect changes. Never infer consent or discard edits.
+- `wait --text TEXT` or `wait --url PATTERN` verifies state. Group predictable commands with `batch --steps` (stop on error). Multiline input uses `fill TARGET --input FILE`. Scroll virtual lists incrementally and deduplicate.
+- Inspect screenshot files before `click @X,Y --capture ID` on the same unchanged tab. Discover resources on demand with `text --media`. Use `download REF` or `download --url URL --out DIR`. Respect DRM.
+- With `--json`, read `data` and follow `resultPath` for large output. Reserve `eval` for explicit scripts. Verify effects, including navigation.
 
-Use current refs or strict CSS/text/role/label targets; pass `--frame ID` when known. Re-observe after navigation, DOM replacement, or ambiguity. For multiline input, use `fill TARGET --input FILE` or `-- LITERAL`.
+## On demand
 
-Use `wait --text TEXT` or `wait --url PATTERN` for expected states. Reserve `eval` for explicit scripts; check URL fields or `eval --observe`, then verify the business effect.
+`context --no-browser` lists local state. `help learn` covers opt-in learning. Promote only to candidates and validate read-only steps before activation. Never store secrets, refs or tab IDs in workflows. Keep network output redacted.
 
-For virtualized infinite lists (e.g. X timelines), step incrementally with `scroll --down` instead of `--bottom` or large `--by` jumps, deduplicating visible items each step.
-
-Inspect screenshots via the returned file path. For coordinates, use `click @X,Y --capture ID` on the same tab with a fresh capture after layout changes.
-
-Use `download REF` for page-triggered receipts or `download --url URL --out DIR` for a known file. Run `text --media` to list resources and `recommendedAction`; install `yt-dlp`/`ffmpeg` from Options, never bypass DRM.
-
-Verify business effects after writes and check page state before `task finish`. Use `ask-human` for challenges, login, or confirmation. After exit 4 (unknown outcome), run `task status` and re-observe. Cancellation stops later work without rolling back dispatched effects.
-
-When navigation leaves a pending document, inspect `task status` and `observe --tab ID`, then adopt with `task resume --task TASK_ID --adopt --observe`. For expected same-origin script navigation, `eval --allow-navigation` renews identity when policy permits.
-
-Use `open URL --observe` or `nav URL --observe` to combine navigation with the initial observation in one command, and `batch --steps '[["fill","1","query"],["click","2"]]'` (or `batch FILE`) for deterministic stop-on-error sequences. For scripts, pass `--json`, read `data` (`data.resultValue` for structured `eval`, `data.resultPath` for large output), and page stable full snapshots with `observe --cursor N` via `data.nextCursor`. Prune stale tasks via `task prune --older-than 1 --include-stale-active --dry-run`.
-See [commands](references/commands.md) and [recipes](references/recipe-contract.md).
+Check `browserpaw status` for connection issues. [Setup](references/SETUP-GUIDE.md) · [Troubleshooting](references/TROUBLESHOOTING.md) · [Commands](references/commands.md) · [Recipes](references/recipe-contract.md) · [Research](references/web-research.md) · [Browser data](references/browser-data.md) · [Debugging](references/debugging.md)

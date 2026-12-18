@@ -1,5 +1,6 @@
 import {
   normalizeLearningHost,
+  pluginMediaToolsFor,
   type MarketplacePluginView,
   type MediaDependencyTool,
 } from 'chrome-mcp-shared';
@@ -10,9 +11,9 @@ const sites = [
   ['bilibili.com', 'Bilibili', '哔哩哔哩', 'bilibili'],
   ['xiaohongshu.com', 'Xiaohongshu', '小红书', 'redbook', 'xhslink.com'],
   ['reddit.com', 'Reddit', 'Reddit', 'reddit'],
-  ['github.com', 'GitHub'],
+  ['github.com', 'GitHub', '', 'github'],
   ['youtube.com', 'YouTube', '', '', 'youtu.be'],
-  ['npmjs.com', 'npm', '', '', 'npmjs.org'],
+  ['npmjs.com', 'npm', '', 'npm', 'npmjs.org'],
   ['douban.com', 'Douban', '豆瓣'],
   ['v2ex.com', 'V2EX'],
   ['news.ycombinator.com', 'Hacker News'],
@@ -50,19 +51,9 @@ export function groupPlugins(plugins: MarketplacePluginView[]): PluginSite[] {
   return [...groups.values()];
 }
 
-const MEDIA_TOOL_MAP: Record<string, MediaDependencyTool[]> = {
-  'youtube-video-read': ['yt-dlp', 'ffmpeg'],
-  'youtube-search-videos': ['yt-dlp', 'ffmpeg'],
-  'bilibili-video-detail': ['yt-dlp', 'ffmpeg'],
-  'bilibili-popular-videos': ['yt-dlp', 'ffmpeg'],
-  'x-post-detail': ['yt-dlp', 'gallery-dl'],
-  'xiaohongshu-visible-search': ['gallery-dl', 'yt-dlp'],
-};
-
 export function pluginMediaTools(plugin: MarketplacePluginView): MediaDependencyTool[] {
-  if (MEDIA_TOOL_MAP[plugin.id]) return MEDIA_TOOL_MAP[plugin.id];
-  if (plugin.category === 'video') return ['yt-dlp', 'ffmpeg'];
-  return [];
+  if (plugin.mediaTools?.length) return [...plugin.mediaTools];
+  return pluginMediaToolsFor(plugin.id, plugin.category);
 }
 
 export function hasMediaExport(plugin: MarketplacePluginView) {

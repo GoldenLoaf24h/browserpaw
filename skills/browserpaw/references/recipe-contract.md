@@ -4,7 +4,12 @@ Learned site skills and saved CLI recipes are stored under `~/.browserpaw` (`~/.
 
 ## Discover and Run
 
-1. Match by intent or URL before browsing manually (works even before Chrome connects):
+For a site read, `browserpaw route URL` previews a match offline. `browserpaw route URL --run` binds declared path/query inputs and calls the existing `recipe run` handler, so the receipt names that command. Quote URLs containing `&`. Supply missing inputs as `KEY=VALUE`; URL-bound values cannot be overridden. Use `--id ID` to disambiguate readers (e.g. X post vs. thread). Verified skills open their own page. Do not rely on them for unsaved UI state.
+
+`open`, `nav`, and full `observe` may suggest `matchedRecipes` without executing them. Native actions never require a plugin. If no reader fits, use `open URL --observe`, `text`, or the current tab. Local workflows requiring review remain available through `recipe show` and explicit `recipe run`.
+
+1. Match by intent or URL offline:
+   - `browserpaw search "github readme" --brief --limit 3`
    - `browserpaw recipe find twitter search`
    - `browserpaw recipe find --url https://x.com/search?q=ai`
    - `browserpaw recipe list` (lists `active` workflows and trusted `bundled` read-only skills; pass `--all` to include unvalidated custom or repaired `candidate` workflows)

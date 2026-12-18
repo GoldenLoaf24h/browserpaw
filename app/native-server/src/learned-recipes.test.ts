@@ -6,11 +6,14 @@ import { parseCommand, type CallToolResult } from 'chrome-mcp-shared';
 import { installSkill } from './skill-install';
 import {
   assertSafeRegexPattern,
+  briefSearchResults,
   coerceWorkflowInputs,
   expandRecipeSteps,
   findLearnedWorkflows,
+  indexedRouteHints,
   loadLearnedWorkflows,
   matchLearnedWorkflows,
+  resolvePluginRoute,
   serializeSavedRecipe,
   showLearnedWorkflow,
   syncLearnedRouting,
@@ -77,6 +80,132 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     if (previousHome === undefined) delete process.env.BROWSERPAW_HOME;
     else process.env.BROWSERPAW_HOME = previousHome;
     fs.rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  it('binds declared path and query inputs without echoing URL parameters or interpolating a shell command', () => {
+    const readme = resolvePluginRoute('https://github.com/vuejs/core/?unrelated=ignored', []);
+    expect(readme.args).toEqual(['github-repo-readme', 'owner=vuejs', 'repo=core']);
+    expect(resolvePluginRoute('https://www.reddit.com/r/vuejs/new/', []).args).toEqual([
+      'reddit-subreddit-posts',
+      'subreddit=vuejs',
+      'sort=new',
+    ]);
+    const search = resolvePluginRoute(
+      'https://www.youtube.com/results?search_query=Vue+%26+TS&ignored=secret',
+      ['limit=3'],
+    );
+    expect(search.args).toEqual(['youtube-search-videos', 'query=Vue & TS', 'limit=3']);
+    expect(JSON.stringify(search.preview)).not.toContain('secret');
+    expect(() => resolvePluginRoute('https://github.com/vuejs/core', ['repo=other'])).toThrow(
+      'conflict',
+    );
+    expect(() => resolvePluginRoute('https://www.youtube.com/watch?v=one&v=two', [])).toThrow(
+      'Ambiguous',
+    );
+    expect(() => resolvePluginRoute('file:///example', [])).toThrow('HTTP');
+  });
+
+  it('requires an explicit choice for tied readers and never auto-runs a partial or untrusted match', () => {
+    const url = 'https://x.com/example/status/123';
+    expect(resolvePluginRoute(url, []).args).toBeUndefined();
+    expect(resolvePluginRoute(url, [], 'x-post-detail').args).toEqual([
+      'x-post-detail',
+      'author=example',
+      'postId=123',
+    ]);
+    expect(resolvePluginRoute('https://x.com/home', []).args).toBeUndefined();
+    expect(resolvePluginRoute('https://unexpected.github.com/vuejs/core', []).args).toBeUndefined();
+    expect(resolvePluginRoute('https://www.npmjs.com/package/vue', []).args).toBeUndefined();
+    writeSavedRecipe(homeDir, 'local-only', [['open', 'https://example.org/public']]);
+    expect(resolvePluginRoute('https://example.org/public', []).args).toBeUndefined();
+    syncLearnedRouting(homeDir);
+    expect(indexedRouteHints(url).map((item) => item.id)).toEqual([
+      'x-post-detail',
+      'x-visible-thread',
+    ]);
+    fs.writeFileSync(path.join(homeDir, 'preferences.json'), '{"pureCore":true}');
+    syncLearnedRouting(homeDir);
+    expect(indexedRouteHints(url)).toEqual([]);
+    expect(resolvePluginRoute(url, [], 'x-post-detail').args).toBeUndefined();
+  });
+
+  it('keeps native media actions discoverable alongside site readers', () => {
+    const suggestions = briefSearchResults('下载YouTube视频');
+    expect(suggestions.slice(0, 3)).toEqual([
+      'browserpaw text --media',
+      expect.stringMatching(/^browserpaw download /),
+      expect.stringContaining('youtube-video-read'),
+    ]);
+  });
+
+  it('validates URL-bound inputs before showing a runnable shortcut', () => {
+    syncLearnedRouting(homeDir);
+    expect(indexedRouteHints('https://www.youtube.com/watch?v=abc')).toEqual([]);
+    expect(indexedRouteHints('https://x.com/i/web/status/123')).toEqual([]);
+    expect(indexedRouteHints('https://www.youtube.com/watch?v=abc123xyz45')).toEqual([
+      { id: 'youtube-video-read', command: 'browserpaw route URL --id youtube-video-read --run' },
+    ]);
+  });
+
+  it('restores query bindings from legacy indexes without rewriting them or relaxing literal filters', () => {
+    const { indexPath } = syncLearnedRouting(homeDir);
+    const legacy = JSON.stringify(JSON.parse(fs.readFileSync(indexPath, 'utf8')), (key, value) =>
+      key === 'queryTemplates' || key === 'queryValues' ? undefined : value,
+    );
+    fs.writeFileSync(indexPath, legacy);
+    expect(indexedRouteHints('https://developer.mozilla.org/en-US/search?q=css')[0]?.id).toBe(
+      'mdn-search',
+    );
+    expect(indexedRouteHints('https://www.youtube.com/watch?v=abc123xyz45')[0]?.id).toBe(
+      'youtube-video-read',
+    );
+    expect(indexedRouteHints('https://github.com/search?q=test&type=issues')).toEqual([]);
+    expect(fs.readFileSync(indexPath, 'utf8')).toBe(legacy);
+  });
+
+  it('recommends readers for the page actually observed after a redirect', async () => {
+    mockedBrowserCall
+      .mockResolvedValueOnce({ content: [], structuredContent: { success: true, tabId: 42 } })
+      .mockResolvedValueOnce({
+        content: [],
+        structuredContent: { url: 'https://github.com/vuejs/core/releases' },
+      });
+    const opened = await dispatchCommand(
+      parseCommand(['open', 'https://github.com/vuejs/core', '--observe']),
+      new AbortController().signal,
+    );
+    expect(opened.structuredContent?.matchedRecipes).toEqual([
+      expect.objectContaining({ id: 'github-releases' }),
+    ]);
+  });
+
+  it('keeps list and detail URLs distinct and preserves the requested feed', () => {
+    for (const url of [
+      'https://news.ycombinator.com/item?id=123',
+      'https://github.com/vuejs/core/releases/tag/v1.0',
+      'https://github.com/search?q=vue&type=repositories&type=issues',
+      'https://export.arxiv.org/api/query?search_query=au:Alice',
+    ]) {
+      expect(resolvePluginRoute(url, []).args).toBeUndefined();
+      expect(indexedRouteHints(url)).toEqual([]);
+    }
+    expect(resolvePluginRoute('https://www.v2ex.com/api/topics/latest.json', []).args).toEqual([
+      'v2ex-node-topics',
+      'node=latest',
+    ]);
+    expect(
+      resolvePluginRoute('https://export.arxiv.org/api/query?search_query=all:Vue', []).args,
+    ).toEqual(['arxiv-paper-search', 'query=Vue']);
+  });
+
+  it.each([
+    ['X 帖子', 'x-'],
+    ['推特 搜索', 'x-search-thread'],
+    ['YouTube 字幕', 'youtube-video-read'],
+    ['B站字幕', 'bilibili-video-detail'],
+    ['Reddit 帖子', 'reddit-'],
+  ])('prioritizes the named site in %s', (query, prefix) => {
+    expect(findLearnedWorkflows(homeDir, { query }).matches[0]?.id.startsWith(prefix)).toBe(true);
   });
 
   it('matches active skills and saved recipes across subdomains and bilingual queries', () => {

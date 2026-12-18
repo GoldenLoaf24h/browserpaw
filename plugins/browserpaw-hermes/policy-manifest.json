@@ -180,6 +180,7 @@
     "background",
     "bodies",
     "bottom",
+    "brief",
     "capture-network",
     "clear",
     "click",
@@ -227,6 +228,7 @@
     "replace-skill",
     "reveal",
     "right",
+    "run",
     "scroll",
     "secure",
     "session",
@@ -571,6 +573,7 @@
       "tab": true,
       "task": true
     },
+    "route": { "help": false, "id": true, "json": false, "run": false, "task": true },
     "screenshot": {
       "format": true,
       "full": false,
@@ -604,7 +607,7 @@
       "until": true,
       "up": false
     },
-    "search": { "help": false, "json": false, "limit": true },
+    "search": { "brief": false, "help": false, "json": false, "limit": true },
     "select": {
       "frame": true,
       "help": false,

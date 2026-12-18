@@ -41,6 +41,7 @@ import type { CallToolResult } from 'chrome-mcp-shared';
 export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'help',
   'search',
+  'route',
   'setup',
   'uninstall',
   'doctor',
@@ -730,7 +731,24 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     const lastLine = preview.lastIndexOf('\n');
     target.treePreview = lastLine > 0 ? preview.slice(0, lastLine) : preview;
   };
-  if (command.name === 'observe') previewTree(data, view);
+  if (command.name === 'observe') {
+    previewTree(data, view);
+    const url = view.url ?? view.tabUrl;
+    if (
+      !command.options.delta &&
+      !command.options['text-diff'] &&
+      !command.options.cursor &&
+      !result.isError &&
+      typeof url === 'string' &&
+      /^https?:\/\//i.test(url)
+    ) {
+      try {
+        const { indexedRouteHints } = await import('./learned-recipes.js');
+        const hints = indexedRouteHints(url);
+        if (hints.length) view.matchedRecipes = hints;
+      } catch {}
+    }
+  }
   if (isFields(data?.observation) && isFields(view.observation))
     previewTree(data.observation, view.observation);
   if (
@@ -824,6 +842,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
         'isTextDiff',
         'unchanged',
         'interactiveCount',
+        'matchedRecipes',
         'hasActiveModal',
         'treeTruncated',
       ]) {
@@ -1362,6 +1381,24 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         limit > 50
       )
         return failure(2, 'invalid_arguments', '--limit must be an integer from 1 to 50.');
+      if (options.brief) {
+        const { briefSearchResults } = await import('./learned-recipes.js');
+        const ranked = briefSearchResults(query);
+        const items = ranked.slice(0, limit);
+        if (json)
+          writeReceipt(
+            {
+              ok: true,
+              command: 'search',
+              requestId,
+              outcome: 'done',
+              data: { totalMatches: ranked.length, items },
+            },
+            true,
+          );
+        else console.log(items.join('\n') || 'No match. Try browserpaw help.');
+        return 0;
+      }
       const matches = searchCommands(query);
       const items = matches.slice(0, limit);
       if (json)
@@ -1391,6 +1428,39 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           );
       }
       return 0;
+    }
+    if (command.name === 'route') {
+      const { resolvePluginRoute } = await import('./learned-recipes.js');
+      const [url, ...inputs] = command.operands;
+      const { id, task, run } = command.options;
+      let route;
+      try {
+        route = resolvePluginRoute(url, inputs, typeof id === 'string' ? id : undefined);
+      } catch (error) {
+        return failure(
+          2,
+          'invalid_arguments',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (!run) {
+        writeReceipt(
+          { ok: true, command: 'route', requestId, outcome: 'done', data: route.preview },
+          json,
+        );
+        return 0;
+      }
+      if (!route.args)
+        return failure(
+          2,
+          'route_unavailable',
+          'No unique runnable reader. Choose a plugin or use native commands.',
+          route.preview,
+        );
+      argv.splice(0, argv.length, 'recipe', 'run', ...route.args);
+      if (task) argv.push('--task', String(task));
+      if (json) argv.push('--json');
+      command = parseCommand(argv);
     }
     const offlineRecipe = isOfflineRecipeCommand(command);
     const offlineLearning = command.name.startsWith('context learn ');

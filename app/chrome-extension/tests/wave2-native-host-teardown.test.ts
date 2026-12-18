@@ -62,6 +62,48 @@ describe('Wave 2 native host teardown before port replacement', () => {
     vi.unstubAllGlobals();
   });
 
+  it('relays measured progress only while the native installation request is pending', async () => {
+    expect(await host.ensureNativeConnected('test')).toBe(true);
+    host.initNativeHostListener();
+    const onMessage = (chrome.runtime.onMessage.addListener as any).mock.calls.at(-1)[0];
+    const receive = firstPort.onMessage.addListener.mock.calls[0][0];
+    const response = vi.fn();
+    onMessage(
+      {
+        type: NativeMessageType.MANAGEMENT_OPERATION,
+        payload: { action: 'marketplace_install_media', params: { tool: 'yt-dlp' } },
+      },
+      { id: chrome.runtime.id, frameId: 0, url: chrome.runtime.getURL('options.html') },
+      response,
+    );
+    const request = firstPort.postMessage.mock.calls.find(
+      ([message]) => message.payload?.action === 'marketplace_install_media',
+    )?.[0];
+    expect(request.requestId).toBeTruthy();
+    const progress = {
+      type: NativeMessageType.MEDIA_INSTALL_PROGRESS,
+      payload: { tool: 'yt-dlp', stage: 'downloading', installer: 'pip', percent: 37 },
+    };
+    const forwarded = () =>
+      vi
+        .mocked(chrome.runtime.sendMessage)
+        .mock.calls.map(([message]) => message)
+        .filter((message) => message?.type === progress.type);
+    await receive({ ...progress, responseToRequestId: 'unknown' });
+    expect(forwarded()).toEqual([]);
+    await receive({ ...progress, responseToRequestId: request.requestId });
+    expect(forwarded()).toEqual([progress]);
+    expect(response).not.toHaveBeenCalled();
+    await receive({
+      type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+      responseToRequestId: request.requestId,
+      payload: { ok: true, data: { installed: true } },
+    });
+    expect(response).toHaveBeenCalledTimes(1);
+    await receive({ ...progress, responseToRequestId: request.requestId });
+    expect(forwarded()).toEqual([progress]);
+  });
+
   it('aborts pending tool calls and rejects pending callbacks before replacing a wedged port', async () => {
     expect(await host.ensureNativeConnected('test')).toBe(true);
     expect(connectNative).toHaveBeenCalledTimes(1);

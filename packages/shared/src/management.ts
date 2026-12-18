@@ -5,6 +5,68 @@ export type MediaDependencyTool = 'yt-dlp' | 'ffmpeg' | 'gallery-dl';
 export type MediaResourceKind =
   'video' | 'audio' | 'stream' | 'subtitle' | 'image' | 'canvas' | 'document';
 
+export interface MediaToolDescriptor {
+  tool: MediaDependencyTool;
+  label: string;
+  summary: string;
+  summaryZh: string;
+  whenNeeded: string;
+  whenNeededZh: string;
+  commandHint: string;
+}
+
+export const MEDIA_TOOL_DESCRIPTORS: Record<MediaDependencyTool, MediaToolDescriptor> = {
+  'yt-dlp': {
+    tool: 'yt-dlp',
+    label: 'yt-dlp',
+    summary: 'Video, audio & subtitle extraction',
+    summaryZh: '视频、音频与字幕下载',
+    whenNeeded: 'When direct file links are unavailable or subtitles/HLS streams are needed',
+    whenNeededZh: '普通直链无法满足，或需要提取字幕、流媒体时',
+    commandHint: 'python -m yt_dlp --skip-download --write-subs "URL"',
+  },
+  ffmpeg: {
+    tool: 'ffmpeg',
+    label: 'FFmpeg',
+    summary: 'Mux split audio/video & remux streams',
+    summaryZh: '音视频合并与封装格式处理',
+    whenNeeded:
+      'When high-res streams split audio/video tracks or need remuxing (pairs with yt-dlp)',
+    whenNeededZh: '高画质分离音视频轨合并，或流媒体转封装时（常与 yt-dlp 配合）',
+    commandHint: 'ffmpeg -i "STREAM_URL" -c copy output.mp4',
+  },
+  'gallery-dl': {
+    tool: 'gallery-dl',
+    label: 'gallery-dl',
+    summary: 'Batch image & gallery export',
+    summaryZh: '图片与图集批量下载',
+    whenNeeded: 'When exporting full image sets, albums, or multi-photo posts',
+    whenNeededZh: '需要批量导出多图帖、相册或高清图集时',
+    commandHint: 'python -m gallery_dl "URL"',
+  },
+};
+
+export const MEDIA_CAPABLE_PLUGINS: Record<string, readonly MediaDependencyTool[]> = {
+  'youtube-video-read': ['yt-dlp', 'ffmpeg'],
+  'youtube-search-videos': ['yt-dlp', 'ffmpeg'],
+  'bilibili-video-detail': ['yt-dlp', 'ffmpeg'],
+  'bilibili-popular-videos': ['yt-dlp', 'ffmpeg'],
+  'x-post-detail': ['yt-dlp', 'gallery-dl'],
+  'xiaohongshu-visible-search': ['gallery-dl', 'yt-dlp'],
+};
+
+export function pluginMediaToolsFor(
+  id: string,
+  category?: MarketplaceCategory,
+): MediaDependencyTool[] {
+  const explicit = MEDIA_CAPABLE_PLUGINS[id];
+  if (explicit) return [...explicit];
+  if (category === 'video') return ['yt-dlp', 'ffmpeg'];
+  return [];
+}
+
+export type MarketplaceTrustTier = 'official' | 'reviewed-third-party' | 'imported-third-party';
+
 export type MarketplaceCategory = 'social' | 'code' | 'video' | 'community' | 'research' | 'custom';
 
 export interface MarketplaceCatalogEntry {
@@ -37,6 +99,11 @@ export interface MarketplacePluginView {
   disabled: boolean;
   sourceType: 'builtin' | 'agent' | 'recipe';
   installSource?: 'mirror' | 'github' | 'bundled' | 'custom';
+  trustTier?: MarketplaceTrustTier;
+  author?: string;
+  sourceUrl?: string;
+  featured?: boolean;
+  mediaTools?: MediaDependencyTool[];
 }
 
 export interface NativePreferences {
@@ -93,6 +160,7 @@ export interface MarketplaceStatePayload {
   preferences: NativePreferences;
   plugins: MarketplacePluginView[];
   mirrorChain: string[];
+  catalogUpdatedAt?: number;
 }
 
 export interface MarketplaceMutationPayload {
@@ -100,6 +168,60 @@ export interface MarketplaceMutationPayload {
   installSource?: 'mirror' | 'github' | 'bundled' | 'custom';
   warnings?: string[];
   state: MarketplaceStatePayload;
+}
+
+export interface MediaToolStatusItem {
+  tool: MediaDependencyTool;
+  installed: boolean;
+  version?: string;
+  executable?: string;
+  source?: 'system' | 'winget' | 'python' | 'missing';
+}
+
+export interface MediaToolsStatusPayload {
+  tools: MediaToolStatusItem[];
+}
+
+export interface MediaInstallProgress {
+  tool: MediaDependencyTool;
+  stage: 'checking' | 'resolving' | 'downloading' | 'installing' | 'verifying';
+  installer?: 'pip' | 'uv' | 'winget';
+  percent?: number;
+}
+
+export interface MarketplaceImportPreviewPayload {
+  valid: boolean;
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  author?: string;
+  domains: string[];
+  kind: 'skill' | 'recipe';
+  stepCount: number;
+  mediaTools: MediaDependencyTool[];
+  trustTier: 'imported-third-party';
+  sha256: string;
+  sourceUrl?: string;
+  existingInstalled: boolean;
+  existingVersion?: string;
+  warnings: string[];
+}
+
+export interface SiteIconFetchPayload {
+  domain: string;
+  dataUrl?: string;
+  mimeType?: string;
+  source?: 'homepage' | 'favicon' | 'none';
+}
+
+export interface DiagnosticsDoctorPayload {
+  doctor: Record<string, unknown>;
+  diagnostics: DiagnosticsSummaryPayload;
+  connectionOk: boolean;
+  healthy: boolean;
+  latencyMs?: number;
+  serverStatus?: 'connected' | 'unreachable' | 'offline' | 'unknown';
 }
 
 export interface ExtensionSettingsBackup {
@@ -236,11 +358,15 @@ export interface LearningStatus {
 export type ManagementAction =
   | 'get_insights'
   | 'marketplace_list'
+  | 'marketplace_refresh'
   | 'marketplace_install'
+  | 'marketplace_media_status'
   | 'marketplace_install_media'
   | 'marketplace_toggle'
   | 'marketplace_uninstall'
+  | 'marketplace_preview_import'
   | 'marketplace_import'
+  | 'site_icon_fetch'
   | 'preferences_get'
   | 'preferences_set'
   | 'backup_export'

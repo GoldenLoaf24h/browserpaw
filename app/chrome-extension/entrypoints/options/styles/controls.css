@@ -212,8 +212,17 @@
 }
 
 .select-swatch[data-swatch='auto'] {
+  position: relative;
+  overflow: hidden;
   border: 1px solid var(--line-strong);
-  background: linear-gradient(90deg, var(--surface-raised) 50%, var(--ink) 50%);
+  background: #ffffff;
+}
+
+.select-swatch[data-swatch='auto']::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 0 50%;
+  background: #0f172a;
 }
 
 .select-swatch[data-swatch='light'] {

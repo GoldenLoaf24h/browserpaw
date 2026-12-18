@@ -40,5 +40,7 @@ describe('Options chart geometry', () => {
     expect(successRate(0, 0)).toBeNull();
     expect(successRate(12, 0)).toBe(0);
     expect(successRate(12, 5)).toBe(42);
+    expect(successRate(0, 1, 2)).toBe(50);
+    expect(successRate(12, 15, 3)).toBe(100);
   });
 });

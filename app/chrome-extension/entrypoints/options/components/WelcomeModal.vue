@@ -2,12 +2,26 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { callManagement } from '@/common/management-client';
 import { useI18n } from '@/common/i18n';
-import type { LearningStatus, MarketplaceStatePayload } from 'chrome-mcp-shared';
-import { groupPlugins, hasMediaExport, pluginMediaTools } from '../plugin-sites';
+import type {
+  LearningStatus,
+  MarketplaceStatePayload,
+  MediaToolsStatusPayload,
+} from 'chrome-mcp-shared';
+import { groupPlugins, type PluginSite } from '../plugin-sites';
+import { launchConfettiBurst } from '../confetti-burst';
 import SiteIcon from './SiteIcon.vue';
-import MediaDependency from './MediaDependency.vue';
 import WelcomeField from './WelcomeField.vue';
 import '../styles/welcome.css';
+
+const WELCOME_SITE_ORDER = [
+  'x.com',
+  'bilibili.com',
+  'github.com',
+  'xiaohongshu.com',
+  'reddit.com',
+  'youtube.com',
+] as const;
+const MEDIA_NOTICE_SITE_KEYS = new Set(['youtube.com', 'bilibili.com']);
 
 const props = defineProps<{
   open: boolean;
@@ -21,7 +35,9 @@ const emit = defineEmits<{
 
 const { t, language } = useI18n();
 const dialog = ref<HTMLElement>();
+const sheetRef = ref<HTMLElement>();
 const scenesRef = ref<HTMLElement>();
+const finishBtnRef = ref<HTMLButtonElement>();
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const followsReducedMotion = ref(reducedMotion.matches);
 const backgroundPaused = ref(false);
@@ -33,16 +49,23 @@ const catalog = ref<MarketplaceStatePayload>();
 const selected = ref<string[]>([]);
 const learning = ref<LearningStatus>();
 const learnCli = ref(false);
-const sites = computed(() =>
-  groupPlugins(catalog.value?.plugins.filter((plugin) => plugin.category !== 'custom') ?? []),
-);
+const missingMediaTools = ref<string[]>(['yt-dlp']);
+const mediaNoticeSite = ref<PluginSite | null>(null);
+const sites = computed(() => {
+  const grouped = groupPlugins(
+    catalog.value?.plugins.filter((plugin) => plugin.category !== 'custom') ?? [],
+  );
+  const byKey = new Map(grouped.map((site) => [site.key, site]));
+  return WELCOME_SITE_ORDER.map((key) => byKey.get(key)).filter((site): site is PluginSite =>
+    Boolean(site),
+  );
+});
 const readers = computed(() =>
   sites.value
     .filter((site) => selected.value.includes(site.key))
     .flatMap((site) => site.plugins)
     .filter((plugin) => !plugin.installed),
 );
-const mediaReader = computed(() => readers.value.find(hasMediaExport));
 const loading = ref(false);
 const mirrorEnabled = ref(false);
 const finishing = ref(false);
@@ -52,31 +75,96 @@ const setupCopied = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 let pinTimer: ReturnType<typeof setInterval> | undefined;
 let sceneResizeTimer: ReturnType<typeof setTimeout> | undefined;
+let morphCleanup: (() => void) | undefined;
+let step3FetchToken = 0;
 
-function animateScenesHeight(beforeHeight: number) {
-  const el = scenesRef.value;
-  if (!el || followsReducedMotion.value) return;
+function clearMorphAnimation() {
   if (sceneResizeTimer !== undefined) {
     clearTimeout(sceneResizeTimer);
     sceneResizeTimer = undefined;
   }
-  el.style.height = `${beforeHeight}px`;
-  el.style.overflow = 'hidden';
-  el.style.transition = 'none';
+  if (morphCleanup) {
+    morphCleanup();
+    morphCleanup = undefined;
+  }
+}
+
+function releaseMorphStyles() {
+  const sheet = sheetRef.value;
+  const scenes = scenesRef.value;
+  if (sheet) {
+    sheet.style.width = '';
+    sheet.style.transition = '';
+  }
+  if (scenes) {
+    scenes.style.height = '';
+    scenes.style.overflow = '';
+    scenes.style.transition = '';
+  }
+}
+
+function animateSheetMorph(beforeWidth: number, beforeHeight: number) {
+  const sheet = sheetRef.value;
+  const scenes = scenesRef.value;
+  if (!sheet || !scenes || followsReducedMotion.value) return;
+  clearMorphAnimation();
   void nextTick(() => {
-    const activeScene = el.querySelector<HTMLElement>('.welcome-scene:not(.wizard-leave-active)');
-    const targetHeight = activeScene
-      ? Math.ceil(activeScene.getBoundingClientRect().height)
-      : beforeHeight;
-    void el.offsetHeight;
-    el.style.transition = 'height 380ms cubic-bezier(0.22, 1, 0.36, 1)';
-    el.style.height = `${targetHeight}px`;
-    sceneResizeTimer = setTimeout(() => {
-      el.style.height = '';
-      el.style.overflow = '';
-      el.style.transition = '';
-      sceneResizeTimer = undefined;
-    }, 400);
+    // Measure natural target box at target width without CSS transform scaling distortion.
+    sheet.style.transition = 'none';
+    sheet.style.width = '';
+    scenes.style.transition = 'none';
+    scenes.style.height = 'auto';
+    scenes.style.overflow = 'visible';
+
+    const targetWidth = sheet.offsetWidth;
+    const activeScene = scenes.querySelector<HTMLElement>(
+      '.welcome-scene:not(.wizard-leave-active)',
+    );
+    const targetHeight = activeScene ? activeScene.offsetHeight : scenes.offsetHeight;
+
+    const widthChanged = Math.abs(targetWidth - beforeWidth) > 0.5;
+    const heightChanged = Math.abs(targetHeight - beforeHeight) > 0.5;
+    if (!widthChanged && !heightChanged) {
+      releaseMorphStyles();
+      return;
+    }
+
+    if (widthChanged) sheet.style.width = `${beforeWidth}px`;
+    if (heightChanged) {
+      scenes.style.height = `${beforeHeight}px`;
+      scenes.style.overflow = 'hidden';
+    }
+    void sheet.offsetWidth;
+
+    const curve = '360ms cubic-bezier(0.22, 1, 0.36, 1)';
+    if (widthChanged) {
+      sheet.style.transition = `width ${curve}`;
+      sheet.style.width = `${targetWidth}px`;
+    }
+    if (heightChanged) {
+      scenes.style.transition = `height ${curve}`;
+      scenes.style.height = `${targetHeight}px`;
+    }
+
+    const finish = () => {
+      clearMorphAnimation();
+      releaseMorphStyles();
+    };
+    const onTransitionEnd = (event: TransitionEvent) => {
+      if (
+        (widthChanged && event.target === sheet && event.propertyName === 'width') ||
+        (!widthChanged && event.target === scenes && event.propertyName === 'height')
+      ) {
+        finish();
+      }
+    };
+    sheet.addEventListener('transitionend', onTransitionEnd);
+    scenes.addEventListener('transitionend', onTransitionEnd);
+    morphCleanup = () => {
+      sheet.removeEventListener('transitionend', onTransitionEnd);
+      scenes.removeEventListener('transitionend', onTransitionEnd);
+    };
+    sceneResizeTimer = setTimeout(finish, 420);
   });
 }
 
@@ -87,10 +175,10 @@ const pinLabel = computed(() => {
 });
 
 const doctorLabel = computed(() => {
-  if (doctorState.value === 'running') return t('doctorRunning');
-  if (doctorState.value === 'ok') return t('doctorSuccess');
+  if (doctorState.value === 'running') return t('testingConnection');
+  if (doctorState.value === 'ok') return t('connectionVerified');
   if (doctorState.value === 'error') return t('doctorFailed');
-  return t('runDoctor');
+  return t('testConnection');
 });
 
 const connectionLabel = computed(
@@ -147,9 +235,27 @@ async function runDoctor() {
 }
 
 function toggleSite(key: string) {
-  selected.value = selected.value.includes(key)
-    ? selected.value.filter((value) => value !== key)
-    : [...selected.value, key];
+  if (selected.value.includes(key)) {
+    selected.value = selected.value.filter((value) => value !== key);
+    return;
+  }
+  selected.value = [...selected.value, key];
+  if (MEDIA_NOTICE_SITE_KEYS.has(key) && missingMediaTools.value.length > 0) {
+    const matched = sites.value.find((site) => site.key === key);
+    if (matched) mediaNoticeSite.value = matched;
+  }
+}
+
+function confirmMediaNotice() {
+  mediaNoticeSite.value = null;
+}
+
+function cancelMediaNotice() {
+  const site = mediaNoticeSite.value;
+  mediaNoticeSite.value = null;
+  if (site) {
+    selected.value = selected.value.filter((value) => value !== site.key);
+  }
 }
 
 async function finishSetup() {
@@ -185,6 +291,10 @@ async function finishSetup() {
       welcomeCompleted: true,
       welcomeAutoOpened: true,
     });
+    if (!followsReducedMotion.value) {
+      void launchConfettiBurst(sheetRef.value);
+      await new Promise((resolve) => setTimeout(resolve, 1400));
+    }
     emit('close');
     emit('complete');
   } catch (error) {
@@ -208,10 +318,11 @@ async function close() {
 function changeStep(offset: number) {
   if (dismissing.value || finishing.value || step.value + offset < 1 || step.value + offset > 3)
     return;
-  const beforeHeight = scenesRef.value?.getBoundingClientRect().height ?? 0;
+  const beforeWidth = sheetRef.value?.offsetWidth ?? 0;
+  const beforeHeight = scenesRef.value?.offsetHeight ?? 0;
   direction.value = offset > 0 ? 'forward' : 'backward';
   step.value += offset;
-  if (beforeHeight > 0) animateScenesHeight(beforeHeight);
+  if (beforeWidth > 0 && beforeHeight > 0) animateSheetMorph(beforeWidth, beforeHeight);
   void nextTick(focusStep);
 }
 
@@ -222,6 +333,10 @@ function focusStep() {
 function onDialogKey(event: KeyboardEvent) {
   if (event.key === 'Escape') {
     event.preventDefault();
+    if (mediaNoticeSite.value) {
+      confirmMediaNotice();
+      return;
+    }
     close();
     return;
   }
@@ -247,28 +362,40 @@ function onDialogKey(event: KeyboardEvent) {
   }
 }
 
+async function prefetchStep3Data() {
+  const token = ++step3FetchToken;
+  loading.value = true;
+  const [market, status, media] = await Promise.all([
+    callManagement<MarketplaceStatePayload>('marketplace_list'),
+    callManagement<LearningStatus>('learning.status'),
+    callManagement<MediaToolsStatusPayload>('marketplace_media_status'),
+  ]);
+  if (token !== step3FetchToken || !props.open) return;
+  const shouldMorph = step.value === 3;
+  const beforeWidth = shouldMorph ? (sheetRef.value?.offsetWidth ?? 0) : 0;
+  const beforeHeight = shouldMorph ? (scenesRef.value?.offsetHeight ?? 0) : 0;
+  catalog.value = market.data;
+  learning.value = status.data;
+  mirrorEnabled.value = market.data?.preferences.mirrorEnabled ?? false;
+  learnCli.value = status.data?.settings.cliEnabled ?? false;
+  if (media.ok && media.data) {
+    missingMediaTools.value = media.data.tools
+      .filter((item) => (item.tool === 'yt-dlp' || item.tool === 'ffmpeg') && !item.installed)
+      .map((item) => item.tool);
+  }
+  finishError.value = market.error || status.error || '';
+  loading.value = false;
+  if (shouldMorph && beforeWidth > 0 && beforeHeight > 0) {
+    animateSheetMorph(beforeWidth, beforeHeight);
+  }
+}
+
 watch(
   () => props.open && step.value === 3,
-  async (active, _, onCleanup) => {
-    if (!active) return;
-    let cancelled = false;
-    onCleanup(() => {
-      cancelled = true;
-    });
-    loading.value = true;
-    const [market, status] = await Promise.all([
-      callManagement<MarketplaceStatePayload>('marketplace_list'),
-      callManagement<LearningStatus>('learning.status'),
-    ]);
-    if (cancelled) return;
-    const beforeHeight = scenesRef.value?.getBoundingClientRect().height ?? 0;
-    catalog.value = market.data;
-    learning.value = status.data;
-    mirrorEnabled.value = market.data?.preferences.mirrorEnabled ?? false;
-    learnCli.value = status.data?.settings.cliEnabled ?? false;
-    finishError.value = market.error || status.error || '';
-    loading.value = false;
-    if (beforeHeight > 0) animateScenesHeight(beforeHeight);
+  (active) => {
+    if (active && !catalog.value && !loading.value) {
+      void prefetchStep3Data();
+    }
   },
 );
 
@@ -280,14 +407,22 @@ watch(
   () => props.open,
   (open) => {
     if (open) {
+      clearMorphAnimation();
+      releaseMorphStyles();
       step.value = 1;
       doctorState.value = 'idle';
       finishError.value = '';
       direction.value = 'forward';
       selected.value = [];
+      mediaNoticeSite.value = null;
       catalog.value = undefined;
       learning.value = undefined;
+      void prefetchStep3Data();
       void nextTick(focusStep);
+    } else {
+      step3FetchToken += 1;
+      clearMorphAnimation();
+      releaseMorphStyles();
     }
   },
   { immediate: true },
@@ -301,7 +436,7 @@ onMounted(() => reducedMotion.addEventListener('change', syncReducedMotion));
 onUnmounted(() => {
   stopPinPolling();
   if (copiedTimer !== undefined) clearTimeout(copiedTimer);
-  if (sceneResizeTimer !== undefined) clearTimeout(sceneResizeTimer);
+  clearMorphAnimation();
   reducedMotion.removeEventListener('change', syncReducedMotion);
 });
 </script>
@@ -318,11 +453,13 @@ onUnmounted(() => {
         :aria-label="t('welcomeTitle')"
         @keydown="onDialogKey"
       >
-        <section class="welcome-sheet" :data-step="step">
+        <section ref="sheetRef" class="welcome-sheet" :data-step="step">
           <header class="welcome-top">
             <div class="welcome-wordmark">
               <strong>BrowserPaw</strong>
-              <span>{{ t('welcomeStepOf', { current: step, total: 3 }) }}</span>
+              <span :key="step" class="pop-in-text">{{
+                t('welcomeStepOf', { current: step, total: 3 })
+              }}</span>
             </div>
             <button
               class="welcome-close"
@@ -343,11 +480,13 @@ onUnmounted(() => {
               <div v-if="step === 1" key="bridge" class="welcome-scene">
                 <div class="welcome-heading">
                   <span class="welcome-symbol blue" aria-hidden="true"><i-lucide-link-2 /></span>
-                  <h2 tabindex="-1">{{ t('welcomeStep1Title') }}</h2>
+                  <h2 :key="`h-${step}`" class="pop-in-text" tabindex="-1">{{
+                    t('welcomeStep1Title')
+                  }}</h2>
                 </div>
                 <div
                   class="welcome-stage bridge-stage"
-                  :class="connectionStatus"
+                  :class="[connectionStatus, { verified: doctorState === 'ok' }]"
                   aria-hidden="true"
                 >
                   <div class="stage-node">
@@ -365,47 +504,92 @@ onUnmounted(() => {
                     <i></i>{{ connectionLabel }}
                   </span>
                   <button
-                    class="welcome-secondary"
+                    class="welcome-secondary test-conn-btn"
+                    :data-state="doctorState"
                     type="button"
+                    :aria-label="doctorLabel"
+                    :title="doctorState === 'ok' ? t('connectionVerified') : undefined"
                     :disabled="doctorState === 'running'"
                     @click="runDoctor"
                   >
-                    <i-lucide-stethoscope aria-hidden="true" />
-                    {{ doctorLabel }}
+                    <span class="test-conn-glyph" aria-hidden="true">
+                      <svg
+                        v-if="doctorState === 'ok'"
+                        class="test-conn-check"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                      >
+                        <path
+                          d="M3.5 8.4L6.6 11.4L12.6 4.8"
+                          stroke="currentColor"
+                          stroke-width="2.2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                      <i-lucide-loader-2
+                        v-else-if="doctorState === 'running'"
+                        class="test-conn-spin"
+                      />
+                      <i-lucide-activity v-else />
+                    </span>
+                    <span class="test-conn-label">{{
+                      doctorState === 'running'
+                        ? t('testingConnection')
+                        : doctorState === 'error'
+                          ? t('doctorFailed')
+                          : t('testConnection')
+                    }}</span>
                   </button>
                 </div>
-                <div v-if="connectionStatus !== 'online'" class="welcome-cmd">
-                  <code>browserpaw setup</code>
-                  <button
-                    class="welcome-copy"
-                    type="button"
-                    :aria-label="t('copyCommand')"
-                    @click="copySetupCommand"
-                  >
-                    <Transition name="icon-swap" mode="out-in">
-                      <i-lucide-check v-if="setupCopied" key="done" aria-hidden="true" />
-                      <i-lucide-copy v-else key="copy" aria-hidden="true" />
-                    </Transition>
-                  </button>
+                <div
+                  class="card-resize-disclosure"
+                  :data-open="connectionStatus !== 'online'"
+                  :inert="connectionStatus === 'online'"
+                >
+                  <div class="card-resize-inner">
+                    <div class="welcome-cmd">
+                      <code>browserpaw setup</code>
+                      <button
+                        class="welcome-copy"
+                        type="button"
+                        :aria-label="t('copyCommand')"
+                        @click="copySetupCommand"
+                      >
+                        <Transition name="icon-swap" mode="out-in">
+                          <i-lucide-check v-if="setupCopied" key="done" aria-hidden="true" />
+                          <i-lucide-copy v-else key="copy" aria-hidden="true" />
+                        </Transition>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
               <div v-else-if="step === 2" key="pin" class="welcome-scene">
                 <div class="welcome-heading">
                   <span class="welcome-symbol indigo" aria-hidden="true"><i-lucide-pin /></span>
-                  <h2 tabindex="-1">{{ t('welcomeStep2Title') }}</h2>
+                  <h2 :key="`h-${step}`" class="pop-in-text" tabindex="-1">{{
+                    t('welcomeStep2Title')
+                  }}</h2>
                 </div>
                 <div class="welcome-stage pin-stage" :class="pinState" aria-hidden="true">
                   <div class="chrome-strip">
                     <span class="chrome-dots"><i></i><i></i><i></i></span>
                     <span class="chrome-omnibox"></span>
+                    <span
+                      class="chrome-tool chrome-tool-paw"
+                      :class="{ visible: pinState === 'pinned' }"
+                    >
+                      <img class="welcome-brand-icon" src="/icon/32.png" alt="" />
+                    </span>
                     <span class="chrome-tool active"><i-lucide-puzzle /></span>
                   </div>
                   <div class="chrome-menu-mock">
                     <span class="chrome-menu-title">{{ t('toolbarExtensions') }}</span>
                     <div class="chrome-menu-item">
-                      <span class="icon-tile accent" aria-hidden="true"
-                        ><i-lucide-paw-print
-                      /></span>
+                      <span class="welcome-brand-tile" aria-hidden="true">
+                        <img class="welcome-brand-icon" src="/icon/32.png" alt="" />
+                      </span>
                       <strong>BrowserPaw</strong>
                       <span class="chrome-pin-pill" :class="{ pinned: pinState === 'pinned' }">
                         <i-lucide-check v-if="pinState === 'pinned'" />
@@ -430,7 +614,16 @@ onUnmounted(() => {
                   <span class="welcome-symbol teal" aria-hidden="true"
                     ><i-lucide-sliders-horizontal
                   /></span>
-                  <h2 tabindex="-1">{{ t('welcomeStep3Title') }}</h2>
+                  <h2 :key="`h-${step}`" class="pop-in-text" tabindex="-1">{{
+                    t('welcomeStep3Title')
+                  }}</h2>
+                  <span
+                    v-if="selected.length"
+                    :key="`sel-${selected.length}`"
+                    class="welcome-count-pill pop-in-text"
+                  >
+                    {{ selected.length }}
+                  </span>
                 </div>
                 <p class="muted-copy">{{ loading ? t('loading') : t('welcomePlugins') }}</p>
                 <div
@@ -456,15 +649,6 @@ onUnmounted(() => {
                     <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
                     <span class="choice-radio" aria-hidden="true"><i-lucide-check /></span>
                   </button>
-                </div>
-                <div class="disclosure" :data-open="Boolean(mediaReader)" :inert="!mediaReader">
-                  <div class="disclosure-inner">
-                    <MediaDependency
-                      v-if="mediaReader"
-                      :id="mediaReader.id"
-                      :tools="pluginMediaTools(mediaReader)"
-                    />
-                  </div>
                 </div>
                 <label v-if="learning" class="welcome-mirror">
                   <span class="welcome-mirror-label">
@@ -521,26 +705,79 @@ onUnmounted(() => {
             </button>
             <button
               v-if="step < 3"
-              class="welcome-next"
+              class="welcome-next learn-hover-btn"
               type="button"
               :disabled="dismissing"
               @click="changeStep(1)"
             >
               {{ step === 1 ? t('welcomeStart') : t('welcomeContinue') }}
-              <i-lucide-arrow-right aria-hidden="true" />
+              <span class="learn-arrow" aria-hidden="true">
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <line class="learn-arrow-shaft" x1="3" y1="8" x2="12.5" y2="8" />
+                  <line class="learn-arrow-top" x1="8.5" y1="4" x2="12.5" y2="8" />
+                  <line class="learn-arrow-bottom" x1="8.5" y1="12" x2="12.5" y2="8" />
+                </svg>
+              </span>
             </button>
             <button
               v-else
-              class="welcome-next"
+              ref="finishBtnRef"
+              class="welcome-next learn-hover-btn"
               type="button"
               :disabled="finishing || loading"
               @click="finishSetup"
             >
               {{ finishing ? t('loading') : t('finishSetup') }}
-              <i-lucide-check aria-hidden="true" />
+              <span class="learn-arrow" aria-hidden="true">
+                <i-lucide-check />
+              </span>
             </button>
           </footer>
         </section>
+        <Transition name="dep-modal">
+          <div
+            v-if="mediaNoticeSite"
+            class="welcome-dep-overlay"
+            role="alertdialog"
+            aria-modal="true"
+            :aria-label="t('welcomeMediaDepTitle')"
+            @click.self="confirmMediaNotice"
+          >
+            <div class="welcome-dep-dialog">
+              <div class="welcome-dep-head">
+                <SiteIcon :site="mediaNoticeSite" />
+                <div class="welcome-dep-title">
+                  <h3>{{ t('welcomeMediaDepTitle') }}</h3>
+                  <span>{{
+                    language === 'zh-CN' ? mediaNoticeSite.nameZh : mediaNoticeSite.name
+                  }}</span>
+                </div>
+              </div>
+              <p class="welcome-dep-copy">
+                {{
+                  t('welcomeMediaDepBody', {
+                    site: language === 'zh-CN' ? mediaNoticeSite.nameZh : mediaNoticeSite.name,
+                  })
+                }}
+              </p>
+              <div class="welcome-dep-actions">
+                <button class="welcome-quiet" type="button" @click="cancelMediaNotice">
+                  {{ t('welcomeMediaDepCancel') }}
+                </button>
+                <button class="welcome-next" type="button" @click="confirmMediaNotice">
+                  {{ t('welcomeMediaDepKeep') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </Transition>
         <button
           v-if="!followsReducedMotion"
           class="welcome-motion-toggle"

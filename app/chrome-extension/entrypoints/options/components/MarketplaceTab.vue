@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import type { MarketplacePluginView } from 'chrome-mcp-shared';
+import { GITHUB_REPO_URL, type MarketplacePluginView } from 'chrome-mcp-shared';
 import CategoryGlyph from './CategoryGlyph.vue';
 import SiteIcon from './SiteIcon.vue';
+import ViewStack from './ViewStack.vue';
 import MediaDependency from './MediaDependency.vue';
 import { hasMediaExport, pluginMediaTools, type PluginSite } from '../plugin-sites';
-import { useOptionsCenterContext } from '../composables/useOptionsCenter';
+import {
+  useOptionsCenterContext,
+  type MarketplaceSourceFilter,
+} from '../composables/useOptionsCenter';
 
 const {
   t,
@@ -14,10 +18,23 @@ const {
   customMirrorBase,
   savingMirror,
   marketplaceLoading,
+  marketplace,
+  refreshingCatalog,
+  refreshCatalog,
   saveMirrorPreferences,
   mirrorChain,
+  marketplaceView,
+  selectMarketplaceView,
+  sourceFilter,
+  featuredSites,
+  installedPluginCount,
   showImportPanel,
   importText,
+  importGithubUrl,
+  importPreview,
+  previewingImport,
+  clearImportPreview,
+  previewImportPlugin,
   importingPlugin,
   importPlugin,
   searchField,
@@ -40,26 +57,77 @@ const {
 } = useOptionsCenterContext();
 
 const stageRef = ref<HTMLElement>();
+const importDialog = ref<HTMLDialogElement>();
+const refreshTitle = computed(() => {
+  const updated = marketplace.value?.catalogUpdatedAt;
+  return updated
+    ? `${t('catalogRefresh')} · ${new Date(updated).toLocaleString(language.value)}`
+    : t('catalogRefresh');
+});
+watch(
+  showImportPanel,
+  (open) => {
+    marketplaceError.value = '';
+    if (open) importDialog.value?.showModal();
+    else importDialog.value?.close();
+  },
+  { flush: 'post' },
+);
 const scrimRef = ref<HTMLElement>();
 const detailPanelRef = ref<HTMLElement>();
 const detailBodyRef = ref<HTMLElement>();
-const cardElements = new Map<string, HTMLElement>();
 const activeSiteKey = ref('');
 const isClosing = ref(false);
 const pendingReader = ref('');
+const showCustomMirror = ref(false);
 const stageBounds = ref({ top: 0, left: 0, width: 0, height: 0 });
+const pluginDevDocsUrl = `${GITHUB_REPO_URL}/blob/main/docs/development/SITE_PLUGINS.md`;
+
+const sourceFilters = computed<Array<{ value: MarketplaceSourceFilter; label: string }>>(() => [
+  { value: 'all', label: t('marketplaceSourceAll') },
+  { value: 'official', label: t('marketplaceSourceOfficial') },
+  { value: 'third-party', label: t('marketplaceSourceThirdParty') },
+]);
+
+const showFeaturedStrip = computed(
+  () =>
+    marketplaceView.value === 'discover' &&
+    !searchQuery.value.trim() &&
+    categoryFilter.value === 'all' &&
+    sourceFilter.value !== 'third-party' &&
+    featuredSites.value.length > 0,
+);
 
 let activeAnimations: Animation[] = [];
 let modalRunId = 0;
 let lastTriggerButton: HTMLElement | null = null;
 
 const activeSite = computed<PluginSite | null>(
-  () => filteredPlugins.value.find((site) => site.key === activeSiteKey.value) ?? null,
+  () =>
+    filteredPlugins.value.find((site) => site.key === activeSiteKey.value) ??
+    featuredSites.value.find((site) => site.key === activeSiteKey.value) ??
+    null,
 );
 
-function setCardRef(key: string, el: unknown) {
-  if (el instanceof HTMLElement) cardElements.set(key, el);
-  else cardElements.delete(key);
+const sharedReader = computed(() => {
+  const readers = activeSite.value?.plugins.filter(hasMediaExport) ?? [];
+  if (readers.length < 2) return undefined;
+  const tools = pluginMediaTools(readers[0]).join(',');
+  return readers.every((reader) => pluginMediaTools(reader).join(',') === tools)
+    ? readers[0]
+    : undefined;
+});
+
+function siteTrustBadge(site: PluginSite): { label: string; tone: string } {
+  const tiers = new Set(
+    site.plugins.map(
+      (plugin) =>
+        plugin.trustTier ?? (plugin.category === 'custom' ? 'imported-third-party' : 'official'),
+    ),
+  );
+  if (tiers.has('official')) return { label: t('trustOfficial'), tone: 'official' };
+  if (tiers.has('reviewed-third-party')) return { label: t('trustReviewed'), tone: 'reviewed' };
+  return { label: t('trustImported'), tone: 'imported' };
 }
 
 function cancelAnimations() {
@@ -76,6 +144,7 @@ function prefersReducedMotion(): boolean {
 }
 
 function updateStageBounds() {
+  if (!activeSiteKey.value) return;
   const stageEl = stageRef.value;
   const container = (stageEl?.closest('.main-content') as HTMLElement | null) ?? stageEl;
   if (!container) return;
@@ -95,9 +164,12 @@ function updateStageBounds() {
 function computeFlipDelta(originRect: DOMRect, targetRect: DOMRect) {
   const dx = originRect.left + originRect.width / 2 - (targetRect.left + targetRect.width / 2);
   const dy = originRect.top + originRect.height / 2 - (targetRect.top + targetRect.height / 2);
-  const sx = Math.max(0.24, originRect.width / Math.max(1, targetRect.width));
-  const sy = Math.max(0.16, originRect.height / Math.max(1, targetRect.height));
-  return { dx, dy, sx, sy };
+  const sx = originRect.width / Math.max(1, targetRect.width);
+  const sy = originRect.height / Math.max(1, targetRect.height);
+  const clamp = (value: number, limit: number) => Math.max(-limit, Math.min(limit, value));
+  const tiltY = clamp(dx / 72, 4.5);
+  const tiltX = clamp(-dy / 72, 3.5);
+  return { dx, dy, sx, sy, tiltX, tiltY };
 }
 
 async function openSite(siteKey: string, event?: Event) {
@@ -107,11 +179,10 @@ async function openSite(siteKey: string, event?: Event) {
   isClosing.value = false;
   const trigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : null;
   lastTriggerButton = trigger;
-  const originEl = cardElements.get(siteKey);
-  const originRect = originEl?.getBoundingClientRect();
+  const originRect = trigger?.getBoundingClientRect();
 
-  updateStageBounds();
   activeSiteKey.value = siteKey;
+  updateStageBounds();
   pendingReader.value = '';
   await nextTick();
   if (runId !== modalRunId) return;
@@ -123,11 +194,11 @@ async function openSite(siteKey: string, event?: Event) {
 
   if (!prefersReducedMotion() && originRect && typeof panelEl.animate === 'function') {
     const targetRect = panelEl.getBoundingClientRect();
-    const { dx, dy, sx, sy } = computeFlipDelta(originRect, targetRect);
+    const { dx, dy, sx, sy, tiltX, tiltY } = computeFlipDelta(originRect, targetRect);
     if (scrimEl) {
       activeAnimations.push(
         scrimEl.animate([{ opacity: 0 }, { opacity: 1 }], {
-          duration: 280,
+          duration: 420,
           easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
           fill: 'both',
         }),
@@ -137,20 +208,18 @@ async function openSite(siteKey: string, event?: Event) {
       panelEl.animate(
         [
           {
-            transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
-            borderRadius: '18px',
-            opacity: 0.72,
+            transform: `perspective(1200px) translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy}) rotateX(${tiltX}deg) rotateY(${tiltY}deg)`,
+            opacity: 0,
           },
           {
-            transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
-            borderRadius: '26px',
+            transform:
+              'perspective(1200px) translate3d(0px, 0px, 0) scale(1, 1) rotateX(0deg) rotateY(0deg)',
             opacity: 1,
           },
         ],
         {
-          duration: 360,
-          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
-          fill: 'both',
+          duration: 450,
+          easing: 'cubic-bezier(0.24, 0.72, 0.24, 1)',
         },
       ),
     );
@@ -162,7 +231,7 @@ async function openSite(siteKey: string, event?: Event) {
             { opacity: 1, transform: 'translate3d(0, 0, 0)' },
           ],
           {
-            duration: 240,
+            duration: 300,
             delay: 90,
             easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
             fill: 'both',
@@ -176,74 +245,58 @@ async function openSite(siteKey: string, event?: Event) {
 
 async function closeSite() {
   if (!activeSiteKey.value || isClosing.value) return;
-  cancelAnimations();
   const runId = ++modalRunId;
   isClosing.value = true;
-  pendingReader.value = '';
-
-  const keyToClose = activeSiteKey.value;
   const panelEl = detailPanelRef.value;
   const scrimEl = scrimRef.value;
-  const bodyEl = detailBodyRef.value;
-  const originEl = cardElements.get(keyToClose);
-  const originRect = originEl?.getBoundingClientRect();
+  const originRect = lastTriggerButton?.isConnected && lastTriggerButton.getBoundingClientRect();
 
   if (!prefersReducedMotion() && panelEl && originRect && typeof panelEl.animate === 'function') {
-    updateStageBounds();
+    const { transform, opacity } = getComputedStyle(panelEl);
+    const scrimOpacity = scrimEl ? getComputedStyle(scrimEl).opacity : '0';
+    const bodyOpacity = detailBodyRef.value ? getComputedStyle(detailBodyRef.value).opacity : '0';
+    cancelAnimations();
     const targetRect = panelEl.getBoundingClientRect();
-    const { dx, dy, sx, sy } = computeFlipDelta(originRect, targetRect);
-    const animations: Animation[] = [];
-    if (bodyEl) {
-      animations.push(
-        bodyEl.animate(
-          [
-            { opacity: 1, transform: 'translate3d(0, 0, 0)' },
-            { opacity: 0, transform: 'translate3d(0, 4px, 0)' },
-          ],
-          {
-            duration: 130,
-            easing: 'cubic-bezier(0.4, 0, 1, 1)',
-            fill: 'both',
-          },
+    const { dx, dy, sx, sy, tiltX, tiltY } = computeFlipDelta(originRect, targetRect);
+    for (const child of panelEl.children) {
+      activeAnimations.push(
+        child.animate(
+          [{ opacity: child === detailBodyRef.value ? bodyOpacity : 1 }, { opacity: 0 }],
+          { duration: 110, fill: 'forwards' },
         ),
       );
     }
     if (scrimEl) {
-      animations.push(
-        scrimEl.animate([{ opacity: 1 }, { opacity: 0 }], {
-          duration: 250,
-          easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
-          fill: 'both',
+      activeAnimations.push(
+        scrimEl.animate([{ opacity: scrimOpacity }, { opacity: 0 }], {
+          duration: 220,
+          easing: 'ease-out',
+          fill: 'forwards',
         }),
       );
     }
     const panelAnim = panelEl.animate(
       [
+        { transform, opacity },
         {
-          transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
-          borderRadius: '26px',
-          opacity: 1,
-        },
-        {
-          transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
-          borderRadius: '18px',
-          opacity: 0.45,
+          transform: `perspective(1200px) translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy}) rotateX(${tiltX}deg) rotateY(${tiltY}deg)`,
+          opacity: 0,
         },
       ],
       {
-        duration: 270,
-        easing: 'cubic-bezier(0.32, 0, 0.36, 1)',
-        fill: 'both',
+        duration: 250,
+        easing: 'cubic-bezier(0.32, 0.04, 0.28, 1)',
+        fill: 'forwards',
       },
     );
-    animations.push(panelAnim);
-    activeAnimations = animations;
+    activeAnimations.push(panelAnim);
     await panelAnim.finished.catch(() => undefined);
   }
 
   if (runId !== modalRunId) return;
   cancelAnimations();
   activeSiteKey.value = '';
+  pendingReader.value = '';
   isClosing.value = false;
   await nextTick();
   lastTriggerButton?.focus({ preventScroll: true });
@@ -270,6 +323,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  modalRunId++;
   cancelAnimations();
   window.removeEventListener('keydown', handleGlobalKey);
   window.removeEventListener('resize', updateStageBounds);
@@ -284,46 +338,119 @@ function install(plugin: MarketplacePluginView) {
   pendingReader.value = '';
   void installPlugin(plugin);
 }
+
+function handleImportFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    importGithubUrl.value = '';
+    importText.value = typeof reader.result === 'string' ? reader.result : '';
+    clearImportPreview();
+  };
+  reader.readAsText(file, 'utf-8');
+  input.value = '';
+}
 </script>
 
 <template>
   <section ref="stageRef" class="card-stack marketplace-stage">
-    <section class="surface-card mirror-banner">
-      <div class="mirror-header">
-        <span class="icon-tile lg accent" aria-hidden="true"><i-lucide-zap /></span>
-        <div class="mirror-title-copy">
-          <div class="setting-title-row">
-            <h2>{{ t('chinaMirror') }}</h2>
-            <span class="status-pill" :class="mirrorEnabled ? 'online' : 'muted'">
-              <i></i>{{ mirrorEnabled ? t('mirrorActive') : t('mirrorStandby') }}
-            </span>
-          </div>
-          <p>{{ t('chinaMirrorDesc') }}</p>
+    <section class="surface-card" :inert="!!activeSite">
+      <div class="market-top-bar">
+        <div class="market-subtabs" role="tablist" :aria-label="t('marketplaceTitle')">
+          <button
+            type="button"
+            role="tab"
+            class="market-subtab"
+            :class="{ active: marketplaceView === 'discover' }"
+            :aria-selected="marketplaceView === 'discover'"
+            @click="selectMarketplaceView('discover')"
+          >
+            <i-lucide-compass aria-hidden="true" />
+            <span>{{ t('navMarketplaceDiscover') }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="market-subtab"
+            :class="{ active: marketplaceView === 'installed' }"
+            :aria-selected="marketplaceView === 'installed'"
+            @click="selectMarketplaceView('installed')"
+          >
+            <i-lucide-download aria-hidden="true" />
+            <span>{{ t('navMarketplaceInstalled') }}</span>
+            <small
+              v-if="installedPluginCount > 0"
+              class="pop-in-text"
+              :key="installedPluginCount"
+              >{{ installedPluginCount }}</small
+            >
+          </button>
         </div>
-        <button
-          type="button"
-          class="toggle"
-          :class="{ on: mirrorEnabled }"
-          role="switch"
-          :aria-label="t('chinaMirror')"
-          :aria-checked="mirrorEnabled"
-          :disabled="savingMirror || marketplaceLoading"
-          @click="
-            mirrorEnabled = !mirrorEnabled;
-            saveMirrorPreferences();
-          "
-        >
-          <span></span>
-        </button>
+
+        <div class="market-top-controls">
+          <div class="mirror-compact-pill" :title="t('mirrorCompactHint')">
+            <span class="mirror-compact-text">{{ t('mirrorCompactLabel') }}</span>
+            <button
+              type="button"
+              class="toggle compact-toggle"
+              :class="{ on: mirrorEnabled }"
+              role="switch"
+              :aria-label="t('chinaMirror')"
+              :aria-checked="mirrorEnabled"
+              :disabled="savingMirror || marketplaceLoading"
+              @click="
+                mirrorEnabled = !mirrorEnabled;
+                saveMirrorPreferences();
+              "
+            >
+              <span></span>
+            </button>
+            <button
+              v-if="mirrorEnabled || customMirrorBase"
+              type="button"
+              class="mirror-gear-btn"
+              :aria-expanded="showCustomMirror"
+              :aria-label="t('mirrorAdvanced')"
+              :title="t('mirrorAdvanced')"
+              @click="showCustomMirror = !showCustomMirror"
+            >
+              <i-lucide-sliders-horizontal aria-hidden="true" />
+            </button>
+          </div>
+          <button
+            class="icon-button catalog-refresh"
+            type="button"
+            :title="refreshTitle"
+            :aria-label="refreshTitle"
+            :aria-busy="refreshingCatalog"
+            :disabled="refreshingCatalog || marketplaceLoading"
+            @click="refreshCatalog(true)"
+          >
+            <i-lucide-refresh-cw aria-hidden="true" />
+          </button>
+          <button
+            class="secondary-button small"
+            type="button"
+            aria-haspopup="dialog"
+            aria-controls="plugin-import-panel"
+            @click="showImportPanel = true"
+          >
+            <i-lucide-upload aria-hidden="true" />
+            {{ t('customImport') }}
+          </button>
+        </div>
       </div>
+
       <div
-        class="disclosure"
-        :data-open="mirrorEnabled || Boolean(customMirrorBase)"
-        :inert="!mirrorEnabled && !customMirrorBase"
+        class="card-resize-disclosure"
+        :data-open="showCustomMirror && (mirrorEnabled || Boolean(customMirrorBase))"
+        :inert="!showCustomMirror || (!mirrorEnabled && !customMirrorBase)"
       >
-        <div class="disclosure-inner">
-          <div class="mirror-drawer">
-            <label class="field-label" for="custom-mirror">{{ t('customMirror') }}</label>
+        <div class="card-resize-inner">
+          <div class="mirror-compact-drawer">
+            <p class="muted-copy">{{ t('mirrorCompactHint') }}</p>
             <div class="inline-field">
               <input
                 id="custom-mirror"
@@ -334,7 +461,7 @@ function install(plugin: MarketplacePluginView) {
                 :disabled="savingMirror || !mirrorEnabled"
               />
               <button
-                class="secondary-button"
+                class="secondary-button small"
                 type="button"
                 :disabled="savingMirror || marketplaceLoading"
                 @click="saveMirrorPreferences"
@@ -348,260 +475,857 @@ function install(plugin: MarketplacePluginView) {
           </div>
         </div>
       </div>
-    </section>
 
-    <section class="surface-card">
-      <div class="card-heading">
-        <div>
-          <h2>{{ t('marketplaceTitle') }}</h2>
-        </div>
-        <button
-          class="secondary-button"
-          type="button"
-          :aria-expanded="showImportPanel"
-          aria-controls="plugin-import-panel"
-          @click="showImportPanel = !showImportPanel"
-        >
-          <i-lucide-plus aria-hidden="true" />
-          {{ t('customImport') }}
-        </button>
-      </div>
-
-      <div
+      <dialog
+        ref="importDialog"
         id="plugin-import-panel"
-        class="disclosure"
-        :data-open="showImportPanel"
-        :inert="!showImportPanel"
+        class="upload-dialog"
+        aria-labelledby="upload-plugin-heading"
+        @cancel.prevent="showImportPanel = false"
+        @click.self="showImportPanel = false"
       >
-        <div class="disclosure-inner">
-          <div class="import-panel">
-            <p>{{ t('customImportDesc') }}</p>
-            <label class="field-label" for="custom-plugin-json">{{ t('importJson') }}</label>
-            <textarea
-              id="custom-plugin-json"
-              v-model="importText"
-              rows="7"
-              spellcheck="false"
-              :placeholder="t('importPlaceholder')"
-            ></textarea>
-            <div class="site-actions">
-              <button
-                class="primary-button"
-                type="button"
-                :disabled="importingPlugin || !importText.trim()"
-                @click="importPlugin"
-              >
-                {{ importingPlugin ? t('loading') : t('importPlugin') }}
-              </button>
-              <button class="secondary-button" type="button" @click="showImportPanel = false">{{
-                t('cancel')
-              }}</button>
+        <div class="import-panel">
+          <div class="import-head">
+            <div>
+              <h2 id="upload-plugin-heading">{{ t('customImport') }}</h2>
+              <p class="muted-copy">{{ t('thirdPartyHubDesc') }}</p>
             </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="market-toolbar">
-        <div class="search-field" role="search">
-          <i-lucide-search aria-hidden="true" />
-          <input
-            ref="searchField"
-            v-model="searchQuery"
-            type="search"
-            :placeholder="t('searchPlugins')"
-            :aria-label="t('searchPlugins')"
-          />
-          <span class="search-clear-slot">
-            <Transition name="clear">
-              <button
-                v-if="searchQuery"
-                type="button"
-                class="search-clear"
-                :aria-label="t('clearSearch')"
-                @click="clearSearch"
-              >
-                <i-lucide-x aria-hidden="true" />
-              </button>
-            </Transition>
-          </span>
-        </div>
-        <div class="market-results">
-          <span class="plugin-count" role="status">{{
-            t('pluginsCount', { count: filteredPlugins.length })
-          }}</span>
-          <button
-            class="secondary-button small sort-toggle"
-            type="button"
-            :aria-pressed="installedFirst"
-            @click="installedFirst = !installedFirst"
-          >
-            <i-lucide-arrow-down-up aria-hidden="true" />{{ t('marketplaceInstalledFirst') }}
-          </button>
-        </div>
-      </div>
-      <div class="category-row" role="group" :aria-label="t('allCategories')">
-        <button
-          v-for="category in categoryFilters"
-          :key="category.value"
-          type="button"
-          class="category-chip"
-          :aria-pressed="categoryFilter === category.value"
-          @click="categoryFilter = category.value"
-        >
-          <CategoryGlyph :category="category.value" />
-          <span>{{ category.label }}</span>
-          <small>{{ categoryCounts[category.value] ?? 0 }}</small>
-        </button>
-      </div>
-
-      <p v-if="marketplaceError" class="form-error" role="alert">{{ marketplaceError }}</p>
-      <p v-if="marketplaceLoading" class="muted-copy">{{ t('loading') }}</p>
-      <div v-else-if="!filteredPlugins.length" class="empty-state">{{ t('noPlugins') }}</div>
-      <div v-else class="plugin-grid">
-        <article
-          v-for="site in filteredPlugins"
-          :key="site.key"
-          :ref="(el) => setCardRef(site.key, el)"
-          class="plugin-card site-card"
-          :class="{
-            active: site.plugins.some((item) => item.active),
-            'is-lifted': activeSiteKey === site.key,
-          }"
-        >
-          <button
-            type="button"
-            class="site-head"
-            :aria-expanded="activeSiteKey === site.key"
-            :aria-controls="`capabilities-${site.key}`"
-            @click="openSite(site.key, $event)"
-          >
-            <SiteIcon :site="site" />
-            <span class="plugin-title-stack">
-              <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
-              <span class="plugin-meta"
-                >{{ t('siteCapabilities', { count: site.plugins.length }) }}
-                <template v-if="site.plugins.some((item) => item.active)">
-                  ·
-                  {{
-                    t('siteEnabled', { count: site.plugins.filter((item) => item.active).length })
-                  }}
-                </template>
+            <a
+              class="learn-hover-btn import-docs-link"
+              :href="pluginDevDocsUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>{{ t('pluginDevDocs') }}</span>
+              <span class="learn-arrow" aria-hidden="true">
+                <svg
+                  viewBox="0 0 14 14"
+                  width="12"
+                  height="12"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path class="learn-arrow-shaft" d="M2.5 7h8.5" />
+                  <path class="learn-arrow-top" d="M7.5 3.5L11 7" />
+                  <path class="learn-arrow-bottom" d="M7.5 10.5L11 7" />
+                </svg>
               </span>
-            </span>
-            <i-lucide-arrow-up-right class="site-open-icon" aria-hidden="true" />
-          </button>
-        </article>
-      </div>
-    </section>
-
-    <div
-      v-if="activeSite"
-      class="market-overlay-portal"
-      :style="{
-        top: `${stageBounds.top}px`,
-        left: `${stageBounds.left}px`,
-        width: `${stageBounds.width}px`,
-        height: `${stageBounds.height}px`,
-      }"
-    >
-      <div ref="scrimRef" class="market-scrim" @click="closeSite"></div>
-      <article
-        :id="`capabilities-${activeSite.key}`"
-        ref="detailPanelRef"
-        class="site-modal-panel"
-        role="dialog"
-        aria-modal="true"
-        :aria-label="language === 'zh-CN' ? activeSite.nameZh : activeSite.name"
-        tabindex="-1"
-      >
-        <header class="site-modal-head">
-          <SiteIcon :site="activeSite" />
-          <div class="site-modal-title">
-            <h2>{{ language === 'zh-CN' ? activeSite.nameZh : activeSite.name }}</h2>
-            <p class="plugin-meta">
-              {{ t('siteCapabilities', { count: activeSite.plugins.length }) }}
-              <template v-if="activeSite.plugins.some((item) => item.active)">
-                ·
-                {{
-                  t('siteEnabled', {
-                    count: activeSite.plugins.filter((item) => item.active).length,
-                  })
-                }}
-              </template>
+            </a>
+          </div>
+          <label class="field-label" for="custom-plugin-github">{{ t('importGithubUrl') }}</label>
+          <input
+            id="custom-plugin-github"
+            v-model="importGithubUrl"
+            type="url"
+            inputmode="url"
+            :placeholder="t('importGithubPlaceholder')"
+            :disabled="importingPlugin"
+            @input="
+              importText = '';
+              clearImportPreview();
+            "
+          />
+          <label class="field-label" for="custom-plugin-json">{{ t('importJson') }}</label>
+          <textarea
+            id="custom-plugin-json"
+            v-model="importText"
+            rows="5"
+            spellcheck="false"
+            :placeholder="t('importPlaceholder')"
+            :disabled="importingPlugin"
+            @input="
+              importGithubUrl = '';
+              clearImportPreview();
+            "
+          ></textarea>
+          <div v-if="importPreview" class="import-preview-card pop-in-text" role="status">
+            <div class="import-preview-head">
+              <strong>{{ importPreview.name }}</strong>
+              <code>{{ importPreview.id }} · v{{ importPreview.version }}</code>
+            </div>
+            <p class="muted-copy">
+              {{
+                t('importPreviewReady', {
+                  kind: importPreview.kind,
+                  steps: importPreview.stepCount,
+                  digest: importPreview.sha256.slice(0, 12),
+                })
+              }}
+            </p>
+            <div v-if="importPreview.domains.length" class="domain-pills">
+              <span v-for="domain in importPreview.domains" :key="domain">{{ domain }}</span>
+            </div>
+            <p v-for="warn in importPreview.warnings" :key="warn" class="import-warning">
+              {{ warn }}
             </p>
           </div>
-          <button
-            type="button"
-            class="icon-button site-modal-close"
-            :aria-label="t('close')"
-            @click="closeSite"
-          >
-            <i-lucide-x aria-hidden="true" />
-          </button>
-        </header>
-        <div ref="detailBodyRef" class="site-modal-body">
-          <section v-for="plugin in activeSite.plugins" :key="plugin.id" class="capability">
-            <div class="setting-title-row">
-              <h3>{{ pluginDisplayName(plugin) }}</h3>
-              <span
-                v-if="plugin.installed"
-                class="plugin-status"
-                :class="{ active: plugin.active }"
-              >
-                <i v-if="plugin.active"></i>{{ pluginStatus(plugin) }}
-              </span>
+          <p v-if="marketplaceError" class="form-error" role="alert">{{ marketplaceError }}</p>
+          <div class="site-actions">
+            <button
+              v-if="!importPreview"
+              class="primary-button small"
+              type="button"
+              :disabled="previewingImport || (!importText.trim() && !importGithubUrl.trim())"
+              @click="previewImportPlugin"
+            >
+              {{ previewingImport ? t('loading') : t('previewImport') }}
+            </button>
+            <button
+              v-else
+              class="primary-button small"
+              type="button"
+              :disabled="importingPlugin"
+              @click="importPlugin"
+            >
+              {{ importingPlugin ? t('loading') : t('confirmPluginImport') }}
+            </button>
+            <label class="secondary-button small file-pick-label">
+              {{ t('chooseFile') }}
+              <input
+                type="file"
+                :disabled="importingPlugin"
+                accept=".json,application/json"
+                hidden
+                @change="handleImportFile"
+              />
+            </label>
+            <button class="secondary-button" type="button" @click="showImportPanel = false">{{
+              t('cancel')
+            }}</button>
+          </div>
+          <footer class="publish-plugin">
+            <p>{{ t('publishPluginHint') }}</p>
+            <a :href="`${GITHUB_REPO_URL}/compare`" target="_blank" rel="noopener noreferrer">
+              {{ t('publishPlugin') }} <i-lucide-arrow-up-right aria-hidden="true" />
+            </a>
+          </footer>
+        </div>
+      </dialog>
+
+      <div class="market-view-body">
+        <div class="featured-fold" :data-open="showFeaturedStrip" :inert="!showFeaturedStrip">
+          <section class="featured-strip" :aria-label="t('marketplaceFeatured')">
+            <div class="featured-head">
+              <strong>{{ t('marketplaceFeatured') }}</strong>
+              <span>{{ t('marketplaceFeaturedHint') }}</span>
             </div>
-            <code class="plugin-meta">{{ plugin.id }} · v{{ plugin.version }}</code>
-            <p class="muted-copy">{{ pluginDescription(plugin) }}</p>
-            <div class="domain-pills">
-              <span v-for="domain in plugin.domains" :key="domain">{{ domain }}</span>
-            </div>
-            <MediaDependency
-              v-if="hasMediaExport(plugin)"
-              :id="plugin.id"
-              :tools="pluginMediaTools(plugin)"
-              :prompt="pendingReader === plugin.id"
-            />
-            <div class="plugin-actions">
-              <button
-                v-if="!plugin.installed"
-                class="primary-button small"
-                type="button"
-                :disabled="!!marketplaceBusy"
-                @click="install(plugin)"
+            <div class="featured-grid">
+              <article
+                v-for="site in featuredSites"
+                :key="`featured:${site.key}`"
+                class="featured-card"
               >
-                {{ t(pendingReader === plugin.id ? 'mediaContinue' : 'pluginInstall') }}
-              </button>
-              <button
-                v-else
-                class="secondary-button small"
-                type="button"
-                :disabled="!!marketplaceBusy"
-                @click="togglePlugin(plugin)"
-              >
-                {{ plugin.active ? t('pluginDisable') : t('pluginEnable') }}
-              </button>
-              <button
-                v-if="plugin.installed"
-                class="text-button danger small"
-                type="button"
-                :disabled="!!marketplaceBusy"
-                @click="uninstallPlugin(plugin)"
-              >
-                {{ t('pluginUninstall') }}
-              </button>
-              <span class="plugin-source">{{ pluginSource(plugin) }}</span>
+                <button type="button" class="featured-btn" @click="openSite(site.key, $event)">
+                  <SiteIcon :site="site" />
+                  <div class="featured-copy">
+                    <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
+                    <small>{{ t('siteCapabilities', { count: site.plugins.length }) }}</small>
+                  </div>
+                  <span class="trust-pill" :data-tone="siteTrustBadge(site).tone">{{
+                    siteTrustBadge(site).label
+                  }}</span>
+                </button>
+              </article>
             </div>
           </section>
         </div>
-      </article>
-    </div>
+        <div class="market-browser">
+          <div class="market-toolbar">
+            <div class="search-field" role="search">
+              <i-lucide-search aria-hidden="true" />
+              <input
+                ref="searchField"
+                v-model="searchQuery"
+                type="search"
+                :placeholder="t('searchPlugins')"
+                :aria-label="t('searchPlugins')"
+              />
+              <span class="search-clear-slot">
+                <Transition name="clear">
+                  <button
+                    v-if="searchQuery"
+                    type="button"
+                    class="search-clear"
+                    :aria-label="t('clearSearch')"
+                    @click="clearSearch"
+                  >
+                    <i-lucide-x aria-hidden="true" />
+                  </button>
+                </Transition>
+              </span>
+            </div>
+            <div class="market-results">
+              <div class="source-filter-pills" role="group" :aria-label="t('marketplaceSourceAll')">
+                <button
+                  v-for="option in sourceFilters"
+                  :key="option.value"
+                  type="button"
+                  class="source-pill"
+                  :aria-pressed="sourceFilter === option.value"
+                  @click="sourceFilter = option.value"
+                >
+                  {{ option.label }}
+                </button>
+              </div>
+              <span class="plugin-count pop-in-text" :key="filteredPlugins.length" role="status">{{
+                t('pluginsCount', { count: filteredPlugins.length })
+              }}</span>
+              <div class="sort-slot" :inert="marketplaceView !== 'discover'">
+                <button
+                  class="secondary-button small sort-toggle"
+                  type="button"
+                  :aria-pressed="installedFirst"
+                  @click="installedFirst = !installedFirst"
+                >
+                  <i-lucide-arrow-down-up aria-hidden="true" />{{ t('marketplaceInstalledFirst') }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="category-row" role="group" :aria-label="t('allCategories')">
+            <button
+              v-for="category in categoryFilters"
+              :key="category.value"
+              type="button"
+              class="category-chip"
+              :aria-pressed="categoryFilter === category.value"
+              @click="categoryFilter = category.value"
+            >
+              <CategoryGlyph :category="category.value" />
+              <span>{{ category.label }}</span>
+              <small>{{ categoryCounts[category.value] ?? 0 }}</small>
+            </button>
+          </div>
+
+          <p v-if="marketplaceError && !showImportPanel" class="form-error" role="alert">{{
+            marketplaceError
+          }}</p>
+          <ViewStack :backward="marketplaceView === 'discover'">
+            <p v-if="marketplaceLoading" key="loading" class="muted-copy">{{ t('loading') }}</p>
+            <div
+              v-else-if="!filteredPlugins.length && marketplaceView === 'installed'"
+              key="installed-empty"
+              class="empty-state installed-empty"
+            >
+              <strong>{{ t('installedEmptyTitle') }}</strong>
+              <p>{{ t('installedEmptyDesc') }}</p>
+              <button
+                type="button"
+                class="primary-button small learn-hover-btn"
+                @click="selectMarketplaceView('discover')"
+              >
+                <span>{{ t('goToDiscover') }}</span>
+                <span class="learn-arrow" aria-hidden="true">
+                  <svg
+                    viewBox="0 0 14 14"
+                    width="12"
+                    height="12"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path class="learn-arrow-shaft" d="M2.5 7h8.5" />
+                    <path class="learn-arrow-top" d="M7.5 3.5L11 7" />
+                    <path class="learn-arrow-bottom" d="M7.5 10.5L11 7" />
+                  </svg>
+                </span>
+              </button>
+            </div>
+            <div v-else-if="!filteredPlugins.length" key="empty" class="empty-state">{{
+              t('noPlugins')
+            }}</div>
+            <div
+              v-else
+              :key="`grid-${marketplaceView}-${sourceFilter}-${categoryFilter}`"
+              class="plugin-grid"
+            >
+              <article
+                v-for="site in filteredPlugins"
+                :key="site.key"
+                class="plugin-card site-card"
+                :class="{
+                  active: site.plugins.some((item) => item.active),
+                }"
+              >
+                <button
+                  type="button"
+                  class="site-head"
+                  :aria-expanded="activeSiteKey === site.key"
+                  :aria-controls="`capabilities-${site.key}`"
+                  @click="openSite(site.key, $event)"
+                >
+                  <SiteIcon :site="site" />
+                  <span class="plugin-title-stack">
+                    <span class="site-name-row">
+                      <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
+                      <span class="trust-pill" :data-tone="siteTrustBadge(site).tone">{{
+                        siteTrustBadge(site).label
+                      }}</span>
+                    </span>
+                    <span class="plugin-meta"
+                      >{{ t('siteCapabilities', { count: site.plugins.length }) }}
+                      <template v-if="site.plugins.some((item) => item.active)">
+                        ·
+                        {{
+                          t('siteEnabled', {
+                            count: site.plugins.filter((item) => item.active).length,
+                          })
+                        }}
+                      </template>
+                    </span>
+                  </span>
+                  <i-lucide-arrow-up-right class="site-open-icon" aria-hidden="true" />
+                </button>
+              </article>
+            </div>
+          </ViewStack>
+        </div>
+      </div>
+    </section>
+
+    <Teleport to="body">
+      <div
+        v-if="activeSite"
+        class="market-overlay-portal"
+        :style="{
+          top: `${stageBounds.top}px`,
+          left: `${stageBounds.left}px`,
+          width: `${stageBounds.width}px`,
+          height: `${stageBounds.height}px`,
+        }"
+      >
+        <div ref="scrimRef" class="market-scrim" @click="closeSite"></div>
+        <article
+          :id="`capabilities-${activeSite.key}`"
+          ref="detailPanelRef"
+          class="site-modal-panel"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="language === 'zh-CN' ? activeSite.nameZh : activeSite.name"
+          tabindex="-1"
+        >
+          <header class="site-modal-head">
+            <SiteIcon :site="activeSite" />
+            <div class="site-modal-title">
+              <h2>{{ language === 'zh-CN' ? activeSite.nameZh : activeSite.name }}</h2>
+              <p class="plugin-meta">
+                {{ t('siteCapabilities', { count: activeSite.plugins.length }) }}
+                <template v-if="activeSite.plugins.some((item) => item.active)">
+                  ·
+                  {{
+                    t('siteEnabled', {
+                      count: activeSite.plugins.filter((item) => item.active).length,
+                    })
+                  }}
+                </template>
+              </p>
+            </div>
+            <button
+              type="button"
+              class="icon-button site-modal-close"
+              :aria-label="t('close')"
+              @click="closeSite"
+            >
+              <i-lucide-x aria-hidden="true" />
+            </button>
+          </header>
+          <div ref="detailBodyRef" class="site-modal-body">
+            <p class="muted-copy route-hint"
+              ><i-lucide-route aria-hidden="true" />{{ t('pluginRouting') }}</p
+            >
+            <p v-if="marketplaceError" class="form-error" role="alert">{{ marketplaceError }}</p>
+            <MediaDependency
+              v-if="sharedReader"
+              class="shared-tools"
+              :id="sharedReader.id"
+              :tools="pluginMediaTools(sharedReader)"
+              :prompt="!!pendingReader"
+            />
+            <section v-for="plugin in activeSite.plugins" :key="plugin.id" class="capability">
+              <div class="setting-title-row">
+                <h3>{{ pluginDisplayName(plugin) }}</h3>
+                <span
+                  v-if="plugin.installed"
+                  class="plugin-status"
+                  :class="{ active: plugin.active }"
+                >
+                  <i v-if="plugin.active"></i>{{ pluginStatus(plugin) }}
+                </span>
+              </div>
+              <code class="plugin-meta">{{ plugin.id }} · v{{ plugin.version }}</code>
+              <p class="muted-copy">{{ pluginDescription(plugin) }}</p>
+              <div class="domain-pills">
+                <span v-for="domain in plugin.domains" :key="domain">{{ domain }}</span>
+              </div>
+              <MediaDependency
+                v-if="!sharedReader && hasMediaExport(plugin)"
+                :id="plugin.id"
+                :tools="pluginMediaTools(plugin)"
+                :prompt="pendingReader === plugin.id"
+              />
+              <div class="plugin-actions">
+                <button
+                  v-if="!plugin.installed"
+                  class="primary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="install(plugin)"
+                >
+                  {{ t(pendingReader === plugin.id ? 'mediaContinue' : 'pluginInstall') }}
+                </button>
+                <button
+                  v-else
+                  class="secondary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="togglePlugin(plugin)"
+                >
+                  {{ plugin.active ? t('pluginDisable') : t('pluginEnable') }}
+                </button>
+                <button
+                  v-if="plugin.installed"
+                  class="text-button danger small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="uninstallPlugin(plugin)"
+                >
+                  {{ t('pluginUninstall') }}
+                </button>
+                <span class="plugin-source">{{ pluginSource(plugin) }}</span>
+              </div>
+            </section>
+          </div>
+        </article>
+      </div>
+    </Teleport>
   </section>
 </template>
 
 <style scoped>
 .marketplace-stage {
   position: relative;
+}
+.route-hint {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5) 0;
+}
+.shared-tools {
+  margin: var(--space-3) var(--space-5) 0;
+}
+.route-hint svg {
+  color: var(--accent-text);
+  flex: none;
+}
+@keyframes catalog-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.upload-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+  color: var(--ink);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-overlay);
+  opacity: 0;
+  transform: translateY(12px) scale(0.97);
+}
+.upload-dialog[open] {
+  opacity: 1;
+  transform: none;
+}
+.upload-dialog::backdrop {
+  background: transparent;
+}
+.upload-dialog[open]::backdrop {
+  background: rgb(12 19 37 / 35%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .catalog-refresh[aria-busy='true'] svg {
+    animation: catalog-spin 1s linear infinite;
+  }
+  .upload-dialog,
+  .upload-dialog::backdrop {
+    transition:
+      opacity 200ms ease,
+      transform 280ms var(--ease-smooth-out),
+      background-color 200ms ease,
+      display 280ms allow-discrete,
+      overlay 280ms allow-discrete;
+  }
+  @starting-style {
+    .upload-dialog[open] {
+      opacity: 0;
+      transform: translateY(12px) scale(0.97);
+    }
+    .upload-dialog[open]::backdrop {
+      background: transparent;
+    }
+  }
+}
+.upload-dialog .import-panel {
+  margin: 0;
+  padding: clamp(16px, 4vw, 26px);
+  border: 0;
+  background: transparent;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.import-head h2 {
+  margin-bottom: 6px;
+  font-size: 20px;
+}
+.publish-plugin {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line);
+}
+.publish-plugin a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+.market-top-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+.market-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--r-control);
+  background: var(--surface-sunken);
+  border: 1px solid var(--line);
+}
+.market-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  transition:
+    background-color var(--duration-fast) var(--ease-smooth-out),
+    color var(--duration-fast) var(--ease-smooth-out),
+    box-shadow var(--duration-fast) var(--ease-smooth-out);
+}
+.market-subtab svg {
+  width: 14px;
+  height: 14px;
+}
+.market-subtab small {
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--accent-tint);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.market-subtab.active {
+  background: var(--surface-raised);
+  color: var(--ink);
+  font-weight: var(--weight-semibold);
+  box-shadow: var(--shadow-lift);
+}
+.market-top-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.mirror-compact-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-sunken);
+}
+.mirror-compact-text {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+.compact-toggle {
+  transform: scale(0.84);
+  transform-origin: center;
+}
+.mirror-gear-btn {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.mirror-gear-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.mirror-gear-btn svg {
+  width: 13px;
+  height: 13px;
+}
+.mirror-compact-drawer {
+  display: grid;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+  background: var(--surface-sunken);
+}
+.import-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+}
+.import-docs-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--accent-text);
+  text-decoration: none;
+}
+.import-preview-card {
+  display: grid;
+  gap: 6px;
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  border-radius: var(--r-control);
+  background: var(--surface-raised);
+}
+.import-preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.import-warning {
+  font-size: var(--text-xs);
+  color: var(--warning-text);
+}
+.file-pick-label {
+  cursor: pointer;
+}
+.featured-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 320ms cubic-bezier(0.38, 0, 0.23, 1);
+}
+.featured-fold[data-open='true'] {
+  grid-template-rows: 1fr;
+}
+.featured-strip {
+  display: grid;
+  min-height: 0;
+  overflow: clip;
+  overflow-clip-margin: 10px;
+  opacity: 0;
+  transform: translateY(-8px);
+  transition:
+    opacity 170ms ease-out,
+    transform 260ms ease-out;
+  gap: var(--space-2);
+}
+.featured-fold[data-open='true'] .featured-strip {
+  opacity: 1;
+  transform: none;
+  transition-delay: 70ms, 0ms;
+}
+.sort-slot {
+  interpolate-size: allow-keywords;
+  width: max-content;
+  overflow: clip;
+  overflow-clip-margin: 4px;
+  transition:
+    opacity 160ms ease,
+    width 320ms cubic-bezier(0.38, 0, 0.23, 1),
+    margin-inline-start 320ms cubic-bezier(0.38, 0, 0.23, 1);
+}
+.sort-slot[inert] {
+  opacity: 0;
+  width: 0;
+  margin-inline-start: calc(-1 * var(--space-3));
+}
+@media (max-width: 850px) {
+  .market-results {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .featured-fold,
+  .featured-strip,
+  .sort-slot {
+    transition: none;
+  }
+}
+.featured-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+.featured-head strong {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+}
+.featured-head span {
+  font-size: var(--text-xs);
+  color: var(--ink-tertiary);
+}
+.featured-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: var(--space-3);
+  padding-bottom: var(--space-4);
+}
+.featured-card {
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-card);
+  transition:
+    transform var(--duration-fast) var(--ease-smooth-out),
+    box-shadow var(--duration-fast) var(--ease-smooth-out),
+    border-color var(--duration-fast) var(--ease-smooth-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .featured-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--line-strong);
+    box-shadow: var(--shadow-lift);
+  }
+}
+.featured-btn {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  text-align: start;
+  cursor: pointer;
+}
+.featured-copy {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.featured-copy strong {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.featured-copy small {
+  font-size: 11px;
+  color: var(--ink-tertiary);
+}
+.source-filter-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-chip);
+  background: var(--surface-sunken);
+  border: 1px solid var(--line);
+}
+.source-pill {
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-smooth-out),
+    color var(--duration-fast) var(--ease-smooth-out);
+}
+.source-pill[aria-pressed='true'] {
+  background: var(--surface-raised);
+  color: var(--ink);
+  font-weight: var(--weight-semibold);
+  box-shadow: var(--shadow-lift);
+}
+.site-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.trust-pill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  font-size: 10px;
+  font-weight: var(--weight-semibold);
+  background: var(--surface-sunken);
+  color: var(--ink-secondary);
+}
+.trust-pill[data-tone='official'] {
+  background: var(--accent-tint);
+  color: var(--accent-text);
+}
+.trust-pill[data-tone='reviewed'] {
+  background: var(--success-tint);
+  color: var(--success-text);
+}
+.trust-pill[data-tone='imported'] {
+  background: var(--violet-tint);
+  color: var(--violet);
+}
+.installed-empty {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-2);
+  padding: var(--space-8) var(--space-4);
 }
 .site-card {
   align-self: start;
@@ -619,11 +1343,6 @@ function install(plugin: MarketplacePluginView) {
     box-shadow: var(--shadow-lift);
   }
 }
-.site-card.is-lifted {
-  opacity: 0.14;
-  transform: scale(0.97);
-  pointer-events: none;
-}
 .site-head {
   background: transparent;
   border: 0;
@@ -635,10 +1354,6 @@ function install(plugin: MarketplacePluginView) {
   text-align: start;
   border-radius: inherit;
   padding: var(--space-4);
-}
-.site-head[aria-expanded='true'] {
-  background: var(--accent-tint);
-  color: var(--accent-text);
 }
 .plugin-title-stack {
   display: grid;
@@ -690,7 +1405,6 @@ function install(plugin: MarketplacePluginView) {
     var(--shadow-overlay);
   outline: none;
   transform-origin: center center;
-  will-change: transform, opacity;
 }
 .site-modal-head {
   display: grid;

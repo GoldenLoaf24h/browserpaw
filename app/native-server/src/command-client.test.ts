@@ -65,6 +65,44 @@ describe('Extension version compatibility and CLI status reporting', () => {
     rmSync(homeDir, { recursive: true, force: true });
   });
 
+  it('previews URL routes and searches compact plugin syntax without a host', async () => {
+    const run = await loadRunCommands();
+    const output = jest.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await run(['route', 'https://github.com/vuejs/core', '--json'])).toBe(0);
+    expect(JSON.parse(output.mock.calls[0][0]).data).toMatchObject({
+      id: 'github-repo-readme',
+      missing: [],
+    });
+    expect(await run(['search', 'github', 'readme', '--brief', '--limit', '2', '--json'])).toBe(0);
+    const items = JSON.parse(output.mock.calls[1][0]).data.items;
+    expect(items.length).toBeLessThanOrEqual(2);
+    expect(items.join(' ')).toContain('recipe run github-repo-readme');
+    expect(await run(['route', 'https://example.org/', '--run', '--json'])).toBe(2);
+    expect(JSON.parse(output.mock.calls[2][0])).toMatchObject({
+      requestDispatched: false,
+      error: { code: 'route_unavailable' },
+    });
+    expect(
+      await run(['search', 'https://github.com/vuejs/core?ignored=private', '--brief', '--json']),
+    ).toBe(0);
+    expect(JSON.parse(output.mock.calls[3][0]).data.items).toEqual([
+      'browserpaw route URL --id github-repo-readme --run',
+      'browserpaw open URL --observe',
+    ]);
+    expect(await run(['search', '知乎搜索', '--brief', '--json'])).toBe(0);
+    const suggestions = JSON.parse(output.mock.calls[4][0]).data.items;
+    expect(suggestions[0]).toContain('zhihu-public-search');
+    expect(suggestions.join(' ')).not.toMatch(/youtube-|github-/);
+    expect(
+      await run(['search', 'https://news.ycombinator.com/item?id=123', '--brief', '--json']),
+    ).toBe(0);
+    expect(JSON.parse(output.mock.calls[5][0]).data.items).toEqual([
+      'browserpaw open URL --observe',
+    ]);
+    expect(await run(['search', '关闭弹窗', '--brief'])).toBe(0);
+    expect(output.mock.calls[6][0]).toBe('browserpaw dismiss [--max N]');
+  });
+
   it('evaluates isCompatibleExtensionVersion across matching, patch-skew, floor, and major-mismatch pairs', () => {
     expect(isCompatibleExtensionVersion('5.0.0', '5.0.0')).toBe(true);
     expect(isCompatibleExtensionVersion('5.0.1', '5.0.0')).toBe(true);

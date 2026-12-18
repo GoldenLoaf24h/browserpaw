@@ -1059,6 +1059,12 @@ export function connectNativeHost(
           setTimeout(() => {
             if (isCurrentPort()) chrome.runtime.reload();
           }, 100);
+        } else if (message.type === NativeMessageType.MEDIA_INSTALL_PROGRESS) {
+          if (managementCallbacks.has(message.responseToRequestId)) {
+            void chrome.runtime
+              .sendMessage({ type: message.type, payload: message.payload })
+              .catch(() => {});
+          }
         } else if (message.type === NativeMessageType.MANAGEMENT_OPERATION_RESPONSE) {
           const requestId = message.responseToRequestId;
           if (typeof requestId === 'string') {
@@ -1342,7 +1348,12 @@ export const initNativeHostListener = () => {
       }
 
       const action = message.payload?.action;
-      const timeout = action === 'marketplace_install_media' ? 120_000 : 15_000;
+      const timeout =
+        action === 'marketplace_install_media'
+          ? 300_000
+          : action === 'marketplace_install'
+            ? 30_000
+            : 15_000;
       dispatchManagementOperation(action, message.payload?.params, timeout, (response) => {
         if (response?.ok && typeof action === 'string' && action.startsWith('learning.')) {
           const updatedSettings = (response.data as { settings?: unknown } | undefined)?.settings;

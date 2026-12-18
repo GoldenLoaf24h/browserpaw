@@ -116,9 +116,13 @@ browserpaw screenshot --task TASK_ID --out page.png
 browserpaw task finish --task TASK_ID
 
 # 3. Run curated read-only recipes or record your own reusable workflows
+browserpaw search "github readme" --brief --limit 3
+browserpaw route https://github.com/vuejs/core --run
 browserpaw recipe find "github"
 browserpaw recipe run RECIPE_ID key=value
 ```
+
+`route URL` previews a site reader offline. Add `--run` to execute a single trusted match, or use native browser actions directly. See [site plugin development and publishing](docs/development/SITE_PLUGINS.md) for local imports and community PRs.
 
 Use `browserpaw help` for all commands, `browserpaw help data` for history, bookmarks, downloads, storage, and cookies, and `browserpaw help debug` for network capture, console, performance, device emulation, PDF, and CDP. See the full [Command Reference](docs/COMMANDS.md) and [Agent Skill](skills/browserpaw/SKILL.md).
 

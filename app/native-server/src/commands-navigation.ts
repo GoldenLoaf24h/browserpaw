@@ -3,7 +3,7 @@ import { tryParseCallResult, withStructuredPayload } from './browser-tasks';
 import type { CommandContext } from './command-context';
 import { commandFailed } from './command-result';
 import { argumentCount, CommandError, integer } from './command-utils';
-import { browserPawHome, loadLearnedWorkflows, matchLearnedWorkflows } from './learned-recipes';
+import { indexedRouteMatches } from './learned-recipes';
 
 export function dispatchNavigation(
   command: ParsedCommand,
@@ -52,27 +52,27 @@ async function openPage(command: ParsedCommand, { run, task, taskId, tabId }: Co
           false,
         ));
   const data = taskId && tabId === undefined ? tryParseCallResult(opened) : undefined;
-  const baseResult = attachMatchedRecipes(
+  const baseResult =
     data?.ok === true && typeof data.tabId === 'number'
       ? { ...opened, content: [], structuredContent: { ...data, created: true } }
-      : opened,
-    first,
-  );
-  if (!options.observe || commandFailed(baseResult)) return baseResult;
+      : opened;
+  if (!options.observe || commandFailed(baseResult)) return attachMatchedRecipes(baseResult, first);
   const openedData = tryParseCallResult(baseResult);
   const targetTabId = typeof openedData?.tabId === 'number' ? openedData.tabId : tabId;
   if (targetTabId === undefined) {
-    return withStructuredPayload(baseResult, {
+    const result = withStructuredPayload(baseResult, {
       ...openedData,
       observationError: 'Navigation did not return a tab ID for observation.',
     });
+    return attachMatchedRecipes(result, first);
   }
-  return attachImmediateObservation(
+  const result = await attachImmediateObservation(
     baseResult,
     run,
     { tabId: targetTabId },
     taskId !== undefined || tabId !== undefined,
   );
+  return attachMatchedRecipes(result, first);
 }
 
 async function navigatePage(command: ParsedCommand, { run, taskId }: CommandContext) {
@@ -83,9 +83,9 @@ async function navigatePage(command: ParsedCommand, { run, taskId }: CommandCont
     'chrome_navigate',
     first === 'reload' ? { refresh: true } : { url: first },
   );
-  const baseResult = attachMatchedRecipes(attachTaskAdoptionHint(navigated, taskId), first);
-  if (!options.observe || commandFailed(baseResult)) return baseResult;
-  return attachImmediateObservation(baseResult, run, {}, true);
+  const baseResult = attachTaskAdoptionHint(navigated, taskId);
+  if (!options.observe || commandFailed(baseResult)) return attachMatchedRecipes(baseResult, first);
+  return attachMatchedRecipes(await attachImmediateObservation(baseResult, run, {}, true), first);
 }
 
 async function attachImmediateObservation(
@@ -159,17 +159,15 @@ function attachTaskAdoptionHint(result: CallToolResult, taskId?: string): CallTo
   };
 }
 
-function attachMatchedRecipes(result: CallToolResult, url: string): CallToolResult {
-  if (commandFailed(result) || !/^https?:\/\//i.test(url)) return result;
+function attachMatchedRecipes(result: CallToolResult, requestedUrl: string): CallToolResult {
+  if (commandFailed(result)) return result;
   try {
-    const active = loadLearnedWorkflows(browserPawHome(), { includeCandidates: false });
-    const matches = matchLearnedWorkflows(active, { url })
-      .filter(
-        ({ urlMatch }) => urlMatch?.specificity === 'path' || urlMatch?.specificity === 'query',
-      )
-      .slice(0, 3);
-    if (!matches.length) return result;
     const data = tryParseCallResult(result) ?? {};
+    const observation = data.observation as Record<string, unknown> | undefined;
+    const url = observation?.url ?? observation?.tabUrl ?? data.url ?? data.tabUrl ?? requestedUrl;
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return result;
+    const matches = indexedRouteMatches(url);
+    if (!matches.length) return result;
     return {
       ...result,
       structuredContent: {

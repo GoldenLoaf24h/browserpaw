@@ -117,6 +117,7 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 
 ## recipe
 
+- `route URL [--id ID] [KEY=VALUE...] [--run]` — Match a site plugin offline and infer inputs. --run dispatches one unambiguous trusted reader; use --id to choose. Native commands never require plugins.
 - `recipe list [--url URL] [--query TEXT] [--all]` — List learned skills and saved workflows under ~/.browserpaw.
 - `recipe find [QUERY...] [--url URL] [--all]` — Match learned skills and workflows by intent or URL.
 - `recipe show ID [--definition]` — Inspect a learned skill or saved workflow and its inputs.
@@ -147,4 +148,4 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 ## core
 
 - `help [COMMAND|TOPIC]` — Show usage and examples without opening Chrome.
-- `search KEYWORD... [--limit N]` — Find CLI commands offline by name, purpose, option, or English and Chinese keywords.
+- `search KEYWORD... [--limit N] [--brief]` — Find commands offline by name, option or English/Chinese intent. --brief includes site plugins and returns syntax only.

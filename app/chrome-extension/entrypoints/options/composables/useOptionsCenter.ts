@@ -18,6 +18,7 @@ import type {
   DiagnosticsSummaryPayload,
   InsightsPayload,
   MarketplaceCategory,
+  MarketplaceImportPreviewPayload,
   MarketplaceMutationPayload,
   MarketplacePluginView,
   MarketplaceStatePayload,
@@ -32,6 +33,8 @@ import { useOptionsI18n } from '../i18n';
 import { groupPlugins, pluginSite } from '../plugin-sites';
 
 export type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics';
+export type MarketplaceView = 'discover' | 'installed';
+export type MarketplaceSourceFilter = 'all' | 'official' | 'third-party';
 
 type NavGroupId = 'insights' | 'control' | 'ecosystem';
 
@@ -138,6 +141,7 @@ function createOptionsCenter() {
   const insightsLoading = ref(true);
   const marketplace = ref<MarketplaceStatePayload | null>(null);
   const marketplaceLoading = ref(false);
+  const refreshingCatalog = ref(false);
   const marketplaceBusy = ref('');
   const marketplaceError = ref('');
   const mirrorEnabled = ref(false);
@@ -147,8 +151,14 @@ function createOptionsCenter() {
   const searchField = ref<HTMLInputElement>();
   const installedFirst = ref(false);
   const categoryFilter = ref<'all' | MarketplaceCategory>('all');
+  const marketplaceView = ref<MarketplaceView>('discover');
+  const marketplaceNavExpanded = ref(false);
+  const sourceFilter = ref<MarketplaceSourceFilter>('all');
   const showImportPanel = ref(false);
   const importText = ref('');
+  const importGithubUrl = ref('');
+  const importPreview = ref<MarketplaceImportPreviewPayload | null>(null);
+  const previewingImport = ref(false);
   const importingPlugin = ref(false);
   const copiedCommand = ref('');
   let copiedCommandTimer: ReturnType<typeof setTimeout> | undefined;
@@ -167,7 +177,11 @@ function createOptionsCenter() {
   );
   const categoryCounts = computed<Record<string, number>>(() => {
     const plugins = marketplace.value?.plugins ?? [];
-    const groups = groupPlugins(plugins);
+    const scoped =
+      marketplaceView.value === 'installed'
+        ? plugins.filter((plugin) => plugin.installed)
+        : plugins;
+    const groups = groupPlugins(scoped.filter(matchesSourceFilter));
     const counts: Record<string, number> = { all: groups.length };
     for (const group of groups) {
       for (const category of new Set(group.plugins.map((plugin) => plugin.category))) {
@@ -176,10 +190,32 @@ function createOptionsCenter() {
     }
     return counts;
   });
+
+  function matchesSourceFilter(plugin: MarketplacePluginView): boolean {
+    if (sourceFilter.value === 'all') return true;
+    const tier =
+      plugin.trustTier ?? (plugin.category === 'custom' ? 'imported-third-party' : 'official');
+    if (sourceFilter.value === 'official') return tier === 'official';
+    return tier !== 'official';
+  }
+
+  const installedPluginCount = computed(
+    () => (marketplace.value?.plugins ?? []).filter((plugin) => plugin.installed).length,
+  );
+
+  const featuredSites = computed(() => {
+    const plugins = (marketplace.value?.plugins ?? []).filter(matchesSourceFilter);
+    return groupPlugins(plugins)
+      .filter((site) => site.plugins.some((plugin) => plugin.featured))
+      .slice(0, 4);
+  });
+
   const filteredPlugins = computed(() => {
     const plugins = marketplace.value?.plugins ?? [];
     const query = searchQuery.value.trim().toLowerCase();
     const matches = plugins.filter((plugin) => {
+      if (marketplaceView.value === 'installed' && !plugin.installed) return false;
+      if (!matchesSourceFilter(plugin)) return false;
       if (categoryFilter.value !== 'all' && plugin.category !== categoryFilter.value) return false;
       if (!query) return true;
       const site = pluginSite(plugin);
@@ -191,6 +227,7 @@ function createOptionsCenter() {
         plugin.nameZh,
         plugin.description,
         plugin.descriptionZh,
+        plugin.author ?? '',
         ...plugin.domains,
       ]
         .join(' ')
@@ -363,6 +400,33 @@ function createOptionsCenter() {
       marketplaceError.value = responseError(response, t('managementFailed'));
     }
     marketplaceLoading.value = false;
+    if (activeTab.value === 'marketplace' && marketplace.value) void refreshCatalog();
+  }
+
+  async function refreshCatalog(force = false) {
+    if (refreshingCatalog.value || marketplaceLoading.value || !marketplace.value) return;
+    refreshingCatalog.value = true;
+    const response = await callManagement<{
+      state: MarketplaceStatePayload;
+      stale: boolean;
+      staleFeeds?: Array<'official' | 'community'>;
+    }>('marketplace_refresh', { force });
+    refreshingCatalog.value = false;
+    if (response.ok && response.data) {
+      marketplace.value = {
+        ...marketplace.value,
+        plugins: response.data.state.plugins,
+        catalogUpdatedAt: response.data.state.catalogUpdatedAt,
+      };
+    }
+    if (!force) return;
+    const data = response.ok && response.data;
+    if (!data || !data.stale) notify(t(data ? 'catalogUpdated' : 'catalogOffline'));
+    else if (data.staleFeeds?.length === 1) {
+      notify(
+        t(data.staleFeeds[0] === 'community' ? 'catalogOfficialOnly' : 'catalogCommunityOnly'),
+      );
+    } else notify(t('catalogOffline'));
   }
 
   async function runPluginAction(
@@ -373,6 +437,7 @@ function createOptionsCenter() {
     marketplaceBusy.value = plugin.id;
     marketplaceError.value = '';
     const params: Record<string, unknown> = { id: plugin.id };
+    if (action === 'marketplace_install' && plugin.sha256) params.sha256 = plugin.sha256;
     if (enabled !== undefined) params.enabled = enabled;
     const response = await callManagement<MarketplaceMutationPayload>(action, params);
     if (response.ok && response.data) {
@@ -410,18 +475,52 @@ function createOptionsCenter() {
     return runPluginAction('marketplace_uninstall', plugin);
   }
 
+  function clearImportPreview() {
+    importPreview.value = null;
+  }
+
+  async function previewImportPlugin() {
+    if (previewingImport.value) return;
+    const githubUrl = importGithubUrl.value.trim();
+    const jsonText = importText.value.trim();
+    if (!githubUrl && !jsonText) return;
+    previewingImport.value = true;
+    marketplaceError.value = '';
+    const params = githubUrl ? { githubUrl } : { jsonText };
+    const response = await callManagement<MarketplaceImportPreviewPayload>(
+      'marketplace_preview_import',
+      params,
+    );
+    if (githubUrl !== importGithubUrl.value.trim() || jsonText !== importText.value.trim()) {
+      previewingImport.value = false;
+      return;
+    }
+    if (response.ok && response.data) {
+      importPreview.value = response.data;
+    } else {
+      importPreview.value = null;
+      marketplaceError.value = responseError(response, t('importFailed'));
+    }
+    previewingImport.value = false;
+  }
+
   async function importPlugin() {
-    if (!importText.value.trim() || importingPlugin.value) return;
+    const githubUrl = importGithubUrl.value.trim();
+    const jsonText = importText.value.trim();
+    if ((!githubUrl && !jsonText) || importingPlugin.value || !importPreview.value?.sha256) return;
     importingPlugin.value = true;
     marketplaceError.value = '';
-    const response = await callManagement<MarketplaceMutationPayload>('marketplace_import', {
-      jsonText: importText.value,
-    });
+    const params: Record<string, unknown> = githubUrl ? { githubUrl } : { jsonText };
+    params.expectedSha256 = importPreview.value.sha256;
+    const response = await callManagement<MarketplaceMutationPayload>('marketplace_import', params);
     if (response.ok && response.data) {
       applyMarketplaceState(response.data.state);
       importText.value = '';
+      importGithubUrl.value = '';
+      importPreview.value = null;
       showImportPanel.value = false;
       notify(t('importSuccess'));
+      void loadInsights();
     } else {
       marketplaceError.value = responseError(response, t('importFailed'));
     }
@@ -883,20 +982,43 @@ function createOptionsCenter() {
     void Promise.all([loadInsights(), loadMarketplace()]);
   }
 
+  const outgoingScroll = ref(0);
+
   function selectTab(tab: TabId, writeHash = true) {
     if (tab !== activeTab.value) {
       const indexOf = (id: TabId) => navItems.value.findIndex((item) => item.id === id);
       navigationDirection.value = indexOf(tab) > indexOf(activeTab.value) ? 'forward' : 'backward';
+      outgoingScroll.value = window.scrollY;
       activeTab.value = tab;
-      window.scrollTo({ top: 0 });
+      if (outgoingScroll.value) window.scrollTo({ top: 0, behavior: 'instant' });
     }
-    if (writeHash && TAB_HASH[tab] !== window.location.hash) {
+    if (tab === 'marketplace') {
+      marketplaceNavExpanded.value = true;
+    }
+    const targetHash =
+      tab === 'marketplace' ? `#marketplace/${marketplaceView.value}` : TAB_HASH[tab];
+    if (writeHash && targetHash !== window.location.hash) {
       window.history.replaceState(
         {},
         '',
-        window.location.pathname + window.location.search + TAB_HASH[tab],
+        window.location.pathname + window.location.search + targetHash,
       );
     }
+  }
+
+  function selectMarketplaceView(view: MarketplaceView, writeHash = true) {
+    marketplaceView.value = view;
+    marketplaceNavExpanded.value = true;
+    selectTab('marketplace', writeHash);
+  }
+
+  function toggleMarketplaceNav() {
+    if (activeTab.value !== 'marketplace') {
+      marketplaceNavExpanded.value = true;
+      selectTab('marketplace');
+      return;
+    }
+    marketplaceNavExpanded.value = !marketplaceNavExpanded.value;
   }
 
   const TAB_HASH: Record<TabId, string> = {
@@ -910,8 +1032,11 @@ function createOptionsCenter() {
 
   watch(activeTab, (tab) => {
     if (tab === 'diagnostics' && !diagnostics.value) void loadDiagnostics();
-    if (tab === 'marketplace' && !marketplace.value && !marketplaceLoading.value)
-      void loadMarketplace();
+    if (tab === 'marketplace' && !marketplaceLoading.value) {
+      if (marketplace.value) void refreshCatalog();
+      else void loadMarketplace();
+    }
+    if (tab !== 'marketplace') showImportPanel.value = false;
   });
 
   function syncTabFromHash() {
@@ -923,15 +1048,23 @@ function createOptionsCenter() {
       );
       return;
     }
+    if (hash === '#marketplace/installed') {
+      marketplaceView.value = 'installed';
+      marketplaceNavExpanded.value = true;
+      selectTab('marketplace', false);
+      return;
+    }
+    if (hash === '#marketplace/discover' || hash === '#marketplace') {
+      marketplaceView.value = 'discover';
+      marketplaceNavExpanded.value = true;
+      selectTab('marketplace', false);
+      return;
+    }
     const match = (Object.entries(TAB_HASH) as Array<[TabId, string]>).find(
       ([, value]) => value === hash,
     );
     if (match) selectTab(match[0], false);
     else if (!hash) selectTab('overview', false);
-  }
-
-  function setViewInert(element: Element, inert: boolean) {
-    element.toggleAttribute('inert', inert);
   }
 
   onMounted(() => {
@@ -980,6 +1113,8 @@ function createOptionsCenter() {
     insightsLoading,
     marketplace,
     marketplaceLoading,
+    refreshingCatalog,
+    refreshCatalog,
     marketplaceBusy,
     marketplaceError,
     mirrorEnabled,
@@ -989,8 +1124,16 @@ function createOptionsCenter() {
     searchField,
     installedFirst,
     categoryFilter,
+    marketplaceView,
+    marketplaceNavExpanded,
+    sourceFilter,
+    installedPluginCount,
+    featuredSites,
     showImportPanel,
     importText,
+    importGithubUrl,
+    importPreview,
+    previewingImport,
     importingPlugin,
     copiedCommand,
     newHostInput,
@@ -1050,6 +1193,8 @@ function createOptionsCenter() {
     installPlugin,
     togglePlugin,
     uninstallPlugin,
+    clearImportPreview,
+    previewImportPlugin,
     importPlugin,
     saveMirrorPreferences,
     readSettings,
@@ -1083,9 +1228,11 @@ function createOptionsCenter() {
     closeWelcome,
     handleWelcomeComplete,
     selectTab,
+    selectMarketplaceView,
+    toggleMarketplaceNav,
     TAB_HASH,
     syncTabFromHash,
-    setViewInert,
+    outgoingScroll,
     addHostChip,
     removeHostChip,
     editPolicyAs,

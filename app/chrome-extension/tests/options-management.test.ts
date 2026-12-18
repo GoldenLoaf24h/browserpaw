@@ -26,6 +26,14 @@ const welcomeSource = fs.readFileSync(
   path.join(extensionRoot, 'entrypoints/options/components/WelcomeModal.vue'),
   'utf8',
 );
+const welcomeFieldSource = fs.readFileSync(
+  path.join(extensionRoot, 'entrypoints/options/components/WelcomeField.vue'),
+  'utf8',
+);
+const siteIconResolverSource = fs.readFileSync(
+  path.join(extensionRoot, 'entrypoints/options/site-icon-resolver.ts'),
+  'utf8',
+);
 const i18nSource = fs.readFileSync(path.join(extensionRoot, 'common/i18n.ts'), 'utf8');
 
 type MessageListener = (
@@ -127,6 +135,19 @@ describe('typed management client', () => {
 });
 
 describe('Options and onboarding source contracts', () => {
+  it('keeps page navigation concurrent and returns details to the actual trigger', () => {
+    const stack = fs.readFileSync(path.join(optionsRoot, 'components/ViewStack.vue'), 'utf8');
+    expect(stack).toContain('prefers-reduced-motion');
+    expect(stack).toContain('@enter-cancelled');
+    expect(stack).toContain("element.setAttribute('inert'");
+    expect(optionsSource).not.toMatch(
+      /<Transition\b[^>]*name="(?:workspace|view-blur)"[^>]*mode="out-in"/,
+    );
+    expect(optionsSource).toContain(':data-open="showFeaturedStrip"');
+    expect(optionsSource).toContain('lastTriggerButton.getBoundingClientRect()');
+    expect(optionsSource).not.toContain('is-lifted');
+  });
+
   it('wires all six sections and observability data sources', () => {
     expect(optionsSource).toContain(
       "type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics'",
@@ -142,6 +163,9 @@ describe('Options and onboarding source contracts', () => {
     expect(optionsSource).toContain('InsightCharts');
     expect(optionsSource).toContain('WelcomeModal');
     expect(optionsSource).toContain('marketplace_install');
+    expect(optionsSource).toContain('marketplace_preview_import');
+    expect(optionsSource).toContain('navMarketplaceInstalled');
+    expect(siteIconResolverSource).toContain('site_icon_fetch');
     expect(optionsSource).toContain('backup_export');
     expect(optionsSource).toContain('backup_import');
     expect(optionsSource).toContain('diagnostics_doctor');
@@ -150,15 +174,15 @@ describe('Options and onboarding source contracts', () => {
     expect(optionsSource).toContain('welcomeCompleted');
   });
 
-  it('renders four SVG insight surfaces and all three badge glyphs', () => {
+  it('renders clean line/bar insight surfaces without area, step, or achievement badges', () => {
     expect(chartsSource).toContain('daily14');
     expect(chartsSource).toContain('heatmap56');
     expect(chartsSource).toContain('categories');
     expect(chartsSource).toContain('topWorkflows');
     expect(chartsSource).toContain('topDomains');
-    expect(chartsSource).toContain('i-lucide-link-2');
-    expect(chartsSource).toContain('i-lucide-award');
-    expect(chartsSource).toContain('i-lucide-layers');
+    expect(chartsSource).not.toContain('chartShapeArea');
+    expect(chartsSource).not.toContain('chartShapeStep');
+    expect(chartsSource).not.toContain('bento-badges');
     expect(chartsSource).toContain('viewBox');
     expect(chartsSource).toContain('@mouseenter');
   });
@@ -176,6 +200,11 @@ describe('Options and onboarding source contracts', () => {
     expect(welcomeSource).not.toContain('starterPluginIds');
     expect(welcomeSource).toContain('mirrorEnabled');
     expect(welcomeSource).toContain('diagnostics_doctor');
+    expect(welcomeSource).toContain('launchConfettiBurst');
+    expect(welcomeSource).toContain('card-resize-disclosure');
+    expect(welcomeSource).toContain('learn-hover-btn');
+    expect(welcomeSource).toContain('test-conn-btn');
+    expect(welcomeFieldSource).toContain('welcome-field-canvas');
   });
 });
 
@@ -227,6 +256,44 @@ describe('background management bridge', () => {
     await vi.waitFor(() => {
       expect(sendResponse).toHaveBeenCalledWith({ ok: true, data: { totalCommands: 3 } });
     });
+  });
+
+  it('relays live install progress without resolving the final response or accepting late updates', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const listener = await loadListener(nativeHost, port, true);
+    const finish = vi.fn();
+    const relay = vi.mocked(chrome.runtime.sendMessage).mockResolvedValue(undefined);
+    listener(
+      {
+        type: NativeMessageType.MANAGEMENT_OPERATION,
+        payload: { action: 'marketplace_install_media' },
+      },
+      optionsSender(),
+      finish,
+    );
+    await vi.waitFor(() => expect(port.postMessage).toHaveBeenCalled());
+    const outbound = port.postMessage.mock.calls.find(
+      ([message]: [any]) => message.type === NativeMessageType.MANAGEMENT_OPERATION,
+    )[0];
+    const receive = port.onMessage.addListener.mock.calls[0][0];
+    const progress = {
+      type: NativeMessageType.MEDIA_INSTALL_PROGRESS,
+      payload: { tool: 'yt-dlp', stage: 'downloading', percent: 41 },
+    };
+    const responseToRequestId = outbound.requestId;
+    await receive({ ...progress, responseToRequestId });
+    expect(relay).toHaveBeenCalledWith(progress);
+    expect(finish).not.toHaveBeenCalled();
+    await receive({
+      type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+      responseToRequestId,
+      payload: { ok: true },
+    });
+    expect(finish).toHaveBeenCalledTimes(1);
+    relay.mockClear();
+    await receive({ ...progress, responseToRequestId });
+    expect(relay).not.toHaveBeenCalledWith(progress);
   });
 
   it('rejects management requests outside the top-level Options page', async () => {

@@ -31,6 +31,9 @@ describe('Extension popup v5.1 contract', () => {
     expect(appSource).not.toMatch(/Site policy/);
     expect(appSource).not.toContain('preferences.sitePolicy');
     expect(appSource).not.toContain('brand-mark');
+    expect(appSource).not.toContain('chrome_inspect_media');
+    expect(appSource).not.toContain('scanPageResources');
+    expect(appSource).not.toContain('popupResourcesTitle');
     expect(appSource).toContain("<h1>{{ t('appName') }}</h1>");
   });
 

@@ -85,11 +85,19 @@
   --weight-semibold: 600;
   --weight-bold: 700;
 
-  /* Elevation — reserved for floating layers. Cards carry no shadow. */
-  --shadow-float: 0 1px 2px rgba(15, 23, 42, 0.05), 0 12px 32px -12px rgba(15, 23, 42, 0.18);
-  --shadow-overlay: 0 2px 4px rgba(15, 23, 42, 0.05), 0 28px 72px -20px rgba(15, 23, 42, 0.3);
-  /* Hover lift only. Two short layers, no glow, no inset highlight. */
-  --shadow-lift: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 16px -8px rgba(15, 23, 42, 0.12);
+  /* Elevation — soft sculpted multi-layer ambient depth across cards and sheets. */
+  --shadow-card:
+    0 0 0 1px rgba(15, 23, 42, 0.045), 0 2px 6px rgba(15, 23, 42, 0.032),
+    0 12px 30px -6px rgba(15, 23, 42, 0.058), 0 24px 48px -16px rgba(15, 23, 42, 0.038);
+  --shadow-lift:
+    0 0 0 1px rgba(15, 23, 42, 0.065), 0 4px 12px -2px rgba(15, 23, 42, 0.06),
+    0 16px 36px -8px rgba(15, 23, 42, 0.09);
+  --shadow-float:
+    0 0 0 1px rgba(15, 23, 42, 0.065), 0 4px 10px rgba(15, 23, 42, 0.05),
+    0 18px 46px -10px rgba(15, 23, 42, 0.11);
+  --shadow-overlay:
+    0 0 0 1px rgba(15, 23, 42, 0.075), 0 8px 20px -4px rgba(15, 23, 42, 0.08),
+    0 28px 72px -16px rgba(15, 23, 42, 0.2), 0 48px 96px -24px rgba(15, 23, 42, 0.1);
   --shadow-none: none;
 
   --focus-ring: 0 0 0 3px rgba(29, 99, 255, 0.28);
@@ -142,9 +150,18 @@
   --indigo: #818cf8;
   --indigo-tint: rgba(129, 140, 248, 0.18);
 
-  --shadow-float: 0 1px 2px rgba(0, 0, 0, 0.4), 0 14px 36px -12px rgba(0, 0, 0, 0.6);
-  --shadow-overlay: 0 2px 6px rgba(0, 0, 0, 0.45), 0 30px 80px -20px rgba(0, 0, 0, 0.72);
-  --shadow-lift: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 20px -10px rgba(0, 0, 0, 0.55);
+  --shadow-card:
+    0 0 0 1px rgba(255, 255, 255, 0.045), 0 2px 6px rgba(0, 0, 0, 0.28),
+    0 12px 32px -6px rgba(0, 0, 0, 0.42);
+  --shadow-lift:
+    0 0 0 1px rgba(255, 255, 255, 0.08), 0 6px 16px -2px rgba(0, 0, 0, 0.38),
+    0 18px 42px -10px rgba(0, 0, 0, 0.55);
+  --shadow-float:
+    0 0 0 1px rgba(255, 255, 255, 0.07), 0 4px 12px rgba(0, 0, 0, 0.42),
+    0 18px 46px -12px rgba(0, 0, 0, 0.62);
+  --shadow-overlay:
+    0 0 0 1px rgba(255, 255, 255, 0.085), 0 8px 24px rgba(0, 0, 0, 0.48),
+    0 32px 84px -18px rgba(0, 0, 0, 0.76);
   --focus-ring: 0 0 0 3px rgba(96, 165, 250, 0.4);
 }
 
@@ -164,26 +181,9 @@
 }
 
 @supports (corner-shape: superellipse(1.3)) {
-  :where(
-    .sidebar,
-    .surface-card,
-    .kpi-card,
-    .plugin-card,
-    .site-modal-panel,
-    .welcome-sheet,
-    .chart-focus-sheet,
-    .welcome-choice
-  ),
-  :where(
-    .select-trigger,
-    .segmented,
-    .mini-segmented,
-    .icon-tile,
-    .primary-button,
-    .secondary-button,
-    textarea,
-    input
-  ) {
+  :where(.sidebar, .site-modal-panel, .welcome-sheet, .chart-focus-sheet, .welcome-choice),
+  :where(.sidebar, .welcome-sheet)
+    :where(.select-trigger, .icon-tile, .primary-button, .secondary-button) {
     corner-shape: superellipse(1.3);
   }
 }

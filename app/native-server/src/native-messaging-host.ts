@@ -622,6 +622,12 @@ export class NativeMessagingHost {
     const response = await handleManagementOperation(message.payload, {
       host: this,
       server: this.associatedServer,
+      onMediaProgress: (payload) =>
+        this.sendMessage({
+          type: NativeMessageType.MEDIA_INSTALL_PROGRESS,
+          responseToRequestId: message.requestId,
+          payload,
+        }),
     });
     this.sendMessage({
       type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
