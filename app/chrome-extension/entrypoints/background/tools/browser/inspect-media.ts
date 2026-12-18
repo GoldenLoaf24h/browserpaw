@@ -1,12 +1,20 @@
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES } from 'chrome-mcp-shared';
+import { TOOL_NAMES, type MediaResourceKind } from 'chrome-mcp-shared';
 import { screenshotTool } from './screenshot';
+import {
+  inPageCollectMediaCandidates,
+  mergeAndRankDiscoveredMedia,
+  type NetworkRequestRecordLike,
+} from './media-discovery';
 
 export interface InspectMediaParams {
   index?: number;
   selector?: string;
   zoom?: number;
+  discover?: boolean;
+  kinds?: MediaResourceKind[];
+  limit?: number;
   tabId?: number;
   sessionId?: string;
   sessionContext?: string;
@@ -41,6 +49,10 @@ export class InspectMediaTool extends BaseBrowserToolExecutor {
 
     const tabId = targetTab.id;
     if (typeof tabId !== 'number') return createErrorResponse('Invalid target tab ID');
+
+    if (args.discover === true) {
+      return this.discoverPageMedia(tabId, targetTab, args);
+    }
 
     if (typeof args.index !== 'number' && (!args.selector || !args.selector.trim())) {
       return createErrorResponse(
@@ -249,6 +261,66 @@ export class InspectMediaTool extends BaseBrowserToolExecutor {
         `Inspect media failed: ${cropErr instanceof Error ? cropErr.message : String(cropErr)}`,
       );
     }
+  }
+
+  private async discoverPageMedia(
+    tabId: number,
+    tab: chrome.tabs.Tab,
+    args: InspectMediaParams,
+  ): Promise<ToolResult> {
+    let frameResults: Array<{ frameId?: number; result?: any }> = [];
+    try {
+      frameResults =
+        (await this.safeExecuteScript(tabId, {
+          target: { tabId, allFrames: true },
+          func: inPageCollectMediaCandidates,
+          args: [150],
+        })) || [];
+    } catch (error) {
+      return createErrorResponse(
+        `Media discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    const networkRequests: NetworkRequestRecordLike[] = [];
+    try {
+      const [webReqMod, dbgMod] = await Promise.all([
+        import('./network-capture-web-request'),
+        import('./network-capture-debugger'),
+      ]);
+      for (const startTool of [
+        webReqMod.networkCaptureStartTool,
+        dbgMod.networkDebuggerStartTool,
+      ]) {
+        const active = startTool.captureData?.get(tabId)?.requests;
+        const retained = startTool.getTerminalResult?.(tabId)?.requests;
+        const source = active || retained;
+        if (source && typeof source === 'object') {
+          for (const entry of Object.values(source)) {
+            if (entry && typeof entry === 'object') {
+              networkRequests.push(entry as NetworkRequestRecordLike);
+            }
+          }
+        }
+      }
+    } catch {
+      // Best-effort network buffer enrichment; DOM + performance discovery still succeeds.
+    }
+
+    const merged = mergeAndRankDiscoveredMedia({
+      pageUrl: tab.url || '',
+      pageTitle: tab.title,
+      frameResults,
+      networkRequests,
+      kinds: Array.isArray(args.kinds) ? args.kinds : undefined,
+      limit: args.limit,
+    });
+
+    return {
+      content: [{ type: 'text', text: JSON.stringify(merged) }],
+      structuredContent: merged as unknown as Record<string, unknown>,
+      isError: false,
+    };
   }
 }
 

@@ -236,6 +236,7 @@ function normalizeScrollContainers(value: unknown): ScreenshotScrollContainerSta
 function compareScrollContainers(
   before?: ScreenshotScrollContainerState[],
   after?: ScreenshotScrollContainerState[],
+  options?: { allowWidthChange?: boolean },
 ): string | undefined {
   if (!before || !after) return undefined;
   if (before.length === 0 && after.length === 0) return undefined;
@@ -256,7 +257,14 @@ function compareScrollContainers(
       const dy = Math.abs(expected.rect.y - actual.rect.y);
       const dw = Math.abs(expected.rect.width - actual.rect.width);
       const dh = Math.abs(expected.rect.height - actual.rect.height);
-      if (Math.max(dx, dy, dw, dh) > SCROLL_COMPARISON_TOLERANCE_CSS_PX) {
+      const rightEdgeDelta = Math.abs(
+        expected.rect.x + expected.rect.width - (actual.rect.x + actual.rect.width),
+      );
+      const horizontalDelta = options?.allowWidthChange
+        ? Math.min(dx, rightEdgeDelta)
+        : Math.max(dx, dw);
+      const delta = Math.max(horizontalDelta, dy, dh);
+      if (delta > SCROLL_COMPARISON_TOLERANCE_CSS_PX) {
         return `Inner scroll container ${expected.key} moved or resized since screenshot capture, possibly from a CSS transform or layout shift: expected (${expected.rect.x},${expected.rect.y},${expected.rect.width}x${expected.rect.height}), got (${actual.rect.x},${actual.rect.y},${actual.rect.width}x${actual.rect.height})`;
       }
     }
@@ -495,7 +503,7 @@ export async function readScreenshotPageState(tabId: number): Promise<Screenshot
 export function assertScreenshotCaptureStable(
   before: ScreenshotPageState,
   after: ScreenshotPageState,
-  options?: { allowScrollChange?: boolean; compareDpr?: boolean },
+  options?: { allowScrollChange?: boolean; compareDpr?: boolean; allowInnerWidthChange?: boolean },
 ): void {
   if (before.documentId !== after.documentId) {
     throw new Error(
@@ -525,6 +533,9 @@ export function assertScreenshotCaptureStable(
   const innerScrollReason = compareScrollContainers(
     before.scrollContainers,
     after.scrollContainers,
+    {
+      allowWidthChange: options?.allowInnerWidthChange,
+    },
   );
   if (innerScrollReason) {
     throw new Error(innerScrollReason);

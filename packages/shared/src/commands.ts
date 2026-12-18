@@ -271,10 +271,25 @@ export const COMMANDS = {
     ...metadata({}, { yes: 'flag' }),
   },
   screenshot: {
-    usage: 'screenshot [TARGET] [--full] [--out FILE]',
+    usage:
+      'screenshot [TARGET] [--full] [--resolution PRESET] [--format png|jpeg] [--quality N] [--max-width N] [--max-dimension N] [--max-pixels N] [--high-clarity] [--out FILE] [--overwrite]',
     summary: 'Save an image locally and return its capture ID.',
     keywords: ['screen capture', 'full page screenshot', '截图', '页面截图', '截屏'],
-    ...metadata({ task: true, tab: true }, { full: 'flag', out: 'value' }),
+    ...metadata(
+      { task: true, tab: true },
+      {
+        full: 'flag',
+        resolution: 'value',
+        format: 'value',
+        quality: 'value',
+        'max-width': 'value',
+        'max-dimension': 'value',
+        'max-pixels': 'value',
+        'high-clarity': 'flag',
+        out: 'value',
+        overwrite: 'flag',
+      },
+    ),
   },
   wait: {
     usage:

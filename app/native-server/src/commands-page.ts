@@ -306,7 +306,13 @@ export function dispatchPage(
       });
     }
 
-    argumentCount(command, 1);
+    argumentCount(command, 0, 1);
+    if (first === undefined) {
+      return run('chrome_inspect_media', {
+        discover: true,
+        ...(options.limit === undefined ? {} : { limit: limitOption(command, 40, 200) }),
+      });
+    }
     const target = parseTarget(first);
     if (!target.index && !target.selector)
       throw new CommandError('Media inspection requires an observed ref or css:SELECTOR.');

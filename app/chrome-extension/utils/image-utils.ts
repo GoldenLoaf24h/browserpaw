@@ -268,6 +268,16 @@ export async function canvasToDataURL(
     quality: isLossy ? quality : undefined,
   });
 
+  if (typeof blob.arrayBuffer === 'function' && typeof globalThis.btoa === 'function') {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const chunkSize = 0x8000;
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+    }
+    return `data:${blob.type || format};base64,${globalThis.btoa(chunks.join(''))}`;
+  }
+
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = () => resolve(reader.result as string);
@@ -399,7 +409,6 @@ export async function smartCompressForTransport(
   const imageBitmap = await createImageBitmapFromUrl(imageDataUrl);
   const origW = imageBitmap.width;
   const origH = imageBitmap.height;
-  imageBitmap.close();
 
   const getBase64Len = (dataUrl: string) => {
     const comma = dataUrl.indexOf(',');
@@ -414,6 +423,7 @@ export async function smartCompressForTransport(
     initialLen <= maxBytes &&
     (!options?.preferredFormat || imageDataUrl.startsWith(`data:${options.preferredFormat}`))
   ) {
+    imageBitmap.close?.();
     const mime = (imageDataUrl.match(/^data:([^;]+);/) || [])[1] || preferredFormat;
     return {
       dataUrl: imageDataUrl,
@@ -426,71 +436,100 @@ export async function smartCompressForTransport(
     };
   }
 
-  // Phase 1: High-Clarity Optimization at Scale 1.0 (Zero downsampling blur)
-  // PNG can exceed the inline preview budget; use JPEG for transport instead
-  // of silently changing the caller's requested format to WebP.
-  const targetFormat = 'image/jpeg' as const;
-  const qualitySteps = [options?.quality ?? 0.85, 0.72, 0.6, 0.48];
-  let bestCandidate: { dataUrl: string; mimeType: string } | null = null;
-  let bestCandidateLen = Infinity;
+  try {
+    // Phase 1: High-Clarity Optimization at Scale 1.0 (Zero downsampling blur)
+    // PNG can exceed the inline preview budget; use JPEG for transport instead
+    // of silently changing the caller's requested format to WebP.
+    const targetFormat = 'image/jpeg' as const;
+    const qualitySteps = [options?.quality ?? 0.85, 0.72, 0.6, 0.48];
+    let bestCandidate: { dataUrl: string; mimeType: string } | null = null;
+    let bestCandidateLen = Infinity;
 
-  for (const q of qualitySteps) {
-    const candidate = await compressImage(imageDataUrl, {
-      scale: 1.0,
-      quality: q,
-      format: targetFormat,
-    });
-    const cLen = getBase64Len(candidate.dataUrl);
-    if (cLen < bestCandidateLen) {
-      bestCandidate = candidate;
-      bestCandidateLen = cLen;
+    let fullCanvas: OffscreenCanvas | null = null;
+    if (typeof OffscreenCanvas !== 'undefined') {
+      fullCanvas = new OffscreenCanvas(origW, origH);
+      const ctx = fullCanvas.getContext('2d');
+      if (!ctx) throw new Error('Failed to get 2D context from OffscreenCanvas');
+      ctx.drawImage(imageBitmap, 0, 0, origW, origH);
     }
-    if (cLen <= maxBytes) {
+
+    for (const q of qualitySteps) {
+      const candidate = fullCanvas
+        ? {
+            dataUrl: await canvasToDataURL(fullCanvas, targetFormat, q),
+            mimeType: targetFormat,
+          }
+        : await compressImage(imageDataUrl, {
+            scale: 1.0,
+            quality: q,
+            format: targetFormat,
+          });
+      const cLen = getBase64Len(candidate.dataUrl);
+      if (cLen < bestCandidateLen) {
+        bestCandidate = candidate;
+        bestCandidateLen = cLen;
+      }
+      if (cLen <= maxBytes) {
+        return {
+          dataUrl: candidate.dataUrl,
+          mimeType: candidate.mimeType,
+          width: origW,
+          height: origH,
+          scaleRatio: 1.0,
+          wasDownscaled: false,
+          byteLength: cLen,
+        };
+      }
+    }
+
+    // Phase 2: Proportional Scaling as Last Resort for Massive Images
+    if (options?.allowDimensionScaling !== false && bestCandidate) {
+      const scaleRatio = Math.max(
+        0.25,
+        Math.min(0.85, Math.sqrt((maxBytes * 0.9) / bestCandidateLen)),
+      );
+      const scaledW = Math.round(origW * scaleRatio);
+      const scaledH = Math.round(origH * scaleRatio);
+      let thumb: { dataUrl: string; mimeType: string };
+      if (typeof OffscreenCanvas !== 'undefined') {
+        const scaledCanvas = new OffscreenCanvas(scaledW, scaledH);
+        const scaledCtx = scaledCanvas.getContext('2d');
+        if (!scaledCtx) throw new Error('Failed to get 2D context from OffscreenCanvas');
+        scaledCtx.drawImage(imageBitmap, 0, 0, scaledW, scaledH);
+        thumb = {
+          dataUrl: await canvasToDataURL(scaledCanvas, targetFormat, 0.75),
+          mimeType: targetFormat,
+        };
+      } else {
+        thumb = await compressImage(imageDataUrl, {
+          scale: scaleRatio,
+          quality: 0.75,
+          format: targetFormat,
+        });
+      }
       return {
-        dataUrl: candidate.dataUrl,
-        mimeType: candidate.mimeType,
-        width: origW,
-        height: origH,
-        scaleRatio: 1.0,
-        wasDownscaled: false,
-        byteLength: cLen,
+        dataUrl: thumb.dataUrl,
+        mimeType: thumb.mimeType,
+        width: scaledW,
+        height: scaledH,
+        scaleRatio,
+        wasDownscaled: true,
+        byteLength: getBase64Len(thumb.dataUrl),
       };
     }
-  }
 
-  // Phase 2: Proportional Scaling as Last Resort for Massive Images
-  if (options?.allowDimensionScaling !== false && bestCandidate) {
-    const scaleRatio = Math.max(
-      0.25,
-      Math.min(0.85, Math.sqrt((maxBytes * 0.9) / bestCandidateLen)),
-    );
-    const thumb = await compressImage(imageDataUrl, {
-      scale: scaleRatio,
-      quality: 0.75,
-      format: targetFormat,
-    });
-    const scaledW = Math.round(origW * scaleRatio);
-    const scaledH = Math.round(origH * scaleRatio);
     return {
-      dataUrl: thumb.dataUrl,
-      mimeType: thumb.mimeType,
-      width: scaledW,
-      height: scaledH,
-      scaleRatio,
-      wasDownscaled: true,
-      byteLength: getBase64Len(thumb.dataUrl),
+      dataUrl: bestCandidate?.dataUrl || imageDataUrl,
+      mimeType: bestCandidate?.mimeType || preferredFormat,
+      width: origW,
+      height: origH,
+      scaleRatio: 1.0,
+      wasDownscaled: false,
+      byteLength: bestCandidateLen,
     };
+  } finally {
+    imageBitmap.close?.();
   }
-
-  return {
-    dataUrl: bestCandidate?.dataUrl || imageDataUrl,
-    mimeType: bestCandidate?.mimeType || preferredFormat,
-    width: origW,
-    height: origH,
-    scaleRatio: 1.0,
-    wasDownscaled: false,
-    byteLength: bestCandidateLen,
-  };
 }
 
 export interface CoordinateGridOptions {

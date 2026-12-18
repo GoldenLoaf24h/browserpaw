@@ -31,6 +31,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
 // Global physical cursor position across all tabs/windows
 let lastGlobalCursorPosition: { x: number; y: number; timestamp: number } | null = null;
 const lastTabCursorPositions = new Map<number, { x: number; y: number; timestamp: number }>();
+const activeTabOperationCounts = new Map<number, number>();
 
 type AgentCursorMode = 'off' | 'auto' | 'always';
 let cachedCursorMode: AgentCursorMode | null = null;
@@ -103,6 +104,7 @@ export function cleanupPendingArrivals(tabId: number): void {
 export function cleanupTabCursorState(tabId: number, preservePosition = false): void {
   if (!preservePosition) {
     lastTabCursorPositions.delete(tabId);
+    activeTabOperationCounts.delete(tabId);
   }
   cleanupPendingArrivals(tabId);
 }
@@ -117,8 +119,50 @@ if (typeof chrome !== 'undefined' && chrome.tabs) {
       // Strictly forbid deleting physical cursor positions on reload/navigation!
       // In real human browsing, navigating/refreshing preserves physical cursor position.
       cleanupTabCursorState(updatedTabId, true);
+    } else if (
+      changeInfo.status === 'complete' &&
+      (activeTabOperationCounts.get(updatedTabId) ?? 0) > 0
+    ) {
+      try {
+        void chrome.tabs
+          .sendMessage(updatedTabId, { type: 'AGENT_ACTIVITY_START' })
+          .catch(() => {});
+      } catch {}
     }
   });
+}
+
+export function beginTabAgentActivity(tabId: number): void {
+  if (typeof tabId !== 'number' || tabId <= 0) return;
+  const prev = activeTabOperationCounts.get(tabId) ?? 0;
+  activeTabOperationCounts.set(tabId, prev + 1);
+  try {
+    void chrome.tabs?.sendMessage?.(tabId, { type: 'AGENT_ACTIVITY_START' })?.catch?.(() => {});
+  } catch {}
+}
+
+export function endTabAgentActivity(tabId: number, tailMs = 650): void {
+  if (typeof tabId !== 'number' || tabId <= 0) return;
+  const prev = activeTabOperationCounts.get(tabId) ?? 0;
+  if (prev <= 1) {
+    activeTabOperationCounts.delete(tabId);
+  } else {
+    activeTabOperationCounts.set(tabId, prev - 1);
+  }
+  try {
+    void chrome.tabs
+      ?.sendMessage?.(tabId, { type: 'AGENT_ACTIVITY_END', tailMs })
+      ?.catch?.(() => {});
+  } catch {}
+}
+
+export function pulseTabAgentActivity(tabId: number, durationMs = 2000): void {
+  if (typeof tabId !== 'number' || tabId <= 0) return;
+  try {
+    void chrome.tabs
+      ?.sendMessage?.(tabId, { type: 'AGENT_ACTIVITY_PULSE', durationMs })
+      ?.catch?.(() => {});
+  } catch {}
 }
 
 export interface AnimateCursorOptions {

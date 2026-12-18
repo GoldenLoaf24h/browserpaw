@@ -685,7 +685,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     const temp = join(directory, 'bookmarks');
     ensureDirectory(directory);
     atomicWrite(temp, body);
-    await copyFile(temp, target, constants.COPYFILE_EXCL);
+    await copyFile(temp, target, command.options.overwrite === true ? 0 : constants.COPYFILE_EXCL);
     return { ...resultData(result), outputPath: target, bytes: Buffer.byteLength(body) };
   }
   discover(result.content as Block[] | undefined);
@@ -781,7 +781,11 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     }
     const target = resolve(command.options.out);
     ensureDirectory(dirname(target));
-    await copyFile(source, target, constants.COPYFILE_EXCL);
+    await copyFile(
+      source,
+      target,
+      command.options.overwrite === true ? 0 : constants.COPYFILE_EXCL,
+    );
     view.outputPath = target;
   }
   const oversize = Buffer.byteLength(JSON.stringify(view), 'utf8') > 30000;

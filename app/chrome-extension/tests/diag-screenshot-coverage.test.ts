@@ -91,7 +91,7 @@ describe('full-page screenshot coverage and inner-scroll validity', () => {
 
     const capture = await (screenshotTool as any)._captureFullPage(
       5151,
-      { fullPage: true, maxHeight: 10_000 },
+      { fullPage: true, maxHeight: 10_000, resolution: 'compact' },
       {
         totalWidth: 1200,
         totalHeight: 2000,
@@ -104,6 +104,7 @@ describe('full-page screenshot coverage and inner-scroll validity', () => {
     );
 
     expect(stitch).toHaveBeenCalledWith(expect.any(Array), 900, 2000);
+    expect(capture).toMatchObject({ widthCss: 460, heightCss: 1024 });
     expect(capture.coverage).toMatchObject({
       capturedWidth: 900,
       capturedHeight: 2000,
@@ -119,9 +120,9 @@ describe('full-page screenshot coverage and inner-scroll validity', () => {
     expect(canvas.width).toBe(900);
   });
 
-  it.each([false, true])(
-    'validates full-page container geometry after restoration (layout shift: %s)',
-    async (layoutShifted) => {
+  it.each(['stable', 'left-anchored resize', 'right-anchored resize', 'position'])(
+    'validates full-page container geometry after restoration (%s)',
+    async (geometryChange) => {
       const originalScrollY = 80;
       let scrollY = originalScrollY;
       let geometryShift = 0;
@@ -146,7 +147,12 @@ describe('full-page screenshot coverage and inner-scroll validity', () => {
                   key: 'BODY:1/DIV:0',
                   scrollTop: 10,
                   scrollLeft: 0,
-                  rect: { x: 30, y: 200 - scrollY + geometryShift, width: 250, height: 400 },
+                  rect: {
+                    x: 30 + (geometryChange === 'right-anchored resize' ? geometryShift : 0),
+                    y: 200 - scrollY + (geometryChange === 'position' ? geometryShift : 0),
+                    width: 250 - (geometryChange.endsWith('resize') ? geometryShift : 0),
+                    height: 400,
+                  },
                 },
               ],
             },
@@ -177,7 +183,7 @@ describe('full-page screenshot coverage and inner-scroll validity', () => {
             return { ...dimensions, currentScrollY: scrollY };
           } else if (message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE) {
             scrollY = message.y;
-            if (layoutShifted && scrollY > 0) geometryShift = 24;
+            if (scrollY > 0) geometryShift = 24;
             return { ...dimensions, success: true, newScrollY: scrollY };
           } else if (message.action === TOOL_MESSAGE_TYPES.SCREENSHOT_RESET_PAGE_AFTER_CAPTURE) {
             restoredScrolls.push(message.scrollY);
@@ -191,8 +197,8 @@ describe('full-page screenshot coverage and inner-scroll validity', () => {
 
       expect(probeScrolls).toEqual([originalScrollY, originalScrollY]);
       expect(restoredScrolls).toEqual([originalScrollY]);
-      expect(result.isError).toBe(layoutShifted);
-      if (layoutShifted) {
+      expect(result.isError).toBe(geometryChange === 'position');
+      if (geometryChange === 'position') {
         expect(result.content[0].text).toMatch(/inner scroll container.*moved or resized/i);
         expect(result.content.some((part) => part.type === 'image')).toBe(false);
       } else {

@@ -49,7 +49,7 @@ export const pageCommands = {
   text: {
     usage: 'text [TARGET] [--links|--media|--content] [--max-chars N] [--limit N]',
     summary:
-      'Read page text, extract the main content, list links, or inspect one image or media element.',
+      'Read page text, extract the main content, list links, or discover/inspect page media and downloadable resources.',
     keywords: ['page text extraction', 'extract hyperlinks', 'inspect media'],
   },
   select: {

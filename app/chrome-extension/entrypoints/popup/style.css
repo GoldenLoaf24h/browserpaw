@@ -8,16 +8,16 @@
     'Segoe UI',
     system-ui,
     sans-serif;
-  color: #1f2937;
-  background: #fff;
+  color: #0d1321;
+  background: #ffffff;
   -webkit-font-smoothing: antialiased;
   font-optical-sizing: auto;
   text-rendering: optimizeLegibility;
-  --surface: #fff;
-  --track: #f1f2f4;
-  --stroke: #eef0f2;
-  --muted: #606a79;
-  --ink: #111827;
+  --surface: #ffffff;
+  --track: #eef1f6;
+  --stroke: rgba(15, 23, 42, 0.08);
+  --muted: #4b5568;
+  --ink: #0d1321;
   --soft-green: #ecfdf5;
   --deep-green: #047857;
   --warning: #fffbeb;
@@ -27,13 +27,13 @@
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  color: #edf0f4;
-  background: #202126;
-  --surface: #202126;
-  --track: #30323a;
-  --stroke: #343640;
-  --muted: #b0b7c3;
-  --ink: #f6f7f9;
+  color: #f1f5f9;
+  background: #13161f;
+  --surface: #13161f;
+  --track: #1b1f2b;
+  --stroke: rgba(255, 255, 255, 0.09);
+  --muted: #94a3b8;
+  --ink: #f1f5f9;
   --soft-green: #133a30;
   --deep-green: #79e0b8;
   --warning: #352b20;
@@ -51,7 +51,7 @@ body {
 }
 
 :focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid #1d63ff;
   outline-offset: 2px;
 }
 
@@ -440,7 +440,7 @@ h1 {
 }
 
 .settings-btn:focus-visible {
-  color: #2563eb;
+  color: #1d63ff;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -463,7 +463,7 @@ h1 {
   }
 
   .settings-btn:hover {
-    color: #2563eb;
+    color: #1d63ff;
   }
 
   .settings-btn:hover svg {
@@ -488,6 +488,184 @@ h1 {
 
 .copy-status {
   margin-top: 6px !important;
+}
+
+.resources-section {
+  margin-top: 10px;
+  border-top: 1px solid var(--stroke);
+  padding-top: 8px;
+}
+
+.resources-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  padding: 4px 2px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.resources-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--track);
+  color: #1d63ff;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.resources-chevron {
+  margin-left: auto;
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+  transition: transform var(--motion-fast) var(--motion-enter);
+}
+
+.resources-chevron.open {
+  transform: rotate(180deg);
+}
+
+.resources-disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--motion-fast) var(--motion-enter),
+    opacity var(--motion-fast) var(--motion-enter);
+}
+
+.resources-disclosure[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.resources-disclosure-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.resources-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.resources-scan-btn {
+  flex: 1;
+  height: 24px;
+  border: 1px solid var(--stroke);
+  border-radius: 7px;
+  background: var(--track);
+  color: var(--ink);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.resources-scan-btn:disabled {
+  opacity: 0.6;
+}
+
+.resources-notice {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--deep-green);
+  white-space: nowrap;
+}
+
+.resources-empty {
+  margin: 4px 0 6px;
+  font-size: 10px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.resources-list {
+  list-style: none;
+  margin: 0 0 6px;
+  padding: 0;
+  max-height: 156px;
+  overflow-y: auto;
+  display: grid;
+  gap: 5px;
+}
+
+.resource-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  background: var(--track);
+  min-width: 0;
+}
+
+.resource-info {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+
+.resource-kind {
+  justify-self: start;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: rgba(29, 99, 255, 0.12);
+  color: #1d63ff;
+}
+
+.resource-name {
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.resource-meta {
+  font-size: 9px;
+  color: var(--muted);
+}
+
+.resource-action {
+  flex: none;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 999px;
+  background: #1d63ff;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.resource-drm {
+  flex: none;
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--warning-text);
+}
+
+.resources-hint-link {
+  display: block;
+  margin: 2px 0 4px;
+  font-size: 10px;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.resources-hint-link:hover {
+  color: #1d63ff;
 }
 
 @keyframes enter {

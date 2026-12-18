@@ -158,12 +158,20 @@ test('dsh-browserpaw apply registers read-only runtime skill and surfaces ~/.bro
 test('DSH caps its injected text for 30 workflows and ignores untrusted command fragments', (context) => {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paw-dsh-budget-'));
   const prevHome = process.env.BROWSERPAW_HOME;
+  const prevPath = process.env.PATH;
+  const prevPathAlias = process.env.Path;
   context.after(() => {
     if (prevHome === undefined) delete process.env.BROWSERPAW_HOME;
     else process.env.BROWSERPAW_HOME = prevHome;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevPathAlias === undefined) delete process.env.Path;
+    else process.env.Path = prevPathAlias;
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
   process.env.BROWSERPAW_HOME = tempHome;
+  process.env.PATH = '';
+  delete process.env.Path;
   const workflows = Array.from({ length: 30 }, (_, index) => ({
     id: `workflow-${index}`,
     status: 'active',

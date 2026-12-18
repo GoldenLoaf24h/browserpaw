@@ -247,7 +247,10 @@ async function reconcileContentScript(): Promise<void> {
     const definition = {
       id: LEARNING_SCRIPT_ID,
       matches: settings.excludedHosts ? ['*://*/*'] : settings.hosts.map((host) => `*://${host}/*`),
-      excludeMatches: (settings.excludedHosts ?? []).map((host) => `*://*.${host}/*`),
+      excludeMatches: (settings.excludedHosts ?? []).flatMap((host) => [
+        `*://${host}/*`,
+        `*://*.${host}/*`,
+      ]),
       js: [LEARNING_SCRIPT_FILE],
       allFrames: false,
       runAt: 'document_start' as const,

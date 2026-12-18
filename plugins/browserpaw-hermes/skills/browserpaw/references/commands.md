@@ -40,9 +40,9 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 - `websearch QUERY... [--limit N] [--provider NAME] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-throttle] [--no-memory]` — Search the web without opening a browser tab, with automatic provider failover and optional parallel webfetch extraction.
 - `context [--limit N] [--no-browser]` — Inspect active browser context, related tabs, local tasks, frequent domains, recent actions, matching recipes, and site memory in one call.
 - `context memory [--domain HOST] [--verdict browser_required|http_ok] [--limit N]` — Inspect local site memory used by webfetch and websearch for automatic browser escalation.
-- `screenshot [TARGET] [--full] [--out FILE]` — Save an image locally and return its capture ID.
+- `screenshot [TARGET] [--full] [--resolution PRESET] [--format png|jpeg] [--quality N] [--max-width N] [--max-dimension N] [--max-pixels N] [--high-clarity] [--out FILE] [--overwrite]` — Save an image locally and return its capture ID.
 - `wait [TARGET] [--text TEXT|--url URL|--response PATTERN] [--status CODE] [--gone] [--timeout MS]` — Wait for a target, page text, URL, or tab-scoped HTTP response.
-- `text [TARGET] [--links|--media|--content] [--max-chars N] [--limit N]` — Read page text, extract the main content, list links, or inspect one image or media element.
+- `text [TARGET] [--links|--media|--content] [--max-chars N] [--limit N]` — Read page text, extract the main content, list links, or discover/inspect page media and downloadable resources.
 
 ## act
 

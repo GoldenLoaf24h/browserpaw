@@ -27,6 +27,7 @@
   border-radius: var(--r-sheet);
   background: var(--surface-rail);
   backdrop-filter: saturate(160%) blur(20px);
+  box-shadow: inset 0 1px 0 var(--specular-line);
   overflow-y: auto;
   scrollbar-width: thin;
 }
@@ -108,6 +109,7 @@
   border-radius: var(--r-control);
   background: var(--surface-raised);
   border: 1px solid var(--line);
+  box-shadow: var(--shadow-lift);
   pointer-events: none;
   transform: translateY(calc(var(--nav-index, 0) * (var(--nav-item-height, 36px) + 2px)));
   transition: transform var(--duration-fast) var(--ease-smooth-out);
@@ -233,6 +235,7 @@
 /* ─── Main canvas ───────────────────────────────────────────────── */
 
 .main-content {
+  position: relative;
   width: min(100%, 1320px);
   min-width: 0;
   margin-inline: auto;

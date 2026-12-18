@@ -8,6 +8,11 @@ import {
   TOOL_SCHEMAS,
 } from 'chrome-mcp-shared';
 import * as browserTools from './browser';
+import {
+  beginTabAgentActivity,
+  endTabAgentActivity,
+  pulseTabAgentActivity,
+} from './browser/agent-cursor';
 import { tabFaviconManager } from './browser/tab-favicon';
 import { logUnexpectedToolError } from '@/utils/restricted-url';
 import { getBrowserInstanceId } from '@/utils/browser-identity';
@@ -494,6 +499,12 @@ async function assertToolSitePolicy(
   };
 }
 
+const ACTIVITY_SILENT_TOOLS = new Set<string>([
+  TOOL_NAMES.BROWSER.SCREENSHOT,
+  TOOL_NAMES.BROWSER.INSPECT_MEDIA,
+  TOOL_NAMES.BROWSER.DOCTOR,
+]);
+
 export const handleCallTool = async (param: ToolCallParam, context?: ToolCallContext) => {
   let sitePolicy: AgentSitePolicy | undefined;
   if (param.name !== TOOL_NAMES.BROWSER.DOCTOR) {
@@ -575,10 +586,24 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
         );
       }
     }
-    const result = await tool.execute(
-      args,
-      sitePolicy === undefined ? context : { ...context, agentSitePolicy: sitePolicy },
-    );
+    const initialActivityTabId =
+      !ACTIVITY_SILENT_TOOLS.has(param.name) && typeof args.tabId === 'number' && args.tabId > 0
+        ? args.tabId
+        : undefined;
+    if (initialActivityTabId) {
+      beginTabAgentActivity(initialActivityTabId);
+    }
+    let result: any;
+    try {
+      result = await tool.execute(
+        args,
+        sitePolicy === undefined ? context : { ...context, agentSitePolicy: sitePolicy },
+      );
+    } finally {
+      if (initialActivityTabId) {
+        endTabAgentActivity(initialActivityTabId);
+      }
+    }
     try {
       if (
         !result.isError &&
@@ -615,6 +640,14 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
       args.taskDomainPolicy === undefined
     ) {
       tabFaviconManager.markTabActive(targetTabId);
+    }
+    if (
+      targetTabId &&
+      !initialActivityTabId &&
+      !ACTIVITY_SILENT_TOOLS.has(param.name) &&
+      !result?.isError
+    ) {
+      pulseTabAgentActivity(targetTabId, 1600);
     }
     return result;
   } catch (error) {

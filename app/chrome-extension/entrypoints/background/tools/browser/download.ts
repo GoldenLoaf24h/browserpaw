@@ -16,11 +16,13 @@ import {
   type DownloadDetails,
   type WaitForDownloadOptions,
 } from './download-waiter';
+import { sanitizeDownloadFilename } from './media-discovery';
 
 export { waitForDownload, type WaitForDownloadOptions, type DownloadDetails };
 
 interface HandleDownloadParams {
   directUrl?: string;
+  filename?: string;
   downloadId?: number;
   tabId?: number;
   guid?: string;
@@ -229,8 +231,13 @@ class HandleDownloadTool extends BaseBrowserToolExecutor {
         return scopedFailure('Expected an HTTP or HTTPS file URL.', { dispatched: false });
       if (context?.signal?.aborted)
         return scopedFailure('Download cancelled before dispatch.', { dispatched: false });
+      const safeFilename =
+        typeof args.filename === 'string' && args.filename.trim()
+          ? sanitizeDownloadFilename(args.filename)
+          : undefined;
       id = await chrome.downloads.download({
         url: url.href,
+        ...(safeFilename ? { filename: safeFilename } : {}),
         conflictAction: 'uniquify',
         saveAs: false,
       });

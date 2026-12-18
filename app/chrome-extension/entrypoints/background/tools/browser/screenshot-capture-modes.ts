@@ -7,15 +7,16 @@ import {
   MAX_CANVAS_DIM,
   clampBitmapCropRect,
   clampCanvasDimensions,
+  fitScreenshotToBudget,
 } from './screenshot-image';
 
 export const SCREENSHOT_CONSTANTS = {
-  SCROLL_DELAY_MS: 350, // Time to wait after scroll for rendering and lazy loading
+  SCROLL_DELAY_MS: 180, // Bounded wait after scroll; helper settles earlier via rAF when ready
   CAPTURE_STITCH_DELAY_MS: 50, // Small delay between captures in a scroll sequence
   MAX_CAPTURE_PARTS: 50, // Maximum number of parts to capture (for infinite scroll pages)
   MAX_CAPTURE_HEIGHT_PX: 50000, // Maximum height in pixels to capture
   PIXEL_TOLERANCE: 1,
-  SCRIPT_INIT_DELAY: 100, // Delay for script initialization
+  SCRIPT_INIT_DELAY: 10, // Minimal settle after synchronous executeScript injection
 } as {
   readonly SCROLL_DELAY_MS: number;
   CAPTURE_STITCH_DELAY_MS: number; // This one is mutable
@@ -99,6 +100,7 @@ export interface ScreenshotToolParams {
     | [number, number, number, number]
     | any;
   highClarity?: boolean; // Prioritize 100% full-resolution clarity without downsampling
+  resolution?: string; // Preset or dimension cap ('low'|'medium'|'high'|'original'|'<N>'|'<W>x<H>')
   allowDimensionScaling?: boolean; // Allow downscaling image dimensions for transport budget
   sessionId?: string;
   sessionContext?: string;
@@ -296,6 +298,7 @@ export interface ScreenshotCaptureTransport {
   captureTabPng(tab: chrome.tabs.Tab): Promise<string>;
   captureBeyondViewportPng?(tab: chrome.tabs.Tab, clip: ScreenshotCaptureClip): Promise<string>;
   withCaptureSession?<T>(tabId: number, fn: () => Promise<T>): Promise<T>;
+  withBeyondViewportSession?<T>(tabId: number, fn: () => Promise<T>): Promise<T>;
   logInfo(message: string): void;
 }
 
@@ -451,9 +454,6 @@ export async function captureElementScreenshot(
     } catch {}
   }
 
-  // Small delay to ensure element is fully rendered after scrollIntoView
-  await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
-
   // The deliberate scrollIntoView above intentionally changes page and inner
   // container scroll positions. Refresh the stability baseline before capture
   // so only drift during the actual capture invalidates the screenshot.
@@ -570,6 +570,7 @@ export async function captureFullPageScreenshot(
   heightCss: number;
   originalCaptureWidth: number;
   originalCaptureHeight: number;
+  previewScale?: number;
   fullResolutionDataUrl?: string;
   coverage: {
     capturedWidth: number;
@@ -654,10 +655,11 @@ export async function captureFullPageScreenshot(
     //   hybrid fast path: hide footers for the body chunks, then scroll once to
     //   the bottom to overlay a single viewport slice with the footer visible.
     const hasBottomOrFloatingFixed = warmupResp?.hasBottomOrFloatingFixed;
+    const captureBeyondViewportPng = transport.captureBeyondViewportPng;
     if (
       warmupResp?.canScroll !== false &&
       typeof hasBottomOrFloatingFixed === 'boolean' &&
-      typeof transport.captureBeyondViewportPng === 'function'
+      typeof captureBeyondViewportPng === 'function'
     ) {
       const fastParts: { dataUrl: string; y: number; bitmap?: ImageBitmap }[] = [];
       const needsFooterOverlayPass =
@@ -667,127 +669,137 @@ export async function captureFullPageScreenshot(
       let preparedFastSlice = false;
       try {
         const targetTab = await resolveTargetTab(tabId);
-        const fastStitchDelayMs =
-          targetTab?.active === false ? 0 : SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS;
-        if (needsFooterOverlayPass) {
-          preparedFastSlice = true;
-          const bodyPrepResp = await transport.sendHelperMessage(tabId, {
-            action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
-            stepIndex: 0,
-            isLastStep: false,
-          });
-          if (!bodyPrepResp || bodyPrepResp.success !== true) {
-            throw new Error('Hybrid body pass could not prepare slice 0');
+        const runFastPath = async () => {
+          const fastStitchDelayMs =
+            targetTab?.active === false ? 0 : SCREENSHOT_CONSTANTS.CAPTURE_STITCH_DELAY_MS;
+          if (needsFooterOverlayPass) {
+            preparedFastSlice = true;
+            const bodyPrepResp = await transport.sendHelperMessage(tabId, {
+              action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
+              stepIndex: 0,
+              isLastStep: false,
+            });
+            if (!bodyPrepResp || bodyPrepResp.success !== true) {
+              throw new Error('Hybrid body pass could not prepare slice 0');
+            }
+            if (fastStitchDelayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, fastStitchDelayMs));
+            }
           }
-          if (fastStitchDelayMs > 0) {
-            await new Promise((resolve) => setTimeout(resolve, fastStitchDelayMs));
-          }
-        }
-        const clipWidthCss = Math.max(1, Math.min(totalWidthCss, viewportWidthCss));
-        const maxChunkCssHeight = Math.max(
-          viewportHeightCss,
-          Math.floor(MAX_CDP_CHUNK_PHYSICAL_PX / Math.max(1, dpr)),
-        );
-        let yCss = 0;
-        let fastCapturedHeightPx = 0;
-        let fastPartIndex = 0;
+          const clipWidthCss = Math.max(1, Math.min(totalWidthCss, viewportWidthCss));
+          const maxChunkCssHeight = Math.max(
+            viewportHeightCss,
+            Math.floor(MAX_CDP_CHUNK_PHYSICAL_PX / Math.max(1, dpr)),
+          );
+          let yCss = 0;
+          let fastCapturedHeightPx = 0;
+          let fastPartIndex = 0;
 
-        while (
-          yCss < limitedHeightCss - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE &&
-          fastPartIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS
+          while (
+            yCss < limitedHeightCss - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE &&
+            fastPartIndex < SCREENSHOT_CONSTANTS.MAX_CAPTURE_PARTS
+          ) {
+            const remainingCss = limitedHeightCss - yCss;
+            const chunkHeightCss = Math.max(1, Math.min(maxChunkCssHeight, remainingCss));
+            const dataUrl = await captureBeyondViewportPng(targetTab, {
+              x: 0,
+              y: yCss,
+              width: clipWidthCss,
+              height: chunkHeightCss,
+              scale: 1,
+            });
+            if (!dataUrl) {
+              throw new Error('CDP beyond-viewport full-page chunk returned empty data');
+            }
+            const yOffsetPx = Math.round(yCss * dpr);
+            const imgForHeight = await createImageBitmapFromUrl(dataUrl);
+            const effectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
+            fastParts.push({ dataUrl, y: yOffsetPx, bitmap: imgForHeight });
+            fastCapturedHeightPx = yOffsetPx + effectiveHeightPx;
+            yCss += chunkHeightCss;
+            fastPartIndex++;
+          }
+
+          if (needsFooterOverlayPass && fastParts.length > 0) {
+            const bottomScrollYCss = Math.max(0, limitedHeightCss - viewportHeightCss);
+            const scrollResp = await transport.sendMessage(tabId, {
+              action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
+              x: 0,
+              y: bottomScrollYCss,
+              scrollDelay: SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS,
+            });
+            if (
+              !scrollResp ||
+              scrollResp.success !== true ||
+              typeof scrollResp.newScrollY !== 'number'
+            ) {
+              throw new Error('Hybrid footer pass could not scroll to bottom of page');
+            }
+            if (
+              typeof scrollResp.totalHeight === 'number' &&
+              Math.abs(scrollResp.totalHeight - totalHeightCss) > 5
+            ) {
+              throw new Error(
+                `Page height changed during hybrid footer pass (${totalHeightCss} -> ${scrollResp.totalHeight})`,
+              );
+            }
+            const actualBottomYCss = scrollResp.newScrollY;
+            if (
+              Math.abs(actualBottomYCss - bottomScrollYCss) >
+              Math.max(10, SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE * 2)
+            ) {
+              throw new Error(
+                `Hybrid footer pass scroll landed at ${actualBottomYCss}px instead of ${bottomScrollYCss}px`,
+              );
+            }
+            const footerPrepResp = await transport.sendHelperMessage(tabId, {
+              action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
+              stepIndex: 1,
+              isLastStep: true,
+            });
+            if (!footerPrepResp || footerPrepResp.success !== true) {
+              throw new Error('Hybrid footer pass could not prepare final slice');
+            }
+            if (fastStitchDelayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, fastStitchDelayMs));
+            }
+            const footerDataUrl = await captureTargetTabPng(transport, tabId);
+            if (!footerDataUrl) {
+              throw new Error('Hybrid footer pass viewport capture returned empty data');
+            }
+            const footerYOffsetPx = Math.round(actualBottomYCss * dpr);
+            const footerBitmap = await createImageBitmapFromUrl(footerDataUrl);
+            const footerEffectiveHeightPx = Math.min(
+              footerBitmap.height,
+              totalHeightPx - footerYOffsetPx,
+            );
+            fastParts.push({ dataUrl: footerDataUrl, y: footerYOffsetPx, bitmap: footerBitmap });
+            fastCapturedHeightPx = Math.max(
+              fastCapturedHeightPx,
+              footerYOffsetPx + footerEffectiveHeightPx,
+            );
+            fastPartIndex++;
+          }
+
+          if (fastParts.length > 0) {
+            capturedParts.push(...fastParts);
+            capturedHeightPx = fastCapturedHeightPx;
+            partIndex = fastPartIndex;
+            capturedWithBeyondViewport = true;
+            transport.logInfo(
+              needsFooterOverlayPass
+                ? `Captured full page via hybrid CDP captureBeyondViewport + bottom footer slice (${fastParts.length} part(s))`
+                : `Captured full page via chunked CDP captureBeyondViewport (${fastParts.length} chunk(s))`,
+            );
+          }
+        };
+        if (
+          targetTab?.active !== false &&
+          typeof transport.withBeyondViewportSession === 'function'
         ) {
-          const remainingCss = limitedHeightCss - yCss;
-          const chunkHeightCss = Math.max(1, Math.min(maxChunkCssHeight, remainingCss));
-          const dataUrl = await transport.captureBeyondViewportPng(targetTab, {
-            x: 0,
-            y: yCss,
-            width: clipWidthCss,
-            height: chunkHeightCss,
-            scale: 1,
-          });
-          if (!dataUrl) {
-            throw new Error('CDP beyond-viewport full-page chunk returned empty data');
-          }
-          const yOffsetPx = Math.round(yCss * dpr);
-          const imgForHeight = await createImageBitmapFromUrl(dataUrl);
-          const effectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
-          fastParts.push({ dataUrl, y: yOffsetPx, bitmap: imgForHeight });
-          fastCapturedHeightPx = yOffsetPx + effectiveHeightPx;
-          yCss += chunkHeightCss;
-          fastPartIndex++;
-        }
-
-        if (needsFooterOverlayPass && fastParts.length > 0) {
-          const bottomScrollYCss = Math.max(0, limitedHeightCss - viewportHeightCss);
-          const scrollResp = await transport.sendMessage(tabId, {
-            action: TOOL_MESSAGE_TYPES.SCREENSHOT_SCROLL_PAGE,
-            x: 0,
-            y: bottomScrollYCss,
-            scrollDelay: SCREENSHOT_CONSTANTS.SCROLL_DELAY_MS,
-          });
-          if (
-            !scrollResp ||
-            scrollResp.success !== true ||
-            typeof scrollResp.newScrollY !== 'number'
-          ) {
-            throw new Error('Hybrid footer pass could not scroll to bottom of page');
-          }
-          if (
-            typeof scrollResp.totalHeight === 'number' &&
-            Math.abs(scrollResp.totalHeight - totalHeightCss) > 5
-          ) {
-            throw new Error(
-              `Page height changed during hybrid footer pass (${totalHeightCss} -> ${scrollResp.totalHeight})`,
-            );
-          }
-          const actualBottomYCss = scrollResp.newScrollY;
-          if (
-            Math.abs(actualBottomYCss - bottomScrollYCss) >
-            Math.max(10, SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE * 2)
-          ) {
-            throw new Error(
-              `Hybrid footer pass scroll landed at ${actualBottomYCss}px instead of ${bottomScrollYCss}px`,
-            );
-          }
-          const footerPrepResp = await transport.sendHelperMessage(tabId, {
-            action: TOOL_MESSAGE_TYPES.SCREENSHOT_PREPARE_SLICE,
-            stepIndex: 1,
-            isLastStep: true,
-          });
-          if (!footerPrepResp || footerPrepResp.success !== true) {
-            throw new Error('Hybrid footer pass could not prepare final slice');
-          }
-          if (fastStitchDelayMs > 0) {
-            await new Promise((resolve) => setTimeout(resolve, fastStitchDelayMs));
-          }
-          const footerDataUrl = await captureTargetTabPng(transport, tabId);
-          if (!footerDataUrl) {
-            throw new Error('Hybrid footer pass viewport capture returned empty data');
-          }
-          const footerYOffsetPx = Math.round(actualBottomYCss * dpr);
-          const footerBitmap = await createImageBitmapFromUrl(footerDataUrl);
-          const footerEffectiveHeightPx = Math.min(
-            footerBitmap.height,
-            totalHeightPx - footerYOffsetPx,
-          );
-          fastParts.push({ dataUrl: footerDataUrl, y: footerYOffsetPx, bitmap: footerBitmap });
-          fastCapturedHeightPx = Math.max(
-            fastCapturedHeightPx,
-            footerYOffsetPx + footerEffectiveHeightPx,
-          );
-          fastPartIndex++;
-        }
-
-        if (fastParts.length > 0) {
-          capturedParts.push(...fastParts);
-          capturedHeightPx = fastCapturedHeightPx;
-          partIndex = fastPartIndex;
-          capturedWithBeyondViewport = true;
-          transport.logInfo(
-            needsFooterOverlayPass
-              ? `Captured full page via hybrid CDP captureBeyondViewport + bottom footer slice (${fastParts.length} part(s))`
-              : `Captured full page via chunked CDP captureBeyondViewport (${fastParts.length} chunk(s))`,
-          );
+          await transport.withBeyondViewportSession(tabId, runFastPath);
+        } else {
+          await runFastPath();
         }
       } catch (cdpFastErr) {
         for (const part of fastParts) {
@@ -899,8 +911,11 @@ export async function captureFullPageScreenshot(
       const dataUrl = await captureTargetTabPng(transport, tabId);
       if (!dataUrl) throw new Error('captureVisibleTab returned empty during full page capture');
 
-      capturedParts.push({ dataUrl, y: yOffsetPx });
       previousPartYOffsetPx = yOffsetPx;
+      const imgForHeight = await createImageBitmapFromUrl(dataUrl);
+      const lastPartEffectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
+      // Retain the decoded bitmap so stitchImages avoids decoding every slice a second time.
+      capturedParts.push({ dataUrl, y: yOffsetPx, bitmap: imgForHeight });
 
       // 6. Immediately pop slice-specific fixed modifications so DOM returns to natural state before next scroll
       await transport
@@ -909,9 +924,6 @@ export async function captureFullPageScreenshot(
         })
         .catch(() => {});
 
-      const imgForHeight = await createImageBitmapFromUrl(dataUrl);
-      const lastPartEffectiveHeightPx = Math.min(imgForHeight.height, totalHeightPx - yOffsetPx);
-      imgForHeight.close?.();
       capturedHeightPx = yOffsetPx + lastPartEffectiveHeightPx;
 
       if (capturedHeightPx >= totalHeightPx - SCREENSHOT_CONSTANTS.PIXEL_TOLERANCE) break;
@@ -1000,6 +1012,20 @@ export async function captureFullPageScreenshot(
     targetHeightCss = options.height;
   }
 
+  const hasExplicitBudget =
+    options.resolution !== undefined ||
+    options.highClarity === true ||
+    options.maxWidth !== undefined ||
+    options.maxDimension !== undefined ||
+    options.maxPixels !== undefined;
+  const fitted = hasExplicitBudget
+    ? fitScreenshotToBudget(targetWidthCss, targetHeightCss, options)
+    : undefined;
+  if (fitted) {
+    targetWidthCss = fitted.width;
+    targetHeightCss = fitted.height;
+  }
+
   if (
     targetWidthCss > MAX_CANVAS_DIM ||
     targetHeightCss > MAX_CANVAS_DIM ||
@@ -1045,6 +1071,7 @@ export async function captureFullPageScreenshot(
     heightCss: targetHeightCss,
     originalCaptureWidth: capturedWidthCss,
     originalCaptureHeight: capturedHeightCss,
+    previewScale: fitted?.scale,
     coverage,
     ...(fullResolutionDataUrl ? { fullResolutionDataUrl } : {}),
   };

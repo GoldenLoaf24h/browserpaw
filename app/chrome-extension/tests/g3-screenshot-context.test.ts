@@ -717,7 +717,7 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
     });
 
     it.each([false, true])(
-      'disables soft budget downsampling for accepted ROI with fullPage=%s',
+      'preserves the PNG and its coordinates for accepted ROI with fullPage=%s',
       async (fullPage) => {
         lastCanvasWidth = 1400;
         lastCanvasHeight = 600;
@@ -733,15 +733,7 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
           }
           return { data: largePngBase64, mimeType: 'image/png' };
         });
-        const transport = vi.spyOn(imageUtils, 'smartCompressForTransport').mockResolvedValue({
-          dataUrl: VALID_PNG_1,
-          mimeType: 'image/png',
-          width: 1400,
-          height: 600,
-          scaleRatio: 1,
-          wasDownscaled: false,
-          byteLength: 100,
-        });
+        const transport = vi.spyOn(imageUtils, 'smartCompressForTransport');
 
         const res = await screenshotTool.execute({
           tabId,
@@ -754,10 +746,10 @@ describe('G3 Screenshot Context & Bounds Regression Suite', () => {
 
         expect(res.isError).toBeFalsy();
         expect(largePngBase64.length).toBeGreaterThan(450 * 1024);
-        expect(transport).toHaveBeenCalledTimes(1);
-        expect(transport.mock.calls[0][1]).toMatchObject({
-          allowDimensionScaling: false,
-          quality: 0.92,
+        expect(transport).not.toHaveBeenCalled();
+        expect(res.content.find((part) => part.type === 'image')).toMatchObject({
+          mimeType: 'image/png',
+          data: largePngBase64,
         });
         const metadata = JSON.parse((res.content[0] as any).text);
         expect(metadata.roi.width).toBe(1400);

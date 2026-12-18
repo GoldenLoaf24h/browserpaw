@@ -1,6 +1,10 @@
 export type UiLanguagePreference = 'auto' | 'zh-CN' | 'en';
 export type UiThemePreference = 'auto' | 'light' | 'dark';
 
+export type MediaDependencyTool = 'yt-dlp' | 'ffmpeg' | 'gallery-dl';
+export type MediaResourceKind =
+  'video' | 'audio' | 'stream' | 'subtitle' | 'image' | 'canvas' | 'document';
+
 export type MarketplaceCategory = 'social' | 'code' | 'video' | 'community' | 'research' | 'custom';
 
 export interface MarketplaceCatalogEntry {

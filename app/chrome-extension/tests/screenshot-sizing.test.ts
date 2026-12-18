@@ -4,6 +4,11 @@ import {
   DEFAULT_SCREENSHOT_MAX_PIXELS,
   fitScreenshotToBudget,
 } from '../entrypoints/background/tools/browser/screenshot';
+import {
+  hasBlackBars,
+  normalizeImageToCssDimensions,
+  readImageDataUrlDimensions,
+} from '../entrypoints/background/tools/browser/screenshot-image';
 
 describe('screenshot vision sizing', () => {
   it.each([
@@ -51,5 +56,82 @@ describe('screenshot vision sizing', () => {
       width: 640,
       height: 360,
     });
+  });
+
+  it('applies --resolution presets and dimension strings while keeping explicit overrides', () => {
+    expect(fitScreenshotToBudget(1920, 1080, { resolution: 'low' })).toMatchObject({
+      width: 1024,
+      height: 576,
+    });
+    expect(fitScreenshotToBudget(3840, 2160, { resolution: 'high' })).toMatchObject({
+      width: 2560,
+      height: 1440,
+    });
+    expect(fitScreenshotToBudget(1920, 1080, { resolution: 'original' })).toMatchObject({
+      width: 1920,
+      height: 1080,
+    });
+    expect(fitScreenshotToBudget(1920, 1080, { resolution: '1280x720' })).toMatchObject({
+      width: 1280,
+      height: 720,
+    });
+    expect(fitScreenshotToBudget(1920, 1080, { resolution: 'low', maxWidth: 1600 })).toMatchObject({
+      width: 1024,
+      height: 576,
+    });
+    expect(
+      fitScreenshotToBudget(1920, 1080, {
+        resolution: 'low',
+        maxDimension: 1920,
+        maxPixels: 3_000_000,
+      }),
+    ).toMatchObject({
+      width: 1920,
+      height: 1080,
+    });
+  });
+
+  it('reads PNG dimensions from header and skips decoding when size and MIME already match', async () => {
+    // Minimal 1x1 valid PNG
+    const png1x1 =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    expect(readImageDataUrlDimensions(png1x1)).toEqual({
+      mimeType: 'image/png',
+      width: 1,
+      height: 1,
+    });
+    const normalized = await normalizeImageToCssDimensions(png1x1, 1, 1, 'image/png');
+    expect(normalized).toBe(png1x1);
+  });
+
+  it('does not flag uniformly dark pages as black-bar compositor glitches', async () => {
+    const origCreateBitmap = globalThis.createImageBitmap;
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const darkPixels = new Uint8ClampedArray(32 * 32 * 4);
+    for (let i = 0; i < darkPixels.length; i += 4) {
+      darkPixels[i] = 4;
+      darkPixels[i + 1] = 4;
+      darkPixels[i + 2] = 6;
+      darkPixels[i + 3] = 255;
+    }
+    globalThis.createImageBitmap = (async () => ({ width: 800, height: 600, close() {} })) as any;
+    globalThis.OffscreenCanvas = class {
+      getContext() {
+        return {
+          drawImage() {},
+          getImageData() {
+            return { data: darkPixels };
+          },
+        };
+      }
+    } as any;
+    try {
+      const png1x1 =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      await expect(hasBlackBars(png1x1)).resolves.toBe(false);
+    } finally {
+      globalThis.createImageBitmap = origCreateBitmap;
+      globalThis.OffscreenCanvas = origOffscreen;
+    }
   });
 });

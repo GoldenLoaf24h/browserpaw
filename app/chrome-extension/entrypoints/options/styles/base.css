@@ -191,6 +191,7 @@ fieldset {
   border: 1px solid var(--line);
   border-radius: var(--r-card);
   background: var(--surface-raised);
+  box-shadow: inset 0 1px 0 var(--specular-line);
   transition:
     background-color var(--duration-quick) var(--ease-smooth-out),
     border-color var(--duration-quick) var(--ease-smooth-out);

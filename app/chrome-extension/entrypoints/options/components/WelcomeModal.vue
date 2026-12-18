@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { callManagement } from '@/common/management-client';
 import { useI18n } from '@/common/i18n';
 import type { LearningStatus, MarketplaceStatePayload } from 'chrome-mcp-shared';
-import { groupPlugins, hasMediaExport } from '../plugin-sites';
+import { groupPlugins, hasMediaExport, pluginMediaTools } from '../plugin-sites';
 import SiteIcon from './SiteIcon.vue';
 import MediaDependency from './MediaDependency.vue';
 import WelcomeField from './WelcomeField.vue';
@@ -21,6 +21,7 @@ const emit = defineEmits<{
 
 const { t, language } = useI18n();
 const dialog = ref<HTMLElement>();
+const scenesRef = ref<HTMLElement>();
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const followsReducedMotion = ref(reducedMotion.matches);
 const backgroundPaused = ref(false);
@@ -50,6 +51,34 @@ const finishError = ref('');
 const setupCopied = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 let pinTimer: ReturnType<typeof setInterval> | undefined;
+let sceneResizeTimer: ReturnType<typeof setTimeout> | undefined;
+
+function animateScenesHeight(beforeHeight: number) {
+  const el = scenesRef.value;
+  if (!el || followsReducedMotion.value) return;
+  if (sceneResizeTimer !== undefined) {
+    clearTimeout(sceneResizeTimer);
+    sceneResizeTimer = undefined;
+  }
+  el.style.height = `${beforeHeight}px`;
+  el.style.overflow = 'hidden';
+  el.style.transition = 'none';
+  void nextTick(() => {
+    const activeScene = el.querySelector<HTMLElement>('.welcome-scene:not(.wizard-leave-active)');
+    const targetHeight = activeScene
+      ? Math.ceil(activeScene.getBoundingClientRect().height)
+      : beforeHeight;
+    void el.offsetHeight;
+    el.style.transition = 'height 380ms cubic-bezier(0.22, 1, 0.36, 1)';
+    el.style.height = `${targetHeight}px`;
+    sceneResizeTimer = setTimeout(() => {
+      el.style.height = '';
+      el.style.overflow = '';
+      el.style.transition = '';
+      sceneResizeTimer = undefined;
+    }, 400);
+  });
+}
 
 const pinLabel = computed(() => {
   if (pinState.value === 'pinned') return t('pinDetected');
@@ -179,8 +208,10 @@ async function close() {
 function changeStep(offset: number) {
   if (dismissing.value || finishing.value || step.value + offset < 1 || step.value + offset > 3)
     return;
+  const beforeHeight = scenesRef.value?.getBoundingClientRect().height ?? 0;
   direction.value = offset > 0 ? 'forward' : 'backward';
   step.value += offset;
+  if (beforeHeight > 0) animateScenesHeight(beforeHeight);
   void nextTick(focusStep);
 }
 
@@ -230,12 +261,14 @@ watch(
       callManagement<LearningStatus>('learning.status'),
     ]);
     if (cancelled) return;
+    const beforeHeight = scenesRef.value?.getBoundingClientRect().height ?? 0;
     catalog.value = market.data;
     learning.value = status.data;
     mirrorEnabled.value = market.data?.preferences.mirrorEnabled ?? false;
     learnCli.value = status.data?.settings.cliEnabled ?? false;
     finishError.value = market.error || status.error || '';
     loading.value = false;
+    if (beforeHeight > 0) animateScenesHeight(beforeHeight);
   },
 );
 
@@ -268,6 +301,7 @@ onMounted(() => reducedMotion.addEventListener('change', syncReducedMotion));
 onUnmounted(() => {
   stopPinPolling();
   if (copiedTimer !== undefined) clearTimeout(copiedTimer);
+  if (sceneResizeTimer !== undefined) clearTimeout(sceneResizeTimer);
   reducedMotion.removeEventListener('change', syncReducedMotion);
 });
 </script>
@@ -284,7 +318,7 @@ onUnmounted(() => {
         :aria-label="t('welcomeTitle')"
         @keydown="onDialogKey"
       >
-        <section class="welcome-sheet">
+        <section class="welcome-sheet" :data-step="step">
           <header class="welcome-top">
             <div class="welcome-wordmark">
               <strong>BrowserPaw</strong>
@@ -304,7 +338,7 @@ onUnmounted(() => {
             <i v-for="index in 3" :key="index" :class="{ reached: index <= step }"></i>
           </div>
 
-          <div class="welcome-scenes" :data-direction="direction">
+          <div ref="scenesRef" class="welcome-scenes" :data-direction="direction">
             <Transition name="wizard">
               <div v-if="step === 1" key="bridge" class="welcome-scene">
                 <div class="welcome-heading">
@@ -423,7 +457,15 @@ onUnmounted(() => {
                     <span class="choice-radio" aria-hidden="true"><i-lucide-check /></span>
                   </button>
                 </div>
-                <MediaDependency v-if="mediaReader" :id="mediaReader.id" />
+                <div class="disclosure" :data-open="Boolean(mediaReader)" :inert="!mediaReader">
+                  <div class="disclosure-inner">
+                    <MediaDependency
+                      v-if="mediaReader"
+                      :id="mediaReader.id"
+                      :tools="pluginMediaTools(mediaReader)"
+                    />
+                  </div>
+                </div>
                 <label v-if="learning" class="welcome-mirror">
                   <span class="welcome-mirror-label">
                     <span class="icon-tile accent" aria-hidden="true"><i-lucide-brain /></span>

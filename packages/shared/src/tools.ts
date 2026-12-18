@@ -276,8 +276,22 @@ const schemas: Tool[] = [
     name: TOOL_NAMES.BROWSER.INSPECT_MEDIA,
     inputSchema: {
       type: 'object',
-      properties: { ...PAGE_CONTEXT, index: ID, selector: STRING, zoom: NUMBER },
-      anyOf: [{ required: ['index'] }, { required: ['selector'] }],
+      properties: {
+        ...PAGE_CONTEXT,
+        index: ID,
+        selector: STRING,
+        zoom: NUMBER,
+        discover: BOOLEAN,
+        kinds: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: ['video', 'audio', 'stream', 'subtitle', 'image', 'canvas', 'document'],
+          },
+        },
+        limit: ID,
+      },
+      anyOf: [{ required: ['index'] }, { required: ['selector'] }, { required: ['discover'] }],
     },
   },
   {
@@ -456,6 +470,7 @@ const schemas: Tool[] = [
         format: { type: 'string', enum: ['png', 'jpeg'] },
         quality: { type: 'number' },
         highClarity: { type: 'boolean' },
+        resolution: { type: 'string' },
         sessionId: { type: 'string' },
       },
       required: [],
@@ -551,6 +566,7 @@ const schemas: Tool[] = [
       type: 'object',
       properties: {
         directUrl: { type: 'string' },
+        filename: { type: 'string' },
         tabId: { type: 'integer', minimum: 1 },
         guid: { type: 'string', minLength: 1, maxLength: 128 },
         downloadId: { type: 'integer', minimum: 1 },

@@ -1,4 +1,8 @@
-import { normalizeLearningHost, type MarketplacePluginView } from 'chrome-mcp-shared';
+import {
+  normalizeLearningHost,
+  type MarketplacePluginView,
+  type MediaDependencyTool,
+} from 'chrome-mcp-shared';
 
 const sites = [
   ['x.com', 'X (Twitter)', '推特 X', 'x', 'twitter.com'],
@@ -46,9 +50,21 @@ export function groupPlugins(plugins: MarketplacePluginView[]): PluginSite[] {
   return [...groups.values()];
 }
 
+const MEDIA_TOOL_MAP: Record<string, MediaDependencyTool[]> = {
+  'youtube-video-read': ['yt-dlp', 'ffmpeg'],
+  'youtube-search-videos': ['yt-dlp', 'ffmpeg'],
+  'bilibili-video-detail': ['yt-dlp', 'ffmpeg'],
+  'bilibili-popular-videos': ['yt-dlp', 'ffmpeg'],
+  'x-post-detail': ['yt-dlp', 'gallery-dl'],
+  'xiaohongshu-visible-search': ['gallery-dl', 'yt-dlp'],
+};
+
+export function pluginMediaTools(plugin: MarketplacePluginView): MediaDependencyTool[] {
+  if (MEDIA_TOOL_MAP[plugin.id]) return MEDIA_TOOL_MAP[plugin.id];
+  if (plugin.category === 'video') return ['yt-dlp', 'ffmpeg'];
+  return [];
+}
+
 export function hasMediaExport(plugin: MarketplacePluginView) {
-  return (
-    plugin.category === 'video' &&
-    ['youtube-video-read', 'bilibili-video-detail'].includes(plugin.id)
-  );
+  return pluginMediaTools(plugin).length > 0;
 }

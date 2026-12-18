@@ -43,7 +43,7 @@ For virtualized infinite lists (e.g. X timelines), step incrementally with `scro
 
 Inspect screenshots via the returned file path. For coordinates, use `click @X,Y --capture ID` on the same tab with a fresh capture after layout changes.
 
-Use `download REF` for page-triggered receipts, or `download --url URL --out DIR` for a verified local file path from a known URL.
+Use `download REF` for page-triggered receipts or `download --url URL --out DIR` for a known file. Run `text --media` to list resources and `recommendedAction`; install `yt-dlp`/`ffmpeg` from Options, never bypass DRM.
 
 Verify business effects after writes and check page state before `task finish`. Use `ask-human` for challenges, login, or confirmation. After exit 4 (unknown outcome), run `task status` and re-observe. Cancellation stops later work without rolling back dispatched effects.
 

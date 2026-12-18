@@ -170,8 +170,15 @@ export function dispatchActions(
         isRegex: !!options.regex,
         autoScroll: !!options.scroll,
       });
-    case 'screenshot':
+    case 'screenshot': {
       argumentCount(command, 0, 1);
+      const explicitFormat =
+        typeof options.format === 'string' ? options.format.trim().toLowerCase() : undefined;
+      if (explicitFormat !== undefined && explicitFormat !== 'png' && explicitFormat !== 'jpeg') {
+        throw new CommandError('Format must be png or jpeg.');
+      }
+      const inferredFormat =
+        typeof options.out === 'string' && /\.jpe?g$/i.test(options.out) ? 'jpeg' : 'png';
       return run('chrome_screenshot', {
         ...(first
           ? /^\d+$/.test(first)
@@ -181,8 +188,23 @@ export function dispatchActions(
         fullPage: !!options.full,
         savePng: false,
         saveToDisk: false,
-        format: typeof options.out === 'string' && /\.jpe?g$/i.test(options.out) ? 'jpeg' : 'png',
+        format: explicitFormat ?? inferredFormat,
+        ...(typeof options.resolution === 'string' ? { resolution: options.resolution } : {}),
+        ...(options.quality !== undefined
+          ? { quality: integer(options.quality, 'Quality', 0, 100) }
+          : {}),
+        ...(options['max-width'] !== undefined
+          ? { maxWidth: integer(options['max-width'], 'Max width', 64, 16384) }
+          : {}),
+        ...(options['max-dimension'] !== undefined
+          ? { maxDimension: integer(options['max-dimension'], 'Max dimension', 64, 16384) }
+          : {}),
+        ...(options['max-pixels'] !== undefined
+          ? { maxPixels: integer(options['max-pixels'], 'Max pixels', 4096, 268435456) }
+          : {}),
+        ...(options['high-clarity'] === true ? { highClarity: true } : {}),
       });
+    }
     case 'click':
       argumentCount(command, 1);
       if (options.double && options.right)

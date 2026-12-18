@@ -35,6 +35,21 @@ import { dispatchCommand } from './command-dispatch';
 import { findLearnedWorkflows } from './learned-recipes';
 import { createDomExtractionStep, DOM_EXTRACTION_OUTPUT_SCHEMA } from './skill-read-program';
 
+function renameWithRetry(source: string, destination: string, attempts = 40): void {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      renameSync(source, destination);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= attempts || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
+        throw error;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+}
+
 function createTarEntry(
   name: string,
   content: Buffer | string,
@@ -933,7 +948,7 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     extractVerifiedPackageTgz(release.tgz, release.integrity, staging);
     const versionsRoot = join(homeDir, 'cli-versions');
     mkdirSync(versionsRoot);
-    renameSync(join(staging, 'package'), join(versionsRoot, '5000.7.0'));
+    renameWithRetry(join(staging, 'package'), join(versionsRoot, '5000.7.0'));
     writeFileSync(join(homeDir, 'cli-update.json'), JSON.stringify({ activeVersion: '5000.7.0' }));
     process.env.BROWSERPAW_NO_AUTO_UPDATE = '1';
     const fetchSpy = jest.spyOn(globalThis, 'fetch');

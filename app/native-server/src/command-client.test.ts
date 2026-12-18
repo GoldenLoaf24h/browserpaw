@@ -656,6 +656,55 @@ describe('Extension version compatibility and CLI status reporting', () => {
     },
   );
 
+  it('fails --out when target exists unless --overwrite is passed', async () => {
+    const token = 'e'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const outputPath = join(homeDir, 'shot.png');
+    writeFileSync(outputPath, 'old-bytes');
+    const pngBytes = Buffer.from('new-png-bytes');
+    const fakeHost = await startHttpServer((req, res) => {
+      if (req.headers['x-browserpaw-token'] !== token) {
+        res.writeHead(401).end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          result: {
+            content: [
+              { type: 'text', text: JSON.stringify({ success: true }) },
+              { type: 'image', data: pngBytes.toString('base64'), mimeType: 'image/png' },
+            ],
+          },
+        }),
+      );
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    const stdout = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const runCommands = await loadRunCommands();
+    try {
+      const failCode = await runCommands(['screenshot', '--out', outputPath, '--json']);
+      expect(failCode).not.toBe(0);
+      expect(readFileSync(outputPath, 'utf8')).toBe('old-bytes');
+
+      const okCode = await runCommands([
+        'screenshot',
+        '--out',
+        outputPath,
+        '--overwrite',
+        '--json',
+      ]);
+      expect(okCode).toBe(0);
+      expect(readFileSync(outputPath)).toEqual(pngBytes);
+    } finally {
+      stdout.mockRestore();
+    }
+  });
+
   it('redacts network list by default and keeps explicitly revealed URLs out of saved receipts', async () => {
     const requestUrl = 'https://user:fixture-password@example.test/?api_key=fixture-key&view=1';
     const result = {

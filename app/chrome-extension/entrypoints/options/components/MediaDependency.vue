@@ -1,24 +1,59 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref, watch } from 'vue';
+import type { MediaDependencyTool } from 'chrome-mcp-shared';
 import { useI18n } from '@/common/i18n';
 import { callManagement } from '@/common/management-client';
 
-const props = defineProps<{ id: string; prompt?: boolean }>();
+const props = defineProps<{
+  id: string;
+  prompt?: boolean;
+  tools?: MediaDependencyTool[];
+}>();
 const { t } = useI18n();
-const phase = ref<'idle' | 'busy' | 'done'>('idle');
+const availableTools = computed<MediaDependencyTool[]>(() =>
+  props.tools?.length ? props.tools : ['yt-dlp'],
+);
+const selectedTool = ref<MediaDependencyTool>(availableTools.value[0]);
+const phases = ref<Partial<Record<MediaDependencyTool, 'idle' | 'busy' | 'done'>>>({});
+const commands = ref<Partial<Record<MediaDependencyTool, string>>>({});
 const error = ref('');
 
+watch(
+  availableTools,
+  (next) => {
+    if (!next.includes(selectedTool.value)) selectedTool.value = next[0];
+  },
+  { immediate: true },
+);
+
+const phase = computed(() => phases.value[selectedTool.value] ?? 'idle');
+const commandHint = computed(() => {
+  if (commands.value[selectedTool.value]) return commands.value[selectedTool.value]!;
+  if (selectedTool.value === 'ffmpeg') return 'ffmpeg -i "STREAM_URL" -c copy output.mp4';
+  if (selectedTool.value === 'gallery-dl') return 'python -m gallery_dl "URL"';
+  return 'python -m yt_dlp --skip-download --write-subs "URL"';
+});
+
 async function install() {
-  if (phase.value !== 'idle') return;
-  phase.value = 'busy';
+  const tool = selectedTool.value;
+  if ((phases.value[tool] ?? 'idle') !== 'idle') return;
+  phases.value = { ...phases.value, [tool]: 'busy' };
   error.value = '';
-  const response = await callManagement<{ installed: boolean }>('marketplace_install_media', {
-    id: props.id,
-    confirm: true,
-  });
-  if (response.ok && response.data?.installed) phase.value = 'done';
-  else {
-    phase.value = 'idle';
+  const response = await callManagement<{ installed: boolean; command?: string }>(
+    'marketplace_install_media',
+    {
+      id: props.id,
+      tool,
+      confirm: true,
+    },
+  );
+  if (response.ok && response.data?.installed) {
+    phases.value = { ...phases.value, [tool]: 'done' };
+    if (response.data.command) {
+      commands.value = { ...commands.value, [tool]: response.data.command };
+    }
+  } else {
+    phases.value = { ...phases.value, [tool]: 'idle' };
     error.value = response.error || t('installFailed');
   }
 }
@@ -27,6 +62,21 @@ async function install() {
 <template>
   <div class="media-tools" :class="{ prompt }">
     <p :role="prompt ? 'status' : undefined">{{ t('mediaExport') }}</p>
+    <div v-if="availableTools.length > 1" class="tool-selector" role="tablist">
+      <button
+        v-for="tool in availableTools"
+        :key="tool"
+        type="button"
+        role="tab"
+        class="tool-chip"
+        :class="{ active: selectedTool === tool, ready: phases[tool] === 'done' }"
+        :aria-selected="selectedTool === tool"
+        @click="selectedTool = tool"
+      >
+        <i-lucide-check v-if="phases[tool] === 'done'" aria-hidden="true" />
+        {{ tool }}
+      </button>
+    </div>
     <button
       type="button"
       class="tool-pill"
@@ -34,15 +84,17 @@ async function install() {
       :disabled="phase !== 'idle'"
       @click="install"
     >
-      <span v-if="phase === 'busy'" role="progressbar" :aria-label="t('mediaInstalling')"></span>
+      <span
+        v-if="phase === 'busy'"
+        role="progressbar"
+        :aria-label="t('mediaInstallingTool', { tool: selectedTool })"
+      ></span>
       <template v-else>
         <i-lucide-check v-if="phase === 'done'" aria-hidden="true" />
-        {{ t(phase === 'done' ? 'mediaReady' : 'mediaInstall') }}
+        {{ phase === 'done' ? t('mediaReady') : t('mediaInstallTool', { tool: selectedTool }) }}
       </template>
     </button>
-    <code v-if="phase === 'done'" role="status"
-      >python -m yt_dlp --skip-download --write-subs "URL"</code
-    >
+    <code v-if="phase === 'done'" role="status">{{ commandHint }}</code>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
   </div>
 </template>
@@ -52,7 +104,6 @@ async function install() {
   display: grid;
   gap: var(--space-2);
   align-items: center;
-  grid-template-rows: auto 32px;
   color: var(--ink-secondary);
   padding: var(--space-3);
   border-radius: var(--r-control);
@@ -62,6 +113,37 @@ async function install() {
 }
 .prompt {
   background: var(--accent-tint);
+}
+.tool-selector {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-soft);
+  background: var(--surface-raised);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    border-color var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+.tool-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  color: var(--accent-text);
+}
+.tool-chip.ready {
+  color: var(--success-text);
 }
 .tool-pill {
   border: 0;
@@ -73,7 +155,7 @@ async function install() {
   background: var(--accent);
   color: white;
   overflow: hidden;
-  width: min(150px, 100%);
+  width: min(168px, 100%);
   height: 32px;
   font-weight: var(--weight-semibold);
   border-radius: var(--r-pill);

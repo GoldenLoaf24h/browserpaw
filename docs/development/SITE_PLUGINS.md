@@ -46,7 +46,38 @@ Import the complete JSON in **Options → Marketplace → Custom import**. Inspe
 
 For example, `browserpaw recipe run x-search-thread query="from:OpenAI release since:2026-01-01 until:2026-02-01" limit=5` requests dated, source-linked results. Use `x-post-detail` for a specific post and `x-visible-thread` for same-author chains. Report partial coverage, authentication and loading errors separately. Do not infer that a missing result does not exist.
 
-## 3. Join the marketplace
+## 3. Discover media and declare dependencies
+
+Use `chrome_inspect_media` with `discover: true` when a reader should expose downloadable
+resources instead of only text. Discovery runs in every frame, walks open and closed shadow
+roots, and merges four sources: DOM media elements (`video`, `audio`, `track`, `img`,
+`picture`, `canvas`, media links), `performance` resource entries, the active network capture
+buffer, and any retained requests. Each result carries `kind`, `recommendedAction`,
+`downloadableDirectly`, DRM/MSE flags, a suggested filename and a CLI hint.
+
+```text
+browserpaw text --media --url "https://example.com/watch" --limit 40
+```
+
+- Prefer `direct_download` for plain files. Segmented HLS/DASH streams return
+  `stream_tool_yt_dlp` or `stream_tool_ffmpeg` and must never be fetched as a single request.
+- `capture_canvas` means the pixels exist only in a canvas. The caller must extract the canvas
+  first; do not promise a file URL that the page does not expose.
+- `drm_protected` is informational. Never attempt to strip DRM or downgrade a protected stream;
+  report the limitation and stop.
+- `enable_network_capture` is returned when only live traffic can reveal the manifest. Ask the
+  user before starting capture on an authenticated page.
+- Segment files (`.ts`, `.m4s`) are intentionally collapsed when a manifest or direct video is
+  present, so the agent does not drown in hundreds of near-identical URLs.
+
+Optional exporters are separate from the reader. Declare them with `pluginMediaTools()` in
+`app/chrome-extension/entrypoints/options/plugin-sites.ts` so the Options UI renders one install
+button per tool and shows the exact command. The native handler `marketplace_install_media`
+supports `yt-dlp`, `ffmpeg` and `gallery-dl`; it verifies an existing install first, then uses
+pip or `winget` on Windows. A recipe may not supply installer commands, package names or shell
+arguments. Keep the basic reader dependency-free and let the explicit button opt into a tool.
+
+## 4. Join the marketplace
 
 1. Add `skills/browserpaw/assets/recipes/ID.json` and a matching entry to `skills/browserpaw/assets/marketplace/catalog.json`. Keep the product version aligned with [versioning policy](../VERSIONING.md). Include both languages, category, `iconKey`, exact domains and the SHA-256 of the UTF-8 LF file. Review the program before registering the SHA-256 of the decoded `steps[0].args.code` in `app/native-server/src/skill-read-program.ts`. Do not confuse these digests.
 2. Add the route to `app/native-server/src/bundled-recipe-routes.ts` and fixture coverage for normal, empty, changed, unrelated and gated pages. Update the catalog, program and build inventories in the corresponding tests.

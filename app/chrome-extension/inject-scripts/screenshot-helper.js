@@ -309,6 +309,64 @@
     } catch {}
   };
 
+  const onRafPair = (maxMs, cb) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cb();
+    };
+    const timer = setTimeout(finish, maxMs);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          clearTimeout(timer);
+          finish();
+        });
+      });
+    }
+  };
+
+  const onVisualSettle = (maxMs, waitForImages, cb) => {
+    onRafPair(maxMs, () => {
+      if (!waitForImages || typeof document === 'undefined' || !document.images) {
+        cb();
+        return;
+      }
+      const vh = window.innerHeight || 800;
+      const pending = [];
+      for (const img of document.images) {
+        if (img.complete) continue;
+        try {
+          const rect = img.getBoundingClientRect();
+          if (rect.bottom >= -100 && rect.top <= vh + 100 && rect.width > 0 && rect.height > 0) {
+            pending.push(img);
+          }
+        } catch {}
+      }
+      if (pending.length === 0) {
+        cb();
+        return;
+      }
+      let remaining = pending.length;
+      let done = false;
+      const finishImages = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(imgTimer);
+        cb();
+      };
+      const imgTimer = setTimeout(finishImages, Math.min(maxMs, 140));
+      const onImgDone = () => {
+        if (--remaining <= 0) finishImages();
+      };
+      for (const img of pending) {
+        img.addEventListener('load', onImgDone, { once: true });
+        img.addEventListener('error', onImgDone, { once: true });
+      }
+    });
+  };
+
   const LISTENER_KEY = '__MCP_SCREENSHOT_HELPER_LISTENER__';
   const priorListener = globalThis[LISTENER_KEY];
   if (typeof priorListener === 'function') {
@@ -344,32 +402,33 @@
         // Avoids setting overflow: hidden on html/body which could freeze programmatic window.scrollTo
         StyleStack.addStyleSheet(
           'html::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }\n' +
-            'html, body { scrollbar-width: none !important; -ms-overflow-style: none !important; }',
+            'html, body { scrollbar-width: none !important; -ms-overflow-style: none !important; }\n' +
+            '#codex-agent-overlay-root, [data-browserpaw-agent-overlay-root="true"] { display: none !important; }',
         );
         if (request.options?.fullPage) {
           prepareSlice(0, false);
         }
         // Give styles a moment to apply
-        setTimeout(() => {
+        onVisualSettle(40, false, () => {
           try {
             sendResponse({ success: true });
           } catch (error) {
             safeRespond(sendResponse, { success: false, error: formatError(error) });
           }
-        }, 50);
+        });
         return true; // Async response
       }
 
       // Prepare specific slice for full-page capture
       else if (request.action === 'prepareSlice') {
         prepareSlice(request.stepIndex || 0, Boolean(request.isLastStep));
-        setTimeout(() => {
+        onVisualSettle(25, false, () => {
           try {
             sendResponse({ success: true });
           } catch (error) {
             safeRespond(sendResponse, { success: false, error: formatError(error) });
           }
-        }, 30);
+        });
         return true; // Async response
       }
 
@@ -393,12 +452,12 @@
           window.scrollTo({ left: 0, top: maxScrollY, behavior: 'instant' });
         }
 
-        setTimeout(() => {
+        onVisualSettle(50, false, () => {
           try {
             const canScroll = maxScrollY <= 0 || window.scrollY > 0;
             // GoFullPage standard: scroll cleanly back to (0, 0) ready for slice 0
             window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
-            setTimeout(() => {
+            onVisualSettle(50, true, () => {
               try {
                 const settledDims = getDocumentDimensions();
                 const { footers, otherFixed } = categorizeFixedAndStickyElements();
@@ -413,11 +472,11 @@
               } catch (error) {
                 safeRespond(sendResponse, { success: false, error: formatError(error) });
               }
-            }, 80);
+            });
           } catch (error) {
             safeRespond(sendResponse, { success: false, error: formatError(error) });
           }
-        }, 80);
+        });
         return true; // Async response
       }
 
@@ -432,7 +491,7 @@
         const element = document.querySelector(request.selector);
         if (element) {
           element.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
-          setTimeout(() => {
+          onVisualSettle(100, false, () => {
             try {
               const rect = element.getBoundingClientRect();
               sendResponse({
@@ -442,7 +501,7 @@
             } catch (error) {
               safeRespond(sendResponse, { success: false, error: formatError(error) });
             }
-          }, 200);
+          });
           return true;
         } else {
           sendResponse({ error: `Element with selector "${request.selector}" not found.` });
@@ -453,7 +512,8 @@
       // Scroll page with dynamic height change detection
       else if (request.action === 'scrollPage') {
         window.scrollTo({ left: request.x, top: request.y, behavior: 'instant' });
-        setTimeout(() => {
+        const settleCap = Math.min(Number(request.scrollDelay) || 180, 220);
+        onVisualSettle(settleCap, true, () => {
           try {
             const dims = getDocumentDimensions();
             sendResponse({
@@ -466,7 +526,7 @@
           } catch (error) {
             safeRespond(sendResponse, { success: false, error: formatError(error) });
           }
-        }, request.scrollDelay || 300);
+        });
         return true;
       }
 

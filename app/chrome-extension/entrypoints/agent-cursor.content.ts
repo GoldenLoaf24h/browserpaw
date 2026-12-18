@@ -3,7 +3,11 @@ export default defineContentScript({
   allFrames: false,
   runAt: 'document_start',
   main() {
-    initAgentCursor();
+    if (document.documentElement) {
+      initAgentCursor();
+    } else {
+      document.addEventListener('DOMContentLoaded', () => initAgentCursor(), { once: true });
+    }
   },
 });
 
@@ -340,24 +344,38 @@ function initAgentCursor() {
       position: fixed;
       inset: 0;
     }
+    .codex-agent-wave-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      display: block;
+    }
     .codex-agent-overlay::before, .codex-agent-overlay::after {
       content: '';
       position: absolute;
       inset: 0;
       pointer-events: none;
       opacity: 0;
-      transition: opacity 350ms ease-out;
+      transition: opacity 280ms ease-out;
     }
     .codex-agent-overlay::before {
-      box-shadow: inset 0 0 3px #488cff, inset 0 0 28px #437cff66, inset 0 0 64px #508aff22;
+      box-shadow:
+        inset 0 0 2px rgba(74, 144, 255, 0.72),
+        inset 0 0 26px rgba(45, 118, 255, 0.24),
+        inset 0 0 76px rgba(56, 134, 255, 0.11);
     }
     .codex-agent-overlay::after {
-      background: radial-gradient(ellipse 75% 12% at 50% 100%, #487aff66, transparent),
-                  radial-gradient(ellipse 65% 10% at 50% 0%, #689fff55, transparent);
+      background:
+        radial-gradient(ellipse 78% 12% at 50% 100%, rgba(72, 136, 255, 0.28), transparent 72%),
+        radial-gradient(ellipse 68% 10% at 50% 0%, rgba(104, 165, 255, 0.22), transparent 70%),
+        radial-gradient(ellipse 10% 70% at 0% 50%, rgba(72, 136, 255, 0.18), transparent 72%),
+        radial-gradient(ellipse 10% 70% at 100% 50%, rgba(72, 136, 255, 0.18), transparent 72%);
     }
     .codex-agent-overlay.working::before { opacity: 1; }
-    .codex-agent-overlay.working::after { animation: edge-breathe 1.8s ease-in-out infinite alternate; }
-    @keyframes edge-breathe { from { opacity: .2; } to { opacity: 1; } }
+    .codex-agent-overlay.working::after { animation: edge-breathe 2.2s ease-in-out infinite alternate; }
+    @keyframes edge-breathe { from { opacity: .38; } to { opacity: .92; } }
     @media (prefers-reduced-motion: reduce) {
       .codex-agent-overlay.working::after { animation: none; }
       .codex-agent-overlay::before, .codex-agent-tooltip { transition: none !important; }
@@ -376,12 +394,219 @@ function initAgentCursor() {
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? {
     matches: false,
   };
-  let edgeTimer: number | undefined;
-  const showActivity = (duration = 3000) => {
-    overlay.classList.add('working');
-    clearTimeout(edgeTimer);
-    edgeTimer = window.setTimeout(() => overlay.classList.remove('working'), duration);
+  const waveCanvas = document.createElement('canvas');
+  waveCanvas.className = 'codex-agent-wave-canvas';
+  waveCanvas.setAttribute('aria-hidden', 'true');
+  overlay.appendChild(waveCanvas);
+  const waveCtx = waveCanvas.getContext('2d');
+
+  const ensureOverlayMounted = () => {
+    if (!host.isConnected && document.documentElement) {
+      document.documentElement.appendChild(host);
+    }
   };
+
+  let activeOperations = 0;
+  let activeLeaseTimer: number | undefined;
+  let edgePulseUntil = 0;
+  let edgeTimer: number | undefined;
+  let waveIntensity = 0;
+  let waveTarget = 0;
+  let waveRafId: number | null = null;
+  let waveLastFrame = 0;
+  let wavePhaseStart = performance.now();
+
+  const syncCanvasSize = () => {
+    const vw = Math.max(1, window.innerWidth || document.documentElement?.clientWidth || 1);
+    const vh = Math.max(1, window.innerHeight || document.documentElement?.clientHeight || 1);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(vw * dpr);
+    const targetH = Math.round(vh * dpr);
+    if (waveCanvas.width !== targetW || waveCanvas.height !== targetH) {
+      waveCanvas.width = targetW;
+      waveCanvas.height = targetH;
+    }
+    return { vw, vh, dpr };
+  };
+
+  const drawWaveDot = (
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    edgeFactor: number,
+    t: number,
+    intensity: number,
+  ) => {
+    const w1 = 0.5 + 0.5 * Math.sin(x * 0.015 + y * 0.011 - t * 2.5);
+    const w2 = 0.5 + 0.5 * Math.cos(x * 0.009 - y * 0.016 + t * 1.8);
+    const wave = 0.34 + 0.66 * (0.58 * w1 + 0.42 * w2);
+    const energy = edgeFactor * wave;
+    const alpha = Math.min(0.88, energy * 0.92 * intensity);
+    if (alpha < 0.024) return;
+    const radius = 0.62 + 1.52 * Math.pow(energy, 0.85);
+    const crest = Math.max(0, (energy - 0.55) / 0.45);
+    const r = Math.round(52 + crest * 124);
+    const g = Math.round(132 + crest * 86);
+    const b = 255;
+    ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+  };
+
+  const renderWaveFrame = (now: number) => {
+    waveRafId = null;
+    if (!waveCtx) return;
+    const dt =
+      waveLastFrame > 0 ? Math.min(0.05, Math.max(0.001, (now - waveLastFrame) / 1000)) : 1 / 60;
+    waveLastFrame = now;
+    if (reducedMotion.matches) {
+      waveIntensity = waveTarget;
+    } else {
+      const speed = waveTarget > waveIntensity ? 6.5 : 4.2;
+      waveIntensity += (waveTarget - waveIntensity) * Math.min(1, dt * speed);
+      if (Math.abs(waveTarget - waveIntensity) < 0.004) waveIntensity = waveTarget;
+    }
+
+    const { vw, vh, dpr } = syncCanvasSize();
+    waveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    waveCtx.clearRect(0, 0, vw, vh);
+
+    if (waveIntensity <= 0.004) {
+      waveLastFrame = 0;
+      return;
+    }
+
+    const t = reducedMotion.matches ? 0 : (now - wavePhaseStart) / 1000;
+    const step = 11;
+    const bandX = Math.max(58, Math.min(126, vw * 0.11));
+    const bandY = Math.max(54, Math.min(114, vh * 0.11));
+    const smooth = (d: number, band: number) => {
+      const u = Math.max(0, Math.min(1, 1 - d / band));
+      return u * u * (3 - 2 * u);
+    };
+
+    // Soft perimeter glow washes
+    const edgeAlpha = (0.14 * waveIntensity).toFixed(3);
+    const topGrad = waveCtx.createLinearGradient(0, 0, 0, bandY);
+    topGrad.addColorStop(0, `rgba(56, 134, 255, ${edgeAlpha})`);
+    topGrad.addColorStop(1, 'rgba(56, 134, 255, 0)');
+    waveCtx.fillStyle = topGrad;
+    waveCtx.fillRect(0, 0, vw, bandY);
+
+    const botGrad = waveCtx.createLinearGradient(0, vh, 0, vh - bandY);
+    botGrad.addColorStop(0, `rgba(56, 134, 255, ${edgeAlpha})`);
+    botGrad.addColorStop(1, 'rgba(56, 134, 255, 0)');
+    waveCtx.fillStyle = botGrad;
+    waveCtx.fillRect(0, vh - bandY, vw, bandY);
+
+    const leftGrad = waveCtx.createLinearGradient(0, 0, bandX, 0);
+    leftGrad.addColorStop(0, `rgba(56, 134, 255, ${edgeAlpha})`);
+    leftGrad.addColorStop(1, 'rgba(56, 134, 255, 0)');
+    waveCtx.fillStyle = leftGrad;
+    waveCtx.fillRect(0, 0, bandX, vh);
+
+    const rightGrad = waveCtx.createLinearGradient(vw, 0, vw - bandX, 0);
+    rightGrad.addColorStop(0, `rgba(56, 134, 255, ${edgeAlpha})`);
+    rightGrad.addColorStop(1, 'rgba(56, 134, 255, 0)');
+    waveCtx.fillStyle = rightGrad;
+    waveCtx.fillRect(vw - bandX, 0, bandX, vh);
+
+    // Halftone dot matrix along perimeter bands only (skip interior)
+    for (let y = 5; y < vh; y += step) {
+      const topFactor = y < bandY ? smooth(y, bandY) : 0;
+      const botFactor = y > vh - bandY ? smooth(vh - y, bandY) : 0;
+      const vEdge = Math.max(topFactor, botFactor);
+      if (vEdge > 0) {
+        for (let x = 5; x < vw; x += step) {
+          const hEdge = x < bandX ? smooth(x, bandX) : x > vw - bandX ? smooth(vw - x, bandX) : 0;
+          const edgeFactor = Math.max(vEdge, hEdge);
+          drawWaveDot(waveCtx, x, y, edgeFactor, t, waveIntensity);
+        }
+      } else {
+        for (let x = 5; x < bandX; x += step) {
+          drawWaveDot(waveCtx, x, y, smooth(x, bandX), t, waveIntensity);
+        }
+        const rightStart = Math.max(bandX, Math.floor((vw - bandX) / step) * step + 5);
+        for (let x = rightStart; x < vw; x += step) {
+          const hEdge = smooth(vw - x, bandX);
+          if (hEdge > 0) drawWaveDot(waveCtx, x, y, hEdge, t, waveIntensity);
+        }
+      }
+    }
+
+    if (!reducedMotion.matches && (waveTarget > 0 || waveIntensity > 0.004)) {
+      waveRafId = requestAnimationFrame(renderWaveFrame);
+    } else {
+      waveLastFrame = 0;
+    }
+  };
+
+  const scheduleWaveRender = () => {
+    if (waveRafId === null) {
+      waveRafId = requestAnimationFrame(renderWaveFrame);
+    }
+  };
+
+  const syncWorkingVisual = () => {
+    ensureOverlayMounted();
+    const working = activeOperations > 0 || Date.now() < edgePulseUntil;
+    if (working) {
+      if (waveIntensity <= 0.004 && waveTarget === 0) {
+        wavePhaseStart = performance.now();
+      }
+      overlay.classList.add('working');
+      waveTarget = 1;
+      scheduleWaveRender();
+    } else {
+      overlay.classList.remove('working');
+      waveTarget = 0;
+      if (waveIntensity > 0.004) scheduleWaveRender();
+    }
+  };
+
+  const showActivity = (duration = 3000) => {
+    edgePulseUntil = Math.max(edgePulseUntil, Date.now() + duration);
+    syncWorkingVisual();
+    clearTimeout(edgeTimer);
+    edgeTimer = window.setTimeout(() => {
+      if (Date.now() >= edgePulseUntil) {
+        edgePulseUntil = 0;
+      }
+      syncWorkingVisual();
+    }, duration);
+  };
+
+  const beginOperation = () => {
+    activeOperations += 1;
+    clearTimeout(activeLeaseTimer);
+    activeLeaseTimer = window.setTimeout(() => {
+      activeOperations = 0;
+      syncWorkingVisual();
+    }, 15000);
+    syncWorkingVisual();
+  };
+
+  const endOperation = (tailMs = 650) => {
+    activeOperations = Math.max(0, activeOperations - 1);
+    if (activeOperations === 0) {
+      clearTimeout(activeLeaseTimer);
+      activeLeaseTimer = undefined;
+      if (tailMs > 0) {
+        showActivity(tailMs);
+      } else {
+        syncWorkingVisual();
+      }
+    }
+  };
+
+  window.addEventListener(
+    'resize',
+    () => {
+      if (waveTarget > 0 || waveIntensity > 0.004) scheduleWaveRender();
+    },
+    { passive: true },
+  );
   (globalThis as any)[Symbol.for('__browserpaw_agent_overlay__')] = overlay;
 
   const cursorContainer = document.createElement('div');
@@ -586,7 +811,8 @@ function initAgentCursor() {
 
   const hideActionNote = () => {
     clearTimeout(edgeTimer);
-    overlay.classList.remove('working');
+    edgePulseUntil = 0;
+    syncWorkingVisual();
     if (tooltipHideTimer) {
       clearTimeout(tooltipHideTimer);
       tooltipHideTimer = null;
@@ -939,6 +1165,7 @@ function initAgentCursor() {
     fromX?: number,
     fromY?: number,
   ) => {
+    ensureOverlayMounted();
     if (cursorMode === 'off') {
       triggerArrivalCallback(moveSequence);
       return;
@@ -1372,6 +1599,24 @@ function initAgentCursor() {
       } else if (message.state?.isVisible === false) {
         hideCursor();
       }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 'AGENT_ACTIVITY_START') {
+      beginOperation();
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 'AGENT_ACTIVITY_PULSE') {
+      showActivity(typeof message.durationMs === 'number' ? message.durationMs : 2200);
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 'AGENT_ACTIVITY_END') {
+      endOperation(typeof message.tailMs === 'number' ? message.tailMs : 650);
       sendResponse({ ok: true });
       return false;
     }

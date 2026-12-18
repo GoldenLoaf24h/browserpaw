@@ -357,7 +357,12 @@ describe('Native management backend', () => {
   });
 
   it('requires a dedicated consent and a known reader for optional export tools', async () => {
-    for (const params of [{ id: 'youtube-video-read' }, { id: 'other', confirm: true }]) {
+    for (const params of [
+      { id: 'youtube-video-read' },
+      { id: 'other', confirm: true },
+      { id: 'youtube-video-read', confirm: true, tool: 'unknown-tool' },
+      { id: 'x-post-detail', confirm: true, tool: 'ffmpeg' },
+    ]) {
       const result = await handleManagementOperation(
         { action: 'marketplace_install_media', params },
         { homeDir },

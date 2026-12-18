@@ -9,30 +9,32 @@
   color-scheme: light;
 
   /* Surfaces — the only depth device in the system. */
-  --surface-canvas: #f4f5f7;
+  --surface-canvas: #f6f7f9;
   --surface-raised: #ffffff;
-  --surface-sunken: #eef0f4;
-  --surface-overlay: rgba(255, 255, 255, 0.9);
-  --surface-rail: rgba(240, 242, 246, 0.86);
+  --surface-sunken: #eef1f6;
+  --surface-overlay: rgba(255, 255, 255, 0.88);
+  --surface-rail: rgba(247, 248, 250, 0.84);
   --surface-hover: rgba(15, 23, 42, 0.05);
   --surface-active: rgba(15, 23, 42, 0.09);
+  --surface-scrim: rgba(15, 23, 42, 0.24);
+  --specular-line: rgba(255, 255, 255, 0.72);
 
   /* Hairlines. */
-  --line: rgba(15, 23, 42, 0.08);
+  --line: rgba(15, 23, 42, 0.075);
   --line-strong: rgba(15, 23, 42, 0.15);
 
   /* Ink. Every step clears WCAG AA against --surface-canvas. */
-  --ink: #0f172a;
-  --ink-secondary: #475569;
+  --ink: #0d1321;
+  --ink-secondary: #4b5568;
   --ink-tertiary: #64748b;
   --ink-on-accent: #ffffff;
 
-  /* Accent — deep cobalt. White on #2563eb = 5.12:1. */
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-text: #1d4ed8;
-  --accent-tint: rgba(37, 99, 235, 0.1);
-  --accent-tint-strong: rgba(37, 99, 235, 0.18);
+  /* Accent — calibrated BrowserPaw cobalt. White on #1d63ff clears AA. */
+  --accent: #1d63ff;
+  --accent-hover: #1453e0;
+  --accent-text: #1654e0;
+  --accent-tint: rgba(29, 99, 255, 0.09);
+  --accent-tint-strong: rgba(29, 99, 255, 0.17);
 
   /* Semantic. Text steps are AA-safe; fills are for dots, meters and charts. */
   --success-text: #047857;
@@ -90,7 +92,7 @@
   --shadow-lift: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 16px -8px rgba(15, 23, 42, 0.12);
   --shadow-none: none;
 
-  --focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.32);
+  --focus-ring: 0 0 0 3px rgba(29, 99, 255, 0.28);
 
   color: var(--ink);
   background: var(--surface-canvas);
@@ -102,13 +104,15 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --surface-canvas: #0e1015;
-  --surface-raised: #161922;
-  --surface-sunken: #1f2330;
-  --surface-overlay: rgba(22, 25, 34, 0.92);
-  --surface-rail: rgba(14, 16, 21, 0.78);
+  --surface-canvas: #0b0d12;
+  --surface-raised: #13161f;
+  --surface-sunken: #1b1f2b;
+  --surface-overlay: rgba(19, 22, 31, 0.9);
+  --surface-rail: rgba(11, 13, 18, 0.8);
   --surface-hover: rgba(255, 255, 255, 0.06);
   --surface-active: rgba(255, 255, 255, 0.1);
+  --surface-scrim: rgba(4, 6, 10, 0.54);
+  --specular-line: rgba(255, 255, 255, 0.07);
 
   --line: rgba(255, 255, 255, 0.08);
   --line-strong: rgba(255, 255, 255, 0.16);
@@ -118,8 +122,8 @@
   --ink-tertiary: #7e8ba1;
   --ink-on-accent: #ffffff;
 
-  --accent: #2563eb;
-  --accent-hover: #245bd7;
+  --accent: #2b70ff;
+  --accent-hover: #4280ff;
   --accent-text: #60a5fa;
   --accent-tint: rgba(59, 130, 246, 0.16);
   --accent-tint-strong: rgba(59, 130, 246, 0.26);
@@ -165,6 +169,7 @@
     .surface-card,
     .kpi-card,
     .plugin-card,
+    .site-modal-panel,
     .welcome-sheet,
     .chart-focus-sheet,
     .welcome-choice

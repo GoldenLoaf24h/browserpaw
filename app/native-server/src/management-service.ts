@@ -21,6 +21,7 @@ import {
   type MarketplaceStatePayload,
   type ManagementRequestPayload,
   type ManagementResponseEnvelope,
+  type MediaDependencyTool,
   type NativePreferences,
 } from 'chrome-mcp-shared';
 import type { Server } from './server';
@@ -1142,13 +1143,117 @@ type ManagementHandler = (
 ) => Promise<ManagementResponseEnvelope> | ManagementResponseEnvelope;
 
 const runPython = promisify(execFile);
-let mediaInstallation: Promise<void> | undefined;
+const mediaInstallations = new Map<MediaDependencyTool, Promise<void>>();
 
-async function installMediaTools() {
+const MEDIA_CAPABLE_PLUGINS: Record<string, readonly MediaDependencyTool[]> = {
+  'youtube-video-read': ['yt-dlp', 'ffmpeg'],
+  'youtube-search-videos': ['yt-dlp', 'ffmpeg'],
+  'bilibili-video-detail': ['yt-dlp', 'ffmpeg'],
+  'bilibili-popular-videos': ['yt-dlp', 'ffmpeg'],
+  'x-post-detail': ['yt-dlp', 'gallery-dl'],
+  'xiaohongshu-visible-search': ['gallery-dl', 'yt-dlp'],
+};
+
+const MEDIA_TOOL_COMMAND_HINT: Record<MediaDependencyTool, string> = {
+  'yt-dlp': 'python -m yt_dlp --skip-download --write-subs "URL"',
+  ffmpeg: 'ffmpeg -i "STREAM_URL" -c copy output.mp4',
+  'gallery-dl': 'python -m gallery_dl "URL"',
+};
+
+function resolveMediaTool(
+  id: string,
+  requestedTool: unknown,
+  homeDir: string,
+  catalogPath?: string,
+): MediaDependencyTool | null {
+  const knownTools: readonly MediaDependencyTool[] = ['yt-dlp', 'ffmpeg', 'gallery-dl'];
+  if (requestedTool !== undefined) {
+    if (
+      typeof requestedTool !== 'string' ||
+      !knownTools.includes(requestedTool as MediaDependencyTool)
+    ) {
+      return null;
+    }
+  }
+  const entry = catalogEntryFor(homeDir, id, catalogPath);
+  const allowed =
+    MEDIA_CAPABLE_PLUGINS[id] ??
+    (entry?.category === 'video' ? (['yt-dlp', 'ffmpeg'] as const) : undefined);
+  if (!allowed) return null;
+  const tool = (requestedTool as MediaDependencyTool | undefined) ?? allowed[0];
+  return allowed.includes(tool) ? tool : null;
+}
+
+async function installMediaTool(tool: MediaDependencyTool): Promise<void> {
   const python = process.platform === 'win32' ? 'python' : 'python3';
   const options = { windowsHide: true, timeout: 90000 };
+
+  if (tool === 'ffmpeg') {
+    try {
+      await runPython('ffmpeg', ['-version'], { windowsHide: true, timeout: 10000 });
+      return;
+    } catch {
+      try {
+        await runPython(
+          python,
+          ['-P', '-c', 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())'],
+          { windowsHide: true, timeout: 10000 },
+        );
+        return;
+      } catch {
+        if (process.platform === 'win32') {
+          try {
+            await runPython(
+              'winget',
+              [
+                'install',
+                '--id',
+                'Gyan.FFmpeg',
+                '-e',
+                '--accept-package-agreements',
+                '--accept-source-agreements',
+                '--silent',
+              ],
+              options,
+            );
+            return;
+          } catch {
+            // Fall through to pip imageio-ffmpeg fallback
+          }
+        }
+        try {
+          await runPython(
+            python,
+            [
+              '-I',
+              '-m',
+              'pip',
+              '--isolated',
+              'install',
+              '--user',
+              '--only-binary=:all:',
+              '--disable-pip-version-check',
+              '--no-input',
+              'imageio-ffmpeg',
+            ],
+            options,
+          );
+          return;
+        } catch {
+          throw new ManagementError(
+            process.platform === 'win32'
+              ? 'Install FFmpeg with: winget install Gyan.FFmpeg (or Python imageio-ffmpeg).'
+              : 'Install ffmpeg via your package manager (brew/apt) or pip install imageio-ffmpeg.',
+            'media_install_failed',
+          );
+        }
+      }
+    }
+  }
+
+  const pyModule = tool === 'gallery-dl' ? 'gallery_dl' : 'yt_dlp';
   try {
-    await runPython(python, ['-P', '-m', 'yt_dlp', '--version'], options);
+    await runPython(python, ['-P', '-m', pyModule, '--version'], options);
     return;
   } catch {
     try {
@@ -1164,14 +1269,14 @@ async function installMediaTools() {
           '--only-binary=:all:',
           '--disable-pip-version-check',
           '--no-input',
-          'yt-dlp',
+          tool,
         ],
         options,
       );
-      await runPython(python, ['-P', '-m', 'yt_dlp', '--version'], options);
+      await runPython(python, ['-P', '-m', pyModule, '--version'], options);
     } catch {
       throw new ManagementError(
-        `Check Python 3.11+ and pip, then run: ${python} -m pip install --user yt-dlp`,
+        `Check Python 3.11+ and pip, then run: ${python} -m pip install --user ${tool}`,
         'media_install_failed',
       );
     }
@@ -1179,18 +1284,24 @@ async function installMediaTools() {
 }
 
 const managementHandlers: Record<string, ManagementHandler> = {
-  marketplace_install_media: async (params) => {
-    if (
-      params.confirm !== true ||
-      !['youtube-video-read', 'bilibili-video-detail'].includes(requireId(params))
-    ) {
+  marketplace_install_media: async (params, homeDir, context) => {
+    const id = requireId(params);
+    const tool =
+      params.confirm === true
+        ? resolveMediaTool(id, params.tool, homeDir, context.catalogPath)
+        : null;
+    if (!tool) {
       throw new ManagementError('Confirm the optional media tool installation.', 'invalid_params');
     }
-    mediaInstallation ??= installMediaTools().finally(() => {
-      mediaInstallation = undefined;
-    });
-    await mediaInstallation;
-    return { ok: true, data: { installed: true } };
+    let inflight = mediaInstallations.get(tool);
+    if (!inflight) {
+      inflight = installMediaTool(tool).finally(() => {
+        mediaInstallations.delete(tool);
+      });
+      mediaInstallations.set(tool, inflight);
+    }
+    await inflight;
+    return { ok: true, data: { installed: true, tool, command: MEDIA_TOOL_COMMAND_HINT[tool] } };
   },
   'learning.status': (_params, homeDir) => ({ ok: true, data: getLearningStatus(homeDir) }),
   'learning.configure': (params, homeDir) => {
