@@ -43,6 +43,7 @@ export const CLI_HOST_CAPABILITIES = Object.freeze({
   STATUS_FRESH_V1: 'cli.status.fresh.v1',
   RESTART_V1: 'cli.restart.v1',
   UNIFIED_ROUTE_SUMMARY_V1: 'cli.unified_route_summary.v1',
+  HOST_STAGED_UPDATE_V1: 'cli.host_staged_update.v1',
 } as const);
 
 export const LEGACY_EXTENSION_NATIVE_CAPABILITIES: readonly string[] = Object.freeze([
@@ -93,6 +94,7 @@ export const CLI_CLIENT_CAPABILITIES: readonly string[] = Object.freeze([
   CLI_HOST_CAPABILITIES.STATUS_FRESH_V1,
   CLI_HOST_CAPABILITIES.RESTART_V1,
   CLI_HOST_CAPABILITIES.UNIFIED_ROUTE_SUMMARY_V1,
+  CLI_HOST_CAPABILITIES.HOST_STAGED_UPDATE_V1,
 ]);
 
 export const HOST_CLI_CAPABILITIES: readonly string[] = Object.freeze([
@@ -100,6 +102,7 @@ export const HOST_CLI_CAPABILITIES: readonly string[] = Object.freeze([
   CLI_HOST_CAPABILITIES.STATUS_FRESH_V1,
   CLI_HOST_CAPABILITIES.RESTART_V1,
   CLI_HOST_CAPABILITIES.UNIFIED_ROUTE_SUMMARY_V1,
+  CLI_HOST_CAPABILITIES.HOST_STAGED_UPDATE_V1,
 ]);
 
 export const CAPABILITY_NAME_PATTERN = /^[a-z][a-z0-9_.-]*\.v[1-9][0-9]*$/;

@@ -170,6 +170,14 @@ export class NativeMessagingHost {
     return hasCapability(this.extensionProtocol, capability);
   }
 
+  public getPendingRequestCount(): number {
+    return this.pendingRequests.size;
+  }
+
+  public getActiveFileLeaseStatus(): { count: number; uncertain: boolean } {
+    return fileHandler.getActiveLeaseStatus();
+  }
+
   private negotiateExtensionPayload(payload: unknown): ProtocolNegotiationResult {
     const negotiation = negotiateProtocol({
       channel: 'native',

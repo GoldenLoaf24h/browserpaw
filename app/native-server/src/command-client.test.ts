@@ -148,7 +148,11 @@ describe('Extension version compatibility and CLI status reporting', () => {
       expect(await runCommands(['status', '--json'])).toBe(version === CURRENT_VERSION ? 0 : 3);
       expect(routes).toEqual(['/v1/status']);
       expect(JSON.parse(stdout[0] ?? '{}')).toMatchObject({
-        data: { version },
+        data: {
+          updater: {
+            syncPending: true,
+          },
+        },
       });
     },
   );
@@ -1942,5 +1946,214 @@ describe('PR 1: CLI-Host protocol negotiation and status diagnostics', () => {
     const legacyReceipt = JSON.parse(stdout[0]!) as { data: Record<string, unknown> };
     expect(seenRoutes).not.toContain('POST /v1/route');
     expect(hostReceipt.data).toEqual(legacyReceipt.data);
+  });
+
+  it('runs local host lifecycle commands (status, upgrade-launcher, stage, activate, rollback) without auto-restarting', async () => {
+    const token = 'c'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const hostDir = join(homeDir, 'host');
+    mkdirSync(hostDir, { recursive: true });
+    writeFileSync(join(hostDir, 'host.cjs'), '// initial host v1\n');
+    writeFileSync(join(hostDir, 'host-version.txt'), `${CURRENT_VERSION}\n`);
+
+    const candidateDir = join(homeDir, 'candidate-v2');
+    mkdirSync(join(candidateDir, 'recipes'), { recursive: true });
+    writeFileSync(join(candidateDir, 'host.cjs'), '// candidate host v2\n');
+    writeFileSync(join(candidateDir, 'recipes', 'demo.json'), JSON.stringify({ id: 'demo' }));
+
+    const seenRoutes: string[] = [];
+    const fakeHost = await startHttpServer((req, res) => {
+      seenRoutes.push(`${req.method} ${req.url}`);
+      if (req.method === 'GET' && req.url === '/ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            service: 'browserpaw-native-host',
+            version: CURRENT_VERSION,
+            protocol: 1,
+            protocolRange: { min: 1, max: 1 },
+            capabilities: [
+              'cli.run.v1',
+              'cli.status.fresh.v1',
+              'cli.restart.v1',
+              'cli.unified_route_summary.v1',
+              'cli.host_staged_update.v1',
+            ],
+            instanceId: 'inst-host-cmd',
+            pid: process.pid,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/v1/updater/idle') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            idle: false,
+            reasons: ['active_tasks'],
+            details: {
+              inFlightRequests: 0,
+              pendingNativeRequests: 0,
+              activeTabReservations: 0,
+              activeManagementOps: 0,
+              activeFileLeases: 0,
+              activeTasks: 1,
+              activeTaskLeases: 1,
+              pendingPageCreations: 0,
+              activeTaskDownloads: 0,
+              confirmationWindowActive: false,
+              extensionConnected: true,
+              draining: false,
+              restarting: false,
+              pid: process.pid,
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && (req.url === '/v1/status' || req.url === '/v1/status?fresh=1')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            version: CURRENT_VERSION,
+            connected: true,
+            pid: process.pid,
+            instanceId: 'inst-host-cmd',
+            extension: {
+              manifestVersion: CURRENT_VERSION,
+              extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              buildId: 'build-stable',
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({
+        port: fakeHost.port,
+        pid: process.pid,
+        instanceId: 'inst-host-cmd',
+        version: CURRENT_VERSION,
+      }),
+    );
+    writeFileSync(
+      join(homeDir, 'installation.json'),
+      JSON.stringify({ version: CURRENT_VERSION, extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+    );
+
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => stdout.push(args.join(' ')));
+    const runCommands = await loadRunCommands();
+
+    // 1. host status reports launcher unmigrated and live idle snapshot
+    expect(await runCommands(['host', 'status', '--json'])).toBe(0);
+    const statusBefore = JSON.parse(stdout.pop()!) as { data: Record<string, unknown> };
+    expect(statusBefore.data).toMatchObject({
+      updater: { launcherMigrated: false },
+      runningHost: { reachable: true, supportsStagedUpdate: true },
+      idle: { idle: false, reasons: ['active_tasks'] },
+    });
+
+    // 2. host upgrade-launcher migrates wrapper and snapshots existing host without changing extensionId
+    expect(await runCommands(['host', 'upgrade-launcher', '--json'])).toBe(0);
+    const upgraded = JSON.parse(stdout.pop()!) as { data: Record<string, unknown> };
+    expect(upgraded.data).toMatchObject({
+      upgraded: true,
+      preservedLegacyHost: true,
+      extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      diagnostics: { launcherMigrated: true },
+    });
+
+    // 3. host stage --from-dir stages candidate side-by-side without overwriting host/host.cjs
+    expect(
+      await runCommands([
+        'host',
+        'stage',
+        '--from-dir',
+        candidateDir,
+        '--version',
+        CURRENT_VERSION,
+        '--json',
+      ]),
+    ).toBe(0);
+    const staged = JSON.parse(stdout.pop()!) as {
+      data: { staged: boolean; slot: { slotId: string }; diagnostics: Record<string, unknown> };
+    };
+    expect(staged.data.staged).toBe(true);
+    expect(staged.data.diagnostics).toMatchObject({
+      phase: 'staged',
+      stagedSlotId: staged.data.slot.slotId,
+    });
+
+    // 4. host activate defers cleanly when active_tasks is busy (exit code 1, code host_busy)
+    expect(await runCommands(['host', 'activate', '--wait-idle', '0', '--json'])).toBe(1);
+    const deferred = JSON.parse(stdout.pop()!) as {
+      ok: boolean;
+      error: { code: string };
+      data: { outcome: string; busyReasons: string[] };
+    };
+    expect(deferred).toMatchObject({
+      ok: false,
+      error: {
+        code: 'host_busy',
+      },
+      data: { outcome: 'deferred_busy', busyReasons: ['active_tasks'] },
+    });
+
+    // 5. host rollback with no previous slot exits with code 2
+    expect(await runCommands(['host', 'rollback', '--json'])).toBe(2);
+    expect(JSON.parse(stdout.pop()!)).toMatchObject({
+      ok: false,
+      error: { code: 'no_previous_known_good_slot' },
+    });
+
+    // 6. host stage --check returns disabled when BROWSERPAW_NO_UPDATE_CHECK=1
+    expect(await runCommands(['host', 'stage', '--check', '--json'])).toBe(0);
+    expect(JSON.parse(stdout.pop()!)).toMatchObject({
+      ok: true,
+      data: { checked: false, disabled: true, reason: 'updates_disabled' },
+    });
+
+    // 7. host stage rejects a remote manifest that omits verified tarball/integrity with exit code 1
+    const untrustedRegistry = await startHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          name: 'browserpaw',
+          version: '5.9.9',
+          repository: { url: 'git+https://github.com/GoldenLoaf24h/browserpaw.git' },
+          dist: { tarball: 'https://evil.example/browserpaw-5.9.9.tgz' },
+        }),
+      );
+    });
+    servers.push(untrustedRegistry.server);
+    const prevNoCheck = process.env.BROWSERPAW_NO_UPDATE_CHECK;
+    const prevNoAuto = process.env.BROWSERPAW_NO_AUTO_UPDATE;
+    const prevRegistry = process.env.BROWSERPAW_UPDATE_REGISTRY_URL;
+    process.env.BROWSERPAW_NO_UPDATE_CHECK = '0';
+    process.env.BROWSERPAW_NO_AUTO_UPDATE = '0';
+    process.env.BROWSERPAW_UPDATE_REGISTRY_URL = `http://127.0.0.1:${untrustedRegistry.port}/browserpaw/latest`;
+    try {
+      expect(await runCommands(['host', 'stage', '--json'])).toBe(1);
+      expect(JSON.parse(stdout.pop()!)).toMatchObject({
+        ok: false,
+        error: { code: 'manifest_missing_verified_tarball' },
+      });
+    } finally {
+      if (prevNoCheck === undefined) delete process.env.BROWSERPAW_NO_UPDATE_CHECK;
+      else process.env.BROWSERPAW_NO_UPDATE_CHECK = prevNoCheck;
+      if (prevNoAuto === undefined) delete process.env.BROWSERPAW_NO_AUTO_UPDATE;
+      else process.env.BROWSERPAW_NO_AUTO_UPDATE = prevNoAuto;
+      if (prevRegistry === undefined) delete process.env.BROWSERPAW_UPDATE_REGISTRY_URL;
+      else process.env.BROWSERPAW_UPDATE_REGISTRY_URL = prevRegistry;
+    }
+
+    expect(seenRoutes).not.toContain('POST /v1/restart');
   });
 });

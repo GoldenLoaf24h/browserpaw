@@ -393,6 +393,18 @@ export class FileHandler {
     return this.leaseStore.getMetadataError();
   }
 
+  getActiveLeaseStatus(): { count: number; uncertain: boolean } {
+    if (this.leaseStore.getMetadataError()) {
+      return { count: 0, uncertain: true };
+    }
+    try {
+      this.leaseStore.cleanupExpired();
+      return { count: this.leaseStore.list().length, uncertain: false };
+    } catch {
+      return { count: 0, uncertain: true };
+    }
+  }
+
   /**
    * Helper to compute safe destination path inside this.tempDir, forbidding path traversal
    */

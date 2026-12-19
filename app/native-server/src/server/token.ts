@@ -160,13 +160,14 @@ async function initializeBridgeTokenLocked(): Promise<string> {
   return winner;
 }
 
-export function readBridgeToken(): string {
+export function readBridgeToken(homeDir?: string): string {
+  const tokenFile = homeDir ? path.join(path.resolve(homeDir), 'token') : TOKEN_FILE;
   for (let attempt = 0; attempt <= TOKEN_READ_RETRIES; attempt++) {
     let token: string;
     let truncated = false;
     try {
-      assertNoLinks(TOKEN_FILE);
-      const descriptor = fs.openSync(TOKEN_FILE, TOKEN_READ_FLAGS);
+      assertNoLinks(tokenFile);
+      const descriptor = fs.openSync(tokenFile, TOKEN_READ_FLAGS);
       try {
         const stat = fs.fstatSync(descriptor);
         if (!stat.isFile() || stat.nlink !== 1) {
@@ -182,16 +183,16 @@ export function readBridgeToken(): string {
         fs.closeSync(descriptor);
       }
     } catch (err: any) {
-      throw new Error('Bridge token not found or unreadable at ' + TOKEN_FILE + ': ' + err.message);
+      throw new Error('Bridge token not found or unreadable at ' + tokenFile + ': ' + err.message);
     }
     if (!truncated && isValidTokenFormat(token)) return token;
     if (!truncated && token && !isPlausibleTokenPrefix(token)) {
       // Stable, non-empty content that is still invalid is permanent corruption.
-      throw new Error('Corrupt bridge token in ' + TOKEN_FILE + ': format invalid');
+      throw new Error('Corrupt bridge token in ' + tokenFile + ': format invalid');
     }
     if (attempt < TOKEN_READ_RETRIES) sleepSyncMs(TOKEN_RETRY_DELAY_MS);
   }
-  throw new Error('Corrupt bridge token in ' + TOKEN_FILE + ': format invalid');
+  throw new Error('Corrupt bridge token in ' + tokenFile + ': format invalid');
 }
 
 export function getBridgeToken(): string {

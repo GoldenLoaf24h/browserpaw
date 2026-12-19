@@ -12,6 +12,7 @@ export const MAX_ACTIVE_TASKS = 200;
 const FORBIDDEN_TASK_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const TASK_STATUSES = new Set(['active', 'finished', 'cancelled']);
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+let activeTaskLedgerWriterUnlock: (() => void) | undefined;
 
 export function taskLedgerFile(storageDir?: string): string {
   return path.join(
@@ -112,9 +113,24 @@ function quarantinePath(ledgerFile: string): string {
   return `${ledgerFile}.corrupt.${timestamp}`;
 }
 
-export function claimTaskLedgerWriter(ledgerFile = taskLedgerFile()): void {
+export function claimTaskLedgerWriter(ledgerFile = taskLedgerFile()): () => void {
   ensureDirectory(path.dirname(ledgerFile));
-  acquireLock(`${ledgerFile}.lock`, { verifyProcessIdentity: true });
+  const unlock = acquireLock(`${ledgerFile}.lock`, { verifyProcessIdentity: true });
+  activeTaskLedgerWriterUnlock = unlock;
+  return () => {
+    if (activeTaskLedgerWriterUnlock === unlock) activeTaskLedgerWriterUnlock = undefined;
+    unlock();
+  };
+}
+
+export function releaseTaskLedgerWriter(): void {
+  const unlock = activeTaskLedgerWriterUnlock;
+  activeTaskLedgerWriterUnlock = undefined;
+  try {
+    unlock?.();
+  } catch {
+    // Best-effort lock cleanup on graceful shutdown.
+  }
 }
 
 export function pruneTerminalTasks(ledger: TaskLedger, maxTerminalTasks = 30): boolean {

@@ -12,6 +12,11 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 - `setup [--browser auto|chrome|chromium|edge|all] [--extension-id STORE_ID] [--system] [--skill-scope SCOPE] [--skill-dir DIR] [--no-skill|--replace-skill]` — Install or refresh the host, base Skill, and managed extension files.
 - `status [--extension-dir DIR] [--strict-build]` — Show local host and extension connection and build identity. --strict-build exits non-zero when the build fingerprint is unavailable or does not match.
 - `doctor [--fix]` — Diagnose installation and connection. Use --fix to repair registration.
+- `host status` — Show Native Host update slots, launcher state, idle eligibility, and redacted rollback diagnostics.
+- `host stage [--from-dir DIR] [--version VER] [--check] [--force]` — Check for updates or stage a verified Native Host candidate side-by-side without overwriting the running host.
+- `host activate [--slot SLOT_ID] [--wait-idle MS] [--timeout MS] [--force]` — Activate a staged Native Host slot when idle, verify reconnect and read-only probe, or roll back automatically.
+- `host rollback [--slot SLOT_ID] [--timeout MS]` — Roll back the active Native Host to the last known good slot and verify reconnection.
+- `host upgrade-launcher` — Explicitly migrate the Native Host wrapper to the side-by-side slot launcher without changing extension ID or permissions.
 - `uninstall [--purge]` — Remove the managed installation. Purge also removes its user data.
 
 ## page

@@ -67,6 +67,41 @@ export const COMMANDS = {
     summary: 'Diagnose installation and connection. Use --fix to repair registration.',
     ...metadata({}, { fix: 'flag' }),
   },
+  'host status': {
+    usage: 'host status',
+    summary:
+      'Show Native Host update slots, launcher state, idle eligibility, and redacted rollback diagnostics.',
+    keywords: ['host update', 'rollback status', 'staged host', 'Host状态', '回滚诊断'],
+    ...metadata({}, {}),
+  },
+  'host stage': {
+    usage: 'host stage [--from-dir DIR] [--version VER] [--check] [--force]',
+    summary:
+      'Check for updates or stage a verified Native Host candidate side-by-side without overwriting the running host.',
+    keywords: ['stage host', 'check update', '暂存更新', '检查更新'],
+    ...metadata({}, { 'from-dir': 'value', version: 'value', check: 'flag', force: 'flag' }),
+  },
+  'host activate': {
+    usage: 'host activate [--slot SLOT_ID] [--wait-idle MS] [--timeout MS] [--force]',
+    summary:
+      'Activate a staged Native Host slot when idle, verify reconnect and read-only probe, or roll back automatically.',
+    keywords: ['activate host', 'switch host', '激活更新', '空闲切换'],
+    ...metadata({}, { slot: 'value', 'wait-idle': 'value', timeout: 'value', force: 'flag' }),
+  },
+  'host rollback': {
+    usage: 'host rollback [--slot SLOT_ID] [--timeout MS]',
+    summary:
+      'Roll back the active Native Host to the last known good slot and verify reconnection.',
+    keywords: ['rollback host', 'restore host', '回滚Host', '恢复上一版本'],
+    ...metadata({}, { slot: 'value', timeout: 'value' }),
+  },
+  'host upgrade-launcher': {
+    usage: 'host upgrade-launcher',
+    summary:
+      'Explicitly migrate the Native Host wrapper to the side-by-side slot launcher without changing extension ID or permissions.',
+    keywords: ['upgrade launcher', 'slot launcher', '升级启动器'],
+    ...metadata({}, {}),
+  },
   uninstall: {
     usage: 'uninstall [--purge]',
     summary: 'Remove the managed installation. Purge also removes its user data.',
@@ -924,6 +959,14 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
     'setup --browser chromium --skill-dir ./custom-skills',
     'setup --browser edge --extension-id abcdefghijklmnopabcdefghijklmnop',
   ],
+  'host status': ['host status --json'],
+  'host stage': ['host stage --check', 'host stage --from-dir ./dist/v5 --version 5.2.0'],
+  'host activate': [
+    'host activate --wait-idle 5000',
+    'host activate --slot 5.2.0-abcdef0123456789',
+  ],
+  'host rollback': ['host rollback', 'host rollback --slot 5.2.0-abcdef0123456789'],
+  'host upgrade-launcher': ['host upgrade-launcher'],
   open: [
     'open https://example.com --task TASK_ID --observe',
     'open https://example.com --foreground',
@@ -1018,7 +1061,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
 };
 
 export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
-  install: ['setup', 'status', 'doctor', 'uninstall'],
+  install: ['setup', 'status', 'doctor', 'host', 'uninstall'],
   page: ['tabs', 'tab', 'window', 'group', 'open', 'nav'],
   read: [
     'observe',

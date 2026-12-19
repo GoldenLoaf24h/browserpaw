@@ -21,6 +21,7 @@ import { readNativePreferences } from './preferences';
 import { assertNoPersistedSecrets } from './secret-scan';
 import { acquireLock, assertNoLinks, atomicWrite, ensureDirectory, readJson } from './cli-files';
 import { buildCapabilitySummaryFromState } from './result-presentation';
+import { resolveActiveHostSlot } from './host-updater';
 
 export type RecipeInputType = 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -1110,7 +1111,9 @@ export function formatRunCommand(id: string, inputs: Record<string, RecipeInputS
 }
 
 export function resolveBundledRecipesDirectory(homeDir = browserPawHome()): string | undefined {
+  const activeSlot = resolveActiveHostSlot(homeDir);
   const candidates = [
+    ...(activeSlot ? [path.join(activeSlot.slotDir, 'recipes')] : []),
     path.join(__dirname, 'recipes'),
     path.join(homeDir, 'host', 'recipes'),
     path.resolve(__dirname, '..', '..', '..', 'skills', 'browserpaw', 'assets', 'recipes'),

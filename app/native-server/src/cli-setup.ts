@@ -50,6 +50,13 @@ import {
 } from './cli-extension-install';
 import { installSkill, upgradeInstalledSkill, type InstalledSkillScope } from './skill-install';
 import { loadLearnedWorkflows, syncLearnedRouting } from './learned-recipes';
+import {
+  ensureExistingHostSnapshotted,
+  getRedactedHostUpdateDiagnostics,
+  readSlotBundleFingerprint,
+  recoverInterruptedHostUpdate,
+  registerInstalledSlotFromSetup,
+} from './host-updater';
 import { ensureInitialPreferences } from './preferences';
 import type { requestHost as hostRequest } from './command-client';
 import { acquireLock, assertNoLinks, atomicWrite, readJson, renameWithRetry } from './cli-files';
@@ -436,12 +443,19 @@ function installHost(
   return { version, fingerprint };
 }
 
-function finishHostSync(root: string, host: ReturnType<typeof installHost>, skillStale: boolean) {
+function finishHostSync(
+  root: string,
+  host: ReturnType<typeof installHost>,
+  skillStale: boolean,
+  sourceDistDir: string,
+  sourceLabel: string,
+) {
   if (skillStale) return;
   const destination = join(root, 'host');
   replaceHostFile(destination, 'host-fingerprint.txt', Buffer.from(host.fingerprint + '\n'), 0o600);
   replaceHostFile(destination, 'host-version.txt', Buffer.from(host.version + '\n'), 0o600);
   rmSync(join(destination, 'host-sync-pending'), { force: true });
+  registerInstalledSlotFromSetup(root, sourceDistDir, host.version, sourceLabel);
 }
 
 function checkSystemRuntime(root: string) {
@@ -477,6 +491,16 @@ export function syncInstalledHostFromDist(
       bundled?.id === current.extensionId
         ? stageBundledExtension(extensionSource, bundled, join(root, 'extension'), current)
         : undefined;
+    if (existsSync(join(root, 'host', 'host.cjs'))) {
+      try {
+        ensureExistingHostSnapshotted(
+          root,
+          current.hostVersion ?? current.version ?? CURRENT_VERSION,
+        );
+      } catch {
+        // Non-fatal: explicit sync still installs the requested host build.
+      }
+    }
     const host = installHost(join(root, 'host'), sourceDistDir, version);
     const skillSourceDir = join(sourceDistDir, 'skill', 'browserpaw');
     const skillPaths = new Set<string>([
@@ -520,7 +544,7 @@ export function syncInstalledHostFromDist(
       extensionDigest: extension?.digest ?? current.extensionDigest,
       extensionUnmanaged: extension?.digest ? undefined : current.extensionUnmanaged,
     });
-    finishHostSync(root, host, skillStale);
+    finishHostSync(root, host, skillStale, sourceDistDir, 'sync');
     return true;
   } finally {
     unlock();
@@ -627,6 +651,7 @@ export async function manageInstallation(
             0o600,
           );
         syncLearnedRouting(root);
+        recoverInterruptedHostUpdate(root);
       } finally {
         unlock();
       }
@@ -689,7 +714,9 @@ export async function manageInstallation(
       }
     };
     const cliFingerprint = hashFilePrefix(join(__dirname, 'cli.cjs'));
+    const slotDiskHost = readSlotBundleFingerprint(root);
     const diskHostFingerprint =
+      slotDiskHost.fingerprint ??
       hashFilePrefix(join(root, 'host', 'host.cjs')) ??
       (() => {
         try {
@@ -699,14 +726,17 @@ export async function manageInstallation(
           return previous?.hostFingerprint;
         }
       })();
-    const diskHostVersion = (() => {
-      try {
-        const raw = readFileSync(join(root, 'host', 'host-version.txt'), 'utf8').trim();
-        return raw || undefined;
-      } catch {
-        return previous?.hostVersion;
-      }
-    })();
+    const diskHostVersion =
+      slotDiskHost.version ??
+      (() => {
+        try {
+          const raw = readFileSync(join(root, 'host', 'host-version.txt'), 'utf8').trim();
+          return raw || undefined;
+        } catch {
+          return previous?.hostVersion;
+        }
+      })();
+    const updaterDiagnostics = getRedactedHostUpdateDiagnostics(root);
     const hostRecord =
       host && typeof host === 'object' && !Array.isArray(host)
         ? (host as Record<string, unknown>)
@@ -927,8 +957,19 @@ export async function manageInstallation(
         diskHostFingerprint !== hostRecord.buildFingerprint
           ? ['running_host_differs_from_disk']
           : []),
+        ...(updaterDiagnostics.stagedSlotId &&
+        updaterDiagnostics.stagedSlotId !== updaterDiagnostics.activeSlotId
+          ? ['host_update_staged']
+          : []),
+        ...(updaterDiagnostics.launcherFallback ? ['host_update_fallback'] : []),
       ]),
     ];
+    if (updaterDiagnostics.launcherFallback) {
+      addIssue(
+        'host_update_fallback',
+        'The Native Host launcher fell back after a failed candidate start. Inspect browserpaw host status or run browserpaw host rollback.',
+      );
+    }
     return {
       installed: previous?.version,
       ...(previous?.hostVersion ? { hostVersion: previous.hostVersion } : {}),
@@ -965,11 +1006,15 @@ export async function manageInstallation(
           present: installedHost,
           ...(diskHostVersion ? { version: diskHostVersion } : {}),
           ...(diskHostFingerprint ? { buildFingerprint: diskHostFingerprint } : {}),
+          ...(slotDiskHost.slotId ? { hostSlotId: slotDiskHost.slotId } : {}),
         },
         runningHost: {
           ...(typeof hostRecord?.version === 'string' ? { version: hostRecord.version } : {}),
           ...(typeof hostRecord?.buildFingerprint === 'string'
             ? { buildFingerprint: hostRecord.buildFingerprint }
+            : {}),
+          ...(typeof hostRecord?.hostSlotId === 'string'
+            ? { hostSlotId: hostRecord.hostSlotId }
             : {}),
           ...(typeof hostRecord?.instanceId === 'string'
             ? { instanceId: hostRecord.instanceId }
@@ -999,6 +1044,7 @@ export async function manageInstallation(
         ...(cliHostNegotiation ? { cliHost: summarizeNegotiation(cliHostNegotiation) } : {}),
         ...(nativeProtocol ? { native: nativeProtocol } : {}),
       },
+      updater: updaterDiagnostics,
       degradedReasons,
       registeredBrowsers,
       pluginCachesScanned: pluginCaches.scanned,
@@ -1144,6 +1190,16 @@ export async function manageInstallation(
     }
     const extensionTarget = join(root, 'extension');
     const extension = stageBundledExtension(extensionSource, bundled, extensionTarget, previous);
+    if (existsSync(join(root, 'host', 'host.cjs'))) {
+      try {
+        ensureExistingHostSnapshotted(
+          root,
+          previous?.hostVersion ?? previous?.version ?? CURRENT_VERSION,
+        );
+      } catch {
+        // Non-fatal: setup still writes the requested host build.
+      }
+    }
     const host = installHost(join(root, 'host'), sourceDistDir);
     for (const browser of browsers)
       register(root, browser, extensionId, systemRegistration, extraExtensionIdList);
@@ -1188,7 +1244,7 @@ export async function manageInstallation(
         : (previous?.extensionUnmanaged ?? !previous),
       systemRegistration,
     });
-    finishHostSync(root, host, skillStale);
+    finishHostSync(root, host, skillStale, sourceDistDir, 'setup');
     const releaseAsset = extensionReleaseAssetUrl(LATEST_EXTENSION_VERSION);
     return {
       installed: true,

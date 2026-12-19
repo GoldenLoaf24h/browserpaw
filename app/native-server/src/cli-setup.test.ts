@@ -646,4 +646,67 @@ describe('BrowserPaw setup transaction', () => {
     ).rejects.toThrow('32 letters');
     expect(fs.existsSync(path.join(homeDir, 'browsers', 'edge.json'))).toBe(false);
   });
+
+  it('registers side-by-side host slots and launcher on setup, outputs updater diagnostics in doctor, and recovers interrupted updates on doctor --fix', async () => {
+    const setupResult = await manageInstallation(
+      parseCommand(['setup', '--browser', 'chrome', '--no-skill']),
+      requestHost,
+    );
+    expect(setupResult).toMatchObject({ installed: true });
+    const statePath = path.join(homeDir, 'host', 'updater-state.json');
+    expect(fs.existsSync(statePath)).toBe(true);
+    expect(fs.existsSync(path.join(homeDir, 'host', 'host-launcher.cjs'))).toBe(true);
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8')) as {
+      activeSlotId: string;
+      slots: Record<string, { version: string }>;
+    };
+    expect(state.activeSlotId).toMatch(/^[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{16}$/);
+    expect(
+      fs.existsSync(path.join(homeDir, 'host', 'versions', state.activeSlotId, 'host.cjs')),
+    ).toBe(true);
+
+    // Simulate an interrupted switch in updater-state.json
+    const interruptedSlotId = '5.2.0-deadbeefdeadbeef';
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        ...state,
+        phase: 'switching',
+        pendingSlotId: interruptedSlotId,
+        slots: {
+          ...state.slots,
+          [interruptedSlotId]: {
+            slotId: interruptedSlotId,
+            version: '5.2.0',
+            fingerprint: 'deadbeefdeadbeef',
+            sha256: 'deadbeefdeadbeef'.repeat(4),
+            stagedAt: new Date().toISOString(),
+            persistenceSchemaVersion: 1,
+          },
+        },
+      }),
+    );
+    mockRequestHost.mockResolvedValue(
+      Response.json({
+        connected: true,
+        version: CURRENT_VERSION,
+        hostSlotId: state.activeSlotId,
+        extension: { manifestVersion: CURRENT_VERSION },
+      }),
+    );
+
+    const doctorFixed = await manageInstallation(parseCommand(['doctor', '--fix']), requestHost);
+    expect(doctorFixed).toMatchObject({
+      updater: {
+        launcherMigrated: true,
+        activeSlotId: state.activeSlotId,
+        phase: 'rolled_back',
+        suppressedCount: 1,
+      },
+      identities: {
+        diskHost: { hostSlotId: state.activeSlotId },
+        runningHost: { hostSlotId: state.activeSlotId },
+      },
+    });
+  });
 });

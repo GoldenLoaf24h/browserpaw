@@ -3,7 +3,7 @@ import { reserveStdoutForProtocol } from './stdout-guard';
 import server from './server';
 import host from './native-messaging-host';
 import { getBrowserPawPort } from './constant';
-import { claimTaskLedgerWriter } from './browser-task-ledger';
+import { claimTaskLedgerWriter, releaseTaskLedgerWriter } from './browser-task-ledger';
 
 reserveStdoutForProtocol();
 try {
@@ -27,6 +27,9 @@ void Promise.resolve()
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
-    void server.stop().finally(() => process.exit(0));
+    void server.stop().finally(() => {
+      releaseTaskLedgerWriter();
+      process.exit(0);
+    });
   });
 }

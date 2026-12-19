@@ -34,6 +34,14 @@ import {
 } from 'chrome-mcp-shared';
 import type { ParsedCommand, ProtocolNegotiationResult } from 'chrome-mcp-shared';
 import { checkForCliUpdate, maybeDelegateToManagedCli } from './cli-update';
+import {
+  activateStagedHost,
+  getRedactedHostUpdateDiagnostics,
+  readSlotBundleFingerprint,
+  rollbackHost,
+  stageHostCandidate,
+  upgradeHostLauncherExplicit,
+} from './host-updater';
 import { readBridgeToken } from './server/token';
 import { pruneOutput } from './output-retention';
 import { CommandError, isOfflineRecipeCommand } from './command-utils';
@@ -61,6 +69,11 @@ export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'uninstall',
   'doctor',
   'status',
+  'host status',
+  'host stage',
+  'host activate',
+  'host rollback',
+  'host upgrade-launcher',
   'recipe list',
   'recipe find',
   'recipe show',
@@ -1090,6 +1103,25 @@ async function fileFingerprint(path: string): Promise<string | undefined> {
   return fingerprint;
 }
 
+function parseOptionalPositiveMs(
+  raw: unknown,
+  flagName: string,
+  allowZero = false,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = Number(raw);
+  if (
+    typeof raw !== 'string' ||
+    !raw.trim() ||
+    !Number.isInteger(parsed) ||
+    (allowZero ? parsed < 0 : parsed <= 0) ||
+    parsed > 300_000
+  ) {
+    throw new CommandError(`${flagName} must be an integer in milliseconds.`);
+  }
+  return parsed;
+}
+
 export async function runCommands(inputArgs: string[]): Promise<number> {
   const delegatedCode = await maybeDelegateToManagedCli(inputArgs);
   if (delegatedCode !== undefined) return delegatedCode;
@@ -1379,12 +1411,12 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     }
     const offlineRecipe = isOfflineRecipeCommand(command);
     const offlineLearning = command.name.startsWith('context learn ');
+    const isHostLifecycleCommand = command.name.startsWith('host ');
     const allowNetworkUpdateCheck =
-      !offlineRecipe &&
+      (command.name === 'status' || command.name === 'doctor') &&
       process.env.BROWSERPAW_NO_AUTO_UPDATE !== '1' &&
-      !offlineLearning &&
-      !['recipe list', 'recipe find', 'recipe show'].includes(command.name);
-    if (command.name !== 'setup' && command.name !== 'uninstall')
+      process.env.BROWSERPAW_NO_UPDATE_CHECK !== '1';
+    if (command.name !== 'setup' && command.name !== 'uninstall' && !isHostLifecycleCommand)
       update = checkForCliUpdate({ allowNetwork: allowNetworkUpdateCheck });
     if (
       !command.options.task &&
@@ -1402,6 +1434,11 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         'doctor',
         'setup',
         'uninstall',
+        'host status',
+        'host stage',
+        'host activate',
+        'host rollback',
+        'host upgrade-launcher',
         'recipe list',
         'recipe find',
         'recipe show',
@@ -1527,6 +1564,306 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       }
       return 0;
     }
+    if (isHostLifecycleCommand) {
+      const root = resolve(outputRoot(), '..');
+      if (command.operands.length) {
+        return failure(2, 'invalid_arguments', `Unexpected operands for ${command.name}.`);
+      }
+      if (command.name === 'host status') {
+        const diagnostics = getRedactedHostUpdateDiagnostics(root);
+        const discovery = readHostDiscovery();
+        let runningHost: Fields = { reachable: false };
+        let idle: unknown;
+        if (discovery) {
+          try {
+            const pingResponse = await requestLoopback(resolveHostPort(), '/ping', {
+              method: 'GET',
+              signal: AbortSignal.timeout(1500),
+            });
+            if (pingResponse.ok) {
+              const pingInfo = (await pingResponse.json().catch(() => ({}))) as Fields;
+              const negotiation = negotiateProtocol({
+                channel: 'cli_host',
+                localRange: CLI_HOST_PROTOCOL_RANGE,
+                localCapabilities: CLI_CLIENT_CAPABILITIES,
+                peerPayload: pingInfo,
+                legacyPeerCapabilities: LEGACY_HOST_CLI_CAPABILITIES,
+              });
+              const supportsStagedUpdate =
+                negotiation.ok &&
+                hasCapability(negotiation, CLI_HOST_CAPABILITIES.HOST_STAGED_UPDATE_V1);
+              runningHost = {
+                reachable: true,
+                ...(typeof pingInfo.version === 'string' ? { version: pingInfo.version } : {}),
+                ...(typeof discovery.buildFingerprint === 'string'
+                  ? { buildFingerprint: discovery.buildFingerprint }
+                  : {}),
+                ...(typeof pingInfo.hostSlotId === 'string'
+                  ? { hostSlotId: pingInfo.hostSlotId }
+                  : {}),
+                ...(typeof pingInfo.launcherVersion === 'number'
+                  ? { launcherVersion: pingInfo.launcherVersion }
+                  : {}),
+                ...(typeof pingInfo.instanceId === 'string'
+                  ? { instanceId: pingInfo.instanceId }
+                  : {}),
+                ...(typeof pingInfo.pid === 'number' ? { pid: pingInfo.pid } : {}),
+                supportsStagedUpdate,
+                protocol: summarizeNegotiation(negotiation),
+              };
+              if (supportsStagedUpdate) {
+                const idleRes = await requestHost('updater/idle', undefined, 2000).catch(
+                  () => undefined,
+                );
+                if (idleRes?.ok) {
+                  idle = await idleRes.json().catch(() => undefined);
+                }
+              }
+            }
+          } catch {
+            runningHost = { reachable: false };
+          } finally {
+            closeLoopbackAgent();
+          }
+        }
+        writeReceipt(
+          {
+            ok: true,
+            command: command.name,
+            requestId,
+            outcome: 'done',
+            data: {
+              cliVersion: CURRENT_VERSION,
+              updater: diagnostics,
+              runningHost,
+              ...(idle !== undefined ? { idle } : {}),
+            },
+          },
+          json,
+        );
+        return 0;
+      }
+      if (command.name === 'host stage') {
+        const checkOnly = command.options.check === true;
+        const fromDir =
+          typeof command.options['from-dir'] === 'string'
+            ? command.options['from-dir'].trim()
+            : undefined;
+        const versionOpt =
+          typeof command.options.version === 'string' ? command.options.version.trim() : undefined;
+        const force = command.options.force === true;
+        if (checkOnly && fromDir) {
+          return failure(2, 'invalid_arguments', 'Cannot combine --check with --from-dir.');
+        }
+        if (checkOnly) {
+          const { checkRemoteReleaseForHost } = await import('./cli-update.js');
+          const checked = await checkRemoteReleaseForHost(root, CURRENT_VERSION);
+          if (checked.offline) {
+            return failure(
+              3,
+              'registry_unavailable',
+              'Cannot reach the BrowserPaw package registry to check for updates.',
+              checked,
+            );
+          }
+          writeReceipt(
+            { ok: true, command: command.name, requestId, outcome: 'done', data: checked },
+            json,
+          );
+          return 0;
+        }
+        if (fromDir) {
+          const resolvedDir = resolve(fromDir);
+          const version = versionOpt || CURRENT_VERSION;
+          let staged;
+          try {
+            staged = stageHostCandidate(root, resolvedDir, version, {
+              source: 'local-dir',
+              force,
+            });
+          } catch (error) {
+            return failure(
+              2,
+              'invalid_candidate',
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+          const diagnostics = getRedactedHostUpdateDiagnostics(root, staged.state);
+          if (staged.suppressed) {
+            return failure(
+              1,
+              'candidate_suppressed',
+              `Candidate slot ${staged.slot?.slotId ?? ''} is suppressed after a prior failure. Pass --force to re-stage.`,
+              { ...staged, diagnostics },
+            );
+          }
+          writeReceipt(
+            {
+              ok: true,
+              command: command.name,
+              requestId,
+              outcome: 'done',
+              data: {
+                staged: staged.staged,
+                ...(staged.alreadyActive ? { alreadyActive: true } : {}),
+                ...(staged.alreadyStaged ? { alreadyStaged: true } : {}),
+                ...(staged.reason ? { reason: staged.reason } : {}),
+                ...(staged.slot ? { slot: staged.slot } : {}),
+                diagnostics,
+              },
+            },
+            json,
+          );
+          return 0;
+        }
+        const { stageRemoteReleaseForHost } = await import('./cli-update.js');
+        const remote = await stageRemoteReleaseForHost(root, {
+          currentVersion: versionOpt || CURRENT_VERSION,
+          force,
+        });
+        if (remote.offline) {
+          return failure(
+            3,
+            'registry_unavailable',
+            'Cannot reach the BrowserPaw package registry to stage an update.',
+            remote,
+          );
+        }
+        if (remote.suppressed) {
+          return failure(
+            1,
+            'candidate_suppressed',
+            'Remote candidate is suppressed after a prior failure. Pass --force to re-stage.',
+            remote,
+          );
+        }
+        if (
+          !remote.staged &&
+          !remote.disabled &&
+          !remote.upToDate &&
+          !remote.stage?.alreadyActive &&
+          !remote.stage?.alreadyStaged
+        ) {
+          return failure(
+            1,
+            remote.reason || 'stage_failed',
+            `Could not stage remote Native Host candidate: ${remote.reason ?? 'unknown error'}.`,
+            remote,
+          );
+        }
+        writeReceipt(
+          { ok: true, command: command.name, requestId, outcome: 'done', data: remote },
+          json,
+        );
+        return 0;
+      }
+      if (command.name === 'host activate') {
+        const slotId =
+          typeof command.options.slot === 'string' && command.options.slot.trim()
+            ? command.options.slot.trim()
+            : undefined;
+        const waitIdleMs = parseOptionalPositiveMs(
+          command.options['wait-idle'],
+          '--wait-idle',
+          true,
+        );
+        const verifyTimeoutMs = parseOptionalPositiveMs(
+          command.options.timeout,
+          '--timeout',
+          false,
+        );
+        const force = command.options.force === true;
+        const result = await activateStagedHost(root, {
+          slotId,
+          waitIdleMs,
+          verifyTimeoutMs,
+          force,
+        });
+        if (result.ok) {
+          writeReceipt(
+            { ok: true, command: command.name, requestId, outcome: 'done', data: result },
+            json,
+          );
+          return 0;
+        }
+        const exitCode = result.outcome === 'no_candidate' ? 2 : 1;
+        const code =
+          result.outcome === 'deferred_busy'
+            ? 'host_busy'
+            : result.outcome === 'rolled_back'
+              ? 'activation_rolled_back'
+              : result.outcome === 'no_candidate'
+                ? 'no_staged_candidate'
+                : result.outcome === 'suppressed'
+                  ? 'candidate_suppressed'
+                  : result.outcome === 'lock_busy'
+                    ? 'update_lock_busy'
+                    : result.reason || 'activation_failed';
+        return failure(
+          exitCode,
+          code,
+          result.reason
+            ? `Host activation did not commit (${result.outcome}): ${result.reason}`
+            : `Host activation did not commit (${result.outcome}).`,
+          result,
+        );
+      }
+      if (command.name === 'host rollback') {
+        const slotId =
+          typeof command.options.slot === 'string' && command.options.slot.trim()
+            ? command.options.slot.trim()
+            : undefined;
+        const verifyTimeoutMs = parseOptionalPositiveMs(
+          command.options.timeout,
+          '--timeout',
+          false,
+        );
+        const result = await rollbackHost(root, { slotId, verifyTimeoutMs });
+        if (result.ok) {
+          writeReceipt(
+            { ok: true, command: command.name, requestId, outcome: 'done', data: result },
+            json,
+          );
+          return 0;
+        }
+        return failure(
+          result.outcome === 'no_rollback_slot' ? 2 : 1,
+          result.reason ?? result.outcome,
+          `Host rollback failed (${result.outcome}): ${result.reason ?? 'unknown error'}`,
+          result,
+        );
+      }
+      if (command.name === 'host upgrade-launcher') {
+        const readExtensionId = (): string | undefined => {
+          try {
+            const record = JSON.parse(readFileSync(join(root, 'installation.json'), 'utf8')) as {
+              extensionId?: unknown;
+            };
+            return typeof record.extensionId === 'string' ? record.extensionId : undefined;
+          } catch {
+            return undefined;
+          }
+        };
+        const result = upgradeHostLauncherExplicit(root, {
+          fallbackVersion: CURRENT_VERSION,
+          readExtensionId,
+        });
+        writeReceipt(
+          {
+            ok: true,
+            command: command.name,
+            requestId,
+            outcome: 'done',
+            data: {
+              ...result,
+              diagnostics: getRedactedHostUpdateDiagnostics(root),
+            },
+          },
+          json,
+        );
+        return 0;
+      }
+    }
     if (command.name === 'status') {
       if (command.operands.length)
         return failure(
@@ -1577,6 +1914,8 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       }
       const root = resolve(outputRoot(), '..');
       const hostDirectory = join(root, 'host');
+      const slotDiskHost = readSlotBundleFingerprint(root);
+      const updaterDiagnostics = getRedactedHostUpdateDiagnostics(root);
       const [
         cliFingerprint,
         bundledHostFingerprint,
@@ -1591,8 +1930,10 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         readFile(join(hostDirectory, 'host-fingerprint.txt'), 'utf8').catch(() => ''),
       ]);
       const diskHostFingerprint =
-        diskHostLiveFingerprint ?? (diskHostStoredFingerprint.trim() || undefined);
-      const diskHostVersion = diskHostVersionRaw.trim() || undefined;
+        slotDiskHost.fingerprint ??
+        diskHostLiveFingerprint ??
+        (diskHostStoredFingerprint.trim() || undefined);
+      const diskHostVersion = slotDiskHost.version ?? (diskHostVersionRaw.trim() || undefined);
       const extension = data.extension as Fields | undefined;
       const handshakeIdentity = isFields(data.extensionHandshakeIdentity)
         ? data.extensionHandshakeIdentity
@@ -1636,6 +1977,11 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           bundledHostFingerprint !== data.buildFingerprint
             ? ['cli_host_build_skew']
             : []),
+          ...(updaterDiagnostics.stagedSlotId &&
+          updaterDiagnostics.stagedSlotId !== updaterDiagnostics.activeSlotId
+            ? ['host_update_staged']
+            : []),
+          ...(updaterDiagnostics.launcherFallback ? ['host_update_fallback'] : []),
         ]),
       ];
       const sanitizedHostData = { ...data };
@@ -1649,15 +1995,17 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
             protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
           },
           diskHost: {
-            present: Boolean(diskHostLiveFingerprint),
+            present: Boolean(slotDiskHost.fingerprint || diskHostLiveFingerprint),
             ...(diskHostVersion ? { version: diskHostVersion } : {}),
             ...(diskHostFingerprint ? { buildFingerprint: diskHostFingerprint } : {}),
+            ...(slotDiskHost.slotId ? { hostSlotId: slotDiskHost.slotId } : {}),
           },
           runningHost: {
             ...(typeof data.version === 'string' ? { version: data.version } : {}),
             ...(typeof data.buildFingerprint === 'string'
               ? { buildFingerprint: data.buildFingerprint }
               : {}),
+            ...(typeof data.hostSlotId === 'string' ? { hostSlotId: data.hostSlotId } : {}),
             ...(typeof data.instanceId === 'string' ? { instanceId: data.instanceId } : {}),
             ...(typeof data.pid === 'number' ? { pid: data.pid } : {}),
             ...(typeof data.port === 'number' ? { port: data.port } : {}),
@@ -1672,6 +2020,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           cliHost: summarizeNegotiation(cliHostNegotiation),
           ...(nativeProtocol ? { native: nativeProtocol } : {}),
         },
+        updater: updaterDiagnostics,
         degradedReasons,
       };
       if (!cliHostNegotiation.ok)

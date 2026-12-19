@@ -30,3 +30,7 @@ export async function withCommandTabReservation<T>(operation: () => Promise<T>):
 export function reserveCommandTab(tabId: number): boolean {
   return commandTabReservation.getStore()?.(tabId) ?? false;
 }
+
+export function getActiveTabReservationCount(): number {
+  return activeTabReservations.size;
+}

@@ -14,6 +14,7 @@ import {
   loadLearnedWorkflows,
   matchLearnedWorkflows,
   resolvePluginRoute,
+  resolveBundledRecipesDirectory,
   serializeSavedRecipe,
   showLearnedWorkflow,
   syncLearnedRouting,
@@ -1271,4 +1272,48 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     });
     expect(() => serializeSavedRecipe(oversized)).toThrow(/256 KiB/i);
   });
+
+  it('prefers the active host slot recipes directory over legacy host/recipes and ignores staged-only slots', () => {
+    const legacyRecipes = path.join(homeDir, 'host', 'recipes');
+    fs.mkdirSync(legacyRecipes, { recursive: true });
+    fs.writeFileSync(path.join(homeDir, 'host', 'host.cjs'), '// legacy host\n');
+    fs.writeFileSync(path.join(homeDir, 'host', 'host-version.txt'), '5.0.0\n');
+    fs.writeFileSync(
+      path.join(legacyRecipes, 'legacy-only.json'),
+      JSON.stringify({ id: 'legacy-only', name: 'Legacy', domains: ['example.com'], steps: [] }),
+    );
+
+    const candidateDist = path.join(homeDir, 'candidate-dist');
+    fs.mkdirSync(path.join(candidateDist, 'recipes'), { recursive: true });
+    fs.writeFileSync(path.join(candidateDist, 'host.cjs'), '// candidate host\n');
+    fs.writeFileSync(
+      path.join(candidateDist, 'recipes', 'candidate-only.json'),
+      JSON.stringify({
+        id: 'candidate-only',
+        name: 'Candidate',
+        domains: ['example.com'],
+        steps: [],
+      }),
+    );
+
+    const staged = stageHostCandidate(homeDir, candidateDist, '5.2.0');
+    expect(staged.staged).toBe(true);
+    const state = readHostUpdaterState(homeDir);
+    // Active slot is the snapshotted legacy host, NOT the staged candidate
+    expect(resolveBundledRecipesDirectory(homeDir)).toBe(
+      path.join(homeDir, 'host', 'versions', state.activeSlotId!, 'recipes'),
+    );
+
+    // Once activated, active slot's recipes directory takes priority over legacy host/recipes
+    writeHostUpdaterState(homeDir, {
+      ...state,
+      phase: 'committed',
+      activeSlotId: staged.slot!.slotId,
+      stagedSlotId: undefined,
+    });
+    expect(resolveBundledRecipesDirectory(homeDir)).toBe(
+      path.join(homeDir, 'host', 'versions', staged.slot!.slotId, 'recipes'),
+    );
+  });
 });
+import { readHostUpdaterState, stageHostCandidate, writeHostUpdaterState } from './host-updater';

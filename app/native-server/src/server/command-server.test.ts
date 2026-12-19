@@ -1155,4 +1155,224 @@ describe('CLI host transport', () => {
     expect(parsed.diffText).toBeUndefined();
     expect(extensionCall).not.toHaveBeenCalled();
   });
+
+  it('reports /v1/updater/idle accurately across tasks, downloads, confirmation windows, and in-flight requests, and enforces /v1/updater/handoff draining', async () => {
+    const isolatedServer = new Server();
+    const isolatedHost = { isConnected: true } as NativeMessagingHost;
+    await isolatedServer.start(0, isolatedHost);
+    const base = `http://127.0.0.1:${isolatedServer.port}`;
+    const headers = {
+      'content-type': 'application/json',
+      'x-browserpaw-token': getBridgeToken(),
+    };
+    const tasksFile = join(TOKEN_DIR, 'tasks.json');
+    const hadTasks = (() => {
+      try {
+        readFileSync(tasksFile);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    const originalTasks = hadTasks ? readFileSync(tasksFile) : undefined;
+
+    try {
+      // 1. Clean idle state
+      rmSync(tasksFile, { force: true });
+      const idle1 = await fetch(`${base}/v1/updater/idle`, { headers });
+      expect(idle1.status).toBe(200);
+      expect(await idle1.json()).toMatchObject({
+        idle: true,
+        reasons: [],
+        details: {
+          inFlightRequests: 0,
+          activeTasks: 0,
+          activeTaskDownloads: 0,
+          confirmationWindowActive: false,
+          extensionConnected: true,
+          draining: false,
+        },
+      });
+
+      // 2. Active task + download in task ledger makes host busy and rejects handoff with 409
+      writeFileSync(
+        tasksFile,
+        JSON.stringify({
+          version: 1,
+          tasks: {
+            'task-1': {
+              id: 'task-1',
+              name: 'Busy task',
+              status: 'active',
+              maxPages: 3,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              pages: [{ tabId: 10, ownership: 'owned', state: 'active' }],
+              pendingCreations: [],
+              downloads: [{ downloadId: 1, state: 'inProgress' }],
+            },
+          },
+        }),
+      );
+      const busySnap = await (await fetch(`${base}/v1/updater/idle`, { headers })).json();
+      expect(busySnap).toMatchObject({
+        idle: false,
+        reasons: expect.arrayContaining([
+          'active_tasks',
+          'active_task_leases',
+          'active_task_downloads',
+        ]),
+      });
+      const busyHandoff = await fetch(`${base}/v1/updater/handoff`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ expectedCurrentPid: process.pid }),
+      });
+      expect(busyHandoff.status).toBe(409);
+      expect(await busyHandoff.json()).toMatchObject({
+        code: 'busy',
+        reasons: expect.arrayContaining(['active_tasks', 'active_task_downloads']),
+      });
+      rmSync(tasksFile, { force: true });
+
+      // 3. Confirmation window blocks handoff until it expires
+      isolatedServer.setConfirmationWindowUntilForTests(Date.now() + 60_000);
+      const confirmSnap = await (await fetch(`${base}/v1/updater/idle`, { headers })).json();
+      expect(confirmSnap).toMatchObject({
+        idle: false,
+        reasons: expect.arrayContaining(['confirmation_window_active']),
+      });
+      isolatedServer.setConfirmationWindowUntilForTests(0);
+
+      // 4. PID mismatch returns 409 pid_mismatch without entering draining mode
+      const pidMismatch = await fetch(`${base}/v1/updater/handoff`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ expectedCurrentPid: process.pid + 999999 }),
+      });
+      expect(pidMismatch.status).toBe(409);
+      expect(await pidMismatch.json()).toMatchObject({ code: 'pid_mismatch' });
+
+      // 5. Idle handoff returns 202, drains new /v1/run requests with 503, and calls exit handler
+      let handoffExited!: () => void;
+      const exitedPromise = new Promise<void>((resolveExit) => {
+        handoffExited = resolveExit;
+      });
+      isolatedServer.setHandoffExitHandler(() => {
+        handoffExited();
+      });
+      const okHandoff = await fetch(`${base}/v1/updater/handoff`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ expectedCurrentPid: process.pid }),
+      });
+      expect(okHandoff.status).toBe(202);
+      expect(await okHandoff.json()).toMatchObject({
+        accepted: true,
+        draining: true,
+        pid: process.pid,
+      });
+      await exitedPromise;
+      expect(isolatedServer.isRunning).toBe(false);
+    } finally {
+      isolatedServer.setConfirmationWindowUntilForTests(0);
+      if (hadTasks && originalTasks) writeFileSync(tasksFile, originalTasks);
+      else rmSync(tasksFile, { force: true });
+      await isolatedServer.stop();
+    }
+  });
+
+  it('rejects a /v1/run request whose body completes after /v1/updater/handoff enters draining mode', async () => {
+    const isolatedServer = new Server();
+    const isolatedHost = { isConnected: true } as NativeMessagingHost;
+    await isolatedServer.start(0, isolatedHost);
+    const token = getBridgeToken();
+    const tasksFile = join(TOKEN_DIR, 'tasks.json');
+    const hadTasks = (() => {
+      try {
+        readFileSync(tasksFile);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    const originalTasks = hadTasks ? readFileSync(tasksFile) : undefined;
+    dispatch.mockClear();
+
+    try {
+      rmSync(tasksFile, { force: true });
+      let handoffExited!: () => void;
+      const exitedPromise = new Promise<void>((resolveExit) => {
+        handoffExited = resolveExit;
+      });
+      isolatedServer.setHandoffExitHandler(() => {
+        handoffExited();
+      });
+
+      const payload = JSON.stringify({ requestId: randomUUID(), argv: ['tabs'] });
+      const splitAt = Math.floor(payload.length / 2);
+      let runSettled = false;
+      let runStatus = 0;
+      let runBody = '';
+      let slowReq!: http.ClientRequest;
+      const runDone = new Promise<void>((resolveRun, rejectRun) => {
+        slowReq = http.request(
+          {
+            host: '127.0.0.1',
+            port: isolatedServer.port,
+            path: '/v1/run',
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'content-length': String(Buffer.byteLength(payload)),
+              'x-browserpaw-token': token,
+            },
+          },
+          (res) => {
+            runStatus = res.statusCode ?? 0;
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+              runBody += chunk;
+            });
+            res.on('end', () => {
+              runSettled = true;
+              resolveRun();
+            });
+          },
+        );
+        slowReq.on('error', rejectRun);
+        slowReq.write(payload.slice(0, splitAt));
+      });
+
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
+      expect(runSettled).toBe(false);
+
+      const originalEval = isolatedServer.evaluateUpdaterIdle.bind(isolatedServer);
+      jest.spyOn(isolatedServer, 'evaluateUpdaterIdle').mockImplementationOnce(async (options) => {
+        // Handoff has now set draining=true; complete the slow /v1/run body before handoff returns 202.
+        slowReq.end(payload.slice(splitAt));
+        await runDone;
+        return await originalEval(options);
+      });
+
+      const handoff = await fetch(`http://127.0.0.1:${isolatedServer.port}/v1/updater/handoff`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-browserpaw-token': token,
+        },
+        body: JSON.stringify({ expectedCurrentPid: process.pid }),
+      });
+
+      expect(runStatus).toBe(503);
+      expect(JSON.parse(runBody)).toMatchObject({ code: 'draining' });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(handoff.status).toBe(202);
+      await exitedPromise;
+    } finally {
+      if (hadTasks && originalTasks) writeFileSync(tasksFile, originalTasks);
+      else rmSync(tasksFile, { force: true });
+      await isolatedServer.stop();
+    }
+  });
 });

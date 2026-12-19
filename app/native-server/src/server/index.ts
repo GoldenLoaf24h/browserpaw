@@ -23,16 +23,24 @@ import {
   dispatchCommand,
   resolveBatchInput,
 } from '../command-dispatch';
-import { commandTabReservation } from '../command-tab-reservation';
+import { commandTabReservation, getActiveTabReservationCount } from '../command-tab-reservation';
 import { captureCliLearning } from '../learning-cli-capture';
 import { tryParseCallResult } from '../browser-tasks';
-import { readTaskLedger, taskLedgerFile } from '../browser-task-ledger';
+import { readTaskLedger, releaseTaskLedgerWriter, taskLedgerFile } from '../browser-task-ledger';
+import fileHandler from '../file-handler';
+import { getActiveManagementOperationCount } from '../management-service';
 import { initializeBridgeToken, isValidBridgeToken, TOKEN_DIR } from './token';
 import {
   applyHostResultPresentation,
   buildUnifiedCapabilityCatalog,
   resolveUnifiedPluginRoute,
 } from '../host-presentation';
+import {
+  HOST_PERSISTENCE_SCHEMA_VERSION,
+  HOST_SLOT_ID_PATTERN,
+  resolveHostBundlePathFromEnv,
+  type HostIdleSnapshot,
+} from '../host-updater';
 
 export { getBridgeToken, isValidBridgeToken } from './token';
 
@@ -50,6 +58,27 @@ class CommandLockError extends Error {
 const EXTENSION_STATUS_TTL_MS = 2000;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const BODY_READ_TIMEOUT_MS = 15_000;
+const CONFIRMATION_WINDOW_MS = 30_000;
+
+function readRuntimeLauncherInfo(): {
+  hostSlotId?: string;
+  launcherVersion?: number;
+  persistenceSchemaVersion: number;
+} {
+  const rawSlotId = process.env.BROWSERPAW_HOST_SLOT_ID;
+  const hostSlotId =
+    typeof rawSlotId === 'string' && HOST_SLOT_ID_PATTERN.test(rawSlotId) ? rawSlotId : undefined;
+  const rawLauncherVersion = Number(process.env.BROWSERPAW_HOST_LAUNCHER_VERSION);
+  const launcherVersion =
+    Number.isInteger(rawLauncherVersion) && rawLauncherVersion >= 1
+      ? rawLauncherVersion
+      : undefined;
+  return {
+    ...(hostSlotId ? { hostSlotId } : {}),
+    ...(launcherVersion !== undefined ? { launcherVersion } : {}),
+    persistenceSchemaVersion: HOST_PERSISTENCE_SCHEMA_VERSION,
+  };
+}
 
 type RequestStage = 'dispatching' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
 type ServerLifecycle = 'stopped' | 'starting' | 'running' | 'stopping';
@@ -143,6 +172,9 @@ export class Server {
   private startAbort?: AbortController;
   private discoveryOwned = false;
   private restarting = false;
+  private draining = false;
+  private confirmationWindowUntil = 0;
+  private handoffExitHandler?: () => Promise<void> | void;
   private buildFingerprint?: string;
   private extensionStatus?: ExtensionStatusProbe;
   private readonly requests = new Map<string, RequestState>();
@@ -195,6 +227,14 @@ export class Server {
   setNativeHost(host: NativeMessagingHost) {
     if (this.host !== host) this.invalidateExtensionStatus();
     this.host = host;
+  }
+
+  setHandoffExitHandler(handler?: () => Promise<void> | void): void {
+    this.handoffExitHandler = handler;
+  }
+
+  setConfirmationWindowUntilForTests(untilMs: number): void {
+    this.confirmationWindowUntil = untilMs;
   }
 
   async start(port: number, host: NativeMessagingHost): Promise<void> {
@@ -258,6 +298,7 @@ export class Server {
         return;
       }
       const temporary = this.discoveryPath + '.' + process.pid + '.' + randomUUID() + '.tmp';
+      const launcherInfo = readRuntimeLauncherInfo();
       try {
         await writeFile(
           temporary,
@@ -271,6 +312,11 @@ export class Server {
             service: 'browserpaw-native-host',
             instanceId: this.instanceId,
             ...(this.buildFingerprint ? { buildFingerprint: this.buildFingerprint } : {}),
+            ...(launcherInfo.hostSlotId ? { hostSlotId: launcherInfo.hostSlotId } : {}),
+            ...(launcherInfo.launcherVersion !== undefined
+              ? { launcherVersion: launcherInfo.launcherVersion }
+              : {}),
+            persistenceSchemaVersion: launcherInfo.persistenceSchemaVersion,
           }),
           { flag: 'wx', mode: 0o600 },
         );
@@ -317,6 +363,7 @@ export class Server {
     } finally {
       if (this.stopping === run) this.stopping = undefined;
       this.restarting = false;
+      this.draining = false;
     }
   }
 
@@ -442,8 +489,10 @@ export class Server {
   }
 
   private async computeBuildFingerprint(): Promise<string | undefined> {
+    const envBundle = resolveHostBundlePathFromEnv();
     const entry = process.argv[1];
     const candidates = [
+      ...(envBundle ? [envBundle] : []),
       ...(entry && (basename(entry) === 'host.cjs' || basename(entry) === 'index.ts')
         ? [entry]
         : []),
@@ -460,6 +509,141 @@ export class Server {
     return undefined;
   }
 
+  private observeConfirmationWindow(result: unknown): void {
+    if (!result || typeof result !== 'object') return;
+    const content = (result as { content?: unknown }).content;
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue;
+      const text = (block as { text?: unknown }).text;
+      if (typeof text !== 'string') continue;
+      if (text.includes('confirmation_required') || text.includes('CONFIRMATION_TRAP')) {
+        this.confirmationWindowUntil = Date.now() + CONFIRMATION_WINDOW_MS;
+        return;
+      }
+    }
+  }
+
+  async evaluateUpdaterIdle(options: { ignoreDraining?: boolean } = {}): Promise<HostIdleSnapshot> {
+    const reasons: string[] = [];
+    const inFlightRequests = this.requests.size;
+    const commandLocks = this.context.size;
+    const pendingNativeRequests =
+      typeof this.host?.getPendingRequestCount === 'function'
+        ? this.host.getPendingRequestCount()
+        : 0;
+    const activeTabReservations = getActiveTabReservationCount();
+    const activeManagementOps = getActiveManagementOperationCount();
+    const fileLeaseStatus =
+      typeof this.host?.getActiveFileLeaseStatus === 'function'
+        ? this.host.getActiveFileLeaseStatus()
+        : fileHandler.getActiveLeaseStatus();
+    const activeFileLeases = fileLeaseStatus.count;
+    const extensionConnected = this.host?.isConnected === true;
+    const draining = this.draining;
+    const restarting = this.restarting;
+
+    let activeTasks = 0;
+    let activeTaskLeases = 0;
+    let pendingPageCreations = 0;
+    let activeTaskDownloads = 0;
+    let pendingTaskConfirmation = false;
+    let ledgerUncertain = false;
+    try {
+      const { ledger } = await readTaskLedger(taskLedgerFile(), {
+        quarantineCorrupt: false,
+      });
+      for (const task of Object.values(ledger.tasks)) {
+        if (task.status === 'active') activeTasks += 1;
+        pendingPageCreations += task.pendingCreations.length;
+        if (task.pendingCreations.length > 0) pendingTaskConfirmation = true;
+        for (const page of task.pages) {
+          if (
+            page.ownership === 'owned' &&
+            (page.state === 'active' || page.navigationPending === true || Boolean(page.recovery))
+          ) {
+            activeTaskLeases += 1;
+          }
+          if (page.navigationPending === true || Boolean(page.recovery)) {
+            pendingTaskConfirmation = true;
+          }
+        }
+        if (Array.isArray(task.downloads)) {
+          for (const item of task.downloads) {
+            if (item.state === 'inProgress' || item.state === 'unknown') {
+              activeTaskDownloads += 1;
+            }
+          }
+        }
+      }
+    } catch {
+      ledgerUncertain = true;
+    }
+
+    const confirmationWindowActive =
+      Date.now() < this.confirmationWindowUntil || pendingTaskConfirmation;
+
+    if (restarting) reasons.push('restarting');
+    if (draining && !options.ignoreDraining) reasons.push('draining');
+    if (!extensionConnected) reasons.push('extension_disconnected');
+    if (inFlightRequests > 0) reasons.push('in_flight_requests');
+    if (commandLocks > 0) reasons.push('command_locks_active');
+    if (pendingNativeRequests > 0) reasons.push('pending_native_requests');
+    if (activeTabReservations > 0) reasons.push('active_tab_reservations');
+    if (activeManagementOps > 0) reasons.push('active_management_operations');
+    if (fileLeaseStatus.uncertain) reasons.push('file_leases_uncertain');
+    else if (activeFileLeases > 0) reasons.push('active_file_leases');
+    if (ledgerUncertain) reasons.push('task_ledger_uncertain');
+    if (activeTasks > 0) reasons.push('active_tasks');
+    if (activeTaskLeases > 0) reasons.push('active_task_leases');
+    if (pendingPageCreations > 0) reasons.push('pending_page_creations');
+    if (activeTaskDownloads > 0) reasons.push('active_task_downloads');
+    if (confirmationWindowActive) reasons.push('confirmation_window_active');
+
+    const launcherInfo = readRuntimeLauncherInfo();
+    return {
+      idle: reasons.length === 0,
+      reasons,
+      details: {
+        inFlightRequests,
+        pendingNativeRequests,
+        activeTabReservations,
+        activeManagementOps,
+        activeFileLeases,
+        activeTasks,
+        activeTaskLeases,
+        pendingPageCreations,
+        activeTaskDownloads,
+        confirmationWindowActive,
+        extensionConnected,
+        draining,
+        restarting,
+        pid: process.pid,
+        instanceId: this.instanceId,
+        version: CURRENT_VERSION,
+        ...(this.buildFingerprint ? { buildFingerprint: this.buildFingerprint } : {}),
+        ...(launcherInfo.hostSlotId ? { hostSlotId: launcherInfo.hostSlotId } : {}),
+      },
+    };
+  }
+
+  private async performHandoffShutdown(): Promise<void> {
+    try {
+      await this.stop();
+    } catch {
+      // Best-effort stop during graceful handoff.
+    } finally {
+      releaseTaskLedgerWriter();
+    }
+    if (this.handoffExitHandler) {
+      await this.handoffExitHandler();
+      return;
+    }
+    if (process.env.NODE_ENV !== 'test') {
+      process.exit(0);
+    }
+  }
+
   private async dispatch(request: IncomingMessage, reply: ServerResponse) {
     const host = request.headers.host;
     const port = this.port;
@@ -470,6 +654,7 @@ export class Server {
       const fetchSite = request.headers['sec-fetch-site'];
       if (fetchSite !== undefined && (Array.isArray(fetchSite) || fetchSite !== 'none'))
         return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
+      const launcherInfo = readRuntimeLauncherInfo();
       return send(reply, 200, {
         status: 'ok',
         service: 'browserpaw-native-host',
@@ -479,6 +664,11 @@ export class Server {
         capabilities: [...HOST_CLI_CAPABILITIES],
         instanceId: this.instanceId,
         pid: process.pid,
+        ...(launcherInfo.hostSlotId ? { hostSlotId: launcherInfo.hostSlotId } : {}),
+        ...(launcherInfo.launcherVersion !== undefined
+          ? { launcherVersion: launcherInfo.launcherVersion }
+          : {}),
+        persistenceSchemaVersion: launcherInfo.persistenceSchemaVersion,
       });
     }
     const token = request.headers['x-browserpaw-token'];
@@ -530,6 +720,7 @@ export class Server {
         typeof statusHost?.getExtensionIdentity === 'function'
           ? statusHost.getExtensionIdentity()
           : null;
+      const launcherInfo = readRuntimeLauncherInfo();
       return send(reply, 200, {
         protocol: 1,
         protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
@@ -538,6 +729,11 @@ export class Server {
         service: 'browserpaw-native-host',
         instanceId: this.instanceId,
         ...(this.buildFingerprint ? { buildFingerprint: this.buildFingerprint } : {}),
+        ...(launcherInfo.hostSlotId ? { hostSlotId: launcherInfo.hostSlotId } : {}),
+        ...(launcherInfo.launcherVersion !== undefined
+          ? { launcherVersion: launcherInfo.launcherVersion }
+          : {}),
+        persistenceSchemaVersion: launcherInfo.persistenceSchemaVersion,
         connected,
         pid: process.pid,
         port: this.port,
@@ -561,6 +757,10 @@ export class Server {
           hostBuildFingerprint: this.buildFingerprint,
         }),
       );
+    }
+    if (request.method === 'GET' && request.url === '/v1/updater/idle') {
+      const snapshot = await this.evaluateUpdaterIdle();
+      return send(reply, 200, snapshot);
     }
     const requestMatch =
       request.method === 'GET'
@@ -587,6 +787,11 @@ export class Server {
           code: 'restarting',
           message: 'Native host is already restarting.',
         });
+      if (this.draining)
+        return send(reply, 409, {
+          code: 'draining',
+          message: 'Native host is draining for an update handoff.',
+        });
       if (this.requests.size)
         return send(reply, 409, { message: 'Browser commands are in flight.' });
       const host = this.host;
@@ -604,6 +809,66 @@ export class Server {
           });
       });
       return send(reply, 202, { reloadRequested: true });
+    }
+    if (request.url === '/v1/updater/handoff') {
+      if (this.restarting) {
+        return send(reply, 409, {
+          code: 'restarting',
+          reasons: ['restarting'],
+          message: 'Native host is already restarting.',
+        });
+      }
+      if (this.draining) {
+        return send(reply, 409, {
+          code: 'draining',
+          reasons: ['draining'],
+          message: 'Native host is already draining for an update handoff.',
+        });
+      }
+      const body = await readJsonBody(request);
+      if (this.restarting) {
+        return send(reply, 409, {
+          code: 'restarting',
+          reasons: ['restarting'],
+          message: 'Native host is already restarting.',
+        });
+      }
+      if (this.draining) {
+        return send(reply, 409, {
+          code: 'draining',
+          reasons: ['draining'],
+          message: 'Native host is already draining for an update handoff.',
+        });
+      }
+      const expectedPid = body.expectedCurrentPid;
+      if (expectedPid !== undefined && expectedPid !== process.pid) {
+        return send(reply, 409, {
+          code: 'pid_mismatch',
+          reasons: ['pid_mismatch'],
+          message: 'Expected host PID does not match the running Native Host.',
+        });
+      }
+      this.draining = true;
+      const snapshot = await this.evaluateUpdaterIdle({ ignoreDraining: true });
+      if (!snapshot.idle || this.restarting || this.requests.size > 0 || this.context.size > 0) {
+        this.draining = false;
+        const reasons = snapshot.reasons.length ? snapshot.reasons : ['host_busy'];
+        return send(reply, 409, {
+          code: 'busy',
+          reasons,
+          details: snapshot.details,
+          message: 'Native host is not idle for update handoff.',
+        });
+      }
+      reply.once('finish', () => {
+        void this.performHandoffShutdown();
+      });
+      return send(reply, 202, {
+        accepted: true,
+        draining: true,
+        pid: process.pid,
+        instanceId: this.instanceId,
+      });
     }
     if (request.url === '/v1/route') {
       const body = await readJsonBody(request);
@@ -633,6 +898,11 @@ export class Server {
         code: 'restarting',
         message: 'Native host is restarting.',
       });
+    if (request.url === '/v1/run' && this.draining)
+      return send(reply, 503, {
+        code: 'draining',
+        message: 'Native host is draining for an update handoff.',
+      });
     const { requestId, argv, input } = await readJsonBody(request);
     if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId))
       throw new CommandError('Expected a valid request ID.');
@@ -646,6 +916,16 @@ export class Server {
       state?.controller.abort();
       return send(reply, 200, { cancelled: Boolean(state) });
     }
+    if (this.restarting)
+      return send(reply, 503, {
+        code: 'restarting',
+        message: 'Native host is restarting.',
+      });
+    if (this.draining)
+      return send(reply, 503, {
+        code: 'draining',
+        message: 'Native host is draining for an update handoff.',
+      });
     if (!Array.isArray(argv) || !argv.length || argv.some((part) => typeof part !== 'string'))
       throw new CommandError('Expected a CLI argument array.');
     let command;
@@ -743,6 +1023,7 @@ export class Server {
         ),
       );
       const presented = applyHostResultPresentation(result, command);
+      this.observeConfirmationWindow(presented);
       requestState.stage = 'completed';
       requestState.stageStartedAt = Date.now();
       requestState.stages.push({ stage: 'completed', at: requestState.stageStartedAt });

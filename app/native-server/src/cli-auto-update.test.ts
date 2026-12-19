@@ -21,18 +21,25 @@ import {
 } from 'chrome-mcp-shared';
 import {
   checkForCliUpdate,
+  checkRemoteReleaseForHost,
   downloadTarballBytes,
   ensureOnDemandCliUpdate,
   extractVerifiedPackageTgz,
   maybeDelegateToManagedCli,
   resolveActiveManagedCli,
+  stageRemoteReleaseForHost,
 } from './cli-update';
 import { createBrowserServices } from './browser-services';
 import * as browserDispatch from './browser-dispatch';
 import type { SkillDefinition } from './browser-skills';
 import { tryParseCallResult } from './browser-tasks';
 import { dispatchCommand } from './command-dispatch';
-import { findLearnedWorkflows } from './learned-recipes';
+import {
+  readHostUpdaterState,
+  writeHostUpdaterState,
+  installHostLauncherFiles,
+} from './host-updater';
+import { findLearnedWorkflows, resolveBundledRecipesDirectory } from './learned-recipes';
 import { createDomExtractionStep, DOM_EXTRACTION_OUTPUT_SCHEMA } from './skill-read-program';
 
 function renameWithRetry(source: string, destination: string, attempts = 40): void {
@@ -109,7 +116,12 @@ function buildTgz(
   return { tgz, integrity };
 }
 
-function buildFakeReleaseTgz(version: string, markerFile?: string, recipe?: SkillDefinition) {
+function buildFakeReleaseTgz(
+  version: string,
+  markerFile?: string,
+  recipe?: SkillDefinition,
+  extraPkgFields?: Record<string, unknown>,
+) {
   const cliScript = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -126,6 +138,7 @@ else console.log(JSON.stringify({ ok: true, ...payload }));
         version,
         repository: { type: 'git', url: `git+${GITHUB_REPO_URL}.git` },
         bin: { browserpaw: './dist/v5/cli.cjs' },
+        ...(extraPkgFields ?? {}),
       }),
     },
     { name: 'package/dist/v5/cli.cjs', content: cliScript },
@@ -238,7 +251,7 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     expect(streamAborted || chunksSent < 64).toBe(true);
   });
 
-  it('installs a verified release on-demand, syncs host/skill, delegates actual commands even offline, and never downgrades newer local builds', async () => {
+  it('installs a verified release on-demand, stages host side-by-side without overwriting the running host, delegates commands offline, and never downgrades newer local builds', async () => {
     const invocationRecord = join(homeDir, 'delegated-run.json');
     const releaseV1 = buildFakeReleaseTgz('5000.1.0', invocationRecord);
     const releaseV2 = buildFakeReleaseTgz('5000.2.0', invocationRecord);
@@ -300,17 +313,24 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
       }),
     );
 
-    // 1. On-demand update installs 5000.1.0, syncs host + recipes + managed skill
+    // 1. On-demand update installs 5000.1.0 managed CLI and stages host candidate side-by-side
     const first = await ensureOnDemandCliUpdate({ currentVersion: '5.0.0' });
     expect(first).toMatchObject({ activeVersion: '5000.1.0', updated: true });
     expect(metadataRequests).toBe(1);
-    expect(readFileSync(join(homeDir, 'host', 'host.cjs'), 'utf8')).toContain('host 5000.1.0');
-    expect(readFileSync(join(homeDir, 'host', 'host-version.txt'), 'utf8').trim()).toBe('5000.1.0');
-    expect(existsSync(join(homeDir, 'host', 'recipes', 'demo-recipe.json'))).toBe(true);
+    expect(readFileSync(join(homeDir, 'host', 'host.cjs'), 'utf8')).toContain('old host 5.0.0');
+    expect(readFileSync(join(homeDir, 'host', 'host-version.txt'), 'utf8').trim()).toBe('5.0.0');
+    expect(existsSync(join(homeDir, 'host', 'recipes', 'demo-recipe.json'))).toBe(false);
     expect(JSON.parse(readFileSync(join(homeDir, 'installation.json'), 'utf8')).version).toBe(
-      '5000.1.0',
+      '5.0.0',
     );
-    expect(readFileSync(join(skillDir, 'SKILL.md'), 'utf8')).toContain('BrowserPaw 5000.1.0');
+    expect(readFileSync(join(skillDir, 'SKILL.md'), 'utf8')).toContain('# Old');
+    const updaterState = readHostUpdaterState(homeDir);
+    expect(updaterState.phase).toBe('staged');
+    expect(updaterState.activeSlotId).toMatch(/^5\.0\.0-[a-f0-9]{16}$/);
+    expect(updaterState.stagedSlotId).toMatch(/^5000\.1\.0-[a-f0-9]{16}$/);
+    const stagedDir = join(homeDir, 'host', 'versions', updaterState.stagedSlotId!);
+    expect(readFileSync(join(stagedDir, 'host.cjs'), 'utf8')).toContain('host 5000.1.0');
+    expect(existsSync(join(stagedDir, 'recipes', 'demo-recipe.json'))).toBe(true);
 
     // 2. Within 24h throttle, second check performs 0 network requests
     const second = await ensureOnDemandCliUpdate({ currentVersion: '5.0.0' });
@@ -328,6 +348,8 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
       args: ['recipe', 'list', '--json'],
       delegated: true,
     });
+    // Local host lifecycle commands never delegate to a managed CLI so recovery remains local
+    expect(await maybeDelegateToManagedCli(['host', 'status', '--json'])).toBeUndefined();
 
     // 4. Newer local/dev CLI never downgrades to an older managed install
     expect(resolveActiveManagedCli(homeDir, '5000.9.0')).toBeUndefined();
@@ -363,7 +385,7 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     expect(resolveActiveManagedCli(homeDir, '5.0.0')?.version).toBe('5000.1.0');
   });
 
-  it('delivers a bundled recipe to an existing plugin and extension through a CLI-only update', async () => {
+  it('stages a bundled recipe side-by-side until the host slot is activated, then serves it without touching existing plugin or extension files', async () => {
     const oldVersion = '5.0.0';
     const recipe: SkillDefinition = {
       id: 'registry-example-reader',
@@ -453,12 +475,27 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
       activeVersion: CURRENT_VERSION,
       updated: true,
     });
-    expect(find()).toEqual([expect.objectContaining({ id: recipe.id, status: 'bundled' })]);
+    // Staged candidate recipes must NOT take effect before activation
+    expect(find()).toEqual([]);
+    const stagedState = readHostUpdaterState(homeDir);
+    expect(stagedState.phase).toBe('staged');
+    expect(stagedState.stagedSlotId).toMatch(
+      new RegExp(`^${CURRENT_VERSION.replace(/\./g, '\\.')}-`),
+    );
     expect(JSON.parse(readFileSync(installation, 'utf8'))).toMatchObject({
-      hostVersion: CURRENT_VERSION,
+      version: oldVersion,
       skillMode: 'disabled',
       skillPaths: [],
     });
+
+    // Activate the staged slot pointer; bundled recipes now resolve from the active slot
+    writeHostUpdaterState(homeDir, {
+      ...stagedState,
+      phase: 'committed',
+      activeSlotId: stagedState.stagedSlotId,
+      stagedSlotId: undefined,
+    });
+    expect(find()).toEqual([expect.objectContaining({ id: recipe.id, status: 'bundled' })]);
 
     // Keep the same extension transport and a pre-existing user tab throughout validation.
     const userTab = { tabId: 1, url: 'https://example.com/saved', documentId: 'user-doc' };
@@ -497,7 +534,11 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
       }
       throw new Error('Unexpected extension call: ' + name);
     };
-    const service = createBrowserServices(call, homeDir, join(homeDir, 'host', 'recipes'));
+    const activeRecipesDir = resolveBundledRecipesDirectory(homeDir);
+    expect(activeRecipesDir).toBe(
+      join(homeDir, 'host', 'versions', stagedState.stagedSlotId!, 'recipes'),
+    );
+    const service = createBrowserServices(call, homeDir, activeRecipesDir);
     jest
       .spyOn(browserDispatch, 'handleBrowserCall')
       .mockImplementation((name, args, owner, signal) =>
@@ -965,5 +1006,231 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     expect(await maybeDelegateToManagedCli(['recipe', 'list'])).toBeUndefined();
     expect(existsSync(invocationRecord)).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects packages whose os or cpu constraints do not match this machine', async () => {
+    const wrongOs = buildFakeReleaseTgz('5000.8.0', undefined, undefined, {
+      os: [process.platform === 'win32' ? 'darwin' : 'win32'],
+    });
+    const wrongCpu = buildFakeReleaseTgz('5000.9.0', undefined, undefined, {
+      cpu: [process.arch === 'x64' ? 'arm64' : 'x64'],
+    });
+    let current = { version: '5000.8.0', ...wrongOs };
+    const registry = await startHttpServer((req, res) => {
+      if (req.url === '/browserpaw/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            name: 'browserpaw',
+            version: current.version,
+            repository: { url: `git+${GITHUB_REPO_URL}.git` },
+            dist: {
+              tarball: `${registry.url}/browserpaw-${current.version}.tgz`,
+              integrity: current.integrity,
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/gzip' });
+      res.end(current.tgz);
+    });
+    servers.push(registry.server);
+    process.env.BROWSERPAW_UPDATE_REGISTRY_URL = `${registry.url}/browserpaw/latest`;
+
+    const osResult = await ensureOnDemandCliUpdate({ currentVersion: '5.0.0' });
+    expect(osResult.updated).toBe(false);
+    expect(resolveActiveManagedCli(homeDir, '5.0.0')).toBeUndefined();
+
+    rmSync(join(homeDir, 'cli-update.json'), { force: true });
+    current = { version: '5000.9.0', ...wrongCpu };
+    const cpuResult = await ensureOnDemandCliUpdate({ currentVersion: '5.0.0' });
+    expect(cpuResult.updated).toBe(false);
+    expect(resolveActiveManagedCli(homeDir, '5.0.0')).toBeUndefined();
+  });
+
+  it('protects active, previous, and running managed versions during pruning and skips network checks on common commands', async () => {
+    const r1 = buildFakeReleaseTgz('5000.1.0');
+    const r2 = buildFakeReleaseTgz('5000.2.0');
+    const r3 = buildFakeReleaseTgz('5000.3.0');
+    const releases = new Map([
+      ['5000.1.0', r1],
+      ['5000.2.0', r2],
+      ['5000.3.0', r3],
+    ]);
+    let latestVersion = '5000.1.0';
+    let metadataCalls = 0;
+    const registry = await startHttpServer((req, res) => {
+      if (req.url === '/browserpaw/latest') {
+        metadataCalls += 1;
+        const rel = releases.get(latestVersion)!;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            name: 'browserpaw',
+            version: latestVersion,
+            repository: { url: `git+${GITHUB_REPO_URL}.git` },
+            dist: {
+              tarball: `${registry.url}/pkg-${latestVersion}.tgz`,
+              integrity: rel.integrity,
+            },
+          }),
+        );
+        return;
+      }
+      const version = req.url?.replace('/pkg-', '').replace('.tgz', '') ?? '';
+      const rel = releases.get(version);
+      if (!rel) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/gzip' });
+      res.end(rel.tgz);
+    });
+    servers.push(registry.server);
+    process.env.BROWSERPAW_UPDATE_REGISTRY_URL = `${registry.url}/browserpaw/latest`;
+
+    // Common browser commands do not hit the registry synchronously
+    await maybeDelegateToManagedCli(['tabs', '--json']);
+    await maybeDelegateToManagedCli(['observe', '--json']);
+    expect(metadataCalls).toBe(0);
+
+    // Stage 5000.1.0 and mark it as active, then stage 5000.2.0 as previous, then 5000.3.0 as staged
+    const stage1 = await stageRemoteReleaseForHost(homeDir, { currentVersion: '5.0.0' });
+    expect(stage1.staged).toBe(true);
+    const stateAfter1 = readHostUpdaterState(homeDir);
+    const slot1 = stateAfter1.stagedSlotId!;
+    writeHostUpdaterState(homeDir, {
+      ...stateAfter1,
+      activeSlotId: slot1,
+      stagedSlotId: undefined,
+    });
+
+    latestVersion = '5000.2.0';
+    const stage2 = await stageRemoteReleaseForHost(homeDir, { currentVersion: '5000.1.0' });
+    expect(stage2.staged).toBe(true);
+    const stateAfter2 = readHostUpdaterState(homeDir);
+    const slot2 = stateAfter2.stagedSlotId!;
+    writeHostUpdaterState(homeDir, {
+      ...stateAfter2,
+      previousSlotId: slot1,
+      activeSlotId: slot2,
+      stagedSlotId: undefined,
+    });
+
+    latestVersion = '5000.3.0';
+    const stage3 = await stageRemoteReleaseForHost(homeDir, { currentVersion: '5000.2.0' });
+    expect(stage3.staged).toBe(true);
+
+    // All three protected versions (previous 5000.1.0, active 5000.2.0, staged 5000.3.0) remain intact
+    expect(existsSync(join(homeDir, 'cli-versions', '5000.1.0'))).toBe(true);
+    expect(existsSync(join(homeDir, 'cli-versions', '5000.2.0'))).toBe(true);
+    expect(existsSync(join(homeDir, 'cli-versions', '5000.3.0'))).toBe(true);
+
+    // Offline / disabled remote check semantics
+    process.env.BROWSERPAW_NO_UPDATE_CHECK = '1';
+    expect(await checkRemoteReleaseForHost(homeDir, '5.0.0')).toMatchObject({
+      checked: false,
+      disabled: true,
+      reason: 'updates_disabled',
+    });
+    delete process.env.BROWSERPAW_NO_UPDATE_CHECK;
+    await new Promise<void>((resolve) => registry.server.close(() => resolve()));
+    servers = servers.filter((s) => s !== registry.server);
+    expect(await checkRemoteReleaseForHost(homeDir, '5.0.0')).toMatchObject({
+      checked: false,
+      offline: true,
+      reason: 'registry_unavailable',
+    });
+  });
+
+  it('only triggers host activation during on-demand update when explicit pilot auto-activate is enabled', async () => {
+    const rel = buildFakeReleaseTgz('5000.4.0');
+    const registry = await startHttpServer((req, res) => {
+      if (req.url === '/browserpaw/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            name: 'browserpaw',
+            version: '5000.4.0',
+            repository: { url: `git+${GITHUB_REPO_URL}.git` },
+            dist: { tarball: `${registry.url}/pkg.tgz`, integrity: rel.integrity },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/gzip' });
+      res.end(rel.tgz);
+    });
+    servers.push(registry.server);
+    process.env.BROWSERPAW_UPDATE_REGISTRY_URL = `${registry.url}/browserpaw/latest`;
+
+    const token = 'd'.repeat(64);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    installHostLauncherFiles(homeDir);
+    let idleChecks = 0;
+    const fakeHost = await startHttpServer((req, res) => {
+      if (req.url === '/ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            service: 'browserpaw-native-host',
+            version: CURRENT_VERSION,
+            protocol: 1,
+            protocolRange: { min: 1, max: 1 },
+            capabilities: ['cli.run.v1', 'cli.host_staged_update.v1'],
+            instanceId: 'pilot-inst-1',
+            pid: process.pid,
+          }),
+        );
+        return;
+      }
+      if (req.url === '/v1/status?fresh=1') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            connected: true,
+            version: CURRENT_VERSION,
+            extension: { manifestVersion: CURRENT_VERSION },
+          }),
+        );
+        return;
+      }
+      if (req.url === '/v1/updater/idle') {
+        idleChecks += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ idle: false, reasons: ['active_tasks'], details: {} }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({
+        port: fakeHost.port,
+        pid: process.pid,
+        instanceId: 'pilot-inst-1',
+        version: CURRENT_VERSION,
+      }),
+    );
+
+    // Default (pilot disabled): stages only, zero activation idle checks
+    delete process.env.BROWSERPAW_HOST_AUTO_ACTIVATE_PILOT;
+    await ensureOnDemandCliUpdate({ currentVersion: '5.0.0' });
+    expect(idleChecks).toBe(0);
+
+    // Explicit pilot enabled: attempts activation (and defers because host reports busy)
+    rmSync(join(homeDir, 'cli-update.json'), { force: true });
+    rmSync(join(homeDir, 'cli-versions'), { recursive: true, force: true });
+    process.env.BROWSERPAW_HOST_AUTO_ACTIVATE_PILOT = '1';
+    try {
+      await ensureOnDemandCliUpdate({ currentVersion: '5.0.0' });
+      expect(idleChecks).toBeGreaterThan(0);
+      expect(readHostUpdaterState(homeDir).lastAttempt?.reason).toContain('deferred_busy');
+    } finally {
+      delete process.env.BROWSERPAW_HOST_AUTO_ACTIVATE_PILOT;
+    }
   });
 });

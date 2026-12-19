@@ -14,8 +14,16 @@ import {
 import { dirname, join, resolve, sep } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { CURRENT_VERSION, GITHUB_REPO_URL, isNewerVersion } from 'chrome-mcp-shared';
-import { syncInstalledHostFromDist } from './cli-setup';
 import { browserPawHome } from './learned-recipes';
+import {
+  activateStagedHost,
+  getProtectedManagedVersions,
+  getRedactedHostUpdateDiagnostics,
+  isPilotAutoActivateEnabled,
+  stageHostCandidate,
+  type HostStageResult,
+  type RedactedHostUpdateDiagnostics,
+} from './host-updater';
 import {
   acquireLock,
   assertNoLinks,
@@ -308,6 +316,19 @@ function assertNoSymlinksInTree(rootDir: string): void {
   }
 }
 
+function isMatchingPlatformConstraint(entries: unknown, currentValue: string): boolean {
+  if (!Array.isArray(entries) || entries.length === 0) return true;
+  const normalized = entries.filter((entry): entry is string => typeof entry === 'string');
+  if (normalized.length === 0) return true;
+  const positives = normalized.filter((entry) => !entry.startsWith('!'));
+  const negatives = normalized
+    .filter((entry) => entry.startsWith('!'))
+    .map((entry) => entry.slice(1));
+  if (negatives.includes(currentValue)) return false;
+  if (positives.length > 0 && !positives.includes(currentValue)) return false;
+  return true;
+}
+
 function verifyExtractedRelease(packageDir: string, expectedVersion: string): ManagedCliInstall {
   assertNoLinks(packageDir);
   assertNoSymlinksInTree(packageDir);
@@ -319,6 +340,8 @@ function verifyExtractedRelease(packageDir: string, expectedVersion: string): Ma
     version?: unknown;
     repository?: { url?: unknown };
     bin?: Record<string, unknown>;
+    os?: unknown;
+    cpu?: unknown;
   };
   if (pkg.name !== 'browserpaw') throw new Error('Extracted package name mismatch');
   if (pkg.version !== expectedVersion) throw new Error('Extracted package version mismatch');
@@ -327,6 +350,12 @@ function verifyExtractedRelease(packageDir: string, expectedVersion: string): Ma
   }
   if (pkg.bin?.browserpaw !== './dist/v5/cli.cjs') {
     throw new Error('Extracted package bin entry mismatch');
+  }
+  if (!isMatchingPlatformConstraint(pkg.os, process.platform)) {
+    throw new Error(`Extracted package does not support platform: ${process.platform}`);
+  }
+  if (!isMatchingPlatformConstraint(pkg.cpu, process.arch)) {
+    throw new Error(`Extracted package does not support architecture: ${process.arch}`);
   }
 
   const distDir = join(packageDir, 'dist', 'v5');
@@ -523,7 +552,7 @@ function pruneOldManagedVersions(root: string, keepVersion: string): void {
       if (left === right) return 0;
       return isNewerVersion(left, right) ? -1 : 1;
     });
-  const keep = new Set<string>([keepVersion]);
+  const keep = new Set<string>([keepVersion, ...getProtectedManagedVersions(root)]);
   for (const version of installed) {
     if (keep.size >= 2) break;
     keep.add(version);
@@ -541,7 +570,8 @@ function pruneOldManagedVersions(root: string, keepVersion: string): void {
 async function installManagedRelease(
   homeDir: string,
   manifest: Required<RegistryManifest>,
-): Promise<ManagedCliInstall> {
+  options: { forceStage?: boolean; requireStage?: boolean } = {},
+): Promise<{ installed: ManagedCliInstall; stageResult?: HostStageResult }> {
   const root = versionsRoot(homeDir);
   ensureDirectory(root);
   const staging = join(root, `.staging-${randomUUID()}`);
@@ -576,18 +606,169 @@ async function installManagedRelease(
       throw error;
     }
     const installed = verifyExtractedRelease(target, manifest.version);
-    pruneOldManagedVersions(homeDir, manifest.version);
+    let stageResult: HostStageResult | undefined;
     try {
-      syncInstalledHostFromDist(homeDir, installed.distDir, installed.version);
-    } catch {
-      // Non-fatal: host will re-sync on next setup or command.
+      stageResult = stageHostCandidate(homeDir, installed.distDir, installed.version, {
+        source: 'npm-registry',
+        force: options.forceStage === true,
+      });
+    } catch (error) {
+      if (options.requireStage) throw error;
+      // Non-fatal: host staging can be retried explicitly via browserpaw host stage.
     }
-    return installed;
+    pruneOldManagedVersions(homeDir, manifest.version);
+    return { installed, stageResult };
   } finally {
     rmSync(staging, { recursive: true, force: true });
     if (removeBackup) {
       rmSync(backup, { recursive: true, force: true });
     }
+  }
+}
+
+export interface RemoteHostCheckResult {
+  checked: boolean;
+  disabled?: boolean;
+  offline?: boolean;
+  currentVersion: string;
+  latestVersion?: string;
+  updateAvailable: boolean;
+  reason?: string;
+  diagnostics: RedactedHostUpdateDiagnostics;
+}
+
+export async function checkRemoteReleaseForHost(
+  homeDir = browserPawHome(),
+  currentVersion = CURRENT_VERSION,
+): Promise<RemoteHostCheckResult> {
+  const diagnostics = getRedactedHostUpdateDiagnostics(homeDir);
+  if (
+    process.env.BROWSERPAW_NO_UPDATE_CHECK === '1' ||
+    process.env.BROWSERPAW_NO_AUTO_UPDATE === '1'
+  ) {
+    return {
+      checked: false,
+      disabled: true,
+      currentVersion,
+      updateAvailable: false,
+      reason: 'updates_disabled',
+      diagnostics,
+    };
+  }
+  const manifest = await fetchRegistryManifest();
+  if (!manifest) {
+    return {
+      checked: false,
+      offline: true,
+      currentVersion,
+      updateAvailable: false,
+      reason: 'registry_unavailable',
+      diagnostics,
+    };
+  }
+  const updateAvailable = isNewerVersion(manifest.version, currentVersion);
+  return {
+    checked: true,
+    currentVersion,
+    latestVersion: manifest.version,
+    updateAvailable,
+    diagnostics,
+  };
+}
+
+export interface RemoteHostStageResult {
+  staged: boolean;
+  disabled?: boolean;
+  offline?: boolean;
+  upToDate?: boolean;
+  suppressed?: boolean;
+  latestVersion?: string;
+  stage?: HostStageResult;
+  reason?: string;
+  diagnostics: RedactedHostUpdateDiagnostics;
+}
+
+export async function stageRemoteReleaseForHost(
+  homeDir = browserPawHome(),
+  options: { currentVersion?: string; force?: boolean } = {},
+): Promise<RemoteHostStageResult> {
+  const currentVersion = options.currentVersion ?? CURRENT_VERSION;
+  if (
+    process.env.BROWSERPAW_NO_UPDATE_CHECK === '1' ||
+    process.env.BROWSERPAW_NO_AUTO_UPDATE === '1'
+  ) {
+    return {
+      staged: false,
+      disabled: true,
+      reason: 'updates_disabled',
+      diagnostics: getRedactedHostUpdateDiagnostics(homeDir),
+    };
+  }
+  const manifest = await fetchRegistryManifest();
+  if (!manifest) {
+    return {
+      staged: false,
+      offline: true,
+      reason: 'registry_unavailable',
+      diagnostics: getRedactedHostUpdateDiagnostics(homeDir),
+    };
+  }
+  if (!options.force && !isNewerVersion(manifest.version, currentVersion)) {
+    return {
+      staged: false,
+      upToDate: true,
+      latestVersion: manifest.version,
+      reason: 'already_up_to_date',
+      diagnostics: getRedactedHostUpdateDiagnostics(homeDir),
+    };
+  }
+  if (!manifest.tarball || !manifest.integrity) {
+    return {
+      staged: false,
+      latestVersion: manifest.version,
+      reason: 'manifest_missing_verified_tarball',
+      diagnostics: getRedactedHostUpdateDiagnostics(homeDir),
+    };
+  }
+  ensureDirectory(homeDir);
+  const unlock = acquireLock(join(homeDir, '.cli-update.lock'));
+  try {
+    const { installed, stageResult } = await installManagedRelease(
+      homeDir,
+      {
+        version: manifest.version,
+        tarball: manifest.tarball,
+        integrity: manifest.integrity,
+      },
+      { forceStage: options.force === true, requireStage: true },
+    );
+    const statePath = join(homeDir, 'cli-update.json');
+    const state = readStateWithCorruptRecovery(statePath);
+    const notified = Array.isArray(state?.notified) ? state.notified : [];
+    const now = Date.now();
+    atomicWrite(
+      statePath,
+      JSON.stringify({
+        checkedAt: now,
+        autoUpdateCheckedAt: now,
+        latest: installed.version,
+        activeVersion: installed.version,
+        notified: notified.includes(installed.version)
+          ? notified
+          : [...notified, installed.version],
+      }) + '\n',
+    );
+    const diagnostics = getRedactedHostUpdateDiagnostics(homeDir, stageResult?.state);
+    return {
+      staged: Boolean(stageResult?.staged),
+      ...(stageResult?.suppressed ? { suppressed: true } : {}),
+      latestVersion: installed.version,
+      ...(stageResult ? { stage: stageResult } : {}),
+      ...(stageResult?.reason ? { reason: stageResult.reason } : {}),
+      diagnostics,
+    };
+  } finally {
+    unlock();
   }
 }
 
@@ -650,13 +831,27 @@ export async function ensureOnDemandCliUpdate(
         manifest.integrity
       ) {
         try {
-          const installed = await installManagedRelease(root, {
+          const { installed, stageResult } = await installManagedRelease(root, {
             version: manifest.version,
             tarball: manifest.tarball,
             integrity: manifest.integrity,
           });
           activeVersion = installed.version;
           updated = true;
+          if (
+            stageResult?.staged &&
+            stageResult.slot &&
+            isPilotAutoActivateEnabled(root, stageResult.state)
+          ) {
+            try {
+              await activateStagedHost(root, {
+                slotId: stageResult.slot.slotId,
+                waitIdleMs: 1000,
+              });
+            } catch {
+              // Non-fatal: candidate remains staged for explicit activation.
+            }
+          }
         } catch {
           installFailed = true;
         }
@@ -768,11 +963,9 @@ function skipsAutoUpdateCheck(argv: readonly string[]): boolean {
   const flags = argv.slice(0, terminator < 0 ? undefined : terminator);
   if (flags.includes('--help') || flags.includes('-h') || argv[0] === 'help') return true;
   const command = firstCommandToken(flags);
-  return (
-    command === 'search' ||
-    (command === 'recipe' &&
-      ['list', 'find', 'show'].includes(flags[flags.indexOf('recipe') + 1] ?? ''))
-  );
+  // Never synchronously hit the network on common browser automation or local commands.
+  // Only explicit status/doctor inspection commands trigger TTL/backoff on-demand staging.
+  return command !== 'status' && command !== 'doctor';
 }
 
 export async function maybeDelegateToManagedCli(
@@ -785,7 +978,7 @@ export async function maybeDelegateToManagedCli(
     return undefined;
   }
   const commandToken = firstCommandToken(argv);
-  if (commandToken === 'uninstall') return undefined;
+  if (commandToken === 'uninstall' || commandToken === 'host') return undefined;
 
   const root = browserPawHome();
   const skipNetworkCheck =

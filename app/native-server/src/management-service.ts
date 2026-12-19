@@ -1629,6 +1629,10 @@ const runPython = promisify(execFile);
 const mediaInstallations = new Map<MediaDependencyTool, Promise<MediaToolStatusItem>>();
 const ALL_MEDIA_TOOLS: readonly MediaDependencyTool[] = ['yt-dlp', 'ffmpeg', 'gallery-dl'];
 
+export function getActiveManagementOperationCount(): number {
+  return mediaInstallations.size + catalogRequests.size;
+}
+
 function resolveMediaTool(
   id: string,
   requestedTool: unknown,
