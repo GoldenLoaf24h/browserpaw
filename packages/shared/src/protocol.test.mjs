@@ -222,6 +222,7 @@ test('negotiates legacy and explicit CLI-Host protocol payloads separately from 
   assert.equal(legacyHost.mode, 'legacy');
   assert.equal(legacyHost.negotiatedProtocol, 1);
   assert.equal(hasCapability(legacyHost, CLI_HOST_CAPABILITIES.RUN_V1), true);
+  assert.equal(hasCapability(legacyHost, CLI_HOST_CAPABILITIES.UNIFIED_ROUTE_SUMMARY_V1), false);
 
   const modernHost = negotiateProtocol({
     channel: 'cli_host',
@@ -236,6 +237,7 @@ test('negotiates legacy and explicit CLI-Host protocol payloads separately from 
   });
   assert.equal(modernHost.ok, true);
   assert.equal(modernHost.mode, 'negotiated');
+  assert.equal(hasCapability(modernHost, CLI_HOST_CAPABILITIES.UNIFIED_ROUTE_SUMMARY_V1), true);
   assert.deepEqual(modernHost.degradedReasons, []);
 
   assert.equal(isCompatibleLegacyHostVersion('5.2.0', '5.2.0'), true);

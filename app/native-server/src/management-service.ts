@@ -14,6 +14,7 @@ import {
   TOOL_NAMES,
   normalizeLearningHost,
   pluginMediaToolsFor,
+  summarizeNegotiation,
   type BackupImportResult,
   type BackupPreviewPayload,
   type BrowserPawBackupBundle,
@@ -72,6 +73,7 @@ import {
   validateCustomMirrorBase,
   writeNativePreferences,
 } from './preferences';
+import { buildUnifiedCapabilitySummary } from './host-presentation';
 
 const MAX_SKILL_BYTES = 256 * 1024;
 const MAX_RECIPE_BYTES = 256 * 1024;
@@ -593,7 +595,11 @@ function customPluginView(
   };
 }
 
-function marketplaceState(homeDir: string, catalogPath?: string): MarketplaceStatePayload {
+function marketplaceState(
+  homeDir: string,
+  catalogPath?: string,
+  host?: NativeMessagingHost | null,
+): MarketplaceStatePayload {
   const catalog = readCatalog(homeDir, catalogPath);
   const community = readCommunityCatalog(homeDir, catalogPath);
   const plugins: MarketplacePluginView[] = catalog.entries.map((entry) =>
@@ -621,11 +627,19 @@ function marketplaceState(homeDir: string, catalogPath?: string): MarketplaceSta
     plugins.push(customPluginView(homeDir, id, state));
     if (plugins.length >= MAX_LISTED_CUSTOM_ITEMS) break;
   }
+  const nativeNegotiation =
+    host && typeof host.getProtocolNegotiation === 'function'
+      ? host.getProtocolNegotiation()
+      : null;
+  const capabilitySummary = buildUnifiedCapabilitySummary(homeDir, {
+    nativeProtocol: nativeNegotiation ? summarizeNegotiation(nativeNegotiation) : null,
+  });
   return {
     preferences: readNativePreferences(homeDir),
     catalogUpdatedAt: catalog.updatedAt,
     plugins,
     mirrorChain: [...MIRROR_CHAIN],
+    capabilitySummary,
   };
 }
 
@@ -2468,9 +2482,9 @@ const managementHandlers: Record<string, ManagementHandler> = {
   },
   marketplace_list: (_params, homeDir, context) => ({
     ok: true,
-    data: marketplaceState(homeDir, context.catalogPath),
+    data: marketplaceState(homeDir, context.catalogPath, context.host),
   }),
-  marketplace_refresh: async (params, homeDir) => {
+  marketplace_refresh: async (params, homeDir, context) => {
     const results = await Promise.allSettled([
       refreshCatalog(homeDir, 'catalog.json', params.force === true),
       refreshCatalog(homeDir, 'community-catalog.json', params.force === true),
@@ -2481,7 +2495,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
     return {
       ok: true,
       data: {
-        state: marketplaceState(homeDir),
+        state: marketplaceState(homeDir, context.catalogPath, context.host),
         stale: staleFeeds.length > 0,
         staleFeeds,
       },
@@ -2500,7 +2514,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       bundledDir: context.bundledDir,
     });
     syncLearnedRouting(homeDir);
-    const state = marketplaceState(homeDir, context.catalogPath);
+    const state = marketplaceState(homeDir, context.catalogPath, context.host);
     const plugin = state.plugins.find((item) => item.id === id);
     const payload: MarketplaceMutationPayload = {
       ...(plugin ? { plugin } : {}),
@@ -2516,7 +2530,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       throw new ManagementError('enabled must be a boolean.', 'invalid_params');
     togglePlugin(homeDir, id, params.enabled);
     syncLearnedRouting(homeDir);
-    const state = marketplaceState(homeDir, context.catalogPath);
+    const state = marketplaceState(homeDir, context.catalogPath, context.host);
     const plugin = state.plugins.find((item) => item.id === id);
     return {
       ok: true,
@@ -2533,7 +2547,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
     return {
       ok: true,
       data: {
-        state: marketplaceState(homeDir, context.catalogPath),
+        state: marketplaceState(homeDir, context.catalogPath, context.host),
       } satisfies MarketplaceMutationPayload,
     };
   },
@@ -2577,7 +2591,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       throw new ManagementError('Unsupported import payload.', 'invalid_definition');
     }
     syncLearnedRouting(homeDir);
-    const state = marketplaceState(homeDir, context.catalogPath);
+    const state = marketplaceState(homeDir, context.catalogPath, context.host);
     const plugin = state.plugins.find((item) => item.id === importedId);
     return {
       ok: true,

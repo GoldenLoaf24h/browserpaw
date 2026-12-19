@@ -28,6 +28,11 @@ import { captureCliLearning } from '../learning-cli-capture';
 import { tryParseCallResult } from '../browser-tasks';
 import { readTaskLedger, taskLedgerFile } from '../browser-task-ledger';
 import { initializeBridgeToken, isValidBridgeToken, TOKEN_DIR } from './token';
+import {
+  applyHostResultPresentation,
+  buildUnifiedCapabilityCatalog,
+  resolveUnifiedPluginRoute,
+} from '../host-presentation';
 
 export { getBridgeToken, isValidBridgeToken } from './token';
 
@@ -541,6 +546,22 @@ export class Server {
         ...(extensionHandshakeIdentity ? { extensionHandshakeIdentity } : {}),
       });
     }
+    if (request.method === 'GET' && request.url === '/v1/capabilities') {
+      const statusHost = this.host;
+      const connected = statusHost?.isConnected === true;
+      const nativeNegotiation =
+        connected && typeof statusHost?.getProtocolNegotiation === 'function'
+          ? statusHost.getProtocolNegotiation()
+          : null;
+      return send(
+        reply,
+        200,
+        buildUnifiedCapabilityCatalog(undefined, {
+          nativeProtocol: nativeNegotiation ? summarizeNegotiation(nativeNegotiation) : null,
+          hostBuildFingerprint: this.buildFingerprint,
+        }),
+      );
+    }
     const requestMatch =
       request.method === 'GET'
         ? /^\/v1\/requests\/([a-f0-9-]{36})$/i.exec(request.url ?? '')
@@ -583,6 +604,27 @@ export class Server {
           });
       });
       return send(reply, 202, { reloadRequested: true });
+    }
+    if (request.url === '/v1/route') {
+      const body = await readJsonBody(request);
+      const url = typeof body.url === 'string' ? body.url : '';
+      if (body.inputs !== undefined && !Array.isArray(body.inputs)) {
+        throw new CommandError('Expected route inputs to be an array of strings.');
+      }
+      const rawInputs = Array.isArray(body.inputs) ? body.inputs : [];
+      if (rawInputs.some((item) => typeof item !== 'string')) {
+        throw new CommandError('Expected route inputs to be strings.');
+      }
+      if (body.id !== undefined && typeof body.id !== 'string') {
+        throw new CommandError('Expected route id to be a string.');
+      }
+      try {
+        const route = resolveUnifiedPluginRoute(url, rawInputs as string[], body.id);
+        return send(reply, 200, { route });
+      } catch (error) {
+        if (error instanceof CommandError) throw error;
+        throw new CommandError(error instanceof Error ? error.message : String(error));
+      }
     }
     if (request.url !== '/v1/run' && request.url !== '/v1/cancel')
       return send(reply, 404, { code: 'not_found' });
@@ -700,10 +742,11 @@ export class Server {
           batch,
         ),
       );
+      const presented = applyHostResultPresentation(result, command);
       requestState.stage = 'completed';
       requestState.stageStartedAt = Date.now();
       requestState.stages.push({ stage: 'completed', at: requestState.stageStartedAt });
-      send(reply, 200, { result });
+      send(reply, 200, { result: presented });
     } catch (error) {
       if (controller.signal.aborted) {
         markCancelled();

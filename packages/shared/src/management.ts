@@ -156,11 +156,23 @@ export interface InsightsPayload {
   badges: AchievementBadgeView[];
 }
 
+export interface MarketplaceCapabilitySummary {
+  pureCore: boolean;
+  bundledEnabled: boolean;
+  nativeFallback: string;
+  activeWorkflowCount: number;
+  routableWorkflowCount: number;
+  protocolRange: { min: number; max: number };
+  cliHostCapabilities: string[];
+  nativeCapabilities?: string[];
+}
+
 export interface MarketplaceStatePayload {
   preferences: NativePreferences;
   plugins: MarketplacePluginView[];
   mirrorChain: string[];
   catalogUpdatedAt?: number;
+  capabilitySummary?: MarketplaceCapabilitySummary;
 }
 
 export interface MarketplaceMutationPayload {

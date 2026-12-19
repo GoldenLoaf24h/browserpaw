@@ -20,6 +20,7 @@ import { syncInstalledSkillRouting } from './skill-install';
 import { readNativePreferences } from './preferences';
 import { assertNoPersistedSecrets } from './secret-scan';
 import { acquireLock, assertNoLinks, atomicWrite, ensureDirectory, readJson } from './cli-files';
+import { buildCapabilitySummaryFromState } from './result-presentation';
 
 export type RecipeInputType = 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -1119,12 +1120,67 @@ export function resolveBundledRecipesDirectory(homeDir = browserPawHome()): stri
   return candidates.find((candidate) => fs.existsSync(candidate));
 }
 
+const MAX_JSON_FILE_CACHE_ENTRIES = 512;
+const MAX_WORKFLOWS_CACHE_ENTRIES = 64;
+const parsedJsonFileCache = new Map<string, { signature: string; parsed: unknown }>();
+const learnedWorkflowsCache = new Map<
+  string,
+  { signature: string; workflows: LearnedWorkflowSummary[] }
+>();
+
+function setBoundedCache<T>(cache: Map<string, T>, key: string, value: T, maxEntries: number) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
+
+function directoryStamp(directory: string | undefined, pattern: RegExp): string {
+  if (!directory) return 'none';
+  const dirStat = fs.lstatSync(directory, { throwIfNoEntry: false, bigint: true });
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return 'missing';
+  const names = fs
+    .readdirSync(directory)
+    .filter((name) => pattern.test(name))
+    .sort();
+  const parts: string[] = [directory];
+  for (const file of names) {
+    const fullPath = path.join(directory, file);
+    const stat = fs.lstatSync(fullPath, { throwIfNoEntry: false, bigint: true });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+      parts.push(`${file}:skip`);
+      continue;
+    }
+    parts.push(`${file}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`);
+  }
+  return parts.join('|');
+}
+
 function readJsonSafe(filePath: string, maxBytes = 4 * 1024 * 1024): unknown | undefined {
-  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > maxBytes) return undefined;
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
+  if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > BigInt(maxBytes))
+    return undefined;
+  const signature = `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}:${maxBytes}`;
+  const cached = parsedJsonFileCache.get(filePath);
+  if (cached && cached.signature === signature) return cached.parsed;
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    setBoundedCache(
+      parsedJsonFileCache,
+      filePath,
+      { signature, parsed },
+      MAX_JSON_FILE_CACHE_ENTRIES,
+    );
+    return parsed;
   } catch {
+    setBoundedCache(
+      parsedJsonFileCache,
+      filePath,
+      { signature, parsed: undefined },
+      MAX_JSON_FILE_CACHE_ENTRIES,
+    );
     return undefined;
   }
 }
@@ -1510,9 +1566,27 @@ export function loadLearnedWorkflows(
   options: { includeCandidates?: boolean; includeBundled?: boolean; bundledDir?: string } = {},
 ): LearnedWorkflowSummary[] {
   const includeBundled = options.includeBundled ?? true;
+  const includeCandidates = Boolean(options.includeCandidates);
+  const recipesDir = recipesDirectory(homeDir);
+  const skillsDir = skillsDirectory(homeDir);
+  const bundledDir =
+    includeBundled || includeCandidates
+      ? (options.bundledDir ?? resolveBundledRecipesDirectory(homeDir))
+      : undefined;
+  const cacheKey = `${homeDir}\0${includeCandidates ? 1 : 0}\0${includeBundled ? 1 : 0}\0${bundledDir ?? ''}`;
+  const signature = [
+    directoryStamp(recipesDir, RECIPE_FILE_PATTERN),
+    directoryStamp(skillsDir, SKILL_FILE_PATTERN),
+    includeBundled || includeCandidates
+      ? directoryStamp(bundledDir, SKILL_FILE_PATTERN)
+      : 'bundled:off',
+  ].join('\n');
+  const cached = learnedWorkflowsCache.get(cacheKey);
+  if (cached && cached.signature === signature) {
+    return [...cached.workflows];
+  }
   const byId = new Map<string, LearnedWorkflowSummary>();
   const suppressedBundledIds = new Set<string>();
-  const recipesDir = recipesDirectory(homeDir);
   for (const { file, fullPath, parsed } of readJsonDirectory(
     recipesDir,
     RECIPE_FILE_PATTERN,
@@ -1551,7 +1625,6 @@ export function loadLearnedWorkflows(
     });
   }
 
-  const skillsDir = skillsDirectory(homeDir);
   if (fs.existsSync(skillsDir) && !fs.lstatSync(skillsDir).isSymbolicLink()) {
     for (const { file, fullPath, parsed } of readJsonDirectory(skillsDir, SKILL_FILE_PATTERN)) {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
@@ -1637,8 +1710,7 @@ export function loadLearnedWorkflows(
     }
   }
 
-  if (includeBundled || options.includeCandidates) {
-    const bundledDir = options.bundledDir ?? resolveBundledRecipesDirectory(homeDir);
+  if (includeBundled || includeCandidates) {
     if (bundledDir && fs.existsSync(bundledDir) && !fs.lstatSync(bundledDir).isSymbolicLink()) {
       for (const { fullPath, parsed } of readJsonDirectory(
         bundledDir,
@@ -1681,10 +1753,17 @@ export function loadLearnedWorkflows(
 
   const statusRank = (status: LearnedWorkflowSummary['status']) =>
     status === 'active' ? 0 : status === 'bundled' ? 1 : 2;
-  return [...byId.values()].sort((left, right) => {
+  const workflows = [...byId.values()].sort((left, right) => {
     if (left.status !== right.status) return statusRank(left.status) - statusRank(right.status);
     return left.id.localeCompare(right.id);
   });
+  setBoundedCache(
+    learnedWorkflowsCache,
+    cacheKey,
+    { signature, workflows },
+    MAX_WORKFLOWS_CACHE_ENTRIES,
+  );
+  return [...workflows];
 }
 
 const RECIPE_CJK_RUNS =
@@ -2262,6 +2341,12 @@ export function syncLearnedRouting(
     includeCandidates: false,
     includeBundled: !pureCore,
   });
+  const routableCount = routableWorkflows(homeDir).length;
+  const capabilitySummary = buildCapabilitySummaryFromState({
+    pureCore,
+    activeWorkflowCount: activeWorkflows.length,
+    routableWorkflowCount: routableCount,
+  });
   const indexPath = path.join(homeDir, 'learned-index.json');
   ensureDirectory(homeDir);
   atomicWrite(
@@ -2271,6 +2356,7 @@ export function syncLearnedRouting(
         version: 1,
         updatedAt: new Date().toISOString(),
         homeDir,
+        capabilitySummary,
         workflows: activeWorkflows.map(({ sourcePath: _ignored, ...item }) => item),
       },
       null,

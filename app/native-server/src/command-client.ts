@@ -31,7 +31,6 @@ import {
   isNewerVersion,
   negotiateProtocol,
   summarizeNegotiation,
-  truncateTextToBytes,
 } from 'chrome-mcp-shared';
 import type { ParsedCommand, ProtocolNegotiationResult } from 'chrome-mcp-shared';
 import { checkForCliUpdate, maybeDelegateToManagedCli } from './cli-update';
@@ -46,6 +45,12 @@ import {
 } from './diagnostic-redaction';
 import { appendEventLog } from './event-log';
 import { assertNoLinks, atomicWrite, ensureDirectory } from './cli-files';
+import {
+  OVERSIZE_VIEW_LIMIT_BYTES,
+  buildOversizeControlView,
+  computeTreePreview,
+  dedupeIdenticalDiffText,
+} from './result-presentation';
 import type { CallToolResult } from 'chrome-mcp-shared';
 
 export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
@@ -736,24 +741,6 @@ function telemetryMetadata(command: ParsedCommand, data: Fields | undefined): Fi
   return {};
 }
 
-function compactOverlayState(snapshot: Fields): Fields {
-  const overlays = Array.isArray(snapshot.blockingOverlays)
-    ? snapshot.blockingOverlays
-        .filter(isFields)
-        .slice(0, 3)
-        .map((overlay) => ({
-          kind: overlay.kind === 'modal' ? 'modal' : 'floating',
-          ...(Number.isSafeInteger(overlay.closeRef) ? { closeRef: overlay.closeRef } : {}),
-          ...(Number.isSafeInteger(overlay.frameId) ? { frameId: overlay.frameId } : {}),
-        }))
-    : [];
-  return {
-    ...(overlays.length ? { blockingOverlays: overlays } : {}),
-    ...(snapshot.modalIsolated === true ? { modalIsolated: true } : {}),
-    ...(snapshot.isConfirmationTrap === true ? { isConfirmationTrap: true } : {}),
-  };
-}
-
 async function saveOutput(result: BackendResult, command: ParsedCommand, requestId: string) {
   const revealed =
     command.options.reveal === true && isDiagnosticCommand(command)
@@ -877,18 +864,20 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
   const view = compact({ ...data, ...(content?.length ? { content } : {}) }) as Fields;
   const previewTree = (source: Fields | undefined, target: Fields) => {
     if (typeof source?.treeString !== 'string') return;
-    if (!isFields(target.treeString) && Buffer.byteLength(source.treeString, 'utf8') <= 8192)
-      return;
-    const budget = Math.min(Number(command.options['max-chars'] ?? 2048), 2048);
-    if (budget < 128) return;
-    const preview = truncateTextToBytes(source.treeString, budget, '').text;
-    const lastLine = preview.lastIndexOf('\n');
-    target.treePreview = lastLine > 0 ? preview.slice(0, lastLine) : preview;
+    if (typeof target.treePreview === 'string') return;
+    const preview = computeTreePreview(
+      source.treeString,
+      command.options['max-chars'],
+      isFields(target.treeString),
+    );
+    if (preview !== undefined) target.treePreview = preview;
   };
   if (command.name === 'observe') {
     previewTree(data, view);
     const url = view.url ?? view.tabUrl;
     if (
+      view.matchedRecipes === undefined &&
+      !hasCliHostCapability(CLI_HOST_CAPABILITIES.UNIFIED_ROUTE_SUMMARY_V1) &&
       !command.options.delta &&
       !command.options['text-diff'] &&
       !command.options.cursor &&
@@ -905,18 +894,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
   }
   if (isFields(data?.observation) && isFields(view.observation))
     previewTree(data.observation, view.observation);
-  if (
-    view.treeString !== undefined &&
-    view.diffText !== undefined &&
-    ((typeof view.treeString === 'string' && view.diffText === view.treeString) ||
-      (isFields(view.treeString) &&
-        isFields(view.diffText) &&
-        view.treeString.type === 'artifact_ref' &&
-        view.diffText.type === 'artifact_ref' &&
-        view.treeString.path === view.diffText.path))
-  ) {
-    delete view.diffText;
-  }
+  dedupeIdenticalDiffText(view);
   if (
     ['screenshot', 'network show', 'pdf', 'perf trace'].includes(command.name) &&
     typeof command.options.out === 'string' &&
@@ -960,213 +938,15 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     );
     view.outputPath = target;
   }
-  const oversize = Buffer.byteLength(JSON.stringify(view), 'utf8') > 30000;
+  const oversize = Buffer.byteLength(JSON.stringify(view), 'utf8') > OVERSIZE_VIEW_LIMIT_BYTES;
   if (artifactNumber || oversize) {
     resultPath ??= saveRaw();
     if (oversize) {
-      const control: Fields = compactOverlayState(view);
-      if (typeof view.treePreview === 'string')
-        control.treePreview = view.treePreview.slice(0, 2048);
-      for (const key of [
-        'receipt',
-        'navigation',
-        'task',
-        'tabId',
-        'documentId',
-        'url',
-        'outcome',
-        'outputPath',
-        'captureId',
-        'completedSteps',
-        'totalSteps',
-        'failedStepIndex',
-        'totalCandidates',
-        'omittedCandidates',
-        'coverage',
-        'hasMore',
-        'nextCursor',
-        'totalElements',
-        'omitted_elements',
-        'selectorMatched',
-        'assetsCount',
-        'urlChanged',
-        'redacted',
-        'reindexedCount',
-        'isDelta',
-        'isTextDiff',
-        'unchanged',
-        'interactiveCount',
-        'matchedRecipes',
-        'hasActiveModal',
-        'treeTruncated',
-      ]) {
-        if (view[key] !== undefined) control[key] = view[key];
-      }
-      if (typeof view.snapshotId === 'string') control.snapshotId = view.snapshotId.slice(0, 128);
-      if (typeof view.tabUrl === 'string') control.tabUrl = view.tabUrl.slice(0, 512);
-      if (typeof view.tabTitle === 'string') control.tabTitle = view.tabTitle.slice(0, 256);
-      if (typeof view.activeModal === 'string')
-        control.activeModal = view.activeModal.slice(0, 128);
-      if (
-        (isFields(view.treeString) && view.treeString.type === 'artifact_ref') ||
-        (typeof view.treeString === 'string' && Buffer.byteLength(view.treeString, 'utf8') <= 8192)
-      ) {
-        control.treeString = view.treeString;
-      }
-      if (
-        view.diffText !== undefined &&
-        view.diffText !== view.treeString &&
-        ((isFields(view.diffText) && view.diffText.type === 'artifact_ref') ||
-          (typeof view.diffText === 'string' && Buffer.byteLength(view.diffText, 'utf8') <= 4096))
-      ) {
-        control.diffText = view.diffText;
-      }
-      if (typeof view.changeSummary === 'string') {
-        control.changeSummary = view.changeSummary.slice(0, 500);
-      }
-      if (typeof view.reindexedRanges === 'string') {
-        control.reindexedRanges = view.reindexedRanges.slice(0, 200);
-      }
-      for (const key of [
-        'previousUrl',
-        'currentUrl',
-        'resultMeta',
-        'navigationAdoption',
-        'diffMeta',
-      ]) {
-        const value = view[key];
-        if (value !== undefined && Buffer.byteLength(JSON.stringify(value), 'utf8') <= 2048)
-          control[key] = value;
-      }
-      const compactChainedSnapshot = (snapshot: Fields): Fields => ({
-        ...compactOverlayState(snapshot),
-        ...(typeof snapshot.urlChanged === 'boolean' ? { urlChanged: snapshot.urlChanged } : {}),
-        ...(typeof snapshot.currentUrl === 'string'
-          ? { currentUrl: snapshot.currentUrl.slice(0, 512) }
-          : {}),
-        ...(typeof snapshot.hasActiveModal === 'boolean'
-          ? { hasActiveModal: snapshot.hasActiveModal }
-          : {}),
-        ...(typeof snapshot.activeModal === 'string'
-          ? { activeModal: snapshot.activeModal.slice(0, 128) }
-          : {}),
-        ...(typeof snapshot.isConfirmationTrap === 'boolean'
-          ? { isConfirmationTrap: snapshot.isConfirmationTrap }
-          : {}),
-        ...(isFields(snapshot.deltaSummary) ? { deltaSummary: snapshot.deltaSummary } : {}),
-        ...(typeof snapshot.reindexedCount === 'number'
-          ? { reindexedCount: snapshot.reindexedCount }
-          : {}),
-        ...(typeof snapshot.reindexedRanges === 'string'
-          ? { reindexedRanges: snapshot.reindexedRanges.slice(0, 200) }
-          : {}),
-        ...(typeof snapshot.changeSummary === 'string'
-          ? { changeSummary: snapshot.changeSummary.slice(0, 500) }
-          : {}),
+      const control = buildOversizeControlView(view, {
+        extractStepData: (rawResult) => resultData(rawResult as BackendResult),
+        isStepFailure: (rawResult, stepData) =>
+          rawResult.isError === true || isFailureData(stepData),
       });
-      if (isFields(view.chainedSnapshot)) {
-        control.chainedSnapshot = compactChainedSnapshot(view.chainedSnapshot);
-      }
-      if (isFields(view.observation)) {
-        const {
-          status,
-          tabId,
-          documentId,
-          error,
-          snapshotId,
-          totalElements,
-          interactiveCount,
-          hasMore,
-          nextCursor,
-          tabUrl,
-          tabTitle,
-          changeSummary,
-          hasActiveModal,
-          activeModal,
-          treeString,
-        } = view.observation;
-        const compactTree =
-          isFields(treeString) && treeString.type === 'artifact_ref'
-            ? treeString
-            : typeof treeString === 'string' && Buffer.byteLength(treeString, 'utf8') <= 8192
-              ? treeString
-              : undefined;
-        control.observation = {
-          ...compactOverlayState(view.observation),
-          ...(typeof view.observation.treePreview === 'string'
-            ? { treePreview: view.observation.treePreview.slice(0, 2048) }
-            : {}),
-          ...(typeof status === 'string' ? { status: status.slice(0, 64) } : {}),
-          ...(typeof tabId === 'number' ? { tabId } : {}),
-          ...(typeof documentId === 'string' ? { documentId: documentId.slice(0, 128) } : {}),
-          ...(typeof error === 'string' ? { error: error.slice(0, 500) } : {}),
-          ...(typeof snapshotId === 'string' ? { snapshotId: snapshotId.slice(0, 128) } : {}),
-          ...(typeof totalElements === 'number' ? { totalElements } : {}),
-          ...(typeof interactiveCount === 'number' ? { interactiveCount } : {}),
-          ...(typeof hasMore === 'boolean' ? { hasMore } : {}),
-          ...(typeof nextCursor === 'number' ? { nextCursor } : {}),
-          ...(typeof tabUrl === 'string' ? { tabUrl: tabUrl.slice(0, 512) } : {}),
-          ...(typeof tabTitle === 'string' ? { tabTitle: tabTitle.slice(0, 256) } : {}),
-          ...(typeof changeSummary === 'string'
-            ? { changeSummary: changeSummary.slice(0, 500) }
-            : {}),
-          ...(typeof hasActiveModal === 'boolean' ? { hasActiveModal } : {}),
-          ...(typeof activeModal === 'string' ? { activeModal: activeModal.slice(0, 128) } : {}),
-          ...(compactTree !== undefined ? { treeString: compactTree } : {}),
-        };
-      }
-      if (Array.isArray(view.steps)) {
-        const stepSummaries: Fields[] = [];
-        let lastStepChainedSnapshot: Fields | undefined;
-        for (const rawStep of view.steps.slice(0, 20)) {
-          if (!isFields(rawStep)) continue;
-          const stepResult = isFields(rawStep.result)
-            ? resultData(rawStep.result as BackendResult)
-            : undefined;
-          const chained = isFields(stepResult?.chainedSnapshot)
-            ? stepResult.chainedSnapshot
-            : undefined;
-          if (chained) lastStepChainedSnapshot = chained;
-          const summary: Fields = {
-            ...(typeof rawStep.command === 'string'
-              ? { command: rawStep.command.slice(0, 64) }
-              : {}),
-            ...(typeof rawStep.error === 'string'
-              ? { ok: false, error: rawStep.error.slice(0, 200) }
-              : {
-                  ok: !(
-                    isFields(rawStep.result) &&
-                    (rawStep.result.isError === true || isFailureData(stepResult))
-                  ),
-                }),
-            ...(typeof stepResult?.changeSummary === 'string'
-              ? { changeSummary: stepResult.changeSummary.slice(0, 240) }
-              : typeof chained?.changeSummary === 'string'
-                ? { changeSummary: chained.changeSummary.slice(0, 240) }
-                : {}),
-            ...(typeof stepResult?.reindexedRanges === 'string'
-              ? { reindexedRanges: stepResult.reindexedRanges.slice(0, 160) }
-              : typeof chained?.reindexedRanges === 'string'
-                ? { reindexedRanges: chained.reindexedRanges.slice(0, 160) }
-                : {}),
-            ...(typeof stepResult?.urlChanged === 'boolean'
-              ? { urlChanged: stepResult.urlChanged }
-              : typeof chained?.urlChanged === 'boolean'
-                ? { urlChanged: chained.urlChanged }
-                : {}),
-          };
-          stepSummaries.push(summary);
-        }
-        if (
-          stepSummaries.length > 0 &&
-          Buffer.byteLength(JSON.stringify(stepSummaries), 'utf8') <= 4096
-        ) {
-          control.steps = stepSummaries;
-        }
-        if (lastStepChainedSnapshot && control.chainedSnapshot === undefined) {
-          control.chainedSnapshot = compactChainedSnapshot(lastStepChainedSnapshot);
-        }
-      }
       return {
         resultPath,
         truncated: true,
@@ -1518,18 +1298,65 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       return 0;
     }
     if (command.name === 'route') {
-      const { resolvePluginRoute } = await import('./learned-recipes.js');
       const [url, ...inputs] = command.operands;
       const { id, task, run } = command.options;
-      let route;
-      try {
-        route = resolvePluginRoute(url, inputs, typeof id === 'string' ? id : undefined);
-      } catch (error) {
-        return failure(
-          2,
-          'invalid_arguments',
-          error instanceof Error ? error.message : String(error),
-        );
+      const routeId = typeof id === 'string' ? id : undefined;
+      let route: { preview: Fields; args?: string[] } | undefined;
+      const discovery = readHostDiscovery();
+      if (discovery?.instanceId) {
+        let sentRouteRequest = false;
+        try {
+          await verifyHostPeer(resolveHostPort(), discovery, true);
+          if (hasCliHostCapability(CLI_HOST_CAPABILITIES.UNIFIED_ROUTE_SUMMARY_V1)) {
+            sentRouteRequest = true;
+            const response = await requestHost(
+              'route',
+              { url, inputs, ...(routeId ? { id: routeId } : {}) },
+              4000,
+            );
+            if (response.status === 400) {
+              const payload = (await response.json().catch(() => ({}))) as Fields;
+              return failure(
+                2,
+                'invalid_arguments',
+                typeof payload.message === 'string' ? payload.message : 'Invalid route arguments.',
+              );
+            }
+            if (response.ok) {
+              const payload = (await response.json().catch(() => ({}))) as Fields;
+              if (isFields(payload.route) && isFields(payload.route.preview)) {
+                route = {
+                  preview: payload.route.preview,
+                  ...(Array.isArray(payload.route.args)
+                    ? {
+                        args: payload.route.args.filter(
+                          (item): item is string => typeof item === 'string',
+                        ),
+                      }
+                    : {}),
+                };
+              }
+            } else {
+              await response.body?.cancel();
+            }
+          }
+        } catch (error) {
+          if (error instanceof ProtocolNegotiationError && run) throw error;
+        } finally {
+          if (!sentRouteRequest) closeLoopbackAgent();
+        }
+      }
+      if (!route) {
+        const { resolvePluginRoute } = await import('./learned-recipes.js');
+        try {
+          route = resolvePluginRoute(url, inputs, routeId);
+        } catch (error) {
+          return failure(
+            2,
+            'invalid_arguments',
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       }
       if (!run) {
         writeReceipt(

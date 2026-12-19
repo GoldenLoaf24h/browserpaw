@@ -1080,4 +1080,79 @@ describe('CLI host transport', () => {
       hint: expect.any(String),
     });
   });
+
+  it('serves /v1/capabilities and /v1/route and enriches /v1/run observe results on the Host', async () => {
+    const base = `http://127.0.0.1:${server.port}`;
+    expect((await fetch(base + '/v1/capabilities')).status).toBe(401);
+
+    const capsRes = await fetch(base + '/v1/capabilities', {
+      headers: { 'x-browserpaw-token': getBridgeToken() },
+    });
+    expect(capsRes.status).toBe(200);
+    expect(await capsRes.json()).toMatchObject({
+      pluginsMandatory: false,
+      nativeFallback: 'browserpaw open URL --observe',
+      summary: {
+        cliHostCapabilities: expect.arrayContaining(['cli.unified_route_summary.v1']),
+      },
+      protocols: {
+        cliHost: {
+          range: { min: 1, max: 1 },
+          capabilities: expect.arrayContaining(['cli.unified_route_summary.v1']),
+        },
+      },
+    });
+
+    const routeRes = await fetch(base + '/v1/route', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-browserpaw-token': getBridgeToken(),
+      },
+      body: JSON.stringify({ url: 'https://github.com/vuejs/core', inputs: [] }),
+    });
+    expect(routeRes.status).toBe(200);
+    expect(await routeRes.json()).toMatchObject({
+      route: {
+        source: 'host',
+        nativeFallback: 'browserpaw open URL --observe',
+        preview: { id: 'github-repo-readme', missing: [] },
+        args: ['github-repo-readme', 'owner=vuejs', 'repo=core'],
+      },
+    });
+
+    const badRouteRes = await fetch(base + '/v1/route', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-browserpaw-token': getBridgeToken(),
+      },
+      body: JSON.stringify({ url: 'file:///etc/passwd', inputs: [] }),
+    });
+    expect(badRouteRes.status).toBe(400);
+
+    // Legacy extension returns diffMeta without changeSummary; Host fills changeSummary without extra browser round-trip.
+    dispatch.mockResolvedValueOnce({
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            isTextDiff: true,
+            treeString: '+[9] button "Confirm"',
+            diffText: '+[9] button "Confirm"',
+            diffMeta: { mode: 'diff', addedLines: 1, removedLines: 0, hunkCount: 1 },
+          }),
+        },
+      ],
+    });
+    const runRes = await post(['observe', '--text-diff', '--tab', '5']);
+    expect(runRes.status).toBe(200);
+    const runBody = (await runRes.json()) as {
+      result: { content: Array<{ text: string }> };
+    };
+    const parsed = JSON.parse(runBody.result.content[0].text) as Record<string, unknown>;
+    expect(parsed.changeSummary).toBe('+1 -0, 1 hunk');
+    expect(parsed.diffText).toBeUndefined();
+    expect(extensionCall).not.toHaveBeenCalled();
+  });
 });

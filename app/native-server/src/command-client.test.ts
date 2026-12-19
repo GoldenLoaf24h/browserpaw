@@ -1839,4 +1839,108 @@ describe('PR 1: CLI-Host protocol negotiation and status diagnostics', () => {
       error: { code: 'protocol_incompatible', hint: 'Reload a compatible extension.' },
     });
   });
+
+  it('uses Host /v1/route when cli.unified_route_summary.v1 is negotiated and falls back cleanly for legacy Hosts', async () => {
+    const token = 'c3'.repeat(32);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    const seenRoutes: string[] = [];
+    let advertiseUnified = true;
+    const fakeHost = await startHttpServer(async (req, res) => {
+      seenRoutes.push(`${req.method} ${req.url}`);
+      if (req.method === 'GET' && req.url === '/ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            service: 'browserpaw-native-host',
+            version: CURRENT_VERSION,
+            protocol: 1,
+            protocolRange: { min: 1, max: 1 },
+            capabilities: advertiseUnified
+              ? [
+                  'cli.run.v1',
+                  'cli.status.fresh.v1',
+                  'cli.restart.v1',
+                  'cli.unified_route_summary.v1',
+                ]
+              : ['cli.run.v1', 'cli.status.fresh.v1', 'cli.restart.v1'],
+            instanceId: 'inst-route-1',
+            pid: process.pid,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/route') {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { url?: string };
+        if (body.url === 'file:///bad') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              code: 'invalid_arguments',
+              message: 'Use an HTTP(S) URL without credentials.',
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            route: {
+              source: 'host',
+              nativeFallback: 'browserpaw open URL --observe',
+              preview: {
+                id: 'github-repo-readme',
+                inputs: ['owner', 'repo'],
+                missing: [],
+                fallback: 'browserpaw open URL --observe',
+                command: 'browserpaw route URL --id github-repo-readme --run',
+              },
+              args: ['github-repo-readme', 'owner=vuejs', 'repo=core'],
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({
+        port: fakeHost.port,
+        pid: process.pid,
+        instanceId: 'inst-route-1',
+        version: CURRENT_VERSION,
+      }),
+    );
+
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => stdout.push(args.join(' ')));
+    const runModern = await loadRunCommands();
+    expect(await runModern(['route', 'https://github.com/vuejs/core', '--json'])).toBe(0);
+    const hostReceipt = JSON.parse(stdout[0]!) as { data: Record<string, unknown> };
+    expect(seenRoutes).toContain('POST /v1/route');
+
+    // 400 from Host /v1/route preserves exit code 2 and invalid_arguments error code
+    stdout.length = 0;
+    expect(await runModern(['route', 'file:///bad', '--json'])).toBe(2);
+    expect(JSON.parse(stdout[0]!)).toMatchObject({
+      ok: false,
+      error: { code: 'invalid_arguments' },
+    });
+
+    // Legacy Host without cli.unified_route_summary.v1 skips /v1/route and produces identical preview locally
+    advertiseUnified = false;
+    seenRoutes.length = 0;
+    stdout.length = 0;
+    jest.resetModules();
+    const runLegacy = await loadRunCommands();
+    expect(await runLegacy(['route', 'https://github.com/vuejs/core', '--json'])).toBe(0);
+    const legacyReceipt = JSON.parse(stdout[0]!) as { data: Record<string, unknown> };
+    expect(seenRoutes).not.toContain('POST /v1/route');
+    expect(hostReceipt.data).toEqual(legacyReceipt.data);
+  });
 });
