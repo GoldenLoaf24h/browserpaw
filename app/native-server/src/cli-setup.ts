@@ -24,11 +24,16 @@ import {
   HOST_NAME,
   CHROME_WEB_STORE_EXTENSION_ID,
   EDGE_ADDONS_EXTENSION_ID,
+  CLI_CLIENT_CAPABILITIES,
+  CLI_HOST_PROTOCOL_RANGE,
   CURRENT_VERSION,
   LATEST_EXTENSION_VERSION,
+  LEGACY_HOST_CLI_CAPABILITIES,
   extensionReleaseAssetUrl,
   isCompatibleExtensionVersion,
   isNewerVersion,
+  negotiateProtocol,
+  summarizeNegotiation,
   type ParsedCommand,
 } from 'chrome-mcp-shared';
 import {
@@ -628,14 +633,146 @@ export async function manageInstallation(
     }
     const installedHost = existsSync(join(root, 'host', 'host.cjs'));
     const extension = join(root, 'extension');
-    const host = await requestHost('status?fresh=1', undefined, 4000)
+    type DoctorHostStatus = {
+      connected?: boolean;
+      extension?: { manifestVersion?: string; extensionId?: string; buildId?: string };
+      protocolRejected?: unknown;
+      [key: string]: unknown;
+    };
+    const host: DoctorHostStatus | undefined = await requestHost('status?fresh=1', undefined, 4000)
       .then(async (response) => {
         if (response.status !== 404 && response.status !== 405) return response;
         await response.body?.cancel();
         return requestHost('status', undefined, 4000);
       })
-      .then(async (response) => (response.ok ? await response.json() : undefined))
-      .catch(() => undefined);
+      .then(async (response): Promise<DoctorHostStatus | undefined> => {
+        if (response.ok) return await response.json<DoctorHostStatus>();
+        if (response.status === 426) {
+          const errorBody = await response.json().catch(() => undefined);
+          return errorBody ? { protocolRejected: errorBody } : undefined;
+        }
+        return undefined;
+      })
+      .catch((error: unknown): DoctorHostStatus | undefined => {
+        if (
+          error &&
+          typeof error === 'object' &&
+          (error as { name?: unknown }).name === 'ProtocolNegotiationError'
+        ) {
+          const rejected = error as {
+            code?: unknown;
+            message?: unknown;
+            hint?: unknown;
+            negotiation?: { peerRange?: unknown };
+          };
+          return {
+            protocolRejected: {
+              code: typeof rejected.code === 'string' ? rejected.code : 'protocol_incompatible',
+              message:
+                typeof rejected.message === 'string'
+                  ? rejected.message
+                  : 'CLI and Native Host do not share a compatible protocol version.',
+              ...(typeof rejected.hint === 'string' ? { hint: rejected.hint } : {}),
+              ...(rejected.negotiation?.peerRange
+                ? { protocolRange: rejected.negotiation.peerRange }
+                : {}),
+            },
+          };
+        }
+        return undefined;
+      });
+    const hashFilePrefix = (filePath: string): string | undefined => {
+      try {
+        return createHash('sha256').update(readFileSync(filePath)).digest('hex').slice(0, 16);
+      } catch {
+        return undefined;
+      }
+    };
+    const cliFingerprint = hashFilePrefix(join(__dirname, 'cli.cjs'));
+    const diskHostFingerprint =
+      hashFilePrefix(join(root, 'host', 'host.cjs')) ??
+      (() => {
+        try {
+          const raw = readFileSync(join(root, 'host', 'host-fingerprint.txt'), 'utf8').trim();
+          return raw || undefined;
+        } catch {
+          return previous?.hostFingerprint;
+        }
+      })();
+    const diskHostVersion = (() => {
+      try {
+        const raw = readFileSync(join(root, 'host', 'host-version.txt'), 'utf8').trim();
+        return raw || undefined;
+      } catch {
+        return previous?.hostVersion;
+      }
+    })();
+    const hostRecord =
+      host && typeof host === 'object' && !Array.isArray(host)
+        ? (host as Record<string, unknown>)
+        : undefined;
+    const cliHostNegotiation = hostRecord
+      ? hostRecord.protocolRejected && typeof hostRecord.protocolRejected === 'object'
+        ? negotiateProtocol({
+            channel: 'cli_host',
+            localRange: CLI_HOST_PROTOCOL_RANGE,
+            localCapabilities: CLI_CLIENT_CAPABILITIES,
+            peerPayload: {
+              ...((hostRecord.protocolRejected as Record<string, unknown>).protocolRange
+                ? {
+                    protocolRange: (hostRecord.protocolRejected as Record<string, unknown>)
+                      .protocolRange,
+                  }
+                : {}),
+              negotiation: {
+                ok: false,
+                errorCode: (hostRecord.protocolRejected as Record<string, unknown>).code,
+                errorMessage: (hostRecord.protocolRejected as Record<string, unknown>).message,
+                hint: (hostRecord.protocolRejected as Record<string, unknown>).hint,
+              },
+            },
+            legacyPeerCapabilities: LEGACY_HOST_CLI_CAPABILITIES,
+          })
+        : negotiateProtocol({
+            channel: 'cli_host',
+            localRange: CLI_HOST_PROTOCOL_RANGE,
+            localCapabilities: CLI_CLIENT_CAPABILITIES,
+            peerPayload: hostRecord,
+            legacyPeerCapabilities: LEGACY_HOST_CLI_CAPABILITIES,
+          })
+      : undefined;
+    const nativeProtocol =
+      hostRecord?.nativeProtocol &&
+      typeof hostRecord.nativeProtocol === 'object' &&
+      !Array.isArray(hostRecord.nativeProtocol)
+        ? (hostRecord.nativeProtocol as Record<string, unknown>)
+        : undefined;
+    const handshakeIdentity =
+      hostRecord?.extensionHandshakeIdentity &&
+      typeof hostRecord.extensionHandshakeIdentity === 'object' &&
+      !Array.isArray(hostRecord.extensionHandshakeIdentity)
+        ? (hostRecord.extensionHandshakeIdentity as Record<string, unknown>)
+        : undefined;
+    if (cliHostNegotiation && !cliHostNegotiation.ok) {
+      addIssue(
+        cliHostNegotiation.errorCode ?? 'protocol_incompatible',
+        cliHostNegotiation.hint ??
+          cliHostNegotiation.errorMessage ??
+          'CLI and Native Host do not share a compatible protocol version.',
+      );
+    }
+    if (nativeProtocol && nativeProtocol.ok === false) {
+      addIssue(
+        nativeProtocol.errorCode === 'protocol_invalid'
+          ? 'native_protocol_invalid'
+          : 'native_protocol_incompatible',
+        typeof nativeProtocol.hint === 'string'
+          ? nativeProtocol.hint
+          : typeof nativeProtocol.errorMessage === 'string'
+            ? nativeProtocol.errorMessage
+            : 'Native Host and Chrome extension do not share a compatible protocol version.',
+      );
+    }
     const learnedCount = loadLearnedWorkflows(root, { includeCandidates: false }).length;
     if (!installedHost)
       addIssue('host_missing', 'Run browserpaw setup to install the native host.');
@@ -694,6 +831,7 @@ export async function manageInstallation(
     else if (
       !isStoreExtension &&
       installedExtension &&
+      onlineVersion &&
       isNewerVersion(installedExtension.version, onlineVersion)
     )
       addIssue('extension_reload_required', 'Reload the staged extension in chrome://extensions.');
@@ -711,7 +849,7 @@ export async function manageInstallation(
         const stagedBuildId = readJson<{ buildId?: string }>(
           join(extension, 'browserpaw-build.json'),
         )?.buildId;
-        if (stagedBuildId && host.extension.buildId !== stagedBuildId)
+        if (stagedBuildId && host.extension?.buildId !== stagedBuildId)
           addIssue(
             'extension_build_mismatch',
             'The online extension build differs from the staged build. Verify the loaded directory in chrome://extensions.',
@@ -772,6 +910,25 @@ export async function manageInstallation(
         `Plugin caches are not on ${CURRENT_VERSION}: ${summary}. Reinstall the current plugin build or run setup.`,
       );
     }
+    const sanitizedHost = hostRecord ? { ...hostRecord } : undefined;
+    if (sanitizedHost) delete sanitizedHost.token;
+    const nativeDegradedReasons = Array.isArray(nativeProtocol?.degradedReasons)
+      ? nativeProtocol.degradedReasons.filter((item): item is string => typeof item === 'string')
+      : [];
+    const degradedReasons = [
+      ...new Set([
+        ...(cliHostNegotiation?.degradedReasons ?? []),
+        ...nativeDegradedReasons,
+        ...(typeof hostRecord?.version === 'string' && hostRecord.version !== CURRENT_VERSION
+          ? ['host_version_skew']
+          : []),
+        ...(diskHostFingerprint &&
+        typeof hostRecord?.buildFingerprint === 'string' &&
+        diskHostFingerprint !== hostRecord.buildFingerprint
+          ? ['running_host_differs_from_disk']
+          : []),
+      ]),
+    ];
     return {
       installed: previous?.version,
       ...(previous?.hostVersion ? { hostVersion: previous.hostVersion } : {}),
@@ -797,7 +954,52 @@ export async function manageInstallation(
         : {}),
       learnedHome: root,
       learnedCount,
-      host,
+      host: sanitizedHost,
+      identities: {
+        cli: {
+          version: CURRENT_VERSION,
+          ...(cliFingerprint ? { buildFingerprint: cliFingerprint } : {}),
+          protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
+        },
+        diskHost: {
+          present: installedHost,
+          ...(diskHostVersion ? { version: diskHostVersion } : {}),
+          ...(diskHostFingerprint ? { buildFingerprint: diskHostFingerprint } : {}),
+        },
+        runningHost: {
+          ...(typeof hostRecord?.version === 'string' ? { version: hostRecord.version } : {}),
+          ...(typeof hostRecord?.buildFingerprint === 'string'
+            ? { buildFingerprint: hostRecord.buildFingerprint }
+            : {}),
+          ...(typeof hostRecord?.instanceId === 'string'
+            ? { instanceId: hostRecord.instanceId }
+            : {}),
+          ...(typeof hostRecord?.pid === 'number' ? { pid: hostRecord.pid } : {}),
+          ...(typeof hostRecord?.port === 'number' ? { port: hostRecord.port } : {}),
+        },
+        extension: {
+          ...(onlineExtensionId
+            ? { extensionId: onlineExtensionId }
+            : typeof handshakeIdentity?.extensionId === 'string'
+              ? { extensionId: handshakeIdentity.extensionId }
+              : {}),
+          ...(typeof onlineVersion === 'string'
+            ? { manifestVersion: onlineVersion }
+            : typeof handshakeIdentity?.extensionVersion === 'string'
+              ? { manifestVersion: handshakeIdentity.extensionVersion }
+              : {}),
+          ...(typeof host?.extension?.buildId === 'string'
+            ? { buildId: host.extension.buildId }
+            : typeof handshakeIdentity?.extensionBuildId === 'string'
+              ? { buildId: handshakeIdentity.extensionBuildId }
+              : {}),
+        },
+      },
+      protocols: {
+        ...(cliHostNegotiation ? { cliHost: summarizeNegotiation(cliHostNegotiation) } : {}),
+        ...(nativeProtocol ? { native: nativeProtocol } : {}),
+      },
+      degradedReasons,
       registeredBrowsers,
       pluginCachesScanned: pluginCaches.scanned,
       pluginCacheDrift: pluginCaches.drift,

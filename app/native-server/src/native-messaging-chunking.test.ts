@@ -316,4 +316,68 @@ describe('Native Messaging Chunking Tests (Task B8)', () => {
     expect((host as any).pendingRequests.size).toBe(0);
     expect(write).toHaveBeenCalledTimes(1);
   });
+
+  test('preserves chunked response correlation after explicit protocol negotiation', async () => {
+    const host = new NativeMessagingHost();
+    const fakeServer = {
+      isRunning: false,
+      port: 53588,
+      instanceId: 'inst-chunk',
+      start: jest.fn(async () => {
+        fakeServer.isRunning = true;
+      }),
+      stop: jest.fn(async () => {
+        fakeServer.isRunning = false;
+      }),
+    };
+    host.setServer(fakeServer as never);
+    const sent: any[] = [];
+    jest.spyOn(stdout, 'write').mockImplementation(((chunk: Buffer, cb?: () => void) => {
+      const len = chunk.readUInt32LE(0);
+      sent.push(JSON.parse(chunk.subarray(4, 4 + len).toString('utf8')));
+      cb?.();
+      return true;
+    }) as typeof stdout.write);
+
+    await (host as any).handleMessage({
+      type: 'start',
+      payload: {
+        port: 53588,
+        protocolRange: { min: 1, max: 1 },
+        capabilities: ['core.tools.v1', 'transport.chunking.v1'],
+      },
+    });
+    const promise = host.sendRequestToExtensionAndWait(
+      { name: 'chrome_read_dom' },
+      'call_tool',
+      10000,
+    );
+    const callFrame = sent.find((frame) => frame.type === 'call_tool');
+    expect(callFrame?.requestId).toEqual(expect.any(String));
+    const bigBody = JSON.stringify({
+      responseToRequestId: callFrame.requestId,
+      payload: { status: 'success', data: { text: 'A'.repeat(4096) } },
+    });
+    const half = Math.floor(bigBody.length / 2);
+    await (host as any).handleMessage({
+      __chunked__: true,
+      chunkId: 'chunk-proto-1',
+      index: 0,
+      total: 2,
+      chunk: bigBody.slice(0, half),
+      responseToRequestId: callFrame.requestId,
+    });
+    await (host as any).handleMessage({
+      __chunked__: true,
+      chunkId: 'chunk-proto-1',
+      index: 1,
+      total: 2,
+      chunk: bigBody.slice(half),
+      responseToRequestId: callFrame.requestId,
+    });
+    await expect(promise).resolves.toEqual({
+      status: 'success',
+      data: { text: 'A'.repeat(4096) },
+    });
+  });
 });

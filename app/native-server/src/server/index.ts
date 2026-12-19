@@ -5,8 +5,13 @@ import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   commandLockKeys,
+  CLI_HOST_PROTOCOL_RANGE,
+  HOST_CLI_CAPABILITIES,
+  NATIVE_CAPABILITIES,
   NativeMessageType,
   parseCommand,
+  parseProtocolRangeHeader,
+  summarizeNegotiation,
   CURRENT_VERSION,
   TOOL_NAMES,
   type ParsedCommand,
@@ -141,12 +146,24 @@ export class Server {
   private readonly server = createServer((request, reply) => {
     void this.dispatch(request, reply).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
+      const code =
+        error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+          ? ((error as { code: string }).code as string)
+          : undefined;
+      const hint =
+        error && typeof error === 'object' && typeof (error as { hint?: unknown }).hint === 'string'
+          ? ((error as { hint: string }).hint as string)
+          : undefined;
       // A body-read timeout destroys the request/socket; never write a
       // response to an already-destroyed or completed reply.
       if (reply.destroyed || reply.writableEnded) return;
       if (error instanceof CommandLockError)
         send(reply, error.status, { code: error.code, message });
       else if (error instanceof CommandError) send(reply, 400, { code: error.code, message });
+      else if (code === 'protocol_incompatible' || code === 'protocol_invalid')
+        send(reply, 426, { code, message, ...(hint ? { hint } : {}) });
+      else if (code === 'capability_unsupported')
+        send(reply, 409, { code, message, ...(hint ? { hint } : {}) });
       else send(reply, 500, { code: 'command_failed', message });
     });
   });
@@ -164,6 +181,10 @@ export class Server {
   get port() {
     const address = this.server.address();
     return address && typeof address !== 'string' ? address.port : undefined;
+  }
+
+  getBuildFingerprint(): string | undefined {
+    return this.buildFingerprint;
   }
 
   setNativeHost(host: NativeMessagingHost) {
@@ -240,6 +261,8 @@ export class Server {
             pid: process.pid,
             version: CURRENT_VERSION,
             protocol: 1,
+            protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
+            capabilities: [...HOST_CLI_CAPABILITIES],
             service: 'browserpaw-native-host',
             instanceId: this.instanceId,
             ...(this.buildFingerprint ? { buildFingerprint: this.buildFingerprint } : {}),
@@ -349,17 +372,30 @@ export class Server {
       this.invalidateExtensionStatus();
       return undefined;
     }
+    const nativeProtocol =
+      typeof host.getProtocolNegotiation === 'function' ? host.getProtocolNegotiation() : null;
+    if (nativeProtocol && !nativeProtocol.ok) {
+      this.invalidateExtensionStatus();
+      return undefined;
+    }
     const cached = this.extensionStatus;
     if (cached && (cached.expiresAt === undefined || (!fresh && cached.expiresAt > Date.now())))
       return cached.promise;
 
+    const doctorVerbose =
+      !nativeProtocol ||
+      (typeof host.hasExtensionCapability === 'function'
+        ? host.hasExtensionCapability(NATIVE_CAPABILITIES.DOCTOR_VERBOSE_V1)
+        : true);
+    const handshakeIdentity =
+      typeof host.getExtensionIdentity === 'function' ? host.getExtensionIdentity() : null;
     const controller = new AbortController();
     const probe: ExtensionStatusProbe = {
       controller,
       promise: Promise.resolve()
         .then(() =>
           host.sendRequestToExtensionAndWait(
-            { name: TOOL_NAMES.BROWSER.DOCTOR, args: { verbose: true } },
+            { name: TOOL_NAMES.BROWSER.DOCTOR, args: doctorVerbose ? { verbose: true } : {} },
             NativeMessageType.CALL_TOOL,
             2500,
             controller.signal,
@@ -373,12 +409,27 @@ export class Server {
         .catch(() => undefined)
         .then((extension) => {
           if (this.extensionStatus !== probe) return undefined;
-          if (!host.isConnected || typeof extension?.manifestVersion !== 'string') {
+          const merged =
+            extension && !doctorVerbose && handshakeIdentity
+              ? {
+                  ...extension,
+                  ...(handshakeIdentity.extensionId && !extension.extensionId
+                    ? { extensionId: handshakeIdentity.extensionId }
+                    : {}),
+                  ...(handshakeIdentity.extensionVersion && !extension.manifestVersion
+                    ? { manifestVersion: handshakeIdentity.extensionVersion }
+                    : {}),
+                  ...(handshakeIdentity.extensionBuildId && !extension.buildId
+                    ? { buildId: handshakeIdentity.extensionBuildId }
+                    : {}),
+                }
+              : extension;
+          if (!host.isConnected || typeof merged?.manifestVersion !== 'string') {
             this.extensionStatus = undefined;
             return undefined;
           }
           probe.expiresAt = Date.now() + EXTENSION_STATUS_TTL_MS;
-          return extension;
+          return merged;
         }),
     };
     this.extensionStatus = probe;
@@ -419,6 +470,8 @@ export class Server {
         service: 'browserpaw-native-host',
         version: CURRENT_VERSION,
         protocol: 1,
+        protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
+        capabilities: [...HOST_CLI_CAPABILITIES],
         instanceId: this.instanceId,
         pid: process.pid,
       });
@@ -429,6 +482,29 @@ export class Server {
         code: 'unauthorized',
         message: 'Local BrowserPaw credentials are invalid.',
       });
+    const cliRangeHeader = request.headers['x-browserpaw-protocol-range'];
+    if (cliRangeHeader !== undefined) {
+      const headerValue = Array.isArray(cliRangeHeader) ? cliRangeHeader[0] : cliRangeHeader;
+      const parsedRange = parseProtocolRangeHeader(headerValue);
+      if (!parsedRange.ok) {
+        return send(reply, 426, {
+          code: 'protocol_invalid',
+          message: parsedRange.reason,
+          hint: 'Run browserpaw setup or use a valid BrowserPaw CLI build.',
+          protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
+        });
+      }
+      const overlapMin = Math.max(CLI_HOST_PROTOCOL_RANGE.min, parsedRange.range.min);
+      const overlapMax = Math.min(CLI_HOST_PROTOCOL_RANGE.max, parsedRange.range.max);
+      if (overlapMin > overlapMax) {
+        return send(reply, 426, {
+          code: 'protocol_incompatible',
+          message: `No common cli_host protocol version: host supports v${CLI_HOST_PROTOCOL_RANGE.min}-v${CLI_HOST_PROTOCOL_RANGE.max}, cli supports v${parsedRange.range.min}-v${parsedRange.range.max}.`,
+          hint: 'Run browserpaw setup or restart the BrowserPaw Native Host so the CLI and Host share a supported protocol version.',
+          protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
+        });
+      }
+    }
 
     if (
       request.method === 'GET' &&
@@ -437,8 +513,22 @@ export class Server {
       const statusHost = this.host;
       const extension = await this.getExtensionStatus(request.url === '/v1/status?fresh=1');
       const connected = this.host?.isConnected === true;
+      const nativeNegotiation =
+        connected &&
+        this.host === statusHost &&
+        typeof statusHost?.getProtocolNegotiation === 'function'
+          ? statusHost.getProtocolNegotiation()
+          : null;
+      const extensionHandshakeIdentity =
+        connected &&
+        this.host === statusHost &&
+        typeof statusHost?.getExtensionIdentity === 'function'
+          ? statusHost.getExtensionIdentity()
+          : null;
       return send(reply, 200, {
         protocol: 1,
+        protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
+        capabilities: [...HOST_CLI_CAPABILITIES],
         version: CURRENT_VERSION,
         service: 'browserpaw-native-host',
         instanceId: this.instanceId,
@@ -447,6 +537,8 @@ export class Server {
         pid: process.pid,
         port: this.port,
         extension: connected && this.host === statusHost ? extension : undefined,
+        ...(nativeNegotiation ? { nativeProtocol: summarizeNegotiation(nativeNegotiation) } : {}),
+        ...(extensionHandshakeIdentity ? { extensionHandshakeIdentity } : {}),
       });
     }
     const requestMatch =

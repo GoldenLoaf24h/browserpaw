@@ -1,7 +1,18 @@
 import { stdin, stdout } from 'process';
 import type { Server } from './server';
 import { randomUUID as uuidv4 } from 'node:crypto';
-import { NativeMessageType } from 'chrome-mcp-shared';
+import {
+  CURRENT_VERSION,
+  HOST_NATIVE_CAPABILITIES,
+  LEGACY_EXTENSION_NATIVE_CAPABILITIES,
+  NATIVE_CAPABILITIES,
+  NATIVE_PROTOCOL_RANGE,
+  hasCapability,
+  negotiateProtocol,
+  summarizeNegotiation,
+  NativeMessageType,
+  type ProtocolNegotiationResult,
+} from 'chrome-mcp-shared';
 import { TIMEOUTS, getBrowserPawPort } from './constant';
 import fileHandler from './file-handler';
 import { handleManagementOperation } from './management-service';
@@ -83,6 +94,12 @@ interface PendingRequest {
   timeoutId?: NodeJS.Timeout;
 }
 
+export interface ExtensionHandshakeIdentity {
+  extensionId?: string;
+  extensionVersion?: string;
+  extensionBuildId?: string;
+}
+
 interface ChunkRecord {
   total: number;
   received: Map<number, string>;
@@ -131,12 +148,72 @@ export class NativeMessagingHost {
   private outputFlushing = false;
   private outputError?: Error;
   private drainTimer?: NodeJS.Timeout;
+  private extensionProtocol: ProtocolNegotiationResult | null = null;
+  private extensionIdentity: ExtensionHandshakeIdentity | null = null;
   private resumeOutput = () => {
     this.clearDrainTimer();
     this.outputBlocked = false;
     this.flushOutput();
   };
   public isConnected = false;
+
+  public getProtocolNegotiation(): ProtocolNegotiationResult | null {
+    return this.extensionProtocol;
+  }
+
+  public getExtensionIdentity(): ExtensionHandshakeIdentity | null {
+    return this.extensionIdentity ? { ...this.extensionIdentity } : null;
+  }
+
+  public hasExtensionCapability(capability: string): boolean {
+    if (!this.extensionProtocol) return true;
+    return hasCapability(this.extensionProtocol, capability);
+  }
+
+  private negotiateExtensionPayload(payload: unknown): ProtocolNegotiationResult {
+    const negotiation = negotiateProtocol({
+      channel: 'native',
+      localRange: NATIVE_PROTOCOL_RANGE,
+      localCapabilities: HOST_NATIVE_CAPABILITIES,
+      peerPayload: payload,
+      legacyPeerCapabilities: LEGACY_EXTENSION_NATIVE_CAPABILITIES,
+    });
+    this.extensionProtocol = negotiation;
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const fields = payload as Record<string, unknown>;
+      const identity: ExtensionHandshakeIdentity = {
+        ...(typeof fields.extensionId === 'string' && fields.extensionId.trim()
+          ? { extensionId: fields.extensionId.trim() }
+          : {}),
+        ...(typeof fields.extensionVersion === 'string' && fields.extensionVersion.trim()
+          ? { extensionVersion: fields.extensionVersion.trim() }
+          : {}),
+        ...(typeof fields.extensionBuildId === 'string' && fields.extensionBuildId.trim()
+          ? { extensionBuildId: fields.extensionBuildId.trim() }
+          : {}),
+      };
+      if (identity.extensionId || identity.extensionVersion || identity.extensionBuildId) {
+        this.extensionIdentity = identity;
+      }
+    }
+    return negotiation;
+  }
+
+  private buildHostProtocolFields(): Record<string, unknown> {
+    const negotiation = this.extensionProtocol;
+    const hostBuildFingerprint =
+      typeof this.associatedServer?.getBuildFingerprint === 'function'
+        ? this.associatedServer.getBuildFingerprint()
+        : undefined;
+    return {
+      protocol: negotiation?.ok ? negotiation.negotiatedProtocol : NATIVE_PROTOCOL_RANGE.max,
+      protocolRange: { ...NATIVE_PROTOCOL_RANGE },
+      capabilities: [...HOST_NATIVE_CAPABILITIES],
+      ...(negotiation ? { negotiation: summarizeNegotiation(negotiation) } : {}),
+      hostVersion: CURRENT_VERSION,
+      ...(hostBuildFingerprint ? { hostBuildFingerprint } : {}),
+    };
+  }
 
   public setServer(serverInstance: Server): void {
     this.associatedServer = serverInstance;
@@ -538,7 +615,7 @@ export class NativeMessagingHost {
           // An explicit extension port wins; otherwise honor the same
           // environment configuration (CHROME_MCP_PORT > MCP_HTTP_PORT) that
           // HTTP-only clients resolve.
-          await this.startServer(startPortFromMessage(message));
+          await this.startServer(startPortFromMessage(message), message.payload);
           break;
         case NativeMessageType.STOP:
           await this.stopServer();
@@ -554,7 +631,29 @@ export class NativeMessagingHost {
           await this.handleManagementOperation(message);
           break;
         case 'get_server_info':
-        case 'get_token':
+        case 'get_token': {
+          if (message.type === 'get_server_info' && message.payload !== undefined) {
+            const hasExplicitFields =
+              typeof message.payload !== 'object' ||
+              message.payload === null ||
+              Array.isArray(message.payload) ||
+              Object.keys(message.payload).length > 0;
+            if (hasExplicitFields || !this.extensionProtocol) {
+              const negotiation = this.negotiateExtensionPayload(message.payload);
+              if (!negotiation.ok) {
+                this.sendMessage({
+                  type: NativeMessageType.ERROR_FROM_NATIVE_HOST,
+                  payload: {
+                    code: negotiation.errorCode,
+                    message: negotiation.errorMessage,
+                    hint: negotiation.hint,
+                    protocolRange: { ...NATIVE_PROTOCOL_RANGE },
+                    negotiation: summarizeNegotiation(negotiation),
+                  },
+                });
+              }
+            }
+          }
           this.sendMessage({
             type: 'server_info_response',
             responseToRequestId: message.requestId,
@@ -563,9 +662,11 @@ export class NativeMessagingHost {
               port: this.associatedServer?.port ?? getBrowserPawPort(),
               instanceId: this.associatedServer?.instanceId,
               token: getBridgeToken(),
+              ...this.buildHostProtocolFields(),
             },
           });
           break;
+        }
         default:
           // Double check when message type is not supported
           if (!message.responseToRequestId) {
@@ -651,6 +752,39 @@ export class NativeMessagingHost {
     if (!this.isConnected) {
       return Promise.reject(
         Object.assign(new Error('Chrome extension is not connected'), { requestDispatched: false }),
+      );
+    }
+    if (this.extensionProtocol && !this.extensionProtocol.ok) {
+      return Promise.reject(
+        Object.assign(
+          new Error(
+            this.extensionProtocol.errorMessage ??
+              'Chrome extension and Native Host do not share a compatible protocol.',
+          ),
+          {
+            code: this.extensionProtocol.errorCode ?? 'protocol_incompatible',
+            hint: this.extensionProtocol.hint,
+            requestDispatched: false,
+          },
+        ),
+      );
+    }
+    if (
+      messageType === NativeMessageType.CALL_TOOL &&
+      this.extensionProtocol?.ok === true &&
+      !hasCapability(this.extensionProtocol, NATIVE_CAPABILITIES.CORE_TOOLS_V1)
+    ) {
+      return Promise.reject(
+        Object.assign(
+          new Error(
+            'Connected extension does not support core browser tool execution (missing capability "core.tools.v1").',
+          ),
+          {
+            code: 'capability_unsupported',
+            hint: 'Update and reload the BrowserPaw extension.',
+            requestDispatched: false,
+          },
+        ),
       );
     }
 
@@ -765,12 +899,13 @@ export class NativeMessagingHost {
   /**
    * Start Fastify server (now accepts Server instance)
    */
-  private async startServer(port: number): Promise<void> {
+  private async startServer(port: number, startPayload?: unknown): Promise<void> {
     const server = this.associatedServer;
     if (!server) {
       this.sendError('Internal error: server instance not set');
       return;
     }
+    const negotiation = this.negotiateExtensionPayload(startPayload);
     try {
       // A requested port change must actually move the listener; otherwise the
       // extension would keep talking to a stale port.
@@ -779,9 +914,28 @@ export class NativeMessagingHost {
       }
       await server.start(port, this);
 
+      if (!negotiation.ok) {
+        this.sendMessage({
+          type: NativeMessageType.ERROR_FROM_NATIVE_HOST,
+          payload: {
+            code: negotiation.errorCode,
+            message: negotiation.errorMessage,
+            hint: negotiation.hint,
+            protocolRange: { ...NATIVE_PROTOCOL_RANGE },
+            negotiation: summarizeNegotiation(negotiation),
+          },
+        });
+        return;
+      }
+
       this.sendMessage({
         type: NativeMessageType.SERVER_STARTED,
-        payload: { port: server.port, instanceId: server.instanceId, token: getBridgeToken() },
+        payload: {
+          port: server.port,
+          instanceId: server.instanceId,
+          token: getBridgeToken(),
+          ...this.buildHostProtocolFields(),
+        },
       });
     } catch (error: any) {
       this.sendError(`Failed to start server: ${error.message}`);
@@ -1018,6 +1172,8 @@ export class NativeMessagingHost {
     if (this.outputError) return;
     this.outputError = error;
     this.isConnected = false;
+    this.extensionProtocol = null;
+    this.extensionIdentity = null;
     this.clearDrainTimer();
     stdout.removeListener('drain', this.resumeOutput);
     this.outputQueue.length = 0;
@@ -1053,6 +1209,8 @@ export class NativeMessagingHost {
    */
   private cleanup(): void {
     this.isConnected = false;
+    this.extensionProtocol = null;
+    this.extensionIdentity = null;
     this.clearDrainTimer();
     stdout.removeListener('drain', this.resumeOutput);
     this.outputQueue.length = 0;

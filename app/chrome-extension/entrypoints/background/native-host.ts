@@ -1,8 +1,15 @@
 import {
+  EXTENSION_NATIVE_CAPABILITIES,
+  LEGACY_HOST_NATIVE_CAPABILITIES,
+  NATIVE_PROTOCOL_RANGE,
   formatErrorForAgent,
+  hasCapability,
+  negotiateProtocol,
+  summarizeNegotiation,
   NativeMessageType,
   type ManagementAction,
   type ManagementResponseEnvelope,
+  type ProtocolNegotiationResult,
 } from 'chrome-mcp-shared';
 import {
   BACKGROUND_MESSAGE_TYPES,
@@ -73,6 +80,43 @@ let permanentHostFailure = false;
 // Monotonic token that invalidates every in-flight connect/handshake when the
 // user explicitly disconnects. Stale continuations must never restore state.
 let connectionGeneration = 0;
+let currentProtocolNegotiation: ProtocolNegotiationResult | null = null;
+
+export function getNativeProtocolNegotiation(): ProtocolNegotiationResult | null {
+  return currentProtocolNegotiation;
+}
+
+export function hasNativeCapability(capability: string): boolean {
+  return hasCapability(currentProtocolNegotiation, capability);
+}
+
+function buildExtensionProtocolPayload(port?: number): Record<string, unknown> {
+  const extensionId = typeof chrome !== 'undefined' ? chrome.runtime?.id : undefined;
+  const extensionVersion =
+    typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+      ? chrome.runtime.getManifest()?.version
+      : undefined;
+  const extensionBuildId =
+    typeof __BROWSERPAW_BUILD_ID__ !== 'undefined' ? __BROWSERPAW_BUILD_ID__ : 'unbuilt';
+  return {
+    ...(port !== undefined ? { port } : {}),
+    protocolRange: { ...NATIVE_PROTOCOL_RANGE },
+    capabilities: [...EXTENSION_NATIVE_CAPABILITIES],
+    ...(extensionVersion ? { extensionVersion } : {}),
+    ...(extensionBuildId ? { extensionBuildId } : {}),
+    ...(extensionId ? { extensionId } : {}),
+  };
+}
+
+function negotiateHostProtocolPayload(payload: unknown): ProtocolNegotiationResult {
+  return negotiateProtocol({
+    channel: 'native',
+    localRange: NATIVE_PROTOCOL_RANGE,
+    localCapabilities: EXTENSION_NATIVE_CAPABILITIES,
+    peerPayload: payload,
+    legacyPeerCapabilities: LEGACY_HOST_NATIVE_CAPABILITIES,
+  });
+}
 
 function clearHandshakeTimer(): void {
   if (handshakeTimeoutTimer) {
@@ -208,6 +252,9 @@ function publicConnectionStatus(): NativeConnectionStatus {
   return {
     connected,
     serverStatus: { isRunning: connected && isRunning, port, lastUpdated, issue },
+    ...(currentProtocolNegotiation
+      ? { protocol: summarizeNegotiation(currentProtocolNegotiation) }
+      : {}),
   };
 }
 
@@ -294,7 +341,9 @@ function isPermanentHostIssue(issue: NativeConnectionIssue): boolean {
     issue === 'host_forbidden' ||
     issue === 'host_start_failed' ||
     issue === 'native_messaging_unavailable' ||
-    issue === 'handshake_identity_mismatch'
+    issue === 'handshake_identity_mismatch' ||
+    issue === 'protocol_incompatible' ||
+    issue === 'protocol_invalid'
   );
 }
 
@@ -751,6 +800,8 @@ export function connectNativeHost(
       return false;
     }
     nativePort = connectedPort;
+    currentProtocolNegotiation = null;
+    const portGeneration = expectedGeneration;
     const chunkReassembler = new ChunkReassembler();
     let handshakeConfirmed = false;
     let handshakeProbeInFlight = false;
@@ -758,7 +809,8 @@ export function connectNativeHost(
     let handshakeInfoRequestId: string | null = null;
     let probeRound = 0;
     const probedCandidates = new Set<string>();
-    const isCurrentPort = () => nativePort === connectedPort;
+    const isCurrentPort = () =>
+      nativePort === connectedPort && connectionGeneration === portGeneration;
 
     const requestServerInfoOnce = () => {
       if (!isCurrentPort() || handshakeInfoRequestId) return;
@@ -768,7 +820,7 @@ export function connectNativeHost(
         !safePostMessage(connectedPort, {
           type: 'get_server_info',
           requestId,
-          payload: {},
+          payload: buildExtensionProtocolPayload(),
         })
       ) {
         handshakeInfoRequestId = null;
@@ -803,12 +855,14 @@ export function connectNativeHost(
       instanceId: string,
       token: string | undefined,
       source: string,
+      negotiation: ProtocolNegotiationResult,
     ) => {
       if (handshakeConfirmed || !isCurrentPort()) return;
       handshakeConfirmed = true;
       handshakeInfoRequestId = null;
       clearHandshakeTimer();
       verifiedServerInstanceIds.set(targetPort, instanceId);
+      currentProtocolNegotiation = negotiation;
       // Persisting status awaits chrome.storage. During that window the timer is
       // already cleared and isRunning is not set yet, so a concurrent
       // ensureNativeConnected() would otherwise replace a healthy port.
@@ -832,7 +886,11 @@ export function connectNativeHost(
       );
     };
 
-    const rejectHandshake = async (reason: string, permanent: boolean) => {
+    const rejectHandshake = async (
+      reason: string,
+      permanent: boolean,
+      failureOverride?: NativeConnectionIssue,
+    ) => {
       if (handshakeConfirmed || !isCurrentPort()) return;
       clearHandshakeTimer();
 
@@ -847,12 +905,16 @@ export function connectNativeHost(
         // again with a fresh request id for this bounded retry.
         handshakeInfoRequestId = null;
         requestServerInfoOnce();
-        safePostMessage(connectedPort, { type: NativeMessageType.START, payload: { port } });
+        safePostMessage(connectedPort, {
+          type: NativeMessageType.START,
+          payload: buildExtensionProtocolPayload(port),
+        });
         scheduleHandshakeWatchdog();
         return;
       }
 
-      const failure = permanent ? 'handshake_identity_mismatch' : 'handshake_timeout';
+      const failure: NativeConnectionIssue =
+        failureOverride ?? (permanent ? 'handshake_identity_mismatch' : 'handshake_timeout');
       console.error(`${LOG_PREFIX} Handshake rejected (${reason}); replacing native port`);
       teardownNativePort('Native host handshake was rejected');
       nativePort = null;
@@ -865,11 +927,21 @@ export function connectNativeHost(
       }
     };
 
+    const rejectProtocolNegotiation = async (negotiation: ProtocolNegotiationResult) => {
+      if (!isCurrentPort()) return;
+      currentProtocolNegotiation = negotiation;
+      handshakeConfirmed = false;
+      const issue: NativeConnectionIssue =
+        negotiation.errorCode === 'protocol_invalid' ? 'protocol_invalid' : 'protocol_incompatible';
+      await rejectHandshake(negotiation.errorMessage || issue, true, issue);
+    };
+
     const verifyHandshakeCandidate = async (
       targetPort: number,
       instanceId: string,
       source: string,
       token?: string,
+      negotiation?: ProtocolNegotiationResult,
     ) => {
       if (handshakeConfirmed || !isCurrentPort() || handshakeProbeInFlight) return;
       const candidateKey = `${probeRound}:${targetPort}:${instanceId}`;
@@ -880,7 +952,13 @@ export function connectNativeHost(
         const result = await probeServerIdentity(targetPort, instanceId);
         if (handshakeConfirmed || !isCurrentPort()) return;
         if (result.ok) {
-          await confirmHandshake(targetPort, instanceId, token, source);
+          await confirmHandshake(
+            targetPort,
+            instanceId,
+            token,
+            source,
+            negotiation ?? negotiateHostProtocolPayload(undefined),
+          );
           return;
         }
         const detail = result.actualInstanceId
@@ -1081,12 +1159,19 @@ export function connectNativeHost(
             }
           }
         } else if (message.type === NativeMessageType.SERVER_STARTED) {
+          const negotiation = negotiateHostProtocolPayload(message.payload);
+          if (!negotiation.ok) {
+            await rejectProtocolNegotiation(negotiation);
+            return;
+          }
           const reportedPort = normalizePort(message.payload?.port);
           const reportedInstanceId = normalizeInstanceId(message.payload?.instanceId);
           const token = message.payload?.token;
           if (reportedPort && reportedInstanceId) {
             const confirmedInstanceId = verifiedServerInstanceIds.get(reportedPort);
             if (handshakeConfirmed && confirmedInstanceId === reportedInstanceId) {
+              if (!isCurrentPort()) return;
+              currentProtocolNegotiation = negotiation;
               await publishVerifiedServerStatus(reportedPort, token);
               return;
             }
@@ -1100,6 +1185,7 @@ export function connectNativeHost(
               reportedInstanceId,
               'SERVER_STARTED',
               token,
+              negotiation,
             );
           } else {
             console.warn(
@@ -1110,6 +1196,11 @@ export function connectNativeHost(
           }
         } else if (message.type === 'server_info_response') {
           if (message.payload) {
+            const negotiation = negotiateHostProtocolPayload(message.payload);
+            if (!negotiation.ok) {
+              await rejectProtocolNegotiation(negotiation);
+              return;
+            }
             const infoPort = normalizePort(message.payload.port);
             const infoInstanceId = normalizeInstanceId(message.payload.instanceId);
             const isRunning = message.payload.isRunning === true;
@@ -1129,13 +1220,17 @@ export function connectNativeHost(
                   infoInstanceId,
                   'server_info_response',
                   message.payload.token,
+                  negotiation,
                 );
                 return;
               }
+              if (!isCurrentPort()) return;
+              currentProtocolNegotiation = negotiation;
               await publishVerifiedServerStatus(infoPort, message.payload.token);
               return;
             }
             if (!handshakeConfirmed) return;
+            currentProtocolNegotiation = negotiation;
             const nextStatus = {
               isRunning: message.payload.isRunning ?? currentServerStatus.isRunning,
               port: message.payload.port ?? currentServerStatus.port,
@@ -1164,6 +1259,32 @@ export function connectNativeHost(
           message.type === NativeMessageType.ERROR_FROM_NATIVE_HOST ||
           message.type === NativeMessageType.ERROR
         ) {
+          const errorCode = message.payload?.code;
+          if (errorCode === 'protocol_incompatible' || errorCode === 'protocol_invalid') {
+            const rejected = negotiateProtocol({
+              channel: 'native',
+              localRange: NATIVE_PROTOCOL_RANGE,
+              localCapabilities: EXTENSION_NATIVE_CAPABILITIES,
+              peerPayload: {
+                ...(message.payload?.protocolRange
+                  ? { protocolRange: message.payload.protocolRange }
+                  : {}),
+                negotiation: {
+                  ok: false,
+                  errorCode,
+                  errorMessage:
+                    typeof message.payload?.message === 'string'
+                      ? message.payload.message
+                      : 'Native host rejected protocol negotiation.',
+                  hint:
+                    typeof message.payload?.hint === 'string' ? message.payload.hint : undefined,
+                },
+              },
+              legacyPeerCapabilities: LEGACY_HOST_NATIVE_CAPABILITIES,
+            });
+            await rejectProtocolNegotiation(rejected);
+            return;
+          }
           const errorMsg = message.payload?.message || message.payload || message.error || '';
           const isBenign =
             typeof errorMsg === 'string' &&
@@ -1236,6 +1357,7 @@ export function connectNativeHost(
       const issue = nativeConnectionIssue(chrome.runtime.lastError?.message);
       console.warn(ERROR_MESSAGES.NATIVE_DISCONNECTED, issue);
       nativePort = null;
+      currentProtocolNegotiation = null;
       teardownNativePort('Native host disconnected');
 
       // Mark server as stopped since native host disconnection means server is down
@@ -1251,7 +1373,10 @@ export function connectNativeHost(
     });
 
     clearHandshakeTimer();
-    safePostMessage(connectedPort, { type: NativeMessageType.START, payload: { port } });
+    safePostMessage(connectedPort, {
+      type: NativeMessageType.START,
+      payload: buildExtensionProtocolPayload(port),
+    });
 
     // A native port that never delivers a verifiable server identity is
     // unusable. One bounded retry asks for server_info/START, then the port is
@@ -1450,6 +1575,7 @@ export const initNativeHostListener = () => {
           const portToClose = nativePort;
           teardownNativePort('Native host disconnected');
           nativePort = null;
+          currentProtocolNegotiation = null;
           manualDisconnect = false;
           try {
             portToClose.disconnect();
@@ -1457,6 +1583,7 @@ export const initNativeHostListener = () => {
             // Ignore
           }
         }
+        currentProtocolNegotiation = null;
         await markServerStopped('manual_disconnect');
       })()
         .then(() => {

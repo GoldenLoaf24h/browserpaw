@@ -14,6 +14,9 @@ const ISSUE_MESSAGES: Record<NativeConnectionIssue, string> = {
   native_disconnected: 'The BrowserPaw Native Host disconnected.',
   handshake_identity_mismatch: 'The local service did not match the BrowserPaw Native Host.',
   handshake_timeout: 'The BrowserPaw Native Host did not finish connecting.',
+  protocol_incompatible:
+    'The BrowserPaw extension and Native Host do not share a compatible protocol version.',
+  protocol_invalid: 'The BrowserPaw Native Host sent invalid protocol negotiation metadata.',
   server_stopped: 'The BrowserPaw Native Host stopped.',
   manual_disconnect: 'The BrowserPaw Native Host was disconnected manually.',
 };

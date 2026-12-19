@@ -199,10 +199,17 @@ export async function handleBrowserCall(
       });
     return await callToolInternal(name, args, sessionId, 120000, signal, true);
   } catch (failure) {
-    const error = failure as { message?: string; requestDispatched?: boolean };
+    const error = failure as {
+      message?: string;
+      requestDispatched?: boolean;
+      code?: string;
+      hint?: string;
+    };
     return withStructuredPayload(undefined, {
       status: error.requestDispatched ? 'unknown' : signal.aborted ? 'cancelled' : 'failed',
       success: false,
+      ...(typeof error.code === 'string' ? { code: error.code } : {}),
+      ...(typeof error.hint === 'string' ? { hint: error.hint } : {}),
       error: error.message ?? String(failure),
       ...(error.requestDispatched === undefined
         ? {}

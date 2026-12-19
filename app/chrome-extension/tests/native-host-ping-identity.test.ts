@@ -78,4 +78,20 @@ describe('native host /ping identity', () => {
     const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
     expect(await verifyServerViaHttp(9105, 'instance-1')).toBe(false);
   });
+
+  it('accepts /ping with optional protocol negotiation metadata while still requiring matching instanceId', async () => {
+    reply({
+      status: 'ok',
+      service: 'browserpaw-native-host',
+      version: '5.2.0',
+      protocol: 1,
+      protocolRange: { min: 1, max: 1 },
+      capabilities: ['cli.run.v1', 'cli.status.fresh.v1'],
+      instanceId: 'instance-proto',
+      pid: 4242,
+    });
+    const { verifyServerViaHttp } = await import('../entrypoints/background/native-host');
+    expect(await verifyServerViaHttp(9106, 'instance-proto')).toBe(true);
+    expect(await verifyServerViaHttp(9106, 'wrong-instance')).toBe(false);
+  });
 });

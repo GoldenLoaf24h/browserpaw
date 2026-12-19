@@ -1,8 +1,9 @@
 import { createErrorResponse, ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
-import { TOOL_NAMES } from 'chrome-mcp-shared';
+import { summarizeNegotiation, TOOL_NAMES } from 'chrome-mcp-shared';
 import { STORAGE_KEYS, NATIVE_HOST } from '@/common/constants';
 import { readAgentControl } from '@/common/agent-policy';
+import { getNativeProtocolNegotiation } from '../../native-host';
 
 interface DoctorParams {
   verbose?: boolean;
@@ -119,6 +120,9 @@ class DoctorTool extends BaseBrowserToolExecutor {
                       extensionId: chrome.runtime.id,
                       manifestVersion: chrome.runtime.getManifest().version,
                       buildId,
+                      ...(getNativeProtocolNegotiation()
+                        ? { protocol: summarizeNegotiation(getNativeProtocolNegotiation()!) }
+                        : {}),
                     }
                   : {}),
               },

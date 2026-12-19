@@ -606,7 +606,7 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     });
   });
 
-  it('requests a graceful restart when an older local host is running and keeps an un-restarted old host safe from incompatible recipe reloads', async () => {
+  it('keeps an older local host running without /v1/restart during status and keeps an un-restarted old host safe from incompatible recipe reloads', async () => {
     // 1. Live older host restart flow via runCommands(['status', '--json'])
     const token = 'a'.repeat(64);
     writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
@@ -669,16 +669,14 @@ describe('On-demand CLI auto-update, delegation, and host version compatibility'
     expect(restartCalls).toBe(0);
     expect(hostVersion).toBe('4.9.0');
 
-    // 1b. Once new host files ARE staged (host-version.txt === CURRENT_VERSION), request graceful restart
+    // 1b. Even when newer host metadata exists on disk, ordinary status never calls /v1/restart
     mkdirSync(join(homeDir, 'host'), { recursive: true });
     writeFileSync(join(homeDir, 'host', 'host-version.txt'), `${CURRENT_VERSION}\n`);
     const statusExit = await runCommands(['status', '--json']);
-    expect(statusExit).toBe(0);
-    expect(restartCalls).toBe(1);
-    expect(hostVersion).toBe(CURRENT_VERSION);
-    expect(stdoutSpy).toHaveBeenCalledWith(
-      expect.stringContaining(`"version":"${CURRENT_VERSION}"`),
-    );
+    expect(statusExit).toBe(3);
+    expect(restartCalls).toBe(0);
+    expect(hostVersion).toBe('4.9.0');
+    expect(stdoutSpy).toHaveBeenCalledWith(expect.stringContaining('"version":"4.9.0"'));
 
     // 2. Running host reloads recipes when host-version.txt matches, and skips incompatible newer-version recipes when mismatched
     const hostDir = join(homeDir, 'simulated-host');

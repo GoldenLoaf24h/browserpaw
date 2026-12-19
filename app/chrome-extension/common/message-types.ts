@@ -2,6 +2,7 @@
  * Consolidated message type constants for Chrome extension communication
  * Note: Native message types are imported from the shared package
  */
+import type { ProtocolNegotiationSummary } from 'chrome-mcp-shared';
 
 // Background script message types
 export const BACKGROUND_MESSAGE_TYPES = {
@@ -26,6 +27,8 @@ export type NativeConnectionIssue =
   | 'native_disconnected'
   | 'handshake_identity_mismatch'
   | 'handshake_timeout'
+  | 'protocol_incompatible'
+  | 'protocol_invalid'
   | 'server_stopped'
   | 'manual_disconnect';
 
@@ -37,6 +40,7 @@ export interface NativeConnectionStatus {
     lastUpdated: number;
     issue?: NativeConnectionIssue;
   };
+  protocol?: ProtocolNegotiationSummary;
 }
 
 // Tool action message types (for chrome.runtime.sendMessage)

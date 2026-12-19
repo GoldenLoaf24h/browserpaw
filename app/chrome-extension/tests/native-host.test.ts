@@ -1,4 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  EXTENSION_NATIVE_CAPABILITIES,
+  HOST_NATIVE_CAPABILITIES,
+  NATIVE_CAPABILITIES,
+  NATIVE_PROTOCOL_RANGE,
+  NativeMessageType,
+} from 'chrome-mcp-shared';
 import { BACKGROUND_MESSAGE_TYPES, NATIVE_CONNECTION_STATUS_KEY } from '../common/message-types';
 
 /**
@@ -227,5 +234,204 @@ describe('E-14: forward_to_native reports the real delivery outcome', () => {
         agentControlEnabled: true,
       });
     });
+  });
+});
+
+describe('PR 1: native-host protocol negotiation and reconnect isolation', () => {
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useFakeTimers();
+    vi.resetModules();
+    const runtime = chrome.runtime as any;
+    runtime.onStartup ??= { addListener: vi.fn(), removeListener: vi.fn() };
+    runtime.onInstalled ??= { addListener: vi.fn(), removeListener: vi.fn() };
+    runtime.getManifest = vi.fn().mockReturnValue({ version: '5.2.0' });
+    nativeHost = await import('../entrypoints/background/native-host');
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const mockPing = (instanceId: string) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'ok',
+          service: 'browserpaw-native-host',
+          instanceId,
+          protocol: 1,
+        }),
+      })),
+    );
+  };
+
+  it('sends optional protocol fields on START without an extra roundtrip and accepts verbatim legacy SERVER_STARTED', async () => {
+    const port = makePort();
+    (chrome.runtime as any).connectNative = vi.fn().mockReturnValue(port);
+    mockPing('legacy-inst-1');
+
+    expect(nativeHost.connectNativeHost(53580)).toBe(true);
+    expect(port.postMessage).toHaveBeenCalledTimes(1);
+    expect(port.postMessage).toHaveBeenCalledWith({
+      type: NativeMessageType.START,
+      payload: expect.objectContaining({
+        port: 53580,
+        protocolRange: NATIVE_PROTOCOL_RANGE,
+        capabilities: [...EXTENSION_NATIVE_CAPABILITIES],
+        extensionVersion: '5.2.0',
+      }),
+    });
+
+    // Verbatim legacy d5d6021 SERVER_STARTED frame (no protocolRange or capabilities)
+    const onMessage = port.onMessage.addListener.mock.calls[0][0];
+    await onMessage({
+      type: NativeMessageType.SERVER_STARTED,
+      payload: { port: 53580, instanceId: 'legacy-inst-1', token: 'legacy-token' },
+    });
+
+    const negotiation = nativeHost.getNativeProtocolNegotiation();
+    expect(negotiation).toMatchObject({
+      ok: true,
+      channel: 'native',
+      mode: 'legacy',
+      negotiatedProtocol: 1,
+    });
+    expect(nativeHost.hasNativeCapability(NATIVE_CAPABILITIES.CORE_TOOLS_V1)).toBe(true);
+    expect(nativeHost.hasNativeCapability(NATIVE_CAPABILITIES.CHUNKING_V1)).toBe(true);
+    expect(negotiation?.degradedReasons).toContain('legacy_peer_without_negotiation');
+  });
+
+  it('negotiates modern SERVER_STARTED and rejects incompatible or malformed protocol metadata without falling back to legacy', async () => {
+    const modernPort = makePort();
+    (chrome.runtime as any).connectNative = vi.fn().mockReturnValue(modernPort);
+    mockPing('modern-inst-1');
+
+    expect(nativeHost.connectNativeHost(53581)).toBe(true);
+    await modernPort.onMessage.addListener.mock.calls[0][0]({
+      type: NativeMessageType.SERVER_STARTED,
+      payload: {
+        port: 53581,
+        instanceId: 'modern-inst-1',
+        token: 'modern-token',
+        protocol: 1,
+        protocolRange: NATIVE_PROTOCOL_RANGE,
+        capabilities: [...HOST_NATIVE_CAPABILITIES],
+      },
+    });
+    expect(nativeHost.getNativeProtocolNegotiation()).toMatchObject({
+      ok: true,
+      mode: 'negotiated',
+      negotiatedProtocol: 1,
+      degradedReasons: [],
+    });
+
+    // Disconnect and simulate incompatible future host protocol range
+    modernPort.onDisconnect.addListener.mock.calls[0][0]();
+    expect(nativeHost.getNativeProtocolNegotiation()).toBeNull();
+
+    const incompatiblePort = makePort();
+    (chrome.runtime as any).connectNative = vi.fn().mockReturnValue(incompatiblePort);
+    expect(nativeHost.connectNativeHost(53582)).toBe(true);
+    await incompatiblePort.onMessage.addListener.mock.calls[0][0]({
+      type: NativeMessageType.SERVER_STARTED,
+      payload: {
+        port: 53582,
+        instanceId: 'future-inst',
+        token: 'tok',
+        protocolRange: { min: 2, max: 3 },
+        capabilities: [...HOST_NATIVE_CAPABILITIES],
+      },
+    });
+    expect(incompatiblePort.disconnect).toHaveBeenCalledTimes(1);
+    expect(nativeHost.getNativeProtocolNegotiation()).toMatchObject({
+      ok: false,
+      mode: 'rejected',
+      errorCode: 'protocol_incompatible',
+    });
+
+    // Malformed protocol metadata must be rejected as protocol_invalid
+    const malformedPort = makePort();
+    (chrome.runtime as any).connectNative = vi.fn().mockReturnValue(malformedPort);
+    expect(nativeHost.connectNativeHost(53583)).toBe(true);
+    await malformedPort.onMessage.addListener.mock.calls[0][0]({
+      type: NativeMessageType.SERVER_STARTED,
+      payload: {
+        port: 53583,
+        instanceId: 'bad-inst',
+        protocolRange: { min: 3, max: 1 },
+      },
+    });
+    expect(malformedPort.disconnect).toHaveBeenCalledTimes(1);
+    expect(nativeHost.getNativeProtocolNegotiation()).toMatchObject({
+      ok: false,
+      mode: 'rejected',
+      errorCode: 'protocol_invalid',
+    });
+  });
+
+  it('ignores late SERVER_STARTED and server_info_response from a replaced port after reconnect', async () => {
+    const oldPort = makePort();
+    const newPort = makePort();
+    const connectNative = vi.fn().mockReturnValueOnce(oldPort).mockReturnValueOnce(newPort);
+    (chrome.runtime as any).connectNative = connectNative;
+    mockPing('new-inst');
+
+    expect(nativeHost.connectNativeHost(53590)).toBe(true);
+    const oldOnMessage = oldPort.onMessage.addListener.mock.calls[0][0];
+    const oldOnDisconnect = oldPort.onDisconnect.addListener.mock.calls[0][0];
+
+    // Old port disconnects, resetting negotiation state
+    oldOnDisconnect();
+    expect(nativeHost.getNativeProtocolNegotiation()).toBeNull();
+
+    // New port connects and completes explicit negotiation
+    expect(nativeHost.connectNativeHost(53591)).toBe(true);
+    const newOnMessage = newPort.onMessage.addListener.mock.calls[0][0];
+    await newOnMessage({
+      type: NativeMessageType.SERVER_STARTED,
+      payload: {
+        port: 53591,
+        instanceId: 'new-inst',
+        token: 'new-tok',
+        protocol: 1,
+        protocolRange: NATIVE_PROTOCOL_RANGE,
+        capabilities: [NATIVE_CAPABILITIES.CORE_TOOLS_V1, NATIVE_CAPABILITIES.CHUNKING_V1],
+      },
+    });
+    expect(nativeHost.getNativeProtocolNegotiation()).toMatchObject({
+      ok: true,
+      mode: 'negotiated',
+      capabilities: [NATIVE_CAPABILITIES.CORE_TOOLS_V1, NATIVE_CAPABILITIES.CHUNKING_V1],
+    });
+
+    // Late legacy SERVER_STARTED and invalid server_info_response on oldPort must be ignored
+    await oldOnMessage({
+      type: NativeMessageType.SERVER_STARTED,
+      payload: { port: 53590, instanceId: 'old-inst', token: 'old-tok' },
+    });
+    await oldOnMessage({
+      type: 'server_info_response',
+      payload: {
+        isRunning: true,
+        port: 53590,
+        instanceId: 'old-inst',
+        protocolRange: { min: 9, max: 9 },
+      },
+    });
+
+    expect(nativeHost.getNativeProtocolNegotiation()).toMatchObject({
+      ok: true,
+      mode: 'negotiated',
+      capabilities: [NATIVE_CAPABILITIES.CORE_TOOLS_V1, NATIVE_CAPABILITIES.CHUNKING_V1],
+    });
+    expect(newPort.disconnect).not.toHaveBeenCalled();
   });
 });

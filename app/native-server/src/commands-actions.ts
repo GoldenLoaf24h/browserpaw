@@ -1,5 +1,6 @@
-import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
-import { tryParseCallResult } from './browser-tasks';
+import { NATIVE_CAPABILITIES, type CallToolResult, type ParsedCommand } from 'chrome-mcp-shared';
+import { tryParseCallResult, withStructuredPayload } from './browser-tasks';
+import nativeMessagingHost from './native-messaging-host';
 import { isIntermediateBatchStep } from './commands-batch';
 import type { CommandContext, Fields } from './command-context';
 import { argumentCount, CommandError, integer, parseTarget } from './command-utils';
@@ -132,7 +133,13 @@ export function dispatchActions(
         options['max-chars'] === undefined
           ? undefined
           : integer(options['max-chars'], 'Character limit');
-      return run('chrome_read_dom', {
+      const negotiation = nativeMessagingHost.getProtocolNegotiation();
+      const textDiffDegraded =
+        wantsTextDiff &&
+        negotiation?.ok === true &&
+        !nativeMessagingHost.hasExtensionCapability(NATIVE_CAPABILITIES.OBSERVE_TEXT_DIFF_V1);
+      const requestTextDiff = wantsTextDiff && !textDiffDegraded;
+      const readResult = run('chrome_read_dom', {
         ...(options.scope ? { selector: String(options.scope).replace(/^css:/, '') } : {}),
         ...(options.selector
           ? {
@@ -145,9 +152,23 @@ export function dispatchActions(
         ...(options.max ? { limit: integer(options.max, 'Limit') } : {}),
         ...(maxChars === undefined ? {} : { maxChars }),
         ...(options.cursor === undefined ? {} : { cursor: integer(options.cursor, 'Cursor', 0) }),
-        ...(options.delta && !wantsTextDiff ? { deltaOnly: true } : {}),
-        ...(wantsTextDiff ? { textDiff: true, diffFormat: 'unified' } : {}),
+        ...(options.delta && !requestTextDiff ? { deltaOnly: true } : {}),
+        ...(requestTextDiff ? { textDiff: true, diffFormat: 'unified' } : {}),
         ...(deltaFormat === 'json' && options.delta ? { diffFormat: 'json' } : {}),
+      });
+      if (!textDiffDegraded) return readResult;
+      return readResult.then((result) => {
+        if (result.isError) return result;
+        const parsed = tryParseCallResult(result);
+        if (!parsed) return result;
+        return {
+          ...withStructuredPayload(result, {
+            ...parsed,
+            degradedCapability: NATIVE_CAPABILITIES.OBSERVE_TEXT_DIFF_V1,
+            textDiffFallbackReason: 'capability_unsupported',
+          }),
+          isError: false,
+        };
       });
     }
     case 'text': {

@@ -117,7 +117,7 @@ describe('Extension version compatibility and CLI status reporting', () => {
   });
 
   it.each(['5.0.1', CURRENT_VERSION])(
-    'retries pending sync and keeps host %s running while staging is incomplete',
+    'keeps status read-only and leaves host %s running without syncing or restarting when staging is incomplete',
     async (version) => {
       const hostDirectory = join(homeDir, 'host');
       mkdirSync(hostDirectory);
@@ -141,15 +141,15 @@ describe('Extension version compatibility and CLI status reporting', () => {
         join(homeDir, 'host.json'),
         JSON.stringify({ port: fakeHost.port, pid: process.pid, version }),
       );
-      const retrySync = jest.fn().mockReturnValue(true);
-      jest.doMock('./cli-setup', () => ({ syncInstalledHostFromDist: retrySync }));
-      jest.spyOn(console, 'log').mockImplementation(() => {});
+      const stdout: string[] = [];
+      jest.spyOn(console, 'log').mockImplementation((...args) => stdout.push(args.join(' ')));
       const runCommands = await loadRunCommands();
 
       expect(await runCommands(['status', '--json'])).toBe(version === CURRENT_VERSION ? 0 : 3);
-      expect(retrySync).toHaveBeenCalledWith(homeDir, expect.any(String), CURRENT_VERSION);
-      expect(retrySync).toHaveBeenCalledTimes(1);
       expect(routes).toEqual(['/v1/status']);
+      expect(JSON.parse(stdout[0] ?? '{}')).toMatchObject({
+        data: { version },
+      });
     },
   );
 
@@ -1631,5 +1631,212 @@ describe('CLI failure recovery guidance', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('PR 1: CLI-Host protocol negotiation and status diagnostics', () => {
+  let homeDir: string;
+  const servers: Server[] = [];
+  const savedEnv = { ...process.env };
+
+  beforeEach(() => {
+    homeDir = mkdtempSync(join(tmpdir(), 'browserpaw-proto-cli-'));
+    process.env.BROWSERPAW_HOME = homeDir;
+    process.env.BROWSERPAW_NO_AUTO_UPDATE = '1';
+    process.env.BROWSERPAW_NO_UPDATE_CHECK = '1';
+  });
+
+  afterEach(async () => {
+    jest.dontMock('chrome-mcp-shared');
+    jest.resetModules();
+    jest.restoreAllMocks();
+    for (const server of servers.splice(0)) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    rmSync(homeDir, { recursive: true, force: true });
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, savedEnv);
+  });
+
+  it('accepts a compatible legacy 5.2.0 host across version/fingerprint skew and prints redacted identity diagnostics', async () => {
+    const secretToken = 'a1'.repeat(32);
+    writeFileSync(join(homeDir, 'token'), secretToken, { mode: 0o600 });
+    mkdirSync(join(homeDir, 'host'), { recursive: true });
+    writeFileSync(join(homeDir, 'host', 'host.cjs'), 'legacy-disk-host-bytes');
+    writeFileSync(join(homeDir, 'host', 'host-version.txt'), '5.2.0\n');
+
+    const fakeHost = await startHttpServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            service: 'browserpaw-native-host',
+            version: '5.2.0',
+            protocol: 1,
+            instanceId: 'inst-legacy-520',
+            pid: process.pid,
+          }),
+        );
+        return;
+      }
+      if (req.headers['x-browserpaw-token'] !== secretToken) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/v1/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            protocol: 1,
+            version: '5.2.0',
+            service: 'browserpaw-native-host',
+            instanceId: 'inst-legacy-520',
+            buildFingerprint: '34adee681ea00fe0',
+            connected: true,
+            pid: process.pid,
+            port: fakeHost.port,
+            token: secretToken,
+            extension: {
+              extensionId: 'acgijhnbfiojlegncoakpnllhbepgjnf',
+              manifestVersion: '5.2.0',
+              buildId: 'paw-5eb87978668e',
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({
+        port: fakeHost.port,
+        pid: process.pid,
+        version: '5.2.0',
+        protocol: 1,
+        instanceId: 'inst-legacy-520',
+        buildFingerprint: '34adee681ea00fe0',
+      }),
+    );
+
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => stdout.push(args.join(' ')));
+    const actualShared =
+      jest.requireActual<typeof import('chrome-mcp-shared')>('chrome-mcp-shared');
+    jest.resetModules();
+    jest.doMock('chrome-mcp-shared', () => ({
+      ...actualShared,
+      CURRENT_VERSION: '5.3.0',
+      LATEST_EXTENSION_VERSION: '5.2.0',
+    }));
+    const { runCommands } = await import('./command-client');
+    const exitCode = await runCommands(['status', '--json']);
+    expect(exitCode).toBe(0);
+    const raw = stdout[0]!;
+    expect(raw).not.toContain(secretToken);
+    const receipt = JSON.parse(raw);
+    expect(receipt).toMatchObject({
+      ok: true,
+      data: {
+        identities: {
+          cli: { version: '5.3.0', protocolRange: { min: 1, max: 1 } },
+          diskHost: { present: true, version: '5.2.0' },
+          runningHost: {
+            version: '5.2.0',
+            buildFingerprint: '34adee681ea00fe0',
+            instanceId: 'inst-legacy-520',
+          },
+          extension: {
+            extensionId: 'acgijhnbfiojlegncoakpnllhbepgjnf',
+            manifestVersion: '5.2.0',
+            buildId: 'paw-5eb87978668e',
+          },
+        },
+        protocols: {
+          cliHost: { ok: true, mode: 'legacy', negotiatedProtocol: 1 },
+        },
+      },
+    });
+    expect(receipt.data.degradedReasons).toContain('legacy_peer_without_capabilities');
+    expect(receipt.data.degradedReasons).toContain('host_version_skew');
+  });
+
+  it('fails closed with protocol_incompatible or protocol_invalid and actionable hints', async () => {
+    const token = 'b2'.repeat(32);
+    writeFileSync(join(homeDir, 'token'), token, { mode: 0o600 });
+    let statusBody: Record<string, unknown> = {
+      protocol: 2,
+      protocolRange: { min: 2, max: 3 },
+      capabilities: ['cli.run.v1'],
+      version: CURRENT_VERSION,
+      connected: true,
+      extension: { manifestVersion: CURRENT_VERSION },
+    };
+    const fakeHost = await startHttpServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/v1/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(statusBody));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: fakeHost.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => stdout.push(args.join(' ')));
+    jest.resetModules();
+    const { runCommands } = await import('./command-client');
+
+    expect(await runCommands(['status', '--json'])).toBe(3);
+    expect(JSON.parse(stdout[0]!)).toMatchObject({
+      ok: false,
+      error: { code: 'protocol_incompatible', hint: expect.stringMatching(/setup|restart/i) },
+    });
+
+    stdout.length = 0;
+    statusBody = {
+      protocolRange: { min: 4, max: 1 },
+      version: CURRENT_VERSION,
+      connected: true,
+      extension: { manifestVersion: CURRENT_VERSION },
+    };
+    expect(await runCommands(['status', '--json'])).toBe(3);
+    expect(JSON.parse(stdout[0]!)).toMatchObject({
+      ok: false,
+      error: { code: 'protocol_invalid', hint: expect.any(String) },
+    });
+
+    stdout.length = 0;
+    statusBody = {
+      protocol: 1,
+      protocolRange: { min: 1, max: 1 },
+      capabilities: ['cli.run.v1'],
+      version: CURRENT_VERSION,
+      connected: true,
+      nativeProtocol: {
+        ok: false,
+        channel: 'native',
+        mode: 'rejected',
+        errorCode: 'protocol_incompatible',
+        errorMessage: 'No common native protocol version.',
+        hint: 'Reload a compatible extension.',
+      },
+    };
+    expect(await runCommands(['status', '--json'])).toBe(3);
+    expect(JSON.parse(stdout[0]!)).toMatchObject({
+      ok: false,
+      error: { code: 'protocol_incompatible', hint: 'Reload a compatible extension.' },
+    });
   });
 });

@@ -1033,4 +1033,51 @@ describe('CLI host transport', () => {
       addressSpy.mockRestore();
     }
   });
+
+  it('exposes CLI-Host protocol metadata on /ping and /v1/status and enforces x-browserpaw-protocol-range while staying legacy-compatible', async () => {
+    const pingResponse = await fetch(`http://127.0.0.1:${server.port}/ping`);
+    expect(pingResponse.status).toBe(200);
+    expect(await pingResponse.json()).toMatchObject({
+      status: 'ok',
+      protocol: 1,
+      protocolRange: { min: 1, max: 1 },
+      capabilities: expect.arrayContaining(['cli.run.v1', 'cli.status.fresh.v1']),
+    });
+
+    // Legacy CLI omitting x-browserpaw-protocol-range succeeds
+    const legacyStatus = await fetch(`http://127.0.0.1:${server.port}/v1/status`, {
+      headers: { 'x-browserpaw-token': getBridgeToken() },
+    });
+    expect(legacyStatus.status).toBe(200);
+    expect(await legacyStatus.json()).toMatchObject({
+      protocol: 1,
+      protocolRange: { min: 1, max: 1 },
+    });
+
+    // Incompatible protocol range returns HTTP 426 without pretending legacy
+    const incompatible = await fetch(`http://127.0.0.1:${server.port}/v1/status`, {
+      headers: {
+        'x-browserpaw-token': getBridgeToken(),
+        'x-browserpaw-protocol-range': '2-3',
+      },
+    });
+    expect(incompatible.status).toBe(426);
+    expect(await incompatible.json()).toMatchObject({
+      code: 'protocol_incompatible',
+      hint: expect.any(String),
+    });
+
+    // Malformed header returns HTTP 426 protocol_invalid
+    const malformed = await fetch(`http://127.0.0.1:${server.port}/v1/status`, {
+      headers: {
+        'x-browserpaw-token': getBridgeToken(),
+        'x-browserpaw-protocol-range': '3-1',
+      },
+    });
+    expect(malformed.status).toBe(426);
+    expect(await malformed.json()).toMatchObject({
+      code: 'protocol_invalid',
+      hint: expect.any(String),
+    });
+  });
 });

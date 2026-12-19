@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { access, readFile, copyFile, lstat, open } from 'node:fs/promises';
 import { constants, lstatSync, readFileSync, statSync } from 'node:fs';
+import { Agent as HttpAgent, request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
@@ -12,18 +13,27 @@ import {
   parseCommand,
   CHROME_WEB_STORE_EXTENSION_ID,
   EDGE_ADDONS_EXTENSION_ID,
+  CLI_CLIENT_CAPABILITIES,
+  CLI_HOST_CAPABILITIES,
+  CLI_HOST_PROTOCOL_RANGE,
   CURRENT_VERSION,
   DEFAULT_SERVER_PORT,
   EXTENSION_RELEASE_ASSET,
   GITHUB_REPO_URL,
   LATEST_EXTENSION_VERSION,
+  LEGACY_HOST_CLI_CAPABILITIES,
   MIN_COMPATIBLE_EXTENSION_VERSION,
   extensionReleaseAssetUrl,
+  formatProtocolRangeHeader,
+  hasCapability,
   isCompatibleExtensionVersion,
+  isCompatibleLegacyHostVersion,
   isNewerVersion,
+  negotiateProtocol,
+  summarizeNegotiation,
   truncateTextToBytes,
 } from 'chrome-mcp-shared';
-import type { ParsedCommand } from 'chrome-mcp-shared';
+import type { ParsedCommand, ProtocolNegotiationResult } from 'chrome-mcp-shared';
 import { checkForCliUpdate, maybeDelegateToManagedCli } from './cli-update';
 import { readBridgeToken } from './server/token';
 import { pruneOutput } from './output-retention';
@@ -63,6 +73,8 @@ const disconnectedCodes = new Set([
   'extension_not_connected',
   'bridge_disconnected',
   'host_unavailable',
+  'protocol_incompatible',
+  'protocol_invalid',
 ]);
 const outputRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'), 'out');
@@ -303,6 +315,24 @@ export function resultData(result: BackendResult): Fields | undefined {
 
 const HOST_DISCOVERY_LIMIT = 4096;
 const HOST_IDENTITY_ERROR = 'BrowserPaw host identity check failed.';
+
+class ProtocolNegotiationError extends Error {
+  readonly code: string;
+  readonly hint?: string;
+  readonly negotiation: ProtocolNegotiationResult;
+
+  constructor(negotiation: ProtocolNegotiationResult) {
+    super(
+      negotiation.errorMessage ??
+        'BrowserPaw CLI and Native Host do not share a compatible protocol version.',
+    );
+    this.name = 'ProtocolNegotiationError';
+    this.code = negotiation.errorCode ?? 'protocol_incompatible';
+    this.hint = negotiation.hint;
+    this.negotiation = negotiation;
+  }
+}
+
 type HostDiscovery = {
   port: number;
   instanceId?: string;
@@ -316,12 +346,39 @@ type HostDiscovery = {
 // host.cjs on every requestHost/ensureHostMatchesCliVersion call.
 let hostDiscoveryCache: HostDiscovery | undefined;
 let verifiedHostKey: string | undefined;
+let cliHostNegotiationCache: ProtocolNegotiationResult | undefined;
+let loopbackAgent: HttpAgent | undefined;
 const fingerprintCache = new Map<string, string | undefined>();
+
+function getLoopbackAgent(): HttpAgent {
+  if (!loopbackAgent) {
+    loopbackAgent = new HttpAgent({ keepAlive: true, maxSockets: 2 });
+  }
+  return loopbackAgent;
+}
+
+function closeLoopbackAgent(): void {
+  if (loopbackAgent) {
+    loopbackAgent.destroy();
+    loopbackAgent = undefined;
+  }
+}
 
 export function __resetHostCachesForTests(): void {
   hostDiscoveryCache = undefined;
   verifiedHostKey = undefined;
+  cliHostNegotiationCache = undefined;
   fingerprintCache.clear();
+  closeLoopbackAgent();
+}
+
+export function getNegotiatedCliHostProtocol(): ProtocolNegotiationResult | undefined {
+  return cliHostNegotiationCache;
+}
+
+export function hasCliHostCapability(capability: string): boolean {
+  if (!cliHostNegotiationCache) return LEGACY_HOST_CLI_CAPABILITIES.includes(capability);
+  return hasCapability(cliHostNegotiationCache, capability);
 }
 
 /**
@@ -378,6 +435,83 @@ function resolveHostPort(): number {
   return port;
 }
 
+export interface HostHttpResponse {
+  ok: boolean;
+  status: number;
+  json<T = unknown>(): Promise<T>;
+  text(): Promise<string>;
+  body: {
+    cancel(): Promise<void>;
+  };
+}
+
+function requestLoopback(
+  port: number,
+  path: string,
+  options: {
+    method: 'GET' | 'POST';
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+    keepAlive?: boolean;
+  },
+): Promise<HostHttpResponse> {
+  return new Promise((resolveResponse, rejectResponse) => {
+    let settled = false;
+    const settleError = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      rejectResponse(error);
+    };
+    const payload = options.body !== undefined ? Buffer.from(options.body, 'utf8') : undefined;
+    const agent = options.keepAlive ? getLoopbackAgent() : (loopbackAgent ?? false);
+    const connection = options.keepAlive ? 'keep-alive' : 'close';
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: options.method,
+        agent,
+        headers: {
+          connection,
+          ...(options.headers ?? {}),
+          ...(payload !== undefined ? { 'content-length': String(payload.length) } : {}),
+        },
+        signal: options.signal,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          settleError(new Error('Unexpected redirect from local BrowserPaw host.'));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        });
+        res.on('error', settleError);
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          const raw = Buffer.concat(chunks).toString('utf8');
+          resolveResponse({
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => raw,
+            json: async <T = unknown>() => JSON.parse(raw) as T,
+            body: { cancel: async () => undefined },
+          });
+        });
+      },
+    );
+    req.on('error', settleError);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
 /**
  * Prove the peer on `port` is the expected Native Host before the bridge token
  * is attached to a request. Cached per (port, instanceId, pid) so one CLI run
@@ -389,31 +523,51 @@ function resolveHostPort(): number {
  * When an `instanceId` is present we fail closed: a stale host.json whose port
  * now serves a different listener is rejected before the token is sent.
  */
-async function verifyHostPeer(port: number, discovery: HostDiscovery | undefined) {
+async function verifyHostPeer(
+  port: number,
+  discovery: HostDiscovery | undefined,
+  keepAlive = false,
+) {
   if (!discovery?.instanceId || discovery.port !== port) return;
   const key = `${port}|${discovery.instanceId}|${discovery.pid ?? ''}`;
   if (verifiedHostKey === key) return;
-  const response = await fetch(`http://127.0.0.1:${port}/ping`, {
-    method: 'GET',
-    redirect: 'error',
-    signal: AbortSignal.timeout(2000),
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(HOST_IDENTITY_ERROR);
-  }
-  let info: unknown;
   try {
-    info = await response.json();
-  } catch {
-    throw new Error(HOST_IDENTITY_ERROR);
+    const response = await requestLoopback(port, '/ping', {
+      method: 'GET',
+      signal: AbortSignal.timeout(2000),
+      keepAlive,
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(HOST_IDENTITY_ERROR);
+    }
+    let info: unknown;
+    try {
+      info = await response.json();
+    } catch {
+      throw new Error(HOST_IDENTITY_ERROR);
+    }
+    if (!isFields(info)) throw new Error(HOST_IDENTITY_ERROR);
+    if (info.service !== 'browserpaw-native-host') throw new Error(HOST_IDENTITY_ERROR);
+    if (info.instanceId !== discovery.instanceId) throw new Error(HOST_IDENTITY_ERROR);
+    if (discovery.pid !== undefined && info.pid !== undefined && info.pid !== discovery.pid)
+      throw new Error(HOST_IDENTITY_ERROR);
+    const negotiation = negotiateProtocol({
+      channel: 'cli_host',
+      localRange: CLI_HOST_PROTOCOL_RANGE,
+      localCapabilities: CLI_CLIENT_CAPABILITIES,
+      peerPayload: info,
+      legacyPeerCapabilities: LEGACY_HOST_CLI_CAPABILITIES,
+    });
+    if (!negotiation.ok) {
+      throw new ProtocolNegotiationError(negotiation);
+    }
+    cliHostNegotiationCache = negotiation;
+    verifiedHostKey = key;
+  } catch (error) {
+    if (keepAlive) closeLoopbackAgent();
+    throw error;
   }
-  if (!isFields(info)) throw new Error(HOST_IDENTITY_ERROR);
-  if (info.service !== 'browserpaw-native-host') throw new Error(HOST_IDENTITY_ERROR);
-  if (info.instanceId !== discovery.instanceId) throw new Error(HOST_IDENTITY_ERROR);
-  if (discovery.pid !== undefined && info.pid !== undefined && info.pid !== discovery.pid)
-    throw new Error(HOST_IDENTITY_ERROR);
-  verifiedHostKey = key;
 }
 
 export async function requestHost(
@@ -421,15 +575,15 @@ export async function requestHost(
   body?: Fields,
   timeout = 360000,
   signal?: AbortSignal,
-) {
+): Promise<HostHttpResponse> {
   const port = resolveHostPort();
-  await verifyHostPeer(port, readHostDiscovery());
+  await verifyHostPeer(port, readHostDiscovery(), true);
   const timeLimit = AbortSignal.timeout(timeout);
-  return fetch(`http://127.0.0.1:${port}/v1/${route}`, {
+  return requestLoopback(port, `/v1/${route}`, {
     method: body ? 'POST' : 'GET',
-    redirect: 'error',
     headers: {
       'x-browserpaw-token': readBridgeToken(),
+      'x-browserpaw-protocol-range': formatProtocolRangeHeader(CLI_HOST_PROTOCOL_RANGE),
       ...(body ? { 'content-type': 'application/json' } : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
@@ -1156,72 +1310,6 @@ async function fileFingerprint(path: string): Promise<string | undefined> {
   return fingerprint;
 }
 
-async function ensureHostMatchesCliVersion(): Promise<void> {
-  const root = resolve(outputRoot(), '..');
-  const hostInfo = readHostDiscovery();
-  if (typeof hostInfo?.version !== 'string') return;
-  const expectedFingerprint = await fileFingerprint(join(__dirname, 'host.cjs'));
-  const olderHost = isNewerVersion(CURRENT_VERSION, hostInfo.version);
-  const rebuiltHost =
-    hostInfo.version === CURRENT_VERSION &&
-    expectedFingerprint !== undefined &&
-    hostInfo.buildFingerprint !== expectedFingerprint;
-  const installation = await readFile(join(root, 'installation.json'), 'utf8')
-    .then((value) => JSON.parse(value) as Fields)
-    .catch(() => undefined);
-  const hostDirectory = join(root, 'host');
-  const syncPending = () =>
-    lstat(join(hostDirectory, 'host-sync-pending')).then(
-      () => true,
-      (error: NodeJS.ErrnoException) => error.code !== 'ENOENT',
-    );
-  const needsRepair = installation?.skillStale === true || (await syncPending());
-  const needsRestart = olderHost || rebuiltHost;
-  if (!needsRestart && !needsRepair) return;
-  const stagedMatches = async (): Promise<boolean> => {
-    const [version, fingerprint] = await Promise.all([
-      readFile(join(hostDirectory, 'host-version.txt'), 'utf8').catch(() => ''),
-      readFile(join(hostDirectory, 'host-fingerprint.txt'), 'utf8').catch(() => ''),
-    ]);
-    return (
-      version.trim() === CURRENT_VERSION &&
-      (expectedFingerprint === undefined || fingerprint.trim() === expectedFingerprint) &&
-      !(await syncPending())
-    );
-  };
-  if (needsRepair || !(await stagedMatches())) {
-    try {
-      const { syncInstalledHostFromDist } = await import('./cli-setup.js');
-      syncInstalledHostFromDist(root, __dirname, CURRENT_VERSION);
-    } catch {
-      return;
-    }
-  }
-  if (!needsRestart || !(await stagedMatches())) return;
-  const restarted = await requestHost('restart', {}, 1500)
-    .then((res) => res.status === 202)
-    .catch(() => false);
-  if (!restarted) return;
-  const deadline = Date.now() + 4000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 150));
-    // The host rewrites host.json with a new instanceId after restart, so drop
-    // the cached discovery (and the verified-peer key) before re-reading it.
-    hostDiscoveryCache = undefined;
-    verifiedHostKey = undefined;
-    const refreshed = readHostDiscovery();
-    if (
-      refreshed?.version === CURRENT_VERSION &&
-      (expectedFingerprint === undefined || refreshed.buildFingerprint === expectedFingerprint)
-    ) {
-      const ready = await requestHost('status', undefined, 1000)
-        .then((res) => res.ok)
-        .catch(() => false);
-      if (ready) return;
-    }
-  }
-}
-
 export async function runCommands(inputArgs: string[]): Promise<number> {
   const delegatedCode = await maybeDelegateToManagedCli(inputArgs);
   if (delegatedCode !== undefined) return delegatedCode;
@@ -1622,36 +1710,196 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       const extensionDirectory = command.options['extension-dir'];
       if (typeof extensionDirectory === 'string' && !extensionDirectory.trim())
         return failure(2, 'invalid_arguments', '--extension-dir requires a non-empty directory.');
-      await ensureHostMatchesCliVersion();
-      const fresh = command.options['strict-build'] === true;
+      const supportsFresh =
+        !cliHostNegotiationCache ||
+        hasCapability(cliHostNegotiationCache, CLI_HOST_CAPABILITIES.STATUS_FRESH_V1);
+      const fresh = command.options['strict-build'] === true && supportsFresh;
       let response = await requestHost(fresh ? 'status?fresh=1' : 'status', undefined, 4000);
       if (fresh && (response.status === 404 || response.status === 405)) {
         await response.body?.cancel();
         response = await requestHost('status', undefined, 4000);
       }
+      if (response.status === 426) {
+        const body = (await response.json().catch(() => ({}))) as {
+          code?: string;
+          message?: string;
+          hint?: string;
+          protocolRange?: unknown;
+        };
+        return failure(
+          3,
+          body.code ?? 'protocol_incompatible',
+          body.message ?? 'CLI and Native Host do not share a compatible protocol version.',
+          {
+            ...(body.hint ? { hint: body.hint } : {}),
+            ...(body.protocolRange ? { hostProtocolRange: body.protocolRange } : {}),
+          },
+        );
+      }
       if (!response.ok) return failure(3, 'host_unavailable', 'Cannot read the local host status.');
       const data = (await response.json()) as Fields;
-      if (!data.connected)
-        return failure(3, 'extension_disconnected', 'The extension is disconnected.', data);
+      const cliHostNegotiation = negotiateProtocol({
+        channel: 'cli_host',
+        localRange: CLI_HOST_PROTOCOL_RANGE,
+        localCapabilities: CLI_CLIENT_CAPABILITIES,
+        peerPayload: data,
+        legacyPeerCapabilities: LEGACY_HOST_CLI_CAPABILITIES,
+      });
+      if (cliHostNegotiation.ok) {
+        cliHostNegotiationCache = cliHostNegotiation;
+      }
+      const root = resolve(outputRoot(), '..');
+      const hostDirectory = join(root, 'host');
+      const [
+        cliFingerprint,
+        bundledHostFingerprint,
+        diskHostLiveFingerprint,
+        diskHostVersionRaw,
+        diskHostStoredFingerprint,
+      ] = await Promise.all([
+        fileFingerprint(join(__dirname, 'cli.cjs')),
+        fileFingerprint(join(__dirname, 'host.cjs')),
+        fileFingerprint(join(hostDirectory, 'host.cjs')),
+        readFile(join(hostDirectory, 'host-version.txt'), 'utf8').catch(() => ''),
+        readFile(join(hostDirectory, 'host-fingerprint.txt'), 'utf8').catch(() => ''),
+      ]);
+      const diskHostFingerprint =
+        diskHostLiveFingerprint ?? (diskHostStoredFingerprint.trim() || undefined);
+      const diskHostVersion = diskHostVersionRaw.trim() || undefined;
       const extension = data.extension as Fields | undefined;
-      if (data.version === CURRENT_VERSION && typeof extension?.manifestVersion !== 'string')
+      const handshakeIdentity = isFields(data.extensionHandshakeIdentity)
+        ? data.extensionHandshakeIdentity
+        : undefined;
+      const extensionVersion =
+        typeof extension?.manifestVersion === 'string'
+          ? extension.manifestVersion
+          : typeof handshakeIdentity?.extensionVersion === 'string'
+            ? handshakeIdentity.extensionVersion
+            : undefined;
+      const extensionId =
+        typeof extension?.extensionId === 'string'
+          ? extension.extensionId
+          : typeof handshakeIdentity?.extensionId === 'string'
+            ? handshakeIdentity.extensionId
+            : undefined;
+      const extensionBuildId =
+        typeof extension?.buildId === 'string'
+          ? extension.buildId
+          : typeof handshakeIdentity?.extensionBuildId === 'string'
+            ? handshakeIdentity.extensionBuildId
+            : undefined;
+      const nativeProtocol = isFields(data.nativeProtocol) ? data.nativeProtocol : undefined;
+      const nativeDegradedReasons = Array.isArray(nativeProtocol?.degradedReasons)
+        ? nativeProtocol.degradedReasons.filter((item): item is string => typeof item === 'string')
+        : [];
+      const degradedReasons = [
+        ...new Set([
+          ...cliHostNegotiation.degradedReasons,
+          ...nativeDegradedReasons,
+          ...(typeof data.version === 'string' && data.version !== CURRENT_VERSION
+            ? ['host_version_skew']
+            : []),
+          ...(diskHostFingerprint &&
+          typeof data.buildFingerprint === 'string' &&
+          diskHostFingerprint !== data.buildFingerprint
+            ? ['running_host_differs_from_disk']
+            : []),
+          ...(bundledHostFingerprint &&
+          typeof data.buildFingerprint === 'string' &&
+          bundledHostFingerprint !== data.buildFingerprint
+            ? ['cli_host_build_skew']
+            : []),
+        ]),
+      ];
+      const sanitizedHostData = { ...data };
+      delete sanitizedHostData.token;
+      const diagnosticsBase: Fields = {
+        ...sanitizedHostData,
+        identities: {
+          cli: {
+            version: CURRENT_VERSION,
+            ...(cliFingerprint ? { buildFingerprint: cliFingerprint } : {}),
+            protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
+          },
+          diskHost: {
+            present: Boolean(diskHostLiveFingerprint),
+            ...(diskHostVersion ? { version: diskHostVersion } : {}),
+            ...(diskHostFingerprint ? { buildFingerprint: diskHostFingerprint } : {}),
+          },
+          runningHost: {
+            ...(typeof data.version === 'string' ? { version: data.version } : {}),
+            ...(typeof data.buildFingerprint === 'string'
+              ? { buildFingerprint: data.buildFingerprint }
+              : {}),
+            ...(typeof data.instanceId === 'string' ? { instanceId: data.instanceId } : {}),
+            ...(typeof data.pid === 'number' ? { pid: data.pid } : {}),
+            ...(typeof data.port === 'number' ? { port: data.port } : {}),
+          },
+          extension: {
+            ...(extensionId ? { extensionId } : {}),
+            ...(extensionVersion ? { manifestVersion: extensionVersion } : {}),
+            ...(extensionBuildId ? { buildId: extensionBuildId } : {}),
+          },
+        },
+        protocols: {
+          cliHost: summarizeNegotiation(cliHostNegotiation),
+          ...(nativeProtocol ? { native: nativeProtocol } : {}),
+        },
+        degradedReasons,
+      };
+      if (!cliHostNegotiation.ok)
+        return failure(
+          3,
+          cliHostNegotiation.errorCode ?? 'protocol_incompatible',
+          cliHostNegotiation.errorMessage ??
+            'CLI and Native Host do not share a compatible protocol version.',
+          {
+            ...diagnosticsBase,
+            ...(cliHostNegotiation.hint ? { hint: cliHostNegotiation.hint } : {}),
+          },
+        );
+      if (!data.connected)
+        return failure(
+          3,
+          'extension_disconnected',
+          'The extension is disconnected.',
+          diagnosticsBase,
+        );
+      if (nativeProtocol && nativeProtocol.ok === false)
+        return failure(
+          3,
+          typeof nativeProtocol.errorCode === 'string'
+            ? nativeProtocol.errorCode
+            : 'protocol_incompatible',
+          typeof nativeProtocol.errorMessage === 'string'
+            ? nativeProtocol.errorMessage
+            : 'Native Host and Chrome extension do not share a compatible protocol version.',
+          {
+            ...diagnosticsBase,
+            ...(typeof nativeProtocol.hint === 'string' ? { hint: nativeProtocol.hint } : {}),
+          },
+        );
+      if (data.version === CURRENT_VERSION && typeof extensionVersion !== 'string')
         return failure(
           3,
           'extension_status_unavailable',
           'Could not read extension diagnostics.',
-          data,
+          diagnosticsBase,
         );
-      const extensionVersion =
-        typeof extension?.manifestVersion === 'string' ? extension.manifestVersion : undefined;
+      const hostVersionCompatible =
+        cliHostNegotiation.mode === 'negotiated' ||
+        data.version === CURRENT_VERSION ||
+        (typeof data.version === 'string' &&
+          isCompatibleLegacyHostVersion(data.version, CURRENT_VERSION));
       if (
-        data.version !== CURRENT_VERSION ||
+        !hostVersionCompatible ||
         !isCompatibleExtensionVersion(extensionVersion, CURRENT_VERSION)
       ) {
         return failure(
           3,
           'version_mismatch',
           `BrowserPaw ${CURRENT_VERSION} requires host ${CURRENT_VERSION} and a compatible extension (>= ${MIN_COMPATIBLE_EXTENSION_VERSION}, same major). Run setup with the matching CLI to update the host and Skill. For an incompatible extension, manually install ${extensionReleaseAssetUrl(LATEST_EXTENSION_VERSION)} and reload it.`,
-          data,
+          diagnosticsBase,
         );
       }
       const comparison = await compareExtensionBuild(
@@ -1659,7 +1907,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         extension,
       );
       const statusData = {
-        ...data,
+        ...diagnosticsBase,
         ...comparison,
         ...(extensionVersion && isNewerVersion(LATEST_EXTENSION_VERSION, extensionVersion)
           ? {
@@ -1702,9 +1950,6 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     }
     const parsedInput = await inputFor(command);
     const input = command.name === 'batch' ? absolutizeBatchInput(parsedInput) : parsedInput;
-    if (!command.options.task && !process.env.BROWSERPAW_TASK) {
-      await ensureHostMatchesCliVersion();
-    }
     process.once('SIGINT', interrupt);
     accepted = true;
     startProgress();
@@ -1719,6 +1964,8 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       result?: BackendResult;
       code?: string;
       message?: string;
+      hint?: string;
+      protocolRange?: unknown;
     };
     if (!response.ok)
       return failure(
@@ -1731,6 +1978,12 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
               : 3,
         body.code ?? 'host_error',
         body.message ?? `Host returned HTTP ${response.status}.`,
+        body.hint || body.protocolRange
+          ? {
+              ...(body.hint ? { hint: body.hint } : {}),
+              ...(body.protocolRange ? { hostProtocolRange: body.protocolRange } : {}),
+            }
+          : undefined,
       );
     if (!body.result || !Array.isArray(body.result.content))
       throw new Error('Invalid local host receipt.');
@@ -1798,6 +2051,11 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof ProtocolNegotiationError)
+      return failure(3, error.code, message, {
+        ...(error.hint ? { hint: error.hint } : {}),
+        protocol: summarizeNegotiation(error.negotiation),
+      });
     if (knownResult && command) {
       const resultPath = join(receiptDirectory(command, requestId), 'result.json');
       const saved = await access(resultPath).then(
@@ -1820,7 +2078,8 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
             : 'invalid_arguments',
         message,
       );
-    const cause = (error as { cause?: { code?: string } }).cause?.code;
+    const cause =
+      (error as { code?: string }).code ?? (error as { cause?: { code?: string } }).cause?.code;
     if (cause === 'ECONNREFUSED' || /bridge token/i.test(message))
       return failure(3, 'host_unavailable', message);
     return failure(4, 'outcome_unknown', message);
