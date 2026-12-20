@@ -1627,10 +1627,11 @@ type ManagementHandler = (
 
 const runPython = promisify(execFile);
 const mediaInstallations = new Map<MediaDependencyTool, Promise<MediaToolStatusItem>>();
+const mediaUninstallations = new Map<MediaDependencyTool, Promise<MediaToolStatusItem>>();
 const ALL_MEDIA_TOOLS: readonly MediaDependencyTool[] = ['yt-dlp', 'ffmpeg', 'gallery-dl'];
 
 export function getActiveManagementOperationCount(): number {
-  return mediaInstallations.size + catalogRequests.size;
+  return mediaInstallations.size + mediaUninstallations.size + catalogRequests.size;
 }
 
 function resolveMediaTool(
@@ -1794,6 +1795,67 @@ async function probeMediaTool(tool: MediaDependencyTool): Promise<MediaToolStatu
 async function probeAllMediaTools(): Promise<MediaToolsStatusPayload> {
   const tools = await Promise.all(ALL_MEDIA_TOOLS.map((tool) => probeMediaTool(tool)));
   return { tools };
+}
+
+function mediaUninstallCommand(tool: MediaDependencyTool, status?: MediaToolStatusItem): string {
+  if (tool === 'ffmpeg' && status?.source === 'winget')
+    return 'winget uninstall --id Gyan.FFmpeg -e';
+  if (tool === 'ffmpeg' && status?.source === 'python')
+    return 'python -m pip uninstall -y imageio-ffmpeg';
+  if (tool === 'ffmpeg') return 'Remove FFmpeg with the package manager that installed it.';
+  const moduleName = tool === 'gallery-dl' ? 'gallery_dl' : 'yt_dlp';
+  return `python -m pip uninstall -y ${moduleName}`;
+}
+
+async function uninstallMediaTool(
+  tool: MediaDependencyTool,
+  status: MediaToolStatusItem,
+): Promise<MediaToolStatusItem> {
+  const options = { windowsHide: true, timeout: 90_000 };
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const run = (binary: string, args: string[]) => runPython(binary, args, options);
+
+  if (tool === 'ffmpeg') {
+    if (status.source === 'winget') {
+      await run('winget', ['uninstall', '--id', 'Gyan.FFmpeg', '-e', '--silent']);
+    } else if (status.source === 'python') {
+      await run(python, ['-m', 'pip', 'uninstall', '-y', 'imageio-ffmpeg']);
+    } else {
+      throw new ManagementError(
+        `FFmpeg is system-managed. ${mediaUninstallCommand(tool, status)}`,
+        'media_uninstall_manual',
+      );
+    }
+  } else if (status.source === 'python') {
+    const moduleName = tool === 'gallery-dl' ? 'gallery_dl' : 'yt_dlp';
+    try {
+      await run(python, ['-m', 'pip', 'uninstall', '-y', moduleName]);
+    } catch (pipError) {
+      try {
+        await run('uv', ['tool', 'uninstall', tool]);
+      } catch {
+        const localUv = findUserLocalBinExe('uv');
+        if (!localUv) throw pipError;
+        await run(localUv, ['tool', 'uninstall', tool]);
+      }
+    }
+  } else if (process.platform === 'win32' && tool === 'yt-dlp') {
+    await run('winget', ['uninstall', '--id', 'yt-dlp.yt-dlp', '-e', '--silent']);
+  } else {
+    throw new ManagementError(
+      `${tool} is system-managed. ${mediaUninstallCommand(tool, status)}`,
+      'media_uninstall_manual',
+    );
+  }
+
+  const next = await probeMediaTool(tool);
+  if (next.installed) {
+    throw new ManagementError(
+      `${tool} is still available after uninstall. ${mediaUninstallCommand(tool, status)}`,
+      'media_uninstall_failed',
+    );
+  }
+  return next;
 }
 
 function isExternallyManagedPipError(error: unknown): boolean {
@@ -2445,6 +2507,39 @@ const managementHandlers: Record<string, ManagementHandler> = {
       ok: true,
       data: {
         installed: true,
+        tool,
+        status,
+      },
+    };
+  },
+  marketplace_uninstall_media: async (params, homeDir, context) => {
+    const id = requireId(params);
+    const tool =
+      params.confirm === true
+        ? resolveMediaTool(id, params.tool, homeDir, context.catalogPath)
+        : null;
+    if (!tool) {
+      throw new ManagementError(
+        'Confirm the optional media tool uninstall and provide a valid plugin.',
+        'invalid_params',
+      );
+    }
+    const current = await probeMediaTool(tool);
+    if (!current.installed) {
+      return { ok: true, data: { installed: false, tool, status: current } };
+    }
+    let inflight = mediaUninstallations.get(tool);
+    if (!inflight) {
+      inflight = uninstallMediaTool(tool, current).finally(() => {
+        mediaUninstallations.delete(tool);
+      });
+      mediaUninstallations.set(tool, inflight);
+    }
+    const status = await inflight;
+    return {
+      ok: true,
+      data: {
+        installed: false,
         tool,
         status,
       },

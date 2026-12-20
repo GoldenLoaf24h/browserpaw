@@ -126,6 +126,42 @@ export const COMMANDS = {
     keywords: ['automatic plugin routing', 'site reader', '自动路由', '插件路由', '网站插件'],
     ...metadata({ task: true }, { id: 'value', run: 'flag' }),
   },
+  'plugin install': {
+    usage: 'plugin install ID [--yes]',
+    summary: 'Install an available site plugin through the connected Native Host.',
+    keywords: ['install plugin', '安装插件'],
+    ...metadata({}, { yes: 'flag' }),
+  },
+  'plugin uninstall': {
+    usage: 'plugin uninstall ID [--yes]',
+    summary: 'Uninstall a site plugin and remove its local learned recipe.',
+    keywords: ['remove plugin', '卸载插件'],
+    ...metadata({}, { yes: 'flag' }),
+  },
+  'plugin media status': {
+    usage: 'plugin media status',
+    summary: 'Show optional media exporter availability for the local machine.',
+    keywords: ['media dependency status', '媒体依赖状态'],
+    ...metadata({}, {}),
+  },
+  'plugin media check': {
+    usage: 'plugin media check ID [--intent read|download]',
+    summary: 'Check a plugin media dependency and decide whether the agent should prompt.',
+    keywords: ['check plugin dependency', '检查插件依赖'],
+    ...metadata({}, { intent: 'value' }),
+  },
+  'plugin media install': {
+    usage: 'plugin media install ID --tool TOOL [--yes]',
+    summary: 'Install one optional media exporter for a site plugin.',
+    keywords: ['install media dependency', '安装媒体依赖'],
+    ...metadata({}, { tool: 'value', yes: 'flag' }),
+  },
+  'plugin media uninstall': {
+    usage: 'plugin media uninstall ID --tool TOOL [--yes]',
+    summary: 'Uninstall one optional media exporter for a site plugin.',
+    keywords: ['remove media dependency', '卸载媒体依赖'],
+    ...metadata({}, { tool: 'value', yes: 'flag' }),
+  },
   open: {
     usage: 'open URL [--foreground] [--observe]',
     summary:
@@ -1092,7 +1128,16 @@ export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
   data: ['history', 'bookmark', 'downloads', 'storage', 'cookies'],
   debug: ['console', 'network', 'perf', 'emulate', 'pdf', 'eval', 'fetch', 'cdp'],
   task: ['task'],
-  recipe: ['route', 'recipe'],
+  recipe: [
+    'route',
+    'plugin install',
+    'plugin uninstall',
+    'plugin media status',
+    'plugin media check',
+    'plugin media install',
+    'plugin media uninstall',
+    'recipe',
+  ],
   learn: [
     'context clear',
     'context learn start',

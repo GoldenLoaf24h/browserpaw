@@ -15,6 +15,7 @@ import {
   CURRENT_VERSION,
   TOOL_NAMES,
   type ParsedCommand,
+  type ManagementRequestPayload,
 } from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
 import {
@@ -28,7 +29,10 @@ import { captureCliLearning } from '../learning-cli-capture';
 import { tryParseCallResult } from '../browser-tasks';
 import { readTaskLedger, releaseTaskLedgerWriter, taskLedgerFile } from '../browser-task-ledger';
 import fileHandler from '../file-handler';
-import { getActiveManagementOperationCount } from '../management-service';
+import {
+  getActiveManagementOperationCount,
+  handleManagementOperation,
+} from '../management-service';
 import { initializeBridgeToken, isValidBridgeToken, TOKEN_DIR } from './token';
 import {
   applyHostResultPresentation,
@@ -781,6 +785,18 @@ export class Server {
       });
     }
     if (request.method !== 'POST') return send(reply, 404, { code: 'not_found' });
+    if (request.url === '/v1/management') {
+      const body = await readJsonBody(request);
+      if (typeof body.action !== 'string') throw new CommandError('Management action is required.');
+      const result = await handleManagementOperation(
+        {
+          action: body.action as ManagementRequestPayload['action'],
+          ...(body.params === undefined ? {} : { params: body.params as Record<string, unknown> }),
+        },
+        { host: this.host },
+      );
+      return send(reply, 200, result);
+    }
     if (request.url === '/v1/restart') {
       if (this.restarting)
         return send(reply, 409, {

@@ -394,6 +394,14 @@ describe('Native management backend', () => {
       );
       expect(result).toMatchObject({ ok: false, code: 'invalid_params' });
     }
+    const uninstall = await handleManagementOperation(
+      {
+        action: 'marketplace_uninstall_media',
+        params: { id: 'x-post-detail', confirm: true, tool: 'unknown-tool' },
+      },
+      { homeDir },
+    );
+    expect(uninstall).toMatchObject({ ok: false, code: 'invalid_params' });
   });
 
   it('lists bundled marketplace entries without a catalog file next to the installed host', async () => {

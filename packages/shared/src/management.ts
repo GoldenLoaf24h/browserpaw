@@ -374,6 +374,7 @@ export type ManagementAction =
   | 'marketplace_install'
   | 'marketplace_media_status'
   | 'marketplace_install_media'
+  | 'marketplace_uninstall_media'
   | 'marketplace_toggle'
   | 'marketplace_uninstall'
   | 'marketplace_preview_import'

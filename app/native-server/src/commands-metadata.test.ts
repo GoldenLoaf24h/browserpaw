@@ -121,4 +121,34 @@ describe('structured command metadata', () => {
     expect(searchCommands('context awareness')[0]?.name).toBe('context');
     expect(searchCommands('站点记忆').some((item) => item.name === 'context memory')).toBe(true);
   });
+
+  it('parses plugin and media dependency management commands', () => {
+    expect(parseCommand(['plugin', 'install', 'x-post-detail', '--yes'])).toMatchObject({
+      name: 'plugin install',
+      operands: ['x-post-detail'],
+      options: { yes: true },
+    });
+    expect(
+      parseCommand(['plugin', 'media', 'check', 'x-post-detail', '--intent', 'download']),
+    ).toMatchObject({
+      name: 'plugin media check',
+      operands: ['x-post-detail'],
+      options: { intent: 'download' },
+    });
+    expect(
+      parseCommand([
+        'plugin',
+        'media',
+        'uninstall',
+        'x-post-detail',
+        '--tool',
+        'gallery-dl',
+        '--yes',
+      ]),
+    ).toMatchObject({
+      name: 'plugin media uninstall',
+      operands: ['x-post-detail'],
+      options: { tool: 'gallery-dl', yes: true },
+    });
+  });
 });

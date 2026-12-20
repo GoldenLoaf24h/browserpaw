@@ -77,6 +77,12 @@ real local probe status (`marketplace_media_status`). Nothing is pre-selected by
 handler `marketplace_install_media` supports `yt-dlp`, `ffmpeg` and `gallery-dl`; it probes locally,
 then tries supported installers (`uv`, pip or Windows `winget`). Only measured transfers show a
 percentage; other operations show installer stages. Success requires a local verification probe.
+A user can remove an exporter from the same UI, or use
+`browserpaw plugin media uninstall PLUGIN_ID --tool TOOL --yes`. The CLI also provides
+`browserpaw plugin media check PLUGIN_ID --intent read|download`. Read checks record one prompt per
+plugin, while download checks report missing exporters on every retry. A system-managed executable
+that cannot be removed safely returns a copyable terminal command instead of guessing its package
+manager.
 A recipe may not supply installer commands, package names or shell arguments. Keep the
 basic reader dependency-free and let users opt in explicitly.
 

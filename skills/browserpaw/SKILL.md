@@ -10,6 +10,7 @@ Start with the shortest path that fits. When unsure, run `browserpaw search INTE
 ## Choose a path
 
 - **Site read** — `browserpaw route URL --run` infers inputs for a unique trusted reader. Omit `--run` to preview. Use `--id ID` for ties. Check `matchedRecipes` on open/observe before searching again. For other workflows use `recipe show ID` then `recipe run ID key=value...`.
+- **Plugin dependencies** — before ordinary site reading, run `browserpaw plugin media check PLUGIN_ID --intent read`. A missing optional exporter is reported once per plugin, with an install command. Before every video or image export retry, run the same check with `--intent download`, which reports missing exporters every time. Install or remove one explicitly with `browserpaw plugin media install PLUGIN_ID --tool TOOL --yes` or `browserpaw plugin media uninstall PLUGIN_ID --tool TOOL --yes`.
 - **Public research** — `websearch QUERY --fetch 3 --json` or `webfetch URL --json` needs no tab. Switch to a browser for `fallbackUrls`, JS, login or interactions.
 - **Current page or UI** — Use native commands directly for existing state, missing data or unsupported URLs. `tabs` identifies an existing `--tab ID`. Readers can open a separate page.
 

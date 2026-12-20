@@ -30,6 +30,7 @@ import {
   isCompatibleLegacyHostVersion,
   isNewerVersion,
   negotiateProtocol,
+  pluginMediaToolsFor,
   summarizeNegotiation,
 } from 'chrome-mcp-shared';
 import type { ParsedCommand, ProtocolNegotiationResult } from 'chrome-mcp-shared';
@@ -52,7 +53,7 @@ import {
   redactDiagnosticText,
 } from './diagnostic-redaction';
 import { appendEventLog } from './event-log';
-import { assertNoLinks, atomicWrite, ensureDirectory } from './cli-files';
+import { assertNoLinks, atomicWrite, ensureDirectory, readJson } from './cli-files';
 import {
   OVERSIZE_VIEW_LIMIT_BYTES,
   buildOversizeControlView,
@@ -74,6 +75,12 @@ export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'host activate',
   'host rollback',
   'host upgrade-launcher',
+  'plugin install',
+  'plugin uninstall',
+  'plugin media status',
+  'plugin media check',
+  'plugin media install',
+  'plugin media uninstall',
   'recipe list',
   'recipe find',
   'recipe show',
@@ -96,6 +103,28 @@ const disconnectedCodes = new Set([
 ]);
 const outputRoot = () =>
   resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'), 'out');
+const mediaPromptStatePath = () =>
+  resolve(process.env.BROWSERPAW_HOME || join(homedir(), '.browserpaw'), 'media-prompts.json');
+
+type MediaPromptState = { version: 1; readPrompts: Record<string, string> };
+
+function loadMediaPromptState(): MediaPromptState {
+  try {
+    const parsed = readJson<Partial<MediaPromptState>>(mediaPromptStatePath());
+    if (!parsed || parsed.version !== 1 || !parsed.readPrompts) throw new Error('invalid state');
+    return { version: 1, readPrompts: { ...parsed.readPrompts } };
+  } catch {
+    return { version: 1, readPrompts: {} };
+  }
+}
+
+function rememberMediaPrompt(pluginId: string): void {
+  const state = loadMediaPromptState();
+  state.readPrompts[pluginId] = new Date().toISOString();
+  const file = mediaPromptStatePath();
+  ensureDirectory(dirname(file));
+  atomicWrite(file, JSON.stringify(state, null, 2) + '\n');
+}
 
 function isFields(value: unknown): value is Fields {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -1266,6 +1295,114 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     // flag (e.g. `recipe show --out`) parse it as boolean, not a string.
     if (typeof command.options.out === 'string' && !command.options.out.trim())
       return failure(2, 'invalid_arguments', '--out requires a non-empty path.');
+    if (command.name.startsWith('plugin ')) {
+      const mediaAction =
+        command.name === 'plugin media status'
+          ? 'marketplace_media_status'
+          : command.name === 'plugin media check'
+            ? 'marketplace_media_status'
+            : command.name === 'plugin media install'
+              ? 'marketplace_install_media'
+              : command.name === 'plugin media uninstall'
+                ? 'marketplace_uninstall_media'
+                : command.name === 'plugin install'
+                  ? 'marketplace_install'
+                  : 'marketplace_uninstall';
+      const requiresId = !['plugin media status'].includes(command.name);
+      if (requiresId && command.operands.length !== 1)
+        return failure(
+          2,
+          'invalid_arguments',
+          `Usage: browserpaw ${COMMANDS[command.name].usage}.`,
+        );
+      if (!requiresId && command.operands.length)
+        return failure(
+          2,
+          'invalid_arguments',
+          `Usage: browserpaw ${COMMANDS[command.name].usage}.`,
+        );
+      const requiresConfirmation = [
+        'plugin install',
+        'plugin uninstall',
+        'plugin media install',
+        'plugin media uninstall',
+      ].includes(command.name);
+      if (requiresConfirmation && command.options.yes !== true)
+        return failure(
+          2,
+          'confirmation_required',
+          `Pass --yes to confirm ${command.name.replace('plugin ', '')}.`,
+        );
+      if (['plugin media install', 'plugin media uninstall'].includes(command.name)) {
+        const tool = command.options.tool;
+        if (typeof tool !== 'string' || !['yt-dlp', 'ffmpeg', 'gallery-dl'].includes(tool))
+          return failure(2, 'invalid_arguments', '--tool must be yt-dlp, ffmpeg, or gallery-dl.');
+      }
+      if (command.name === 'plugin media check') {
+        const intent = command.options.intent === undefined ? 'read' : command.options.intent;
+        if (intent !== 'read' && intent !== 'download')
+          return failure(2, 'invalid_arguments', '--intent must be read or download.');
+      }
+      const params: Fields = requiresId
+        ? {
+            id: command.operands[0],
+            ...(command.options.tool !== undefined ? { tool: command.options.tool } : {}),
+            confirm: true,
+          }
+        : {};
+      const response = await requestHost(
+        'management',
+        { action: mediaAction, params },
+        command.name.includes('media ') && command.name !== 'plugin media status'
+          ? 300_000
+          : 30_000,
+      );
+      const body = (await response.json().catch(() => ({}))) as Fields;
+      if (!response.ok || body.ok !== true) {
+        const message =
+          typeof body.error === 'string'
+            ? body.error
+            : `Native Host returned HTTP ${response.status}.`;
+        return failure(
+          response.ok ? 1 : response.status >= 500 ? 4 : 2,
+          typeof body.code === 'string' ? body.code : 'management_failed',
+          message,
+          body.data,
+        );
+      }
+      if (command.name === 'plugin media check') {
+        const pluginId = command.operands[0];
+        const statusItems = Array.isArray((body.data as Fields | undefined)?.tools)
+          ? ((body.data as Fields).tools as Array<Fields>)
+          : [];
+        const declared = pluginMediaToolsFor(pluginId);
+        const missing = declared.filter(
+          (tool) => !statusItems.some((item) => item.tool === tool && item.installed === true),
+        );
+        const intent =
+          command.options.intent === undefined ? 'read' : String(command.options.intent);
+        const state = loadMediaPromptState();
+        const shouldPrompt =
+          missing.length > 0 && (intent === 'download' || !state.readPrompts[pluginId]);
+        if (shouldPrompt && intent === 'read') rememberMediaPrompt(pluginId);
+        const suggestedCommands = missing.map(
+          (tool) => `browserpaw plugin media install ${pluginId} --tool ${tool} --yes`,
+        );
+        body.data = {
+          pluginId,
+          intent,
+          declared,
+          missing,
+          prompt: shouldPrompt,
+          ...(missing.length ? { suggestedCommands } : {}),
+        };
+      }
+      writeReceipt(
+        { ok: true, command: command.name, requestId, outcome: 'done', data: body.data },
+        json,
+      );
+      return 0;
+    }
     if (command.name === 'search') {
       const { options, operands } = command;
       const query = operands.join(' ').trim();
