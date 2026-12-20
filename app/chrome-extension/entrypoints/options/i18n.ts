@@ -138,6 +138,24 @@ const en = {
   verificationVerified: 'Verified',
   verificationCandidate: 'Candidate',
   verificationUnverified: 'Unverified',
+  xhsProfileHeading: 'Chrome Profile & Private Login Handoff',
+  xhsProfileHint:
+    'Choose an existing local Chrome Profile for Xiaohongshu. BrowserPaw stores only the profile identifier and never copies cookies or tokens.',
+  xhsProfileSelectLabel: 'Chrome Profile',
+  xhsProfileUnset: 'Not configured (refuses execution)',
+  xhsProfileSave: 'Save profile',
+  xhsProfileClear: 'Clear',
+  xhsProfileRefresh: 'Refresh',
+  xhsProfileSaved: ({ profile = '{profile}' }) => `Saved Chrome Profile: ${profile}`,
+  xhsProfileCleared: 'Cleared Xiaohongshu Chrome Profile selection.',
+  xhsProfileSelected: ({ profile = '{profile}' }) => `Profile: ${profile}`,
+  xhsProfileEmptyList: 'No local Chrome profiles were discovered.',
+  xhsHandoffTitle: 'Active private QR login handoff',
+  xhsHandoffPrivacyNote:
+    'Cropped QR code is displayed only on this local user surface and never sent to Agents or saved to logs.',
+  xhsHandoffDismiss: 'Dismiss handoff',
+  xhsHandoffDismissed: 'Transient QR handoff cleared.',
+  xhsHandoffOpenLocal: 'Open local handoff page',
 } satisfies Record<string, OptionsMessage>;
 
 type OptionsKey = keyof typeof en;
@@ -272,6 +290,24 @@ const zhCN: Record<OptionsKey, OptionsMessage> = {
   verificationVerified: '已验证',
   verificationCandidate: '候选',
   verificationUnverified: '未验证',
+  xhsProfileHeading: 'Chrome Profile 与私密登录交接',
+  xhsProfileHint:
+    '为小红书显式指定本机已有的 Chrome Profile。BrowserPaw 仅保存 Profile 标识，绝不复制 Cookie 或登录凭据。',
+  xhsProfileSelectLabel: 'Chrome Profile',
+  xhsProfileUnset: '未配置（执行将被拒绝）',
+  xhsProfileSave: '保存 Profile',
+  xhsProfileClear: '清除',
+  xhsProfileRefresh: '刷新',
+  xhsProfileSaved: ({ profile = '{profile}' }) => `已保存 Chrome Profile：${profile}`,
+  xhsProfileCleared: '已清除小红书 Chrome Profile 配置。',
+  xhsProfileSelected: ({ profile = '{profile}' }) => `Profile：${profile}`,
+  xhsProfileEmptyList: '未检测到可用的本机 Chrome Profile。',
+  xhsHandoffTitle: '当前私密二维码登录交接',
+  xhsHandoffPrivacyNote:
+    '裁剪后的二维码仅在本机用户界面展示，不会发送给 Agent，也不会写入日志或诊断。',
+  xhsHandoffDismiss: '清除交接',
+  xhsHandoffDismissed: '临时二维码交接已清除。',
+  xhsHandoffOpenLocal: '打开本地交接页',
 };
 
 function isOptionsKey(key: TranslationKey | OptionsKey): key is OptionsKey {

@@ -1,7 +1,8 @@
 export type PersistedSecretKind = 'skill' | 'recipe';
 
 const CREDENTIAL_KEY =
-  /^(authorization|auth|api.?key|access.?token|cookie|password|secret|token|session.?id|tab.?id|document.?id|file.?path)$/i;
+  /^(authorization|auth|api.?key|access.?token|cookie|password|secret|token|session.?id|tab.?id|document.?id|file.?path|qr.?image(?:.?data.?url)?|qr.?base64|qr.?payload|qr.?bounds)$/i;
+const QR_OR_IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}/i;
 const CREDENTIAL_VALUE =
   /\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/i;
 const AWS_ACCESS_KEY = /\bAKIA[0-9A-Z]{16}\b/;
@@ -24,7 +25,8 @@ export function assertNoPersistedSecrets(value: unknown, kind: PersistedSecretKi
         CREDENTIAL_VALUE.test(candidate) ||
         AWS_ACCESS_KEY.test(candidate) ||
         BEARER_TOKEN.test(candidate) ||
-        JWT.test(candidate)
+        JWT.test(candidate) ||
+        QR_OR_IMAGE_DATA_URL.test(candidate)
       ) {
         throw new Error(`Do not persist credential-like values in a ${label}`);
       }

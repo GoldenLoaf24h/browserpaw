@@ -1,0 +1,94 @@
+{
+  "id": "xiaohongshu-author-summary",
+  "name": "Xiaohongshu author summary",
+  "description": "Read a mounted Xiaohongshu author profile's nickname, bio, public counters, and visible notes with source links and login/captcha detection.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.xiaohongshu.com/user/profile/111111111111111111111111",
+      "https://www.xiaohongshu.com/user/profile/222222222222222222222222"
+    ]
+  },
+  "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+  "keywords": ["rednote", "xiaohongshu", "小红书", "小红书博主", "作者主页", "博主笔记"],
+  "startUrl": "https://www.xiaohongshu.com/user/profile/{{userId}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "userId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 }
+    },
+    "required": ["userId"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": { "const": true },
+      "coverage": { "enum": ["visible_only", "authenticated_page"] },
+      "userId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
+      "nickname": { "type": "string", "minLength": 1 },
+      "redId": { "type": "string" },
+      "bio": { "type": "string" },
+      "stats": {
+        "type": "object",
+        "properties": {
+          "follows": { "type": "string" },
+          "fans": { "type": "string" },
+          "likesAndCollects": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "notes": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "properties": {
+            "title": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$" },
+            "likes": { "type": "string" }
+          },
+          "required": ["title", "url"],
+          "additionalProperties": false
+        }
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/user/profile/[a-fA-F0-9]{24}$" }
+        },
+        "required": ["page"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["success", "coverage", "userId", "nickname", "redId", "bio", "stats", "notes", "sources"],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const { userId, limit = 8 } = input;\nconst canonicalPage = 'https://www.xiaohongshu.com/user/profile/' + userId;\nconst hasVisible = sel => Boolean(document.querySelector(sel)?.getClientRects?.().length);\nconst textOf = sel => (document.querySelector(sel)?.innerText || document.querySelector(sel)?.textContent || '').trim();\nfor (let attempt = 0; attempt < 20; attempt++) {\n  const page = new URL(location.href);\n  if (hasVisible('.captcha-container, [class*=captcha], #red-captcha')) return { success: false, status: 'captcha_required' };\n  if (hasVisible('.login-container, .login-modal')) {\n    if (hasVisible('.qrcode-img, [class*=qrcode]')) return { success: false, status: 'qr_login_available' };\n    if (hasVisible('input[type=tel], .sms-login')) return { success: false, status: 'sms_login_available' };\n    return { success: false, status: 'requires_auth' };\n  }\n  const matchedId = page.pathname.match(/^\\/user\\/profile\\/([a-f0-9]{24})\\/?$/i)?.[1];\n  if (!matchedId || matchedId.toLowerCase() !== userId.toLowerCase()) return { success: false, status: 'wrong_author' };\n  const nickname = textOf('.user-name, .user-nickname, [data-testid=author-nickname]');\n  const redId = textOf('.user-redId, [data-testid=author-red-id]').replace(/^小红书号[：:]\\s*/, '');\n  const bio = textOf('.user-desc, [data-testid=author-bio]');\n  const statNodes = Array.from(document.querySelectorAll('.user-interactions .count, [data-testid=author-stat]')).map(node => (node.innerText || node.textContent || '').trim()).filter(Boolean);\n  const stats = {};\n  if (statNodes[0]) stats.follows = statNodes[0];\n  if (statNodes[1]) stats.fans = statNodes[1];\n  if (statNodes[2]) stats.likesAndCollects = statNodes[2];\n  const notes = [];\n  const seen = new Set();\n  for (const card of document.querySelectorAll('section.note-item, [data-testid=note-item]')) {\n    if (!card.getClientRects?.().length) continue;\n    const title = (card.querySelector?.('.title, [data-testid=note-title]')?.innerText || '').trim();\n    const link = card.querySelector?.('a[href*=\"/explore/\"]');\n    const id = link?.pathname?.match(/^\\/explore\\/([a-f0-9]{24})\\/?$/i)?.[1];\n    if (!id || !title || seen.has(id)) continue;\n    seen.add(id);\n    const likes = (card.querySelector?.('.like-wrapper .count, [data-testid=note-likes]')?.innerText || '').trim();\n    const entry = { title, url: 'https://www.xiaohongshu.com/explore/' + id };\n    if (likes && /^\\d[\\d.,]*[万wWkK+]?$/.test(likes)) entry.likes = likes;\n    notes.push(entry);\n    if (notes.length >= limit) break;\n  }\n  if (nickname) {\n    const authed = hasVisible('.user-side-nav, [data-testid=user-avatar], a[href*=\"/user/profile/\"].side-bar-link');\n    return { success: true, coverage: authed ? 'authenticated_page' : 'visible_only', userId, nickname, redId, bio, stats, notes, sources: { page: canonicalPage } };\n  }\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": { "format": "compact", "activeViewportOnly": false },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": { "userId": "111111111111111111111111" },
+      "expect": { "type": "object", "properties": { "userId": { "const": "111111111111111111111111" }, "nickname": { "type": "string", "minLength": 1 } }, "required": ["userId", "nickname"] },
+      "observe": { "type": "string", "pattern": "Roaster|Coffee|咖啡" }
+    },
+    {
+      "inputs": { "userId": "222222222222222222222222", "limit": 3 },
+      "expect": { "type": "object", "properties": { "userId": { "const": "222222222222222222222222" }, "notes": { "type": "array", "maxItems": 3 } }, "required": ["userId", "notes"] },
+      "observe": { "type": "string", "pattern": "Travel|Studio|旅行" }
+    }
+  ]
+}

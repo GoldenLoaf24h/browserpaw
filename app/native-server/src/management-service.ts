@@ -42,10 +42,19 @@ import {
   type NativePreferences,
   type SearchCoreRequest,
   type SiteIconFetchPayload,
+  type XiaohongshuCapability,
 } from 'chrome-mcp-shared';
 import type { Server } from './server';
 import type { NativeMessagingHost } from './native-messaging-host';
 import { ensureDirectory, atomicWrite } from './cli-files';
+import {
+  discoverChromeProfiles,
+  normalizeProfileSiteKey,
+  readPluginProfileSelections,
+  setSelectedChromeProfile,
+  verifySelectedChromeProfile,
+  type SelectedChromeProfileRecord,
+} from './chrome-profiles';
 import {
   addLearningClick,
   clearLearning,
@@ -96,6 +105,12 @@ import {
   type OsCredentialVault,
   type WebfetchCapabilityRequest,
 } from './search-core';
+import {
+  defaultXiaohongshuHandoffStore,
+  evaluateXiaohongshuExecutionGate,
+  type XiaohongshuPageSignals,
+  type XiaohongshuQrHandoffStore,
+} from './xiaohongshu';
 
 const MAX_SKILL_BYTES = 256 * 1024;
 const MAX_RECIPE_BYTES = 256 * 1024;
@@ -596,6 +611,7 @@ function pluginView(
   state: InstalledState,
   defaultTrustTier: MarketplaceTrustTier = 'official',
   researchPluginIds: ReadonlySet<string> = new Set(),
+  profileSelections: Readonly<Record<string, SelectedChromeProfileRecord>> = {},
 ): MarketplacePluginView {
   const trustTier = entry.trustTier ?? defaultTrustTier;
   const mediaTools = pluginMediaToolsFor(entry.id, entry.category);
@@ -606,6 +622,10 @@ function pluginView(
     category: entry.category,
   });
   const researchCapable = entry.domains.length > 0;
+  const profileRequired = pluginRequiresProfile(entry.id);
+  const selectedProfileDirectory = profileRequired
+    ? profileSelections[normalizeProfileSiteKey(entry.id)]?.profileDirectory
+    : undefined;
   const verificationState: MarketplacePluginView['verificationState'] = state.active
     ? 'verified'
     : state.disabled
@@ -637,7 +657,8 @@ function pluginView(
     researchCapable,
     researchEnabled: researchPluginIds.has(entry.id),
     loginRequired: pluginRequiresLogin(entry.id),
-    profileRequired: pluginRequiresProfile(entry.id),
+    profileRequired,
+    ...(selectedProfileDirectory ? { selectedProfileDirectory } : {}),
     verificationState,
   };
 }
@@ -696,6 +717,7 @@ function customPluginView(
   state: InstalledState,
   researchPluginIds: ReadonlySet<string> = new Set(),
   provenance?: ImportProvenanceEntry,
+  profileSelections: Readonly<Record<string, SelectedChromeProfileRecord>> = {},
 ): MarketplacePluginView {
   const record = readSkillRecord(homeDir, id);
   const chosen = record
@@ -775,6 +797,12 @@ function customPluginView(
     researchEnabled: researchPluginIds.has(id),
     loginRequired: pluginRequiresLogin(id),
     profileRequired: pluginRequiresProfile(id),
+    ...(pluginRequiresProfile(id) &&
+    profileSelections[normalizeProfileSiteKey(id)]?.profileDirectory
+      ? {
+          selectedProfileDirectory: profileSelections[normalizeProfileSiteKey(id)].profileDirectory,
+        }
+      : {}),
     verificationState,
     ...(isLearned ? { learnedId: id } : {}),
   };
@@ -790,8 +818,15 @@ function marketplaceState(
   const searchConfig = loadSearchCoreConfig(homeDir);
   const researchPluginIds = new Set(searchConfig.researchPluginIds);
   const provenanceMap = readImportProvenanceMap(homeDir);
+  const profileSelections = readPluginProfileSelections(homeDir);
   const plugins: MarketplacePluginView[] = catalog.entries.map((entry) =>
-    pluginView(entry, installedState(homeDir, entry.id, 'catalog'), 'official', researchPluginIds),
+    pluginView(
+      entry,
+      installedState(homeDir, entry.id, 'catalog'),
+      'official',
+      researchPluginIds,
+      profileSelections,
+    ),
   );
   const catalogIds = new Set(catalog.entries.map((entry) => entry.id));
   for (const entry of community.entries) {
@@ -803,6 +838,7 @@ function marketplaceState(
         installedState(homeDir, entry.id, 'catalog'),
         'reviewed-third-party',
         researchPluginIds,
+        profileSelections,
       ),
     );
   }
@@ -810,14 +846,18 @@ function marketplaceState(
     if (catalogIds.has(id)) continue;
     const state = skillState(homeDir, id);
     if (!state.installed) continue;
-    plugins.push(customPluginView(homeDir, id, state, researchPluginIds, provenanceMap[id]));
+    plugins.push(
+      customPluginView(homeDir, id, state, researchPluginIds, provenanceMap[id], profileSelections),
+    );
     if (plugins.length >= MAX_LISTED_CUSTOM_ITEMS) break;
   }
   for (const id of jsonDirectoryIds(recipesDirectory(homeDir))) {
     if (catalogIds.has(id) || plugins.some((plugin) => plugin.id === id)) continue;
     const state = recipeState(homeDir, id);
     if (!state.installed) continue;
-    plugins.push(customPluginView(homeDir, id, state, researchPluginIds, provenanceMap[id]));
+    plugins.push(
+      customPluginView(homeDir, id, state, researchPluginIds, provenanceMap[id], profileSelections),
+    );
     if (plugins.length >= MAX_LISTED_CUSTOM_ITEMS) break;
   }
   const nativeNegotiation =
@@ -1791,6 +1831,8 @@ export interface ManagementContext {
   catalogPath?: string;
   bundledDir?: string;
   vault?: OsCredentialVault;
+  chromeUserDataDir?: string;
+  xhsHandoffStore?: XiaohongshuQrHandoffStore;
 }
 
 async function installBundledForRestore(
@@ -3272,6 +3314,131 @@ const managementHandlers: Record<string, ManagementHandler> = {
         port: port || null,
         manageUrl: port ? `http://${LOCAL_MANAGEMENT_BOUNDARY.listenHost}:${port}/manage` : null,
         tokenRequired: true,
+      },
+    };
+  },
+  profiles_list: (_params, homeDir, context) => {
+    const profiles = discoverChromeProfiles({ userDataDir: context.chromeUserDataDir });
+    const selectedProfiles = readPluginProfileSelections(homeDir);
+    return {
+      ok: true,
+      data: {
+        profiles,
+        selectedProfiles,
+      },
+    };
+  },
+  plugin_profile_set: (params, homeDir, context) => {
+    const site =
+      typeof params.site === 'string' && params.site.trim() ? params.site.trim() : 'xiaohongshu';
+    const rawDir = params.profileDirectory;
+    if (rawDir !== null && rawDir !== undefined && typeof rawDir !== 'string') {
+      throw new ManagementError('profileDirectory must be a string or null.', 'invalid_profile');
+    }
+    try {
+      const result = setSelectedChromeProfile({
+        siteOrPluginId: site,
+        profileDirectory: rawDir ?? null,
+        homeDir,
+        userDataDir: context.chromeUserDataDir,
+      });
+      return {
+        ok: true,
+        data: {
+          site: result.site,
+          selection: result.selection,
+          selectedProfiles: readPluginProfileSelections(homeDir),
+          state: marketplaceState(homeDir, context.catalogPath, context.host),
+        },
+      };
+    } catch (error) {
+      throw new ManagementError(errorMessage(error), 'invalid_profile');
+    }
+  },
+  xhs_login_status: (params, homeDir, context) => {
+    const rawCap = typeof params.capability === 'string' ? params.capability.trim() : 'search';
+    const capability: XiaohongshuCapability =
+      rawCap === 'note_detail' || rawCap === 'author_summary' || rawCap === 'media_discovery'
+        ? rawCap
+        : 'search';
+    let port = context.server?.port ?? 0;
+    if (!port) {
+      const hostInfo = readJsonRegular(path.join(homeDir, 'host.json'), 16 * 1024);
+      if (isRecord(hostInfo) && typeof hostInfo.port === 'number' && hostInfo.port > 0) {
+        port = hostInfo.port;
+      }
+    }
+    const manageBaseUrl = port
+      ? `http://${LOCAL_MANAGEMENT_BOUNDARY.listenHost}:${port}`
+      : undefined;
+    const store = context.xhsHandoffStore ?? defaultXiaohongshuHandoffStore;
+    const profileVerification = verifySelectedChromeProfile('xiaohongshu', {
+      homeDir,
+      userDataDir: context.chromeUserDataDir,
+    });
+    const signals = isRecord(params.signals)
+      ? (params.signals as XiaohongshuPageSignals)
+      : undefined;
+    const qrImageDataUrl =
+      typeof params.qrImageDataUrl === 'string' ? params.qrImageDataUrl : undefined;
+    const rawBounds = isRecord(params.qrBounds) ? params.qrBounds : undefined;
+    const qrBounds =
+      rawBounds &&
+      typeof rawBounds.x === 'number' &&
+      typeof rawBounds.y === 'number' &&
+      typeof rawBounds.width === 'number' &&
+      typeof rawBounds.height === 'number'
+        ? {
+            x: rawBounds.x,
+            y: rawBounds.y,
+            width: rawBounds.width,
+            height: rawBounds.height,
+          }
+        : undefined;
+    const outcome = evaluateXiaohongshuExecutionGate({
+      capability,
+      signals,
+      qrImageDataUrl,
+      qrBounds,
+      homeDir,
+      userDataDir: context.chromeUserDataDir,
+      manageBaseUrl,
+      handoffStore: store,
+    });
+    return {
+      ok: true,
+      data: {
+        profileVerification,
+        outcome,
+        handoff: outcome.handoff ?? store.getAgentView(),
+      },
+    };
+  },
+  xhs_qr_handoff_get: (params, _homeDir, context) => {
+    const store = context.xhsHandoffStore ?? defaultXiaohongshuHandoffStore;
+    const handoffId =
+      typeof params.handoffId === 'string' && params.handoffId.trim()
+        ? params.handoffId.trim()
+        : undefined;
+    return {
+      ok: true,
+      data: {
+        handoff: store.getUserSurface(handoffId),
+      },
+    };
+  },
+  xhs_qr_handoff_dismiss: (params, _homeDir, context) => {
+    const store = context.xhsHandoffStore ?? defaultXiaohongshuHandoffStore;
+    const handoffId =
+      typeof params.handoffId === 'string' && params.handoffId.trim()
+        ? params.handoffId.trim()
+        : undefined;
+    const dismissed = store.dismiss(handoffId);
+    return {
+      ok: true,
+      data: {
+        dismissed,
+        remaining: store.size(),
       },
     };
   },

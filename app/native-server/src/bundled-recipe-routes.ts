@@ -185,6 +185,24 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
       paths: ['/search_result?keyword={{query}}'],
     },
   ],
+  'xiaohongshu-note-detail': [
+    {
+      hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
+      paths: ['/explore/{{noteId}}', '/discovery/item/{{noteId}}'],
+    },
+  ],
+  'xiaohongshu-author-summary': [
+    {
+      hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
+      paths: ['/user/profile/{{userId}}'],
+    },
+  ],
+  'xiaohongshu-media-discovery': [
+    {
+      hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
+      paths: ['/explore/{{noteId}}', '/discovery/item/{{noteId}}'],
+    },
+  ],
   'x-visible-thread': [
     { hosts: x, paths: ['/{{author}}/status/{{postId}}', '/i/web/status/{{postId}}'] },
   ],

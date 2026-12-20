@@ -17,6 +17,7 @@ import {
 import { handleBrowserCall } from '../browser-dispatch';
 import { tryParseCallResult } from '../browser-tasks';
 import { BUNDLED_RECIPE_ROUTES } from '../bundled-recipe-routes';
+import { getSelectedChromeProfile } from '../chrome-profiles';
 import {
   assertNoStoredCredentials,
   browserPawHome,
@@ -942,8 +943,13 @@ function buildPreflightHint(options: {
   verified: boolean;
   recoveryCommand?: string;
   suggestedCommand?: string;
+  homeDir?: string;
 }): CapabilityPreflightHint {
   const mediaTools = pluginMediaToolsFor(options.capabilityId);
+  const requiresProfile = options.capabilityId.startsWith('xiaohongshu-');
+  const profileConfigured = requiresProfile
+    ? Boolean(getSelectedChromeProfile(options.capabilityId, options.homeDir))
+    : undefined;
   return {
     site: options.site,
     capabilityId: options.capabilityId,
@@ -951,6 +957,7 @@ function buildPreflightHint(options: {
     active: options.active,
     verified: options.verified,
     loginRequired: LOGIN_REQUIRED_PLUGIN_IDS.has(options.capabilityId),
+    ...(profileConfigured === undefined ? {} : { profileConfigured }),
     ...(mediaTools.length > 0 ? { mediaToolsRequired: [...mediaTools] } : {}),
     ...(options.recoveryCommand ? { recoveryCommand: options.recoveryCommand } : {}),
     ...(options.suggestedCommand ? { suggestedCommand: options.suggestedCommand } : {}),
@@ -1000,6 +1007,7 @@ export function preflightSiteCapability(options: {
       verified: inspected.verified,
       recoveryCommand: inspected.recoveryCommand,
       suggestedCommand: inspected.ok ? `browserpaw recipe run ${options.pluginId}` : undefined,
+      homeDir,
     });
     if (!inspected.ok || !inspected.definition) {
       return {
@@ -1084,6 +1092,7 @@ export function preflightSiteCapability(options: {
         suggestedCommand: parsedUrl
           ? `browserpaw route ${JSON.stringify(parsedUrl.href)} --id ${inspected.definition.id} --run`
           : `browserpaw recipe run ${inspected.definition.id}`,
+        homeDir,
       }),
     };
   }
@@ -1107,6 +1116,7 @@ export function preflightSiteCapability(options: {
         active: inspected.active,
         verified: inspected.verified,
         recoveryCommand: inspected.recoveryCommand ?? `browserpaw plugin install ${def.id} --yes`,
+        homeDir,
       }),
     };
   }

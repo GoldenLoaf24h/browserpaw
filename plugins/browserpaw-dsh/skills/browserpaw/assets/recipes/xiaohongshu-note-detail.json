@@ -1,0 +1,107 @@
+{
+  "id": "xiaohongshu-note-detail",
+  "name": "Xiaohongshu note detail",
+  "description": "Read a mounted Xiaohongshu note's title, body text, author, tags, engagement counts, visible comments, and bounded media URLs with source links and login/captcha detection.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.xiaohongshu.com/explore/0123456789abcdef01234567",
+      "https://www.xiaohongshu.com/explore/fedcba9876543210fedcba98"
+    ]
+  },
+  "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+  "keywords": ["rednote", "xiaohongshu", "小红书", "小红书笔记详情", "笔记正文", "笔记评论"],
+  "startUrl": "https://www.xiaohongshu.com/explore/{{noteId}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "noteId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
+      "maxComments": { "type": "integer", "minimum": 0, "maximum": 30, "default": 10 }
+    },
+    "required": ["noteId"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": { "const": true },
+      "coverage": { "enum": ["visible_only", "authenticated_page", "partial_due_to_loading"] },
+      "noteId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
+      "title": { "type": "string" },
+      "content": { "type": "string" },
+      "author": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "userId": { "type": "string" },
+          "url": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/user/profile/[a-fA-F0-9]{24}$" }
+        },
+        "required": ["name"],
+        "additionalProperties": false
+      },
+      "publishedAt": { "type": "string" },
+      "tags": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+      "stats": {
+        "type": "object",
+        "properties": {
+          "likes": { "type": "string" },
+          "collects": { "type": "string" },
+          "comments": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "images": { "type": "array", "maxItems": 20, "items": { "type": "string", "pattern": "^https://" } },
+      "hasVideo": { "type": "boolean" },
+      "comments": {
+        "type": "array",
+        "maxItems": 30,
+        "items": {
+          "type": "object",
+          "properties": {
+            "author": { "type": "string" },
+            "content": { "type": "string", "minLength": 1 },
+            "likes": { "type": "string" }
+          },
+          "required": ["author", "content"],
+          "additionalProperties": false
+        }
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$" }
+        },
+        "required": ["page"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["success", "coverage", "noteId", "title", "content", "author", "publishedAt", "tags", "stats", "images", "hasVideo", "comments", "sources"],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const { noteId, maxComments = 10 } = input;\nconst canonicalPage = 'https://www.xiaohongshu.com/explore/' + noteId;\nconst hasVisible = sel => Boolean(document.querySelector(sel)?.getClientRects?.().length);\nconst textOf = sel => (document.querySelector(sel)?.innerText || document.querySelector(sel)?.textContent || '').trim();\nfor (let attempt = 0; attempt < 20; attempt++) {\n  const page = new URL(location.href);\n  if (hasVisible('.captcha-container, [class*=captcha], #red-captcha')) return { success: false, status: 'captcha_required' };\n  if (hasVisible('.login-container, .login-modal')) {\n    if (hasVisible('.qrcode-img, [class*=qrcode]')) return { success: false, status: 'qr_login_available' };\n    if (hasVisible('input[type=tel], .sms-login')) return { success: false, status: 'sms_login_available' };\n    return { success: false, status: 'requires_auth' };\n  }\n  const matchedId = page.pathname.match(/^\\/(?:explore|discovery\\/item)\\/([a-f0-9]{24})\\/?$/i)?.[1];\n  if (!matchedId || matchedId.toLowerCase() !== noteId.toLowerCase()) return { success: false, status: 'wrong_note' };\n  const title = textOf('#detail-title, .note-content .title, [data-testid=note-detail-title]');\n  const content = textOf('#detail-desc, .note-content .desc, [data-testid=note-detail-desc]');\n  const authorName = textOf('.author-wrapper .username, .author-container .name, [data-testid=note-author-name]');\n  const authorLink = document.querySelector('.author-wrapper a[href*=\"/user/profile/\"], a[data-testid=note-author-link]');\n  const authorId = authorLink?.pathname?.match(/^\\/user\\/profile\\/([a-f0-9]{24})\\/?$/i)?.[1] || '';\n  const publishedAt = textOf('.bottom-container .date, .note-content .date, [data-testid=note-date]');\n  const tags = [];\n  const tagSet = new Set();\n  for (const tagNode of document.querySelectorAll('#hash-tag, a.tag, [data-testid=note-tag]')) {\n    const t = (tagNode.innerText || tagNode.textContent || '').trim().replace(/^#/, '');\n    if (t && !tagSet.has(t)) { tagSet.add(t); tags.push(t); }\n    if (tags.length >= 20) break;\n  }\n  const images = [];\n  const imgSet = new Set();\n  for (const img of document.querySelectorAll('.swiper-slide img, .note-slider-img, .media-container img, [data-testid=note-image]')) {\n    const raw = img.getAttribute?.('src') || img.src || '';\n    if (typeof raw === 'string' && /^https:\\/\\//i.test(raw) && !imgSet.has(raw)) {\n      imgSet.add(raw);\n      images.push(raw);\n    }\n    if (images.length >= 20) break;\n  }\n  const hasVideo = Boolean(document.querySelector('.media-container video, video.player-video, [data-testid=note-video]'));\n  const stats = {};\n  const likes = textOf('.like-wrapper .count, [data-testid=note-likes]');\n  const collects = textOf('.collect-wrapper .count, [data-testid=note-collects]');\n  const commentCount = textOf('.chat-wrapper .count, [data-testid=note-comments-count]');\n  if (likes) stats.likes = likes;\n  if (collects) stats.collects = collects;\n  if (commentCount) stats.comments = commentCount;\n  const comments = [];\n  for (const item of document.querySelectorAll('.comment-item, [data-testid=note-comment]')) {\n    if (comments.length >= maxComments) break;\n    const cAuthor = (item.querySelector?.('.author-wrapper .name, .name, [data-testid=comment-author]')?.innerText || '').trim();\n    const cText = (item.querySelector?.('.content, .note-text, [data-testid=comment-content]')?.innerText || '').trim();\n    if (!cText) continue;\n    const cLikes = (item.querySelector?.('.like .count, [data-testid=comment-likes]')?.innerText || '').trim();\n    const entry = { author: cAuthor || 'unknown', content: cText };\n    if (cLikes) entry.likes = cLikes;\n    comments.push(entry);\n  }\n  if (title || content || images.length || hasVideo) {\n    const authed = hasVisible('.user-side-nav, [data-testid=user-avatar], a[href*=\"/user/profile/\"].side-bar-link');\n    const author = { name: authorName || 'unknown' };\n    if (authorId) { author.userId = authorId; author.url = 'https://www.xiaohongshu.com/user/profile/' + authorId; }\n    return { success: true, coverage: authed ? 'authenticated_page' : 'visible_only', noteId, title, content, author, publishedAt, tags, stats, images, hasVideo, comments, sources: { page: canonicalPage } };\n  }\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": { "format": "compact", "activeViewportOnly": false },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": { "noteId": "0123456789abcdef01234567" },
+      "expect": { "type": "object", "properties": { "noteId": { "const": "0123456789abcdef01234567" }, "title": { "type": "string", "minLength": 1 } }, "required": ["noteId", "title"] },
+      "observe": { "type": "string", "pattern": "Coffee|Pour-over|咖啡" }
+    },
+    {
+      "inputs": { "noteId": "fedcba9876543210fedcba98", "maxComments": 5 },
+      "expect": { "type": "object", "properties": { "noteId": { "const": "fedcba9876543210fedcba98" }, "content": { "type": "string", "minLength": 1 } }, "required": ["noteId", "content"] },
+      "observe": { "type": "string", "pattern": "Kyoto|Travel|京都" }
+    }
+  ]
+}

@@ -1,0 +1,758 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
+import { XIAOHONGSHU_LOGIN_STATES } from 'chrome-mcp-shared';
+import { setSelectedChromeProfile } from '../chrome-profiles';
+import { redactDiagnosticText } from '../diagnostic-redaction';
+import { appendEventLog, eventsLogPath } from '../event-log';
+import { validator } from '../schema-validation';
+import { assertNoPersistedSecrets } from '../secret-scan';
+import {
+  XiaohongshuQrHandoffStore,
+  classifyXiaohongshuLoginState,
+  cropQrRegionFromPng,
+  decodePng,
+  encodePng,
+  evaluateXiaohongshuExecutionGate,
+} from './index';
+
+const RECIPES_DIR = path.resolve(__dirname, '../../../../skills/browserpaw/assets/recipes');
+
+function loadRecipe(id: string): {
+  id: string;
+  steps: Array<{ tool: string; args: { code: string } }>;
+  outputSchema: Record<string, unknown>;
+} {
+  return JSON.parse(fs.readFileSync(path.join(RECIPES_DIR, `${id}.json`), 'utf8')) as {
+    id: string;
+    steps: Array<{ tool: string; args: { code: string } }>;
+    outputSchema: Record<string, unknown>;
+  };
+}
+
+async function executeRecipeCode(
+  code: string,
+  input: Record<string, unknown>,
+  href: string,
+  document: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const parsed = new URL(href);
+  const location = { origin: parsed.origin, href: parsed.href, pathname: parsed.pathname };
+  const fn = new Function(
+    'input',
+    'location',
+    'document',
+    'URL',
+    'setTimeout',
+    `return (async () => {${code}})();`,
+  ) as (...args: unknown[]) => Promise<unknown>;
+  return (await fn(input, location, document, URL, (cb: () => void) => cb())) as Record<
+    string,
+    unknown
+  >;
+}
+
+function makeSyntheticPng(width: number, height: number): Buffer {
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 4;
+      // Paint a bright QR square at x=[20..44], y=[16..40]
+      const inQr = x >= 20 && x < 44 && y >= 16 && y < 40;
+      rgba[idx] = inQr ? 16 : 240;
+      rgba[idx + 1] = inQr ? 16 : 242;
+      rgba[idx + 2] = inQr ? 16 : 246;
+      rgba[idx + 3] = 255;
+    }
+  }
+  return encodePng(width, height, 6, rgba);
+}
+
+describe('FX-12 Xiaohongshu login state machine and Profile enforcement', () => {
+  let tempRoot: string;
+  let homeDir: string;
+  let userDataDir: string;
+
+  beforeEach(() => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-xhs-'));
+    homeDir = path.join(tempRoot, 'home');
+    userDataDir = path.join(tempRoot, 'chrome');
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(path.join(userDataDir, 'Default'), { recursive: true });
+    fs.mkdirSync(path.join(userDataDir, 'Profile 2'), { recursive: true });
+    fs.writeFileSync(
+      path.join(userDataDir, 'Local State'),
+      JSON.stringify({
+        profile: {
+          info_cache: {
+            Default: { name: 'Personal' },
+            'Profile 2': { name: 'Xiaohongshu Research' },
+          },
+        },
+      }),
+    );
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('distinguishes all 8 frozen login states and separates empty results from auth failures', () => {
+    const observed = new Set<string>();
+
+    const readyPublic = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+      hasContentItems: true,
+    });
+    expect(readyPublic).toMatchObject({
+      state: 'ready_public',
+      ready: true,
+      authenticated: false,
+      isEmptyResult: false,
+    });
+    observed.add(readyPublic.state);
+
+    const emptyPublic = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/search_result?keyword=zzzz-none',
+      hasContentItems: false,
+      hasEmptyStateMarker: true,
+      bodyText: '暂无相关内容',
+    });
+    expect(emptyPublic).toMatchObject({
+      state: 'ready_public',
+      ready: true,
+      isEmptyResult: true,
+    });
+
+    const readyAuth = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/explore/0123456789abcdef01234567',
+      hasContentItems: true,
+      hasAuthenticatedSession: true,
+    });
+    expect(readyAuth).toMatchObject({
+      state: 'ready_authenticated',
+      ready: true,
+      authenticated: true,
+    });
+    observed.add(readyAuth.state);
+
+    const loginPage = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/login',
+      hasLoginModal: true,
+    });
+    expect(loginPage).toMatchObject({
+      state: 'login_page_detected',
+      ready: false,
+      userActionRequired: true,
+      isEmptyResult: false,
+    });
+    observed.add(loginPage.state);
+
+    const qrLogin = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+      hasLoginModal: true,
+      hasQrElement: true,
+      bodyText: '扫码登录小红书',
+    });
+    expect(qrLogin).toMatchObject({
+      state: 'qr_login_available',
+      ready: false,
+      qrAvailable: true,
+      recoveryAction: 'open_qr_handoff',
+    });
+    observed.add(qrLogin.state);
+
+    const smsLogin = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+      hasLoginModal: true,
+      hasSmsInput: true,
+      bodyText: '手机号验证码登录',
+    });
+    expect(smsLogin).toMatchObject({
+      state: 'sms_login_available',
+      ready: false,
+      qrAvailable: false,
+      recoveryAction: 'complete_sms_login',
+    });
+    observed.add(smsLogin.state);
+
+    const captcha = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+      hasCaptcha: true,
+    });
+    expect(captcha).toMatchObject({
+      state: 'captcha_required',
+      ready: false,
+      recoveryAction: 'solve_captcha_in_browser',
+    });
+    observed.add(captcha.state);
+
+    const timeout = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+      timedOut: true,
+    });
+    expect(timeout).toMatchObject({
+      state: 'loading_timeout',
+      ready: false,
+      recoveryAction: 'retry_after_load',
+    });
+    observed.add(timeout.state);
+
+    const blocked = classifyXiaohongshuLoginState({
+      url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+      httpStatus: 461,
+    });
+    expect(blocked).toMatchObject({
+      state: 'blocked_or_unsupported',
+      ready: false,
+      recoveryAction: 'check_access_or_profile',
+    });
+    observed.add(blocked.state);
+
+    expect([...observed].sort()).toEqual([...XIAOHONGSHU_LOGIN_STATES].sort());
+  });
+
+  it('refuses execution when Chrome Profile is unconfigured or deleted without silently picking Default', () => {
+    const unconfigured = evaluateXiaohongshuExecutionGate({
+      capability: 'search',
+      homeDir,
+      userDataDir,
+    });
+    expect(unconfigured).toMatchObject({
+      ok: false,
+      code: 'profile_not_configured',
+      pluginId: 'xiaohongshu-visible-search',
+    });
+
+    setSelectedChromeProfile({
+      siteOrPluginId: 'xiaohongshu',
+      profileDirectory: 'Profile 2',
+      homeDir,
+      userDataDir,
+    });
+    fs.rmSync(path.join(userDataDir, 'Profile 2'), { recursive: true, force: true });
+
+    const missing = evaluateXiaohongshuExecutionGate({
+      capability: 'note_detail',
+      homeDir,
+      userDataDir,
+    });
+    expect(missing).toMatchObject({
+      ok: false,
+      code: 'profile_unavailable',
+      profileDirectory: 'Profile 2',
+      pluginId: 'xiaohongshu-note-detail',
+    });
+  });
+});
+
+describe('FX-13 Xiaohongshu cropped QR privacy handoff', () => {
+  let tempRoot: string;
+  let homeDir: string;
+  let userDataDir: string;
+  let prevHomeEnv: string | undefined;
+
+  beforeEach(() => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-xhs-qr-'));
+    homeDir = path.join(tempRoot, 'home');
+    userDataDir = path.join(tempRoot, 'chrome');
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(path.join(userDataDir, 'Profile 2'), { recursive: true });
+    fs.writeFileSync(
+      path.join(userDataDir, 'Local State'),
+      JSON.stringify({
+        profile: { info_cache: { 'Profile 2': { name: 'XHS Account' } } },
+      }),
+    );
+    setSelectedChromeProfile({
+      siteOrPluginId: 'xiaohongshu',
+      profileDirectory: 'Profile 2',
+      homeDir,
+      userDataDir,
+    });
+    prevHomeEnv = process.env.BROWSERPAW_HOME;
+    process.env.BROWSERPAW_HOME = homeDir;
+  });
+
+  afterEach(() => {
+    if (prevHomeEnv === undefined) delete process.env.BROWSERPAW_HOME;
+    else process.env.BROWSERPAW_HOME = prevHomeEnv;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('crops only the QR region, exposes it solely on user surface, blocks persistence/logging, and destroys on completion or expiry', () => {
+    const fullPng = makeSyntheticPng(80, 64);
+    const cropped = cropQrRegionFromPng(fullPng, { x: 20, y: 16, width: 24, height: 24 }, 4);
+    expect(cropped.appliedBounds.width).toBe(32);
+    expect(cropped.appliedBounds.height).toBe(32);
+    expect(cropped.croppedDataUrl.startsWith('data:image/png;base64,')).toBe(true);
+    const decodedCrop = decodePng(Buffer.from(cropped.croppedDataUrl.split(',')[1], 'base64'));
+    expect(decodedCrop.width).toBe(32);
+    expect(decodedCrop.height).toBe(32);
+
+    const store = new XiaohongshuQrHandoffStore();
+    const now = Date.parse('2026-12-20T09:10:00.000Z');
+    const gate = evaluateXiaohongshuExecutionGate({
+      capability: 'search',
+      signals: {
+        url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+        hasLoginModal: true,
+        hasQrElement: true,
+      },
+      screenshotPng: fullPng,
+      qrBounds: { x: 20, y: 16, width: 24, height: 24 },
+      homeDir,
+      userDataDir,
+      manageBaseUrl: 'http://127.0.0.1:12306',
+      handoffStore: store,
+      nowMs: now,
+    });
+
+    expect(gate.ok).toBe(false);
+    expect(gate.state).toBe('qr_login_available');
+    expect(gate.handoff).toBeDefined();
+    const handoffId = gate.handoff!.handoffId;
+
+    // 1) Local user surface has the cropped QR data URL.
+    const userSurface = store.getUserSurface(handoffId, now + 1000);
+    expect(userSurface?.qrImageDataUrl?.startsWith('data:image/png;base64,')).toBe(true);
+    const surfacePng = decodePng(Buffer.from(userSurface!.qrImageDataUrl!.split(',')[1], 'base64'));
+    expect(surfacePng.width).toBeLessThan(80);
+    expect(surfacePng.height).toBeLessThan(64);
+    expect(userSurface?.handoffUrl).toBe(`http://127.0.0.1:12306/manage#xhs-handoff=${handoffId}`);
+
+    // 2) Agent output and serialized gate have ZERO QR image bytes.
+    const agentJson = JSON.stringify({
+      gate,
+      agentView: store.getAgentView(handoffId, now + 1000),
+    });
+    expect(agentJson).not.toContain('data:image/png');
+    expect(agentJson).not.toContain(userSurface!.qrImageDataUrl!.slice(-24));
+    expect(agentJson).not.toContain('qrImageDataUrl');
+    expect(agentJson).not.toContain('qrBounds');
+
+    // 3) Diagnostic redaction strips any accidental QR payload string.
+    const redacted = redactDiagnosticText(
+      JSON.stringify({ qrImageDataUrl: cropped.croppedDataUrl, note: 'safe' }),
+    );
+    expect(redacted).not.toContain('data:image/png');
+    expect(redacted).not.toContain(cropped.croppedDataUrl.slice(-24));
+
+    // 4) Event log strips transient QR fields before writing to disk.
+    appendEventLog({
+      ts: new Date(now).toISOString(),
+      command: 'xhs_login_status',
+      ok: false,
+      qrImageDataUrl: cropped.croppedDataUrl,
+      nested: { qrBase64: cropped.croppedDataUrl.split(',')[1] },
+    });
+    const logText = fs.readFileSync(eventsLogPath(), 'utf8');
+    expect(logText).not.toContain('data:image/png');
+    expect(logText).not.toContain(cropped.croppedDataUrl.slice(-24));
+
+    // 5) Learning / skill persistence rejects QR payloads outright.
+    expect(() => assertNoPersistedSecrets({ preview: cropped.croppedDataUrl }, 'recipe')).toThrow(
+      /credential-like/i,
+    );
+
+    // 6) Completing login destroys the transient QR crop in memory.
+    const polled = store.pollLoginCompletion(
+      handoffId,
+      {
+        url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+        hasAuthenticatedSession: true,
+        hasContentItems: true,
+      },
+      now + 5000,
+    );
+    expect(polled.completed).toBe(true);
+    expect(JSON.stringify(polled)).not.toContain('data:image/png');
+    expect(store.getUserSurface(handoffId, now + 5000)).toBeNull();
+    expect(store.size(now + 5000)).toBe(0);
+
+    // 7) Expiry TTL also purges transient handoff automatically.
+    const expiring = store.createHandoff({
+      profileDirectory: 'Profile 2',
+      profileName: 'XHS Account',
+      state: 'qr_login_available',
+      recoveryMessage: 'Scan QR',
+      screenshotPng: fullPng,
+      qrBounds: { x: 20, y: 16, width: 24, height: 24 },
+      ttlMs: 60_000,
+      nowMs: now,
+    });
+    expect(store.getUserSurface(expiring.handoffId, now + 10_000)?.qrImageDataUrl).toContain(
+      'data:image/png;base64,',
+    );
+    expect(store.getUserSurface(expiring.handoffId, now + 61_000)).toBeNull();
+  });
+});
+
+describe('FX-14 Xiaohongshu official capability fixtures (2+ per capability)', () => {
+  it('validates two independent fixtures for xiaohongshu-visible-search', async () => {
+    const def = loadRecipe('xiaohongshu-visible-search');
+    const validate = validator.getValidator(def.outputSchema);
+
+    // Fixture 1: Public search with author, likes, and coverUrl
+    const makeCard = (id: string, title: string, author: string, likes: string, cover: string) => ({
+      getClientRects: () => [{}],
+      querySelector: (sel: string) => {
+        if (sel.includes('note-title')) return { innerText: title };
+        if (sel.includes('/explore/'))
+          return new URL(`https://www.xiaohongshu.com/explore/${id}?xsec_token=abc`);
+        if (sel.includes('note-author')) return { innerText: author };
+        if (sel.includes('note-likes')) return { innerText: likes };
+        if (sel.startsWith('img')) return { getAttribute: () => cover, src: cover };
+        return null;
+      },
+    });
+    const out1 = await executeRecipeCode(
+      def.steps[0].args.code,
+      { query: '手冲咖啡', limit: 5 },
+      'https://www.xiaohongshu.com/search_result?keyword=%E6%89%8B%E5%86%B2%E5%92%96%E5%95%A1',
+      {
+        querySelector: () => null,
+        querySelectorAll: () => [
+          makeCard(
+            '0123456789abcdef01234567',
+            '手冲咖啡入门',
+            '咖啡师小李',
+            '1.2万',
+            'https://sns-img.xhscdn.com/a.jpg',
+          ),
+          makeCard(
+            '0123456789abcdef01234567',
+            '手冲咖啡入门',
+            '咖啡师小李',
+            '1.2万',
+            'https://sns-img.xhscdn.com/a.jpg',
+          ),
+        ],
+      },
+    );
+    expect(validate(out1).valid).toBe(true);
+    expect(out1).toMatchObject({
+      success: true,
+      coverage: 'visible_only',
+      notes: [
+        {
+          title: '手冲咖啡入门',
+          url: 'https://www.xiaohongshu.com/explore/0123456789abcdef01234567',
+          author: '咖啡师小李',
+          likes: '1.2万',
+          coverUrl: 'https://sns-img.xhscdn.com/a.jpg',
+        },
+      ],
+    });
+
+    // Fixture 2: Authenticated search page reports authenticated_page coverage
+    const out2 = await executeRecipeCode(
+      def.steps[0].args.code,
+      { query: 'tokyo', limit: 2 },
+      'https://www.xiaohongshu.com/search_result?keyword=tokyo',
+      {
+        querySelector: (sel: string) =>
+          sel.includes('user-avatar') ? { getClientRects: () => [{}] } : null,
+        querySelectorAll: () => [
+          makeCard(
+            'fedcba9876543210fedcba98',
+            'Tokyo Coffee Map',
+            'Traveler',
+            '890',
+            'https://sns-img.xhscdn.com/b.jpg',
+          ),
+        ],
+      },
+    );
+    expect(validate(out2).valid).toBe(true);
+    expect(out2.coverage).toBe('authenticated_page');
+  });
+
+  it('validates two independent fixtures for xiaohongshu-note-detail', async () => {
+    const def = loadRecipe('xiaohongshu-note-detail');
+    const validate = validator.getValidator(def.outputSchema);
+
+    const buildNoteDoc = (opts: {
+      title: string;
+      content: string;
+      author: string;
+      authorId: string;
+      date: string;
+      tags: string[];
+      images: string[];
+      hasVideo: boolean;
+      authed: boolean;
+      comments: Array<{ author: string; content: string; likes?: string }>;
+    }) => ({
+      querySelector: (sel: string) => {
+        if (sel.includes('captcha') || sel.includes('login')) return null;
+        if (sel.includes('user-avatar')) return opts.authed ? { getClientRects: () => [{}] } : null;
+        if (sel.includes('detail-title')) return { innerText: opts.title };
+        if (sel.includes('detail-desc')) return { innerText: opts.content };
+        if (sel.includes('note-author-name')) return { innerText: opts.author };
+        if (sel.includes('note-author-link')) {
+          return new URL(`https://www.xiaohongshu.com/user/profile/${opts.authorId}`);
+        }
+        if (sel.includes('note-date')) return { innerText: opts.date };
+        if (sel.includes('note-video')) return opts.hasVideo ? {} : null;
+        if (sel.includes('note-likes')) return { innerText: '356' };
+        if (sel.includes('note-collects')) return { innerText: '128' };
+        if (sel.includes('note-comments-count')) return { innerText: '24' };
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel.includes('note-tag')) return opts.tags.map((tag) => ({ innerText: `#${tag}` }));
+        if (sel.includes('note-image')) {
+          return opts.images.map((src) => ({ getAttribute: () => src, src }));
+        }
+        if (sel.includes('note-comment')) {
+          return opts.comments.map((c) => ({
+            querySelector: (childSel: string) => {
+              if (childSel.includes('comment-author')) return { innerText: c.author };
+              if (childSel.includes('comment-content')) return { innerText: c.content };
+              if (childSel.includes('comment-likes'))
+                return c.likes ? { innerText: c.likes } : null;
+              return null;
+            },
+          }));
+        }
+        return [];
+      },
+    });
+
+    // Fixture 1: Image note with tags and comments
+    const note1 = await executeRecipeCode(
+      def.steps[0].args.code,
+      { noteId: '0123456789abcdef01234567', maxComments: 5 },
+      'https://www.xiaohongshu.com/explore/0123456789abcdef01234567',
+      buildNoteDoc({
+        title: '三分钟学会手冲参数',
+        content: '粉水比 1:15，水温 92 度。',
+        author: '豆子研究所',
+        authorId: '111111111111111111111111',
+        date: '2026-12-10',
+        tags: ['手冲咖啡', '咖啡器具'],
+        images: ['https://sns-img.xhscdn.com/note1-1.jpg'],
+        hasVideo: false,
+        authed: false,
+        comments: [{ author: '读者A', content: '很实用', likes: '12' }],
+      }),
+    );
+    expect(validate(note1).valid).toBe(true);
+    expect(note1).toMatchObject({
+      success: true,
+      coverage: 'visible_only',
+      hasVideo: false,
+      tags: ['手冲咖啡', '咖啡器具'],
+      comments: [{ author: '读者A', content: '很实用', likes: '12' }],
+    });
+
+    // Fixture 2: Authenticated video note via /discovery/item/:id
+    const note2 = await executeRecipeCode(
+      def.steps[0].args.code,
+      { noteId: 'fedcba9876543210fedcba98', maxComments: 1 },
+      'https://www.xiaohongshu.com/discovery/item/fedcba9876543210fedcba98',
+      buildNoteDoc({
+        title: '京都咖啡馆 Vlog',
+        content: '实地探店三条路线。',
+        author: '旅拍日记',
+        authorId: '222222222222222222222222',
+        date: '2026-12-12',
+        tags: ['京都旅行'],
+        images: [],
+        hasVideo: true,
+        authed: true,
+        comments: [
+          { author: '评论1', content: '收藏了' },
+          { author: '评论2', content: '应该被 maxComments 截断' },
+        ],
+      }),
+    );
+    expect(validate(note2).valid).toBe(true);
+    expect(note2).toMatchObject({
+      success: true,
+      coverage: 'authenticated_page',
+      hasVideo: true,
+      comments: [{ author: '评论1', content: '收藏了' }],
+    });
+  });
+
+  it('validates two independent fixtures for xiaohongshu-author-summary', async () => {
+    const def = loadRecipe('xiaohongshu-author-summary');
+    const validate = validator.getValidator(def.outputSchema);
+
+    const buildAuthorDoc = (opts: {
+      nickname: string;
+      redId: string;
+      bio: string;
+      stats: string[];
+      notes: Array<{ id: string; title: string; likes?: string }>;
+      authed: boolean;
+    }) => ({
+      querySelector: (sel: string) => {
+        if (sel.includes('captcha') || sel.includes('login')) return null;
+        if (sel.includes('user-avatar')) return opts.authed ? { getClientRects: () => [{}] } : null;
+        if (sel.includes('author-nickname')) return { innerText: opts.nickname };
+        if (sel.includes('author-red-id')) return { innerText: `小红书号：${opts.redId}` };
+        if (sel.includes('author-bio')) return { innerText: opts.bio };
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel.includes('author-stat')) return opts.stats.map((s) => ({ innerText: s }));
+        if (sel.includes('note-item')) {
+          return opts.notes.map((n) => ({
+            getClientRects: () => [{}],
+            querySelector: (childSel: string) => {
+              if (childSel.includes('note-title')) return { innerText: n.title };
+              if (childSel.includes('/explore/')) {
+                return new URL(`https://www.xiaohongshu.com/explore/${n.id}`);
+              }
+              if (childSel.includes('note-likes')) return n.likes ? { innerText: n.likes } : null;
+              return null;
+            },
+          }));
+        }
+        return [];
+      },
+    });
+
+    // Fixture 1: Public author summary
+    const author1 = await executeRecipeCode(
+      def.steps[0].args.code,
+      { userId: '111111111111111111111111', limit: 5 },
+      'https://www.xiaohongshu.com/user/profile/111111111111111111111111',
+      buildAuthorDoc({
+        nickname: '咖啡烘焙师',
+        redId: '9527001',
+        bio: '专注浅烘手冲',
+        stats: ['42', '1.8万', '6.5万'],
+        notes: [{ id: '0123456789abcdef01234567', title: '手冲水温对比', likes: '520' }],
+        authed: false,
+      }),
+    );
+    expect(validate(author1).valid).toBe(true);
+    expect(author1).toMatchObject({
+      success: true,
+      coverage: 'visible_only',
+      redId: '9527001',
+      stats: { follows: '42', fans: '1.8万', likesAndCollects: '6.5万' },
+    });
+
+    // Fixture 2: Authenticated author summary respecting limit
+    const author2 = await executeRecipeCode(
+      def.steps[0].args.code,
+      { userId: '222222222222222222222222', limit: 1 },
+      'https://www.xiaohongshu.com/user/profile/222222222222222222222222',
+      buildAuthorDoc({
+        nickname: 'Travel Studio',
+        redId: 'travel88',
+        bio: 'City guides',
+        stats: ['10', '3400', '9800'],
+        notes: [
+          { id: 'aaaaaaaaaaaaaaaaaaaaaaaa', title: 'Kyoto Guide', likes: '200' },
+          { id: 'bbbbbbbbbbbbbbbbbbbbbbbb', title: 'Osaka Guide', likes: '150' },
+        ],
+        authed: true,
+      }),
+    );
+    expect(validate(author2).valid).toBe(true);
+    expect(author2).toMatchObject({
+      success: true,
+      coverage: 'authenticated_page',
+      notes: [
+        {
+          title: 'Kyoto Guide',
+          url: 'https://www.xiaohongshu.com/explore/aaaaaaaaaaaaaaaaaaaaaaaa',
+          likes: '200',
+        },
+      ],
+    });
+  });
+
+  it('validates two independent fixtures for xiaohongshu-media-discovery', async () => {
+    const def = loadRecipe('xiaohongshu-media-discovery');
+    const validate = validator.getValidator(def.outputSchema);
+
+    // Fixture 1: Multi-image gallery recommends gallery-dl
+    const media1 = await executeRecipeCode(
+      def.steps[0].args.code,
+      { noteId: '0123456789abcdef01234567', maxItems: 2 },
+      'https://www.xiaohongshu.com/explore/0123456789abcdef01234567',
+      {
+        querySelector: (sel: string) =>
+          sel.includes('detail-title') ? { innerText: '咖啡照片合集' } : null,
+        querySelectorAll: (sel: string) => {
+          if (sel.includes('note-video')) return [];
+          if (sel.includes('note-image')) {
+            return [
+              {
+                getAttribute: (k: string) =>
+                  k === 'src' ? 'https://sns-img.xhscdn.com/1.jpg' : 'Photo 1',
+              },
+              {
+                getAttribute: (k: string) =>
+                  k === 'src' ? 'https://sns-img.xhscdn.com/2.jpg' : 'Photo 2',
+              },
+              {
+                getAttribute: (k: string) =>
+                  k === 'src' ? 'https://sns-img.xhscdn.com/3.jpg' : 'Photo 3',
+              },
+            ];
+          }
+          return [];
+        },
+      },
+    );
+    expect(validate(media1).valid).toBe(true);
+    expect(media1).toMatchObject({
+      success: true,
+      recommendedTools: ['gallery-dl'],
+      media: [
+        { index: 1, kind: 'image', url: 'https://sns-img.xhscdn.com/1.jpg', alt: 'Photo 1' },
+        { index: 2, kind: 'image', url: 'https://sns-img.xhscdn.com/2.jpg', alt: 'Photo 2' },
+      ],
+    });
+
+    // Fixture 2: Video + image note recommends both gallery-dl and yt-dlp
+    const media2 = await executeRecipeCode(
+      def.steps[0].args.code,
+      { noteId: 'fedcba9876543210fedcba98', maxItems: 4 },
+      'https://www.xiaohongshu.com/explore/fedcba9876543210fedcba98',
+      {
+        querySelector: (sel: string) => {
+          if (sel.includes('user-avatar')) return { getClientRects: () => [{}] };
+          if (sel.includes('detail-title')) return { innerText: '探店视频' };
+          return null;
+        },
+        querySelectorAll: (sel: string) => {
+          if (sel.includes('note-video')) {
+            return [
+              {
+                getAttribute: (k: string) =>
+                  k === 'src'
+                    ? 'https://sns-video.xhscdn.com/clip.mp4'
+                    : 'https://sns-img.xhscdn.com/poster.jpg',
+              },
+            ];
+          }
+          if (sel.includes('note-image')) {
+            return [
+              {
+                getAttribute: (k: string) =>
+                  k === 'src' ? 'https://sns-img.xhscdn.com/cover.jpg' : '',
+              },
+            ];
+          }
+          return [];
+        },
+      },
+    );
+    expect(validate(media2).valid).toBe(true);
+    expect(media2).toMatchObject({
+      success: true,
+      coverage: 'authenticated_page',
+      recommendedTools: ['gallery-dl', 'yt-dlp'],
+    });
+  });
+});

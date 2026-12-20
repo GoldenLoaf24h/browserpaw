@@ -14,6 +14,7 @@ import type {
   BackupImportResult,
   BackupPreviewPayload,
   BrowserPawBackupBundle,
+  ChromeProfileEntry,
   CleanOutResultPayload,
   DiagnosticsSummaryPayload,
   InsightsPayload,
@@ -28,6 +29,7 @@ import type {
   SearchCoreConfigView,
   SearchCoreProviderName,
   SearchCoreResponse,
+  XiaohongshuQrHandoffUserSurface,
 } from 'chrome-mcp-shared';
 import { normalizeAgentSitePolicy } from '@/common/agent-policy';
 import { useConnectionStatus } from '@/common/connection-status';
@@ -49,6 +51,12 @@ export interface LocalManagementStatusView {
   remoteTransportEnabled: false;
   remoteTransportInterface: string;
   tokenRequired: boolean;
+}
+
+export interface SelectedChromeProfileView {
+  profileDirectory: string;
+  profileName: string;
+  updatedAt: string;
 }
 
 export interface CombinedSearchOutput {
@@ -190,6 +198,13 @@ function createOptionsCenter() {
   const combinedSearchError = ref('');
   const combinedSearchResult = ref<CombinedSearchOutput | null>(null);
   let combinedSearchSeq = 0;
+  const chromeProfiles = ref<ChromeProfileEntry[]>([]);
+  const selectedProfiles = ref<Record<string, SelectedChromeProfileView>>({});
+  const profilesLoading = ref(false);
+  const profilesSaving = ref(false);
+  const profilesError = ref('');
+  const xhsHandoff = ref<XiaohongshuQrHandoffUserSurface | null>(null);
+  const xhsHandoffLoading = ref(false);
   const marketplace = ref<MarketplaceStatePayload | null>(null);
   const marketplaceLoading = ref(false);
   const refreshingCatalog = ref(false);
@@ -1006,6 +1021,77 @@ function createOptionsCenter() {
     combinedSearchCancelled.value = true;
   }
 
+  async function loadChromeProfiles() {
+    profilesLoading.value = true;
+    profilesError.value = '';
+    const response = await callManagement<{
+      profiles: ChromeProfileEntry[];
+      selectedProfiles: Record<string, SelectedChromeProfileView>;
+    }>('profiles_list');
+    if (response.ok && response.data) {
+      chromeProfiles.value = Array.isArray(response.data.profiles) ? response.data.profiles : [];
+      selectedProfiles.value = response.data.selectedProfiles ?? {};
+    } else {
+      profilesError.value = responseError(response, t('settingSaveFailed'));
+    }
+    profilesLoading.value = false;
+  }
+
+  async function savePluginProfile(site: string, profileDirectory: string | null) {
+    profilesSaving.value = true;
+    profilesError.value = '';
+    const response = await callManagement<{
+      site: string;
+      selection: SelectedChromeProfileView | null;
+      selectedProfiles: Record<string, SelectedChromeProfileView>;
+      state?: MarketplaceStatePayload;
+    }>('plugin_profile_set', {
+      site,
+      profileDirectory,
+    });
+    if (response.ok && response.data) {
+      selectedProfiles.value = response.data.selectedProfiles ?? {};
+      if (response.data.state) {
+        applyMarketplaceState(response.data.state);
+      }
+      notify(
+        response.data.selection
+          ? t('xhsProfileSaved', {
+              profile: `${response.data.selection.profileName} (${response.data.selection.profileDirectory})`,
+            })
+          : t('xhsProfileCleared'),
+      );
+    } else {
+      profilesError.value = responseError(response, t('settingSaveFailed'));
+    }
+    profilesSaving.value = false;
+  }
+
+  async function loadXhsHandoff(handoffId?: string) {
+    xhsHandoffLoading.value = true;
+    const response = await callManagement<{ handoff: XiaohongshuQrHandoffUserSurface | null }>(
+      'xhs_qr_handoff_get',
+      handoffId ? { handoffId } : {},
+    );
+    if (response.ok && response.data) {
+      xhsHandoff.value = response.data.handoff ?? null;
+    }
+    xhsHandoffLoading.value = false;
+  }
+
+  async function dismissXhsHandoff(handoffId?: string) {
+    const response = await callManagement<{ dismissed: boolean; remaining: number }>(
+      'xhs_qr_handoff_dismiss',
+      handoffId ? { handoffId } : {},
+    );
+    if (response.ok) {
+      xhsHandoff.value = null;
+      notify(t('xhsHandoffDismissed'));
+    } else {
+      profilesError.value = responseError(response, t('settingSaveFailed'));
+    }
+  }
+
   function clearSearch() {
     searchQuery.value = '';
     searchField.value?.focus();
@@ -1352,6 +1438,13 @@ function createOptionsCenter() {
     combinedSearchCancelled,
     combinedSearchError,
     combinedSearchResult,
+    chromeProfiles,
+    selectedProfiles,
+    profilesLoading,
+    profilesSaving,
+    profilesError,
+    xhsHandoff,
+    xhsHandoffLoading,
     marketplace,
     marketplaceLoading,
     refreshingCatalog,
@@ -1439,6 +1532,10 @@ function createOptionsCenter() {
     toggleResearchPlugin,
     runCombinedSearch,
     cancelCombinedSearch,
+    loadChromeProfiles,
+    savePluginProfile,
+    loadXhsHandoff,
+    dismissXhsHandoff,
     applyMarketplaceState,
     loadMarketplace,
     runPluginAction,

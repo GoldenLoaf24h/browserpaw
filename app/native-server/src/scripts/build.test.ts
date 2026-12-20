@@ -31,6 +31,9 @@ const EXPECTED_BUNDLED_RECIPES = [
   'x-profile-posts.json',
   'x-search-thread.json',
   'x-visible-thread.json',
+  'xiaohongshu-author-summary.json',
+  'xiaohongshu-media-discovery.json',
+  'xiaohongshu-note-detail.json',
   'xiaohongshu-visible-search.json',
   'youtube-search-videos.json',
   'youtube-video-read.json',
@@ -176,7 +179,7 @@ describe('QUAL-01: build script fail-fast verification', () => {
       try {
         copyRecipeDataFiles(canonicalDir, distRecipesDir);
         expect(fs.existsSync(path.join(distRecipesDir, 'developer.mozilla.org.md'))).toBe(false);
-        expect(EXPECTED_BUNDLED_RECIPES).toHaveLength(23);
+        expect(EXPECTED_BUNDLED_RECIPES).toHaveLength(26);
         expect(fs.readdirSync(distRecipesDir).sort()).toEqual(EXPECTED_BUNDLED_RECIPES);
         for (const filename of EXPECTED_BUNDLED_RECIPES) {
           const definition = JSON.parse(

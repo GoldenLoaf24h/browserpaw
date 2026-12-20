@@ -1,7 +1,7 @@
 {
   "id": "xiaohongshu-visible-search",
   "name": "Xiaohongshu visible notes",
-  "description": "Read source-linked note titles from the current search, deduplicated by note ID. Only mounted public results are included.",
+  "description": "Read source-linked notes from the current Xiaohongshu search, deduplicated by note ID, with optional author, likes, cover URL, and login/captcha detection.",
   "source": { "type": "builtin", "urls": ["https://www.xiaohongshu.com/search_result?keyword=coffee", "https://www.xiaohongshu.com/search_result?keyword=travel"] },
   "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
   "keywords": ["rednote", "xiaohongshu", "小红书", "小红书笔记", "笔记搜索"],
@@ -19,9 +19,25 @@
     "type": "object",
     "properties": {
       "success": { "const": true },
-      "coverage": { "const": "visible_only" },
+      "coverage": { "enum": ["visible_only", "authenticated_page"] },
       "query": { "type": "string" },
-      "notes": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "type": "object", "properties": { "title": { "type": "string", "minLength": 1 }, "url": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$" } }, "required": ["title", "url"] } },
+      "notes": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "properties": {
+            "title": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$" },
+            "author": { "type": "string", "minLength": 1 },
+            "likes": { "type": "string", "minLength": 1 },
+            "coverUrl": { "type": "string", "pattern": "^https://" }
+          },
+          "required": ["title", "url"],
+          "additionalProperties": false
+        }
+      },
       "sources": { "type": "object", "properties": { "page": { "type": "string" } }, "required": ["page"] }
     },
     "required": ["success", "coverage", "query", "notes", "sources"],
@@ -31,7 +47,7 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const { query, limit = 8 } = input;\nfor (let attempt = 0; attempt < 20; attempt++) {\n  const page = new URL(location.href);\n  if (document.querySelector('.login-container, .login-modal')?.getClientRects().length) return { success: false, status: 'requires_auth' };\n  if (page.pathname !== '/search_result' || page.searchParams.get('keyword') !== query) return { success: false, status: 'wrong_search' };\n  const notes = [];\n  const seen = new Set();\n  for (const card of document.querySelectorAll('section.note-item, [data-testid=note-item]')) {\n    if (!card.getClientRects().length) continue;\n    const title = card.querySelector('.title, [data-testid=note-title]')?.innerText?.trim();\n    const link = card.querySelector('a[href*=\"/explore/\"], a[href*=\"/search_result/\"]');\n    const id = link?.pathname.match(/^\\/(?:explore|search_result)\\/([a-f0-9]{24})\\/?$/i)?.[1];\n    if (!id || !title || seen.has(id) || link.origin !== page.origin) continue;\n    seen.add(id);\n    notes.push({ title, url: 'https://www.xiaohongshu.com/explore/' + id });\n    if (notes.length >= limit) break;\n  }\n  if (notes.length) return { success: true, coverage: 'visible_only', query, notes, sources: { page: page.origin + '/search_result?keyword=' + encodeURIComponent(query) } };\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
+        "code": "const { query, limit = 8 } = input;\nconst hasVisible = sel => Boolean(document.querySelector(sel)?.getClientRects?.().length);\nfor (let attempt = 0; attempt < 20; attempt++) {\n  const page = new URL(location.href);\n  if (hasVisible('.captcha-container, [class*=captcha], #red-captcha')) return { success: false, status: 'captcha_required' };\n  if (hasVisible('.login-container, .login-modal')) {\n    if (hasVisible('.qrcode-img, [class*=qrcode]')) return { success: false, status: 'qr_login_available' };\n    if (hasVisible('input[type=tel], .sms-login')) return { success: false, status: 'sms_login_available' };\n    return { success: false, status: 'requires_auth' };\n  }\n  if (page.pathname !== '/search_result' || page.searchParams.get('keyword') !== query) return { success: false, status: 'wrong_search' };\n  const notes = [];\n  const seen = new Set();\n  for (const card of document.querySelectorAll('section.note-item, [data-testid=note-item]')) {\n    if (!card.getClientRects().length) continue;\n    const title = card.querySelector('.title, [data-testid=note-title]')?.innerText?.trim();\n    const link = card.querySelector('a[href*=\"/explore/\"], a[href*=\"/search_result/\"]');\n    const id = link?.pathname.match(/^\\/(?:explore|search_result)\\/([a-f0-9]{24})\\/?$/i)?.[1];\n    if (!id || !title || seen.has(id) || link.origin !== page.origin) continue;\n    seen.add(id);\n    const author = card.querySelector('.author .name, .author-wrapper .name, [data-testid=note-author]')?.innerText?.trim();\n    const likesRaw = card.querySelector('.like-wrapper .count, .count, [data-testid=note-likes]')?.innerText?.trim();\n    const likes = likesRaw && /^\\d[\\d.,]*[万wWkK+]?$/.test(likesRaw) ? likesRaw : '';\n    const coverRaw = card.querySelector('img[src]')?.getAttribute?.('src') || card.querySelector('img')?.src || '';\n    const coverUrl = typeof coverRaw === 'string' && /^https:\\/\\//i.test(coverRaw) ? coverRaw : '';\n    const entry = { title, url: 'https://www.xiaohongshu.com/explore/' + id };\n    if (author && author !== title) entry.author = author;\n    if (likes) entry.likes = likes;\n    if (coverUrl) entry.coverUrl = coverUrl;\n    notes.push(entry);\n    if (notes.length >= limit) break;\n  }\n  const authed = hasVisible('.user-side-nav, [data-testid=user-avatar], a[href*=\"/user/profile/\"].side-bar-link');\n  if (notes.length) return { success: true, coverage: authed ? 'authenticated_page' : 'visible_only', query, notes, sources: { page: page.origin + '/search_result?keyword=' + encodeURIComponent(query) } };\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
       },
       "resultPath": "/result"
     }

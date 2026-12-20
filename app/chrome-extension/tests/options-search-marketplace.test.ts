@@ -184,8 +184,22 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
       'search_execute',
       'webfetch_execute',
       'local_management_status',
+      'profiles_list',
+      'plugin_profile_set',
+      'xhs_qr_handoff_get',
+      'xhs_qr_handoff_dismiss',
     ]) {
       expect(composableSource).toContain(`'${action}'`);
     }
+
+    const xhsPanelSource = fs.readFileSync(
+      path.join(optionsRoot, 'components/XiaohongshuProfilePanel.vue'),
+      'utf8',
+    );
+    expect(marketplaceSource).toContain('<XiaohongshuProfilePanel');
+    expect(xhsPanelSource).toContain('SettingsSelect');
+    expect(xhsPanelSource).toContain('xhsHandoff.qrImageDataUrl');
+    expect(xhsPanelSource).toContain('dismissXhsHandoff');
+    expect(xhsPanelSource).toContain('@media (prefers-reduced-motion: reduce)');
   });
 });

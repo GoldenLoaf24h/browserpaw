@@ -291,7 +291,10 @@ export const PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, string>> = Ob
   'v2ex-topic-read': 'ee9ae86e6881e38a540d9efc51fd7282dd069195a33e700d3ae786122140b5c2',
   'x-profile-posts': 'fb0869522e1aff847a4a70c124bd42712107bb3ba2b1d061073e2faa55e41064',
   'x-post-detail': '78984214bb468aa11e1a14592be92e2068cd5a1a0a6c1f22d0ba87cb522bbabe',
-  'xiaohongshu-visible-search': 'f1c8072b7a5f4f7372e97d6cea175c200f855a1310cbbf20b6be7c6e8ff52b5f',
+  'xiaohongshu-author-summary': '56afb9e423af5560976d8c153c69e434b284ed3848fef1cc64915c376b511f4c',
+  'xiaohongshu-media-discovery': '881c37dcb8b453513ed1c5b7f78129e4b647efd6e53177b2317354d745276273',
+  'xiaohongshu-note-detail': '8bf9f387990b6fb3e59f2037d86e8e82ab595b0d405425eba7340d69eaa984a6',
+  'xiaohongshu-visible-search': '90f747d255965ae5f2be515b6c917033f9520bfb7ac89c35688a520a341dcb5d',
   'x-search-thread': '405b4148642c646c7b60117aaabf99a68f4e5616d7db88d51646116490e9fc87',
   'x-visible-thread': '9db24745e0451e22390001e825e9fd6a229d461d52383b8caa19bea6ebc0f710',
   'youtube-search-videos': 'a088545e157be5be1bcd1ed7148db3d7c6ffd7e7d69ed149fddbf60a2dfd2070',
@@ -359,6 +362,9 @@ export const PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, read
     ]),
     'x-visible-thread': Object.freeze([
       '0ca61ddfb91bc18c7edd2ad209a485923ac2fc4c4c9a326977c06b64e014b145',
+    ]),
+    'xiaohongshu-visible-search': Object.freeze([
+      'f1c8072b7a5f4f7372e97d6cea175c200f855a1310cbbf20b6be7c6e8ff52b5f',
     ]),
     'youtube-search-videos': Object.freeze([
       '1674502d1cc388acae729313553e7f1c254fab920b772c85abd08c72ce539d2a',

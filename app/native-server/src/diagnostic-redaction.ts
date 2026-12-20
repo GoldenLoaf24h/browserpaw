@@ -9,7 +9,7 @@ const diagnosticCommands = new Set([
 ]);
 const hidden = '<redacted>';
 const sensitiveKey =
-  /authorization|cookie|token|password|passphrase|secret|credential|apikey|session(id|key|value)|sessid|phpsessid|jsessionid|session|jwt|csrf|xsrf/i;
+  /authorization|cookie|token|password|passphrase|secret|credential|apikey|session(id|key|value)|sessid|phpsessid|jsessionid|session|jwt|csrf|xsrf|qrimage|qrbase64|qrpayload|qrbounds/i;
 
 const networkUrlCommands = new Set(['network list', 'network stop', 'network show']);
 const networkUrlFields = new Set([
@@ -98,6 +98,8 @@ function redactText(text: string, redactAllQueryValues = false) {
   const redacted = text
     .replace(/\b(?:Bearer|Basic)\s+[A-Za-z\d._~+/=-]+/gi, hidden)
     .replace(/\beyJ[A-Za-z\d_-]+\.[A-Za-z\d_-]+\.[A-Za-z\d_-]+\b/g, hidden)
+    .replace(/"(qrImageDataUrl|qrImage|qrBase64|qrPayload)"\s*:\s*"[^"]*"/gi, `"$1":"${hidden}"`)
+    .replace(/data:image\/(?:png|jpeg|webp);base64,[A-Za-z\d+/=]{24,}/gi, hidden)
     .replace(/([?&])([^#=&?\s]{1,128})=([^#&\s]*)/g, (whole, prefix, key) => {
       try {
         return redactAllQueryValues || isSensitive(decodeURIComponent(key))

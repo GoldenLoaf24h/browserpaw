@@ -114,6 +114,25 @@ export function eventsLogPath(): string {
   return join(root, 'logs', 'events.jsonl');
 }
 
+const EVENT_EXCLUDED_QR_KEYS = new Set([
+  'qrImageDataUrl',
+  'qrImage',
+  'qrBase64',
+  'qrPayload',
+  'qrBounds',
+]);
+
+function stripTransientQrFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripTransientQrFields);
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (EVENT_EXCLUDED_QR_KEYS.has(key)) continue;
+    out[key] = stripTransientQrFields(item);
+  }
+  return out;
+}
+
 export function appendEventLog(event: Record<string, unknown>): void {
   const file = eventsLogPath();
   try {
@@ -125,8 +144,9 @@ export function appendEventLog(event: Record<string, unknown>): void {
       } catch {}
       renameSync(file, rotated);
     }
+    const sanitizedEvent = stripTransientQrFields(event) as Record<string, unknown>;
     const payload = redactDiagnosticText(
-      JSON.stringify({ ts: new Date().toISOString(), ...event }),
+      JSON.stringify({ ts: new Date().toISOString(), ...sanitizedEvent }),
     );
     appendFileSync(file, `${payload}\n`, { encoding: 'utf8', mode: 0o600 });
     chmodSync(file, 0o600);

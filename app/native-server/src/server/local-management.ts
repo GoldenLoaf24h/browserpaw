@@ -252,6 +252,23 @@ export function renderLocalManagementPage(
     .status-line.error { background: var(--danger-soft); color: var(--danger); }
     .status-line.warn { background: var(--warn-soft); color: var(--warn); }
     .hidden { display: none !important; }
+    .qr-handoff-box {
+      display: grid;
+      gap: 10px;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+    }
+    .qr-preview {
+      width: 196px;
+      height: 196px;
+      object-fit: contain;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: #ffffff;
+      padding: 8px;
+    }
     code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 12px;
@@ -354,6 +371,28 @@ export function renderLocalManagementPage(
         </label>
         <div id="research-candidates" class="grid-2"></div>
       </section>
+
+      <section id="xhs-handoff-card" class="card" aria-labelledby="xhs-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="xhs-heading">Xiaohongshu Chrome Profile &amp; Private Login Handoff</h2>
+            <p class="muted">Select an explicit local Chrome Profile. Cropped login QR codes render only on this local surface and are never sent to Agents or written to logs.</p>
+          </div>
+          <button id="refresh-xhs-btn" type="button" class="small">Refresh handoff</button>
+        </div>
+        <div class="row">
+          <label class="field" for="xhs-profile-select">
+            <span>Selected Chrome Profile</span>
+            <select id="xhs-profile-select">
+              <option value="">Not configured</option>
+            </select>
+          </label>
+          <button id="save-xhs-profile-btn" type="button" class="primary">Save profile</button>
+          <button id="clear-xhs-profile-btn" type="button" class="small">Clear</button>
+        </div>
+        <div id="xhs-status" class="status-line hidden" role="status"></div>
+        <div id="xhs-qr-box" class="qr-handoff-box hidden"></div>
+      </section>
     </main>
   </div>
 
@@ -363,6 +402,9 @@ export function renderLocalManagementPage(
       let bridgeToken = '';
       let currentConfig = null;
       let currentPlugins = [];
+      let currentProfiles = [];
+      let currentSelectedXhsProfile = null;
+      let currentXhsHandoff = null;
       let activeSearchController = null;
 
       const authCard = document.getElementById('auth-card');
@@ -386,6 +428,12 @@ export function renderLocalManagementPage(
       const autoAddCheckbox = document.getElementById('auto-add-research');
       const researchCandidates = document.getElementById('research-candidates');
       const refreshConfigBtn = document.getElementById('refresh-config-btn');
+      const xhsProfileSelect = document.getElementById('xhs-profile-select');
+      const saveXhsProfileBtn = document.getElementById('save-xhs-profile-btn');
+      const clearXhsProfileBtn = document.getElementById('clear-xhs-profile-btn');
+      const refreshXhsBtn = document.getElementById('refresh-xhs-btn');
+      const xhsStatus = document.getElementById('xhs-status');
+      const xhsQrBox = document.getElementById('xhs-qr-box');
 
       function clearChildren(node) {
         while (node.firstChild) node.removeChild(node.firstChild);
@@ -631,15 +679,97 @@ export function renderLocalManagementPage(
         }
       }
 
+      function readHashHandoffId() {
+        const rawHash = String(window.location.hash || '').replace(/^#/, '');
+        const prefix = 'xhs-handoff=';
+        if (!rawHash.startsWith(prefix)) return undefined;
+        const value = decodeURIComponent(rawHash.slice(prefix.length)).trim();
+        return value || undefined;
+      }
+
+      function renderXiaohongshuHandoff() {
+        clearChildren(xhsProfileSelect);
+        xhsProfileSelect.appendChild(el('option', { value: '' }, 'Not configured'));
+        for (const profile of currentProfiles) {
+          if (!profile || !profile.exists) continue;
+          const hint = profile.emailHint ? ' · ' + profile.emailHint : '';
+          const label = profile.displayName + ' (' + profile.directory + ')' + hint;
+          xhsProfileSelect.appendChild(el('option', { value: profile.directory }, label));
+        }
+        const selectedDir =
+          currentSelectedXhsProfile && currentSelectedXhsProfile.profileDirectory
+            ? currentSelectedXhsProfile.profileDirectory
+            : '';
+        xhsProfileSelect.value = selectedDir;
+
+        clearChildren(xhsQrBox);
+        if (!currentXhsHandoff) {
+          xhsQrBox.classList.add('hidden');
+          return;
+        }
+        xhsQrBox.classList.remove('hidden');
+        const meta = el('div', { className: 'badges' });
+        meta.appendChild(el('span', { className: 'badge accent' }, 'State: ' + currentXhsHandoff.state));
+        meta.appendChild(
+          el(
+            'span',
+            { className: 'badge' },
+            'Profile: ' + currentXhsHandoff.profileName + ' (' + currentXhsHandoff.profileDirectory + ')',
+          ),
+        );
+        if (currentXhsHandoff.expiresAt) {
+          meta.appendChild(el('span', { className: 'badge warn' }, 'Expires: ' + currentXhsHandoff.expiresAt));
+        }
+        xhsQrBox.appendChild(meta);
+        if (currentXhsHandoff.recoveryMessage) {
+          xhsQrBox.appendChild(el('p', { className: 'muted' }, currentXhsHandoff.recoveryMessage));
+        }
+        if (currentXhsHandoff.qrImageDataUrl && currentXhsHandoff.qrImageDataUrl.startsWith('data:image/')) {
+          xhsQrBox.appendChild(
+            el('img', {
+              className: 'qr-preview',
+              src: currentXhsHandoff.qrImageDataUrl,
+              alt: 'Xiaohongshu login QR crop',
+            }),
+          );
+        }
+        const actions = el('div', { className: 'row' });
+        const dismissBtn = el('button', { type: 'button', className: 'small danger' }, 'Dismiss handoff');
+        dismissBtn.addEventListener('click', async () => {
+          try {
+            await manage('xhs_qr_handoff_dismiss', { handoffId: currentXhsHandoff.handoffId });
+            currentXhsHandoff = null;
+            renderXiaohongshuHandoff();
+            showStatus(xhsStatus, 'Transient QR handoff cleared from memory.', '');
+          } catch (err) {
+            showStatus(xhsStatus, err.message, 'error');
+          }
+        });
+        actions.appendChild(dismissBtn);
+        xhsQrBox.appendChild(actions);
+      }
+
       async function loadState() {
-        const [config, market] = await Promise.all([
+        const hashHandoffId = readHashHandoffId();
+        const [config, market, profileData, handoffData] = await Promise.all([
           manage('search_config_get'),
           manage('marketplace_list').catch(() => ({ plugins: [] })),
+          manage('profiles_list').catch(() => ({ profiles: [], selectedProfiles: {} })),
+          manage(
+            'xhs_qr_handoff_get',
+            hashHandoffId ? { handoffId: hashHandoffId } : {},
+          ).catch(() => ({ handoff: null })),
         ]);
         currentConfig = config;
         currentPlugins = (market && Array.isArray(market.plugins)) ? market.plugins : [];
+        currentProfiles =
+          profileData && Array.isArray(profileData.profiles) ? profileData.profiles : [];
+        currentSelectedXhsProfile =
+          profileData && profileData.selectedProfiles ? profileData.selectedProfiles.xiaohongshu || null : null;
+        currentXhsHandoff = handoffData && handoffData.handoff ? handoffData.handoff : null;
         renderSources();
         renderResearchCandidates();
+        renderXiaohongshuHandoff();
       }
 
       async function unlock(token) {
@@ -672,6 +802,59 @@ export function renderLocalManagementPage(
 
       refreshConfigBtn.addEventListener('click', () => {
         void loadState().catch((err) => showStatus(searchStatus, err.message, 'error'));
+      });
+
+      refreshXhsBtn.addEventListener('click', () => {
+        void loadState()
+          .then(() => showStatus(xhsStatus, 'Profile list and login handoff refreshed.', ''))
+          .catch((err) => showStatus(xhsStatus, err.message, 'error'));
+      });
+
+      saveXhsProfileBtn.addEventListener('click', async () => {
+        const selected = xhsProfileSelect.value || null;
+        try {
+          const res = await manage('plugin_profile_set', {
+            site: 'xiaohongshu',
+            profileDirectory: selected,
+          });
+          currentSelectedXhsProfile = res && res.selection ? res.selection : null;
+          if (res && res.state && Array.isArray(res.state.plugins)) {
+            currentPlugins = res.state.plugins;
+            renderResearchCandidates();
+          }
+          renderXiaohongshuHandoff();
+          showStatus(
+            xhsStatus,
+            currentSelectedXhsProfile
+              ? 'Saved Chrome Profile: ' +
+                  currentSelectedXhsProfile.profileName +
+                  ' (' +
+                  currentSelectedXhsProfile.profileDirectory +
+                  ').'
+              : 'Cleared Xiaohongshu Chrome Profile selection.',
+            '',
+          );
+        } catch (err) {
+          showStatus(xhsStatus, err.message, 'error');
+        }
+      });
+
+      clearXhsProfileBtn.addEventListener('click', async () => {
+        try {
+          const res = await manage('plugin_profile_set', {
+            site: 'xiaohongshu',
+            profileDirectory: null,
+          });
+          currentSelectedXhsProfile = null;
+          if (res && res.state && Array.isArray(res.state.plugins)) {
+            currentPlugins = res.state.plugins;
+            renderResearchCandidates();
+          }
+          renderXiaohongshuHandoff();
+          showStatus(xhsStatus, 'Cleared Xiaohongshu Chrome Profile selection.', '');
+        } catch (err) {
+          showStatus(xhsStatus, err.message, 'error');
+        }
       });
 
       autoAddCheckbox.addEventListener('change', async () => {

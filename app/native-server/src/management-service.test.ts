@@ -1535,5 +1535,100 @@ describe('Native management backend', () => {
       ) as Record<string, unknown>;
       expect(provenanceRaw['third-party-imported']).toBeUndefined();
     });
+
+    it('lists Chrome profiles, persists Xiaohongshu selection, and isolates QR handoff payload from agent status', async () => {
+      const realCatalogPath = path.resolve(
+        __dirname,
+        '../../../skills/browserpaw/assets/marketplace/catalog.json',
+      );
+      const userDataDir = path.join(homeDir, 'chrome-user-data');
+      fs.mkdirSync(path.join(userDataDir, 'Profile 2'), { recursive: true });
+      fs.writeFileSync(
+        path.join(userDataDir, 'Local State'),
+        JSON.stringify({
+          profile: {
+            info_cache: {
+              'Profile 2': { name: 'XHS Dedicated', user_name: 'reader@example.com' },
+            },
+          },
+        }),
+      );
+
+      const listed = await handleManagementOperation(
+        { action: 'profiles_list' },
+        { homeDir, catalogPath, bundledDir, chromeUserDataDir: userDataDir },
+      );
+      expect(listed.ok).toBe(true);
+      expect((listed.data as { profiles: Array<Record<string, unknown>> }).profiles).toEqual([
+        expect.objectContaining({
+          directory: 'Profile 2',
+          displayName: 'XHS Dedicated',
+          emailHint: 're***@example.com',
+          exists: true,
+        }),
+      ]);
+
+      const badSet = await handleManagementOperation(
+        {
+          action: 'plugin_profile_set',
+          params: { site: 'xiaohongshu', profileDirectory: 'Missing Profile' },
+        },
+        { homeDir, catalogPath, bundledDir, chromeUserDataDir: userDataDir },
+      );
+      expect(badSet).toMatchObject({ ok: false, code: 'invalid_profile' });
+
+      const saved = await handleManagementOperation(
+        {
+          action: 'plugin_profile_set',
+          params: { site: 'xiaohongshu', profileDirectory: 'Profile 2' },
+        },
+        { homeDir, catalogPath: realCatalogPath, bundledDir, chromeUserDataDir: userDataDir },
+      );
+      expect(saved.ok).toBe(true);
+      const plugins = (saved.data as { state: { plugins: Array<Record<string, unknown>> } }).state
+        .plugins;
+      expect(
+        plugins.find((entry) => entry.id === 'xiaohongshu-visible-search')
+          ?.selectedProfileDirectory,
+      ).toBe('Profile 2');
+
+      const tinyPngDataUrl =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const status = await handleManagementOperation(
+        {
+          action: 'xhs_login_status',
+          params: {
+            capability: 'search',
+            signals: {
+              url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+              hasLoginModal: true,
+              hasQrElement: true,
+            },
+            qrImageDataUrl: tinyPngDataUrl,
+          },
+        },
+        { homeDir, catalogPath, bundledDir, chromeUserDataDir: userDataDir },
+      );
+      expect(status.ok).toBe(true);
+      // Agent-facing status response never includes raw QR bytes.
+      expect(JSON.stringify(status)).not.toContain('data:image/png');
+      const handoffId = (status.data as { handoff: { handoffId: string } }).handoff.handoffId;
+
+      // Local user handoff surface returns the QR crop and dismisses cleanly.
+      const surface = await handleManagementOperation(
+        { action: 'xhs_qr_handoff_get', params: { handoffId } },
+        { homeDir, catalogPath, bundledDir, chromeUserDataDir: userDataDir },
+      );
+      expect(surface.ok).toBe(true);
+      expect((surface.data as { handoff: { qrImageDataUrl: string } }).handoff.qrImageDataUrl).toBe(
+        tinyPngDataUrl,
+      );
+
+      const dismissed = await handleManagementOperation(
+        { action: 'xhs_qr_handoff_dismiss', params: { handoffId } },
+        { homeDir, catalogPath, bundledDir, chromeUserDataDir: userDataDir },
+      );
+      expect(dismissed).toMatchObject({ ok: true, data: { dismissed: true } });
+    });
   });
 });

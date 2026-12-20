@@ -10,6 +10,7 @@ import SiteIcon from './SiteIcon.vue';
 import ViewStack from './ViewStack.vue';
 import AnimatedNumber from './AnimatedNumber.vue';
 import MediaDependency from './MediaDependency.vue';
+import XiaohongshuProfilePanel from './XiaohongshuProfilePanel.vue';
 import {
   hasMediaExport,
   pluginMediaTools,
@@ -933,6 +934,9 @@ function handleImportFile(event: Event) {
               :tools="pluginMediaTools(sharedReader)"
               :prompt="!!pendingReader"
             />
+            <XiaohongshuProfilePanel
+              v-if="activeSite.plugins.some((item) => item.profileRequired)"
+            />
             <section v-for="plugin in activeSite.plugins" :key="plugin.id" class="capability">
               <div class="setting-title-row">
                 <div class="capability-title-group">
@@ -958,6 +962,9 @@ function handleImportFile(event: Event) {
                 <span v-for="domain in plugin.domains" :key="domain">{{ domain }}</span>
                 <span v-if="plugin.loginRequired">{{ t('siteLoginRequired') }}</span>
                 <span v-if="plugin.profileRequired">{{ t('siteProfileRequired') }}</span>
+                <span v-if="plugin.selectedProfileDirectory">
+                  {{ t('xhsProfileSelected', { profile: plugin.selectedProfileDirectory }) }}
+                </span>
               </div>
               <label
                 v-if="plugin.installed && plugin.researchCapable !== false"

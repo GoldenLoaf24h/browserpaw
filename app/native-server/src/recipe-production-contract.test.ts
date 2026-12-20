@@ -539,7 +539,7 @@ describe('bundled recipe production contracts', () => {
       .readdirSync(recipeRoot)
       .filter((name) => name.endsWith('.json'))
       .sort();
-    expect(files.length).toBe(23);
+    expect(files.length).toBe(26);
 
     for (const file of files) {
       const def = JSON.parse(
@@ -3064,7 +3064,7 @@ describe('expanded read-only marketplace recipes', () => {
     expect(catalog.version).toBe(1);
     expect(catalog.appVersion).toBe(rootVersion);
     expect(Array.isArray(catalog.plugins)).toBe(true);
-    expect(catalog.plugins).toHaveLength(23);
+    expect(catalog.plugins).toHaveLength(26);
 
     const expectedCategories: Record<string, string> = {
       'x-search-thread': 'social',
@@ -3072,6 +3072,9 @@ describe('expanded read-only marketplace recipes', () => {
       'x-profile-posts': 'social',
       'x-post-detail': 'social',
       'xiaohongshu-visible-search': 'social',
+      'xiaohongshu-note-detail': 'social',
+      'xiaohongshu-author-summary': 'social',
+      'xiaohongshu-media-discovery': 'social',
       'zhihu-public-search': 'social',
       'github-repo-search': 'code',
       'github-repo-readme': 'code',

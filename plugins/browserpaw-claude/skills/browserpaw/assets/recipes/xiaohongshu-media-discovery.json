@@ -1,0 +1,90 @@
+{
+  "id": "xiaohongshu-media-discovery",
+  "name": "Xiaohongshu media discovery",
+  "description": "Discover bounded image and video media resources from a mounted Xiaohongshu note page, returning source-linked URLs and optional gallery-dl/yt-dlp export recommendations.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.xiaohongshu.com/explore/0123456789abcdef01234567",
+      "https://www.xiaohongshu.com/explore/fedcba9876543210fedcba98"
+    ]
+  },
+  "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+  "keywords": ["rednote", "xiaohongshu", "小红书", "小红书配图", "小红书视频", "媒体发现"],
+  "startUrl": "https://www.xiaohongshu.com/explore/{{noteId}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "noteId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
+      "maxItems": { "type": "integer", "minimum": 1, "maximum": 20, "default": 12 }
+    },
+    "required": ["noteId"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": { "const": true },
+      "coverage": { "enum": ["visible_only", "authenticated_page"] },
+      "noteId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
+      "title": { "type": "string" },
+      "media": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "properties": {
+            "index": { "type": "integer", "minimum": 1 },
+            "kind": { "enum": ["image", "video"] },
+            "url": { "type": "string", "pattern": "^https://" },
+            "posterUrl": { "type": "string", "pattern": "^https://" },
+            "alt": { "type": "string" }
+          },
+          "required": ["index", "kind", "url"],
+          "additionalProperties": false
+        }
+      },
+      "recommendedTools": {
+        "type": "array",
+        "items": { "enum": ["gallery-dl", "yt-dlp"] }
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$" }
+        },
+        "required": ["page"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["success", "coverage", "noteId", "title", "media", "recommendedTools", "sources"],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const { noteId, maxItems = 12 } = input;\nconst canonicalPage = 'https://www.xiaohongshu.com/explore/' + noteId;\nconst hasVisible = sel => Boolean(document.querySelector(sel)?.getClientRects?.().length);\nconst textOf = sel => (document.querySelector(sel)?.innerText || document.querySelector(sel)?.textContent || '').trim();\nconst isHttps = value => typeof value === 'string' && /^https:\\/\\//i.test(value);\nfor (let attempt = 0; attempt < 20; attempt++) {\n  const page = new URL(location.href);\n  if (hasVisible('.captcha-container, [class*=captcha], #red-captcha')) return { success: false, status: 'captcha_required' };\n  if (hasVisible('.login-container, .login-modal')) {\n    if (hasVisible('.qrcode-img, [class*=qrcode]')) return { success: false, status: 'qr_login_available' };\n    if (hasVisible('input[type=tel], .sms-login')) return { success: false, status: 'sms_login_available' };\n    return { success: false, status: 'requires_auth' };\n  }\n  const matchedId = page.pathname.match(/^\\/(?:explore|discovery\\/item)\\/([a-f0-9]{24})\\/?$/i)?.[1];\n  if (!matchedId || matchedId.toLowerCase() !== noteId.toLowerCase()) return { success: false, status: 'wrong_note' };\n  const title = textOf('#detail-title, .note-content .title, [data-testid=note-detail-title]');\n  const media = [];\n  const seen = new Set();\n  let hasImage = false;\n  let hasVideo = false;\n  for (const video of document.querySelectorAll('.media-container video, video.player-video, [data-testid=note-video]')) {\n    if (media.length >= maxItems) break;\n    const src = video.getAttribute?.('src') || video.currentSrc || video.querySelector?.('source')?.getAttribute?.('src') || '';\n    const poster = video.getAttribute?.('poster') || '';\n    if (isHttps(src) && !seen.has(src)) {\n      seen.add(src);\n      hasVideo = true;\n      const item = { index: media.length + 1, kind: 'video', url: src };\n      if (isHttps(poster)) item.posterUrl = poster;\n      media.push(item);\n    }\n  }\n  for (const img of document.querySelectorAll('.swiper-slide img, .note-slider-img, .media-container img, [data-testid=note-image]')) {\n    if (media.length >= maxItems) break;\n    const src = img.getAttribute?.('src') || img.src || '';\n    if (isHttps(src) && !seen.has(src)) {\n      seen.add(src);\n      hasImage = true;\n      const alt = (img.getAttribute?.('alt') || '').trim();\n      const item = { index: media.length + 1, kind: 'image', url: src };\n      if (alt) item.alt = alt;\n      media.push(item);\n    }\n  }\n  if (media.length) {\n    const authed = hasVisible('.user-side-nav, [data-testid=user-avatar], a[href*=\"/user/profile/\"].side-bar-link');\n    const recommendedTools = [];\n    if (hasImage) recommendedTools.push('gallery-dl');\n    if (hasVideo) recommendedTools.push('yt-dlp');\n    return { success: true, coverage: authed ? 'authenticated_page' : 'visible_only', noteId, title, media, recommendedTools, sources: { page: canonicalPage } };\n  }\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": { "format": "compact", "activeViewportOnly": false },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": { "noteId": "0123456789abcdef01234567" },
+      "expect": { "type": "object", "properties": { "noteId": { "const": "0123456789abcdef01234567" }, "media": { "type": "array", "minItems": 1 } }, "required": ["noteId", "media"] },
+      "observe": { "type": "string", "pattern": "Coffee|Photo|咖啡" }
+    },
+    {
+      "inputs": { "noteId": "fedcba9876543210fedcba98", "maxItems": 4 },
+      "expect": { "type": "object", "properties": { "noteId": { "const": "fedcba9876543210fedcba98" }, "media": { "type": "array", "minItems": 1, "maxItems": 4 } }, "required": ["noteId", "media"] },
+      "observe": { "type": "string", "pattern": "Video|Vlog|视频" }
+    }
+  ]
+}
