@@ -47,8 +47,9 @@ const hoverCategory = ref<string | null>(null);
 const selectedCategory = ref<string | null>(null);
 const focusClosing = ref(false);
 const pulseCard = ref<HTMLElement>();
+const pulseHeader = ref<HTMLElement>();
 const restingCardHeight = ref<number>();
-let cardResizeObserver: ResizeObserver | undefined;
+let widthObserver: ResizeObserver | undefined;
 const brushStart = ref<number | null>(null);
 const brushEnd = ref<number | null>(null);
 const dragRange = ref<{ pointerId: number; start: number; end: number }>();
@@ -499,18 +500,14 @@ watch(
 );
 
 onMounted(() => {
-  if (typeof ResizeObserver === 'undefined') return;
-  cardResizeObserver = new ResizeObserver(([entry]) => {
-    if (focusOpen.value || !entry) return;
-    cardWidth.value = Math.round(entry.contentRect.width);
-    restingCardHeight.value = Math.round(
-      entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height,
-    );
+  if (typeof ResizeObserver === 'undefined' || !pulseHeader.value) return;
+  widthObserver = new ResizeObserver(([entry]) => {
+    if (entry) cardWidth.value = Math.round(entry.contentRect.width);
   });
-  if (pulseCard.value) cardResizeObserver.observe(pulseCard.value);
+  widthObserver.observe(pulseHeader.value);
 });
 
-onBeforeUnmount(() => cardResizeObserver?.disconnect());
+onBeforeUnmount(() => widthObserver?.disconnect());
 </script>
 
 <template>
@@ -523,7 +520,7 @@ onBeforeUnmount(() => cardResizeObserver?.disconnect());
         minBlockSize: focusOpen && restingCardHeight ? `${restingCardHeight}px` : undefined,
       }"
     >
-      <header class="panel-heading compact">
+      <header ref="pulseHeader" class="panel-heading compact">
         <div>
           <h2 id="insight-pulse-title">{{ t('last14Days') }}</h2>
           <p v-if="daily.length" class="period-range">

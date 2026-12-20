@@ -187,6 +187,15 @@ describe('Options and onboarding source contracts', () => {
     expect(chartsSource).toContain('@mouseenter');
   });
 
+  it('observes the activity header instead of the card whose height depends on the SVG', () => {
+    const parsed = new DOMParser().parseFromString(chartsSource, 'text/html');
+    const card = parsed.querySelector('template')?.content.querySelector('.bento-activity');
+    const headerRef = card?.querySelector(':scope > header')?.getAttribute('ref');
+    expect(headerRef).toBeTruthy();
+    expect(chartsSource).toContain(`.observe(${headerRef}.value)`);
+    expect(chartsSource).not.toContain(`.observe(${card?.getAttribute('ref')}.value)`);
+  });
+
   it('detects the toolbar pin live and persists welcome completion', () => {
     expect(welcomeSource).toContain('chrome.action?.getUserSettings?.()');
     expect(welcomeSource).toContain('setInterval');
