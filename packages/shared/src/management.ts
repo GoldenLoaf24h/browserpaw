@@ -53,6 +53,9 @@ export const MEDIA_CAPABLE_PLUGINS: Record<string, readonly MediaDependencyTool[
   'bilibili-popular-videos': ['yt-dlp', 'ffmpeg'],
   'x-post-detail': ['yt-dlp', 'gallery-dl'],
   'xiaohongshu-visible-search': ['gallery-dl', 'yt-dlp'],
+  'xiaohongshu-note-detail': ['gallery-dl', 'yt-dlp'],
+  'xiaohongshu-author-summary': ['gallery-dl', 'yt-dlp'],
+  'xiaohongshu-media-discovery': ['gallery-dl', 'yt-dlp'],
 };
 
 export function pluginMediaToolsFor(
@@ -66,6 +69,9 @@ export function pluginMediaToolsFor(
 }
 
 export type MarketplaceTrustTier = 'official' | 'reviewed-third-party' | 'imported-third-party';
+
+export type MarketplaceSourceLabel =
+  'official' | 'learned' | 'custom' | 'reviewed-third-party' | 'imported-third-party';
 
 export type MarketplaceCategory = 'social' | 'code' | 'video' | 'community' | 'research' | 'custom';
 
@@ -100,10 +106,32 @@ export interface MarketplacePluginView {
   sourceType: 'builtin' | 'agent' | 'recipe';
   installSource?: 'mirror' | 'github' | 'bundled' | 'custom';
   trustTier?: MarketplaceTrustTier;
+  sourceLabel?: MarketplaceSourceLabel;
   author?: string;
   sourceUrl?: string;
   featured?: boolean;
   mediaTools?: MediaDependencyTool[];
+  researchCapable?: boolean;
+  researchEnabled?: boolean;
+  loginRequired?: boolean;
+  profileRequired?: boolean;
+  selectedProfileDirectory?: string;
+  verificationState?: 'verified' | 'candidate' | 'unverified';
+  learnedId?: string;
+}
+
+export function resolveMarketplaceSourceLabel(
+  plugin: Pick<
+    MarketplacePluginView,
+    'sourceType' | 'installSource' | 'trustTier' | 'category' | 'sourceLabel'
+  >,
+): MarketplaceSourceLabel {
+  if (plugin.trustTier === 'reviewed-third-party') return 'reviewed-third-party';
+  if (plugin.trustTier === 'imported-third-party') return 'imported-third-party';
+  if (plugin.sourceType === 'agent') return 'learned';
+  if (plugin.installSource === 'custom' || plugin.category === 'custom') return 'custom';
+  if (plugin.trustTier === 'official' || plugin.sourceType === 'builtin') return 'official';
+  return plugin.sourceLabel === 'official' ? 'custom' : (plugin.sourceLabel ?? 'custom');
 }
 
 export interface NativePreferences {
@@ -393,7 +421,24 @@ export type ManagementAction =
   | 'learning.run'
   | 'learning.clear'
   | 'learning.capture'
-  | 'learning.tick';
+  | 'learning.tick'
+  | 'learning.activate'
+  | 'learning.rollback'
+  | 'search_config_get'
+  | 'search_config_set'
+  | 'search_provider_set'
+  | 'search_key_add'
+  | 'search_key_toggle'
+  | 'search_key_remove'
+  | 'search_provider_reset'
+  | 'search_execute'
+  | 'webfetch_execute'
+  | 'profiles_list'
+  | 'plugin_profile_set'
+  | 'xhs_login_status'
+  | 'xhs_qr_handoff_get'
+  | 'xhs_qr_handoff_dismiss'
+  | 'local_management_status';
 
 export interface ManagementRequestPayload {
   action: ManagementAction;

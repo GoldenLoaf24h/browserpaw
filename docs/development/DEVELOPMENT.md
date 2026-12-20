@@ -1,5 +1,10 @@
 # BrowserPaw development
 
+The execution baseline for the next complete feature batch is
+[ULTIMATE-VERSION-PLAN.md](./ULTIMATE-VERSION-PLAN.md) with frozen contracts in
+[ULTIMATE-CONTRACTS.md](./ULTIMATE-CONTRACTS.md). Read both before starting
+Search Core, Webfetch, marketplace, routing, learning or Xiaohongshu work.
+
 Run `pnpm install --frozen-lockfile` and `pnpm verify`. Builds stay in the repository. Package the verified build with `pnpm pack:native --pack-destination <directory>` from the repository root. The command rechecks the complete verification receipt, stages the Native assets, runs `npm pack --ignore-scripts`, and verifies the tarball contents. A direct `npm pack` still runs the receipt-protected `prepack`, but the repository command is the canonical release path.
 
 The shared command registry drives help and generated Markdown. After editing it, run `pnpm build:shared`, `pnpm docs:commands`, and `node scripts/sync-skills.mjs`. Edit the Skill in the canonical directory.
