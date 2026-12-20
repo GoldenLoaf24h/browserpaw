@@ -16,6 +16,16 @@ import { extractWebContent, type WebfetchFormat, type WebfetchTier } from './ext
 import { runThrottledForHost } from './throttle-registry';
 
 export type { WebfetchFormat, WebfetchTier } from './extract';
+export type {
+  BridgePluginInspection,
+  BridgeSkillDefinition,
+  PluginBridgeSkillInvoker,
+  SiteCapabilityPreflightResult,
+  WebfetchCapabilityDeps,
+  WebfetchCapabilityRequest,
+  WebfetchCapabilityResponse,
+  WebfetchPluginBridgeResult,
+} from '../search-core/plugin-bridge';
 
 export interface WebfetchOptions {
   format?: WebfetchFormat;

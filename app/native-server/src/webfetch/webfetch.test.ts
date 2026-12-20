@@ -914,6 +914,14 @@ describe('webfetch dispatch integration', () => {
       expect.any(AbortSignal),
     );
     expect(response.structuredContent).toMatchObject(result);
+    expect(response.structuredContent).toMatchObject({
+      selectedPath: 'native_http',
+      intent: 'url',
+      coverage: 'public_http',
+    });
+    expect(Array.isArray((response.structuredContent as { citations?: unknown }).citations)).toBe(
+      true,
+    );
     expect(response.isError).toBe(false);
   });
 

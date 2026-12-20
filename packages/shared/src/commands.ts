@@ -225,9 +225,9 @@ export const COMMANDS = {
   },
   webfetch: {
     usage:
-      'webfetch URL [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--no-throttle] [--no-memory]',
+      'webfetch TARGET... [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-throttle] [--no-memory]',
     summary:
-      'Fetch and extract main page content over HTTP without opening a browser tab, with SSRF checks, anti-bot escalation, and per-host throttling.',
+      'Fetch content or run intent-routed web research across native HTTP, Search Core, validated site plugins, and browser escalation with SSRF and domain guards.',
     keywords: [
       'fetch webpage',
       'readability',
@@ -239,11 +239,18 @@ export const COMMANDS = {
     ...metadata(
       {},
       {
+        intent: 'value',
+        site: 'value',
+        plugin: 'value',
+        input: 'value',
+        limit: 'value',
         format: 'value',
         'max-chars': 'value',
         timeout: 'value',
         raw: 'flag',
         header: 'repeat',
+        'allow-search': 'flag',
+        'no-plugin': 'flag',
         'no-throttle': 'flag',
         'no-memory': 'flag',
       },
