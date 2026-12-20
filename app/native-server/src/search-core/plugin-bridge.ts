@@ -95,6 +95,7 @@ const LOGIN_REQUIRED_PLUGIN_IDS = new Set([
   'x-post-detail',
   'x-profile-posts',
   'x-search-thread',
+  'x-visible-thread',
   'xiaohongshu-visible-search',
   'xiaohongshu-note-detail',
   'xiaohongshu-author-summary',
@@ -950,7 +951,7 @@ function buildPreflightHint(options: {
   const profileConfigured = requiresProfile
     ? Boolean(getSelectedChromeProfile(options.capabilityId, options.homeDir))
     : undefined;
-  return {
+  const hint: CapabilityPreflightHint = {
     site: options.site,
     capabilityId: options.capabilityId,
     installed: options.installed,
@@ -962,6 +963,15 @@ function buildPreflightHint(options: {
     ...(options.recoveryCommand ? { recoveryCommand: options.recoveryCommand } : {}),
     ...(options.suggestedCommand ? { suggestedCommand: options.suggestedCommand } : {}),
   };
+  if (Buffer.byteLength(JSON.stringify(hint), 'utf8') > 1024) {
+    if (hint.recoveryCommand && hint.recoveryCommand.length > 160) {
+      hint.recoveryCommand = hint.recoveryCommand.replace(/https?:\/\/\S+/g, 'URL').slice(0, 160);
+    }
+    if (hint.suggestedCommand && hint.suggestedCommand.length > 160) {
+      hint.suggestedCommand = hint.suggestedCommand.replace(/https?:\/\/\S+/g, 'URL').slice(0, 160);
+    }
+  }
+  return hint;
 }
 
 export function preflightSiteCapability(options: {

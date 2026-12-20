@@ -201,5 +201,20 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(xhsPanelSource).toContain('xhsHandoff.qrImageDataUrl');
     expect(xhsPanelSource).toContain('dismissXhsHandoff');
     expect(xhsPanelSource).toContain('@media (prefers-reduced-motion: reduce)');
+
+    // FX-16: learned capability activation & rollback presentation in LearningPanel and MarketplaceTab
+    const learningPanelSource = fs.readFileSync(
+      path.join(optionsRoot, 'components/LearningPanel.vue'),
+      'utf8',
+    );
+    expect(composableSource).toContain("'learning.activate'");
+    expect(composableSource).toContain("'learning.rollback'");
+    expect(composableSource).toContain('pluginRemovedWithLearned');
+    expect(learningPanelSource).toContain("'learning.activate'");
+    expect(learningPanelSource).toContain("'learning.rollback'");
+    expect(learningPanelSource).toContain('item.verifyCommand');
+    expect(marketplaceSource).toContain('activateLearnedCapability');
+    expect(marketplaceSource).toContain('rollbackLearnedCapability');
+    expect(marketplaceSource).toContain('verificationBadgeLabel');
   });
 });

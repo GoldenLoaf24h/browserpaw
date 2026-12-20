@@ -1315,5 +1315,143 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
       path.join(homeDir, 'host', 'versions', staged.slot!.slotId, 'recipes'),
     );
   });
+
+  it('FX-15: emits concise <= 1 KB preflight hints for X and Xiaohongshu without fabricating unavailable routes', () => {
+    // 1. Installed active X capability wins over bundled tie and includes concise preflight
+    const xSkillDef = JSON.parse(
+      fs.readFileSync(
+        path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes/x-post-detail.json'),
+        'utf8',
+      ),
+    );
+    fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, 'skills', 'x-post-detail.json'),
+      JSON.stringify({
+        id: 'x-post-detail',
+        activeVersion: 1,
+        versions: [
+          {
+            version: 1,
+            status: 'active',
+            verifiedAt: '2026-12-20T00:00:00.000Z',
+            definition: xSkillDef,
+          },
+        ],
+      }),
+    );
+
+    const xMatched = resolvePluginRoute(
+      'https://x.com/alice/status/19876543210',
+      [],
+      undefined,
+      homeDir,
+    );
+    expect(xMatched.args).toEqual(['x-post-detail', 'author=alice', 'postId=19876543210']);
+    const xPreflight = (xMatched.preview as { preflight?: Record<string, unknown> }).preflight;
+    expect(xPreflight).toMatchObject({
+      site: 'x.com',
+      capabilityId: 'x-post-detail',
+      installed: true,
+      active: true,
+      verified: true,
+      loginRequired: true,
+      mediaToolsRequired: ['yt-dlp', 'gallery-dl'],
+      suggestedCommand: 'browserpaw route URL --id x-post-detail --run',
+    });
+    const xSerialized = JSON.stringify(xPreflight);
+    expect(Buffer.byteLength(xSerialized, 'utf8')).toBeLessThanOrEqual(1024);
+    expect(xSerialized).not.toContain(xSkillDef.description);
+
+    // 2. Xiaohongshu capability reports profileConfigured=false until configured, then true
+    const xhsSkillDef = JSON.parse(
+      fs.readFileSync(
+        path.resolve(
+          __dirname,
+          '../../../skills/browserpaw/assets/recipes/xiaohongshu-visible-search.json',
+        ),
+        'utf8',
+      ),
+    );
+    fs.writeFileSync(
+      path.join(homeDir, 'skills', 'xiaohongshu-visible-search.json'),
+      JSON.stringify({
+        id: 'xiaohongshu-visible-search',
+        activeVersion: 1,
+        versions: [
+          {
+            version: 1,
+            status: 'active',
+            verifiedAt: '2026-12-20T00:00:00.000Z',
+            definition: xhsSkillDef,
+          },
+        ],
+      }),
+    );
+    const xhsNoProfile = resolvePluginRoute(
+      'https://www.xiaohongshu.com/search_result?keyword=coffee',
+      [],
+      undefined,
+      homeDir,
+    );
+    expect(xhsNoProfile.args).toEqual(['xiaohongshu-visible-search', 'query=coffee']);
+    const xhsHintBefore = (xhsNoProfile.preview as { preflight?: Record<string, unknown> })
+      .preflight;
+    expect(xhsHintBefore).toMatchObject({
+      site: 'xiaohongshu.com',
+      capabilityId: 'xiaohongshu-visible-search',
+      installed: true,
+      active: true,
+      verified: true,
+      loginRequired: true,
+      profileConfigured: false,
+      mediaToolsRequired: ['gallery-dl', 'yt-dlp'],
+    });
+    expect(Buffer.byteLength(JSON.stringify(xhsHintBefore), 'utf8')).toBeLessThanOrEqual(1024);
+
+    fs.writeFileSync(
+      path.join(homeDir, 'plugin-profiles.json'),
+      JSON.stringify({
+        xiaohongshu: {
+          profileDirectory: 'Profile 1',
+          profileName: 'Research',
+          updatedAt: '2026-12-20T00:00:00.000Z',
+        },
+      }),
+    );
+    const xhsWithProfile = resolvePluginRoute(
+      'https://www.xiaohongshu.com/search_result?keyword=coffee',
+      [],
+      undefined,
+      homeDir,
+    );
+    expect(
+      (xhsWithProfile.preview as { preflight?: { profileConfigured?: boolean } }).preflight
+        ?.profileConfigured,
+    ).toBe(true);
+
+    // 3. Unavailable capability under pureCore returns recovery command without fabricating args
+    fs.rmSync(path.join(homeDir, 'skills', 'x-post-detail.json'));
+    fs.writeFileSync(path.join(homeDir, 'preferences.json'), JSON.stringify({ pureCore: true }));
+    const unavailable = resolvePluginRoute(
+      'https://x.com/alice/status/19876543210',
+      [],
+      undefined,
+      homeDir,
+    );
+    expect(unavailable.args).toBeUndefined();
+    const unavailablePreflight = (unavailable.preview as { preflight?: Record<string, unknown> })
+      .preflight;
+    expect(unavailablePreflight).toMatchObject({
+      site: 'x.com',
+      capabilityId: 'x-post-detail',
+      installed: false,
+      active: false,
+      recoveryCommand: 'browserpaw plugin install x-post-detail --yes',
+    });
+    expect(Buffer.byteLength(JSON.stringify(unavailablePreflight), 'utf8')).toBeLessThanOrEqual(
+      1024,
+    );
+  });
 });
 import { readHostUpdaterState, stageHostCandidate, writeHostUpdaterState } from './host-updater';

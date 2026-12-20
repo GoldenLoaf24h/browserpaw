@@ -510,11 +510,19 @@ function createOptionsCenter() {
     const response = await callManagement<MarketplaceMutationPayload>(action, params);
     if (response.ok && response.data) {
       applyMarketplaceState(response.data.state);
+      const removed = response.data.removed;
+      const clearedLearnedTotal = removed
+        ? removed.clearedLearningSites +
+          removed.clearedLearningTraces +
+          removed.clearedLearningSuggestions
+        : 0;
       notify(
         action === 'marketplace_install'
           ? t('pluginInstalled')
           : action === 'marketplace_uninstall'
-            ? t('pluginRemoved')
+            ? clearedLearnedTotal > 0
+              ? t('pluginRemovedWithLearned', { records: clearedLearnedTotal })
+              : t('pluginRemoved')
             : enabled
               ? t('pluginActive')
               : t('pluginDisabled'),
@@ -543,6 +551,48 @@ function createOptionsCenter() {
   function uninstallPlugin(plugin: MarketplacePluginView) {
     if (!window.confirm(t('uninstallConfirm', { name: pluginDisplayName(plugin) }))) return;
     return runPluginAction('marketplace_uninstall', plugin);
+  }
+
+  async function activateLearnedCapability(plugin: MarketplacePluginView) {
+    marketplaceBusy.value = plugin.id;
+    marketplaceError.value = '';
+    marketplaceRecoveryCommand.value = '';
+    const response = await callManagement<{ state?: MarketplaceStatePayload }>(
+      'learning.activate',
+      { id: plugin.id },
+    );
+    if (response.ok && response.data?.state) {
+      applyMarketplaceState(response.data.state);
+      notify(t('learningActivatedNotice', { id: plugin.id }));
+      void loadInsights();
+    } else {
+      marketplaceError.value = responseError(response, t('managementFailed'));
+      if (response.code === 'verification_required') {
+        marketplaceRecoveryCommand.value =
+          plugin.sourceType === 'recipe'
+            ? `browserpaw recipe validate ${plugin.id}`
+            : `browserpaw recipe show ${plugin.id}`;
+      }
+    }
+    marketplaceBusy.value = '';
+  }
+
+  async function rollbackLearnedCapability(plugin: MarketplacePluginView) {
+    marketplaceBusy.value = plugin.id;
+    marketplaceError.value = '';
+    marketplaceRecoveryCommand.value = '';
+    const response = await callManagement<{ state?: MarketplaceStatePayload }>(
+      'learning.rollback',
+      { id: plugin.id },
+    );
+    if (response.ok && response.data?.state) {
+      applyMarketplaceState(response.data.state);
+      notify(t('learningRolledBackNotice', { id: plugin.id }));
+      void loadInsights();
+    } else {
+      marketplaceError.value = responseError(response, t('managementFailed'));
+    }
+    marketplaceBusy.value = '';
   }
 
   function clearImportPreview() {
@@ -1542,6 +1592,8 @@ function createOptionsCenter() {
     installPlugin,
     togglePlugin,
     uninstallPlugin,
+    activateLearnedCapability,
+    rollbackLearnedCapability,
     clearImportPreview,
     previewImportPlugin,
     importPlugin,

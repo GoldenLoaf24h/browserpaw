@@ -1937,6 +1937,15 @@ describe('PR 1: CLI-Host protocol negotiation and status diagnostics', () => {
                 missing: [],
                 fallback: 'browserpaw open URL --observe',
                 command: 'browserpaw route URL --id github-repo-readme --run',
+                preflight: {
+                  site: 'github.com',
+                  capabilityId: 'github-repo-readme',
+                  installed: false,
+                  active: false,
+                  verified: true,
+                  loginRequired: false,
+                  suggestedCommand: 'browserpaw route URL --id github-repo-readme --run',
+                },
               },
               args: ['github-repo-readme', 'owner=vuejs', 'repo=core'],
             },
@@ -2219,5 +2228,218 @@ describe('PR 1: CLI-Host protocol negotiation and status diagnostics', () => {
     }
 
     expect(seenRoutes).not.toContain('POST /v1/restart');
+  });
+
+  it('FX-15: enforces read-once-per-task vs download-every-retry media prompts, clears on install, and returns route recovery hints', async () => {
+    const installedTools = new Set<string>();
+    const host = await startHttpServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      if (req.url === '/ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            version: CURRENT_VERSION,
+            connected: true,
+          }),
+        );
+        return;
+      }
+      if (req.url === '/v1/management') {
+        const action = body.action;
+        const params = (body.params ?? {}) as Record<string, unknown>;
+        if (action === 'marketplace_media_status') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              data: {
+                tools: (['yt-dlp', 'ffmpeg', 'gallery-dl'] as const).map((tool) => ({
+                  tool,
+                  installed: installedTools.has(tool),
+                })),
+              },
+            }),
+          );
+          return;
+        }
+        if (action === 'marketplace_install_media') {
+          const tool = String(params.tool ?? '');
+          installedTools.add(tool);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              data: { installed: true, tool, status: { tool, installed: true } },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'not found' }));
+    });
+    servers.push(host.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({ port: host.port, pid: process.pid, version: CURRENT_VERSION }),
+    );
+    writeFileSync(join(homeDir, 'token'), 'a'.repeat(64));
+
+    const runCommands = await loadRunCommands();
+    const stdout: string[] = [];
+    jest.spyOn(console, 'log').mockImplementation((...args) => stdout.push(args.join(' ')));
+
+    // 1. Read-only check warns once for (plugin, task-1), then stays silent on repeat in task-1
+    expect(
+      await runCommands([
+        'plugin',
+        'media',
+        'check',
+        'x-post-detail',
+        '--intent',
+        'read',
+        '--task',
+        'task-1',
+        '--json',
+      ]),
+    ).toBe(0);
+    expect(JSON.parse(stdout.pop()!).data).toMatchObject({
+      pluginId: 'x-post-detail',
+      intent: 'read',
+      taskId: 'task-1',
+      missing: ['yt-dlp', 'gallery-dl'],
+      prompt: true,
+    });
+
+    expect(
+      await runCommands([
+        'plugin',
+        'media',
+        'check',
+        'x-post-detail',
+        '--intent',
+        'read',
+        '--task',
+        'task-1',
+        '--json',
+      ]),
+    ).toBe(0);
+    expect(JSON.parse(stdout.pop()!).data).toMatchObject({
+      pluginId: 'x-post-detail',
+      intent: 'read',
+      taskId: 'task-1',
+      prompt: false,
+    });
+
+    // 2. A distinct task receives its own one-time read warning
+    expect(
+      await runCommands([
+        'plugin',
+        'media',
+        'check',
+        'x-post-detail',
+        '--intent',
+        'read',
+        '--task',
+        'task-2',
+        '--json',
+      ]),
+    ).toBe(0);
+    expect(JSON.parse(stdout.pop()!).data).toMatchObject({
+      pluginId: 'x-post-detail',
+      taskId: 'task-2',
+      prompt: true,
+    });
+
+    // 3. Download intent prompts on every retry while dependencies remain missing
+    for (const attempt of [1, 2]) {
+      expect(
+        await runCommands([
+          'plugin',
+          'media',
+          'check',
+          'x-post-detail',
+          '--intent',
+          'download',
+          '--task',
+          'task-1',
+          '--json',
+        ]),
+      ).toBe(0);
+      expect(JSON.parse(stdout.pop()!).data).toMatchObject({
+        intent: 'download',
+        prompt: true,
+        missing: ['yt-dlp', 'gallery-dl'],
+      });
+      expect(attempt).toBeGreaterThan(0);
+    }
+
+    // 4. Successful media install clears stored read-warning state for that plugin
+    expect(
+      await runCommands([
+        'plugin',
+        'media',
+        'install',
+        'x-post-detail',
+        '--tool',
+        'yt-dlp',
+        '--yes',
+        '--json',
+      ]),
+    ).toBe(0);
+    expect(JSON.parse(stdout.pop()!).ok).toBe(true);
+
+    const promptState = JSON.parse(readFileSync(join(homeDir, 'media-prompts.json'), 'utf8')) as {
+      readPrompts: Record<string, string>;
+    };
+    expect(promptState.readPrompts['x-post-detail::task-1']).toBeUndefined();
+    expect(promptState.readPrompts['x-post-detail::task-2']).toBeUndefined();
+
+    // Next read check for remaining missing tool warns again after install cleared state
+    expect(
+      await runCommands([
+        'plugin',
+        'media',
+        'check',
+        'x-post-detail',
+        '--intent',
+        'read',
+        '--task',
+        'task-1',
+        '--json',
+      ]),
+    ).toBe(0);
+    expect(JSON.parse(stdout.pop()!).data).toMatchObject({
+      missing: ['gallery-dl'],
+      prompt: true,
+    });
+
+    // 5. Unavailable route under pureCore returns executable recovery hint without fabricating a run
+    writeFileSync(join(homeDir, 'preferences.json'), JSON.stringify({ pureCore: true }));
+    expect(await runCommands(['route', 'https://x.com/alice/status/999', '--run', '--json'])).toBe(
+      2,
+    );
+    const unavailableReceipt = JSON.parse(stdout.pop()!);
+    expect(unavailableReceipt).toMatchObject({
+      ok: false,
+      requestDispatched: false,
+      error: {
+        code: 'route_unavailable',
+        hint: 'Run: browserpaw plugin install x-post-detail --yes',
+      },
+      data: {
+        preflight: {
+          site: 'x.com',
+          capabilityId: 'x-post-detail',
+          installed: false,
+          active: false,
+          recoveryCommand: 'browserpaw plugin install x-post-detail --yes',
+        },
+      },
+    });
   });
 });

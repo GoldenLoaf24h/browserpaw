@@ -139,6 +139,22 @@ describe('structured command metadata', () => {
       parseCommand([
         'plugin',
         'media',
+        'check',
+        'x-post-detail',
+        '--intent',
+        'read',
+        '--task',
+        'task-alpha',
+      ]),
+    ).toMatchObject({
+      name: 'plugin media check',
+      operands: ['x-post-detail'],
+      options: { intent: 'read', task: 'task-alpha' },
+    });
+    expect(
+      parseCommand([
+        'plugin',
+        'media',
         'uninstall',
         'x-post-detail',
         '--tool',

@@ -600,7 +600,7 @@
       "task": true
     },
     "plugin install": { "help": false, "json": false, "yes": false },
-    "plugin media check": { "help": false, "intent": true, "json": false },
+    "plugin media check": { "help": false, "intent": true, "json": false, "task": true },
     "plugin media install": { "help": false, "json": false, "tool": true, "yes": false },
     "plugin media status": { "help": false, "json": false },
     "plugin media uninstall": { "help": false, "json": false, "tool": true, "yes": false },

@@ -5,7 +5,9 @@ import {
   COMMANDS,
   commandContext,
   parseCommand,
+  pluginMediaToolsFor,
   searchCommands,
+  type CapabilityPreflightHint,
   type CommandSpec,
 } from 'chrome-mcp-shared';
 import { BUNDLED_RECIPE_ROUTES } from './bundled-recipe-routes';
@@ -41,6 +43,7 @@ export interface RecipeInputSpec {
 export interface SavedRecipe {
   id: string;
   status?: 'active' | 'candidate';
+  origin?: 'learned' | 'custom';
   name?: string;
   description?: string;
   domains?: string[];
@@ -49,6 +52,7 @@ export interface SavedRecipe {
   notes?: string;
   sourceUrls?: string[];
   steps: string[][];
+  verifiedAt?: string;
   updatedAt?: string;
 }
 
@@ -290,7 +294,7 @@ export function saveRecipeCandidate(
 
 function sameRecipe(left: SavedRecipe | undefined, right: SavedRecipe): boolean {
   const comparable = (recipe: SavedRecipe | undefined) =>
-    JSON.stringify({ ...recipe, updatedAt: undefined, status: undefined });
+    JSON.stringify({ ...recipe, updatedAt: undefined, status: undefined, verifiedAt: undefined });
   return comparable(left) === comparable(right);
 }
 
@@ -948,6 +952,18 @@ export function validateSavedRecipe(input: unknown): SavedRecipe {
     }
     recipe.status = raw.status;
   }
+  if (raw.origin !== undefined) {
+    if (raw.origin !== 'learned' && raw.origin !== 'custom') {
+      throw new Error('Recipe origin must be learned or custom.');
+    }
+    recipe.origin = raw.origin;
+  }
+  if (raw.verifiedAt !== undefined) {
+    if (typeof raw.verifiedAt !== 'string' || Number.isNaN(Date.parse(raw.verifiedAt))) {
+      throw new Error('Recipe verifiedAt must be a valid ISO timestamp.');
+    }
+    recipe.verifiedAt = raw.verifiedAt;
+  }
   if (raw.name !== undefined) {
     if (typeof raw.name !== 'string' || !raw.name.trim() || raw.name.length > 120) {
       throw new Error('Recipe name must be a non-empty string up to 120 characters.');
@@ -1444,6 +1460,231 @@ function routeCommand(id: string) {
   return `browserpaw route URL --id ${id} --run`;
 }
 
+const LOGIN_REQUIRED_ROUTE_CAPABILITIES = new Set([
+  'x-post-detail',
+  'x-profile-posts',
+  'x-search-thread',
+  'x-visible-thread',
+  'xiaohongshu-visible-search',
+  'xiaohongshu-note-detail',
+  'xiaohongshu-author-summary',
+  'xiaohongshu-media-discovery',
+]);
+
+const MAX_PREFLIGHT_HINT_BYTES = 1024;
+
+function hasConfiguredProfileForCapability(
+  capabilityId: string,
+  homeDir: string,
+): boolean | undefined {
+  if (!capabilityId.startsWith('xiaohongshu-')) return undefined;
+  const parsed = readJsonSafe(path.join(homeDir, 'plugin-profiles.json'), 64 * 1024);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const entry = (parsed as Record<string, unknown>).xiaohongshu;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const dir = (entry as Record<string, unknown>).profileDirectory;
+  return typeof dir === 'string' && dir.trim().length > 0;
+}
+
+function inspectCapabilityInstallState(
+  capabilityId: string,
+  homeDir: string,
+): {
+  installed: boolean;
+  active: boolean;
+  disabled: boolean;
+  verified: boolean;
+  candidateOnly: boolean;
+  kind?: 'skill' | 'recipe';
+} {
+  if (!RECIPE_ID_PATTERN.test(capabilityId)) {
+    return {
+      installed: false,
+      active: false,
+      disabled: false,
+      verified: false,
+      candidateOnly: false,
+    };
+  }
+  const skillRaw = readJsonSafe(path.join(skillsDirectory(homeDir), `${capabilityId}.json`));
+  if (skillRaw && typeof skillRaw === 'object' && !Array.isArray(skillRaw)) {
+    const record = skillRaw as {
+      activeVersion?: unknown;
+      userDisabled?: unknown;
+      versions?: unknown[];
+    };
+    if (Array.isArray(record.versions)) {
+      const versions = record.versions.filter(
+        (
+          item,
+        ): item is {
+          version?: unknown;
+          status?: unknown;
+          verifiedAt?: unknown;
+          userDisabled?: unknown;
+        } => Boolean(item) && typeof item === 'object' && !Array.isArray(item),
+      );
+      const activeVersion =
+        typeof record.activeVersion === 'number'
+          ? versions.find((item) => item.version === record.activeVersion)
+          : undefined;
+      const disabled =
+        record.userDisabled === true ||
+        activeVersion?.userDisabled === true ||
+        (!activeVersion && versions.some((item) => item.status === 'disabled'));
+      const active = Boolean(activeVersion && activeVersion.status === 'active' && !disabled);
+      const verified = Boolean(
+        active ||
+        activeVersion?.verifiedAt ||
+        versions.some((item) => Boolean(item.verifiedAt) && item.status !== 'disabled'),
+      );
+      return {
+        installed: true,
+        active,
+        disabled,
+        verified,
+        candidateOnly: !active && !disabled && versions.some((item) => item.status === 'candidate'),
+        kind: 'skill',
+      };
+    }
+  }
+  const activeRecipe = readJsonSafe(savedRecipeFilePath(capabilityId, homeDir), RECIPE_MAX_BYTES);
+  if (activeRecipe && typeof activeRecipe === 'object' && !Array.isArray(activeRecipe)) {
+    const rec = activeRecipe as { status?: unknown; verifiedAt?: unknown };
+    const active = rec.status !== 'candidate';
+    return {
+      installed: true,
+      active,
+      disabled: !active,
+      verified: active || typeof rec.verifiedAt === 'string',
+      candidateOnly: !active,
+      kind: 'recipe',
+    };
+  }
+  const candidateRecipe = readJsonSafe(
+    candidateRecipeFilePath(capabilityId, homeDir),
+    RECIPE_MAX_BYTES,
+  );
+  if (candidateRecipe && typeof candidateRecipe === 'object' && !Array.isArray(candidateRecipe)) {
+    const rec = candidateRecipe as { verifiedAt?: unknown };
+    return {
+      installed: true,
+      active: false,
+      disabled: false,
+      verified: typeof rec.verifiedAt === 'string',
+      candidateOnly: true,
+      kind: 'recipe',
+    };
+  }
+  return {
+    installed: false,
+    active: false,
+    disabled: false,
+    verified: false,
+    candidateOnly: false,
+  };
+}
+
+function clampPreflightHint(hint: CapabilityPreflightHint): CapabilityPreflightHint {
+  const copy: CapabilityPreflightHint = { ...hint };
+  const fits = () => Buffer.byteLength(JSON.stringify(copy), 'utf8') <= MAX_PREFLIGHT_HINT_BYTES;
+  if (fits()) return copy;
+  if (copy.recoveryCommand && copy.recoveryCommand.length > 160) {
+    copy.recoveryCommand = copy.recoveryCommand.replace(/https?:\/\/\S+/g, 'URL').slice(0, 160);
+  }
+  if (copy.suggestedCommand && copy.suggestedCommand.length > 160) {
+    copy.suggestedCommand = copy.suggestedCommand.replace(/https?:\/\/\S+/g, 'URL').slice(0, 160);
+  }
+  return copy;
+}
+
+function buildCompactPreflightHint(options: {
+  site: string;
+  capabilityId: string;
+  installed: boolean;
+  active: boolean;
+  verified: boolean;
+  recoveryCommand?: string;
+  suggestedCommand?: string;
+  homeDir: string;
+}): CapabilityPreflightHint {
+  const mediaTools = pluginMediaToolsFor(options.capabilityId);
+  const profileConfigured = hasConfiguredProfileForCapability(
+    options.capabilityId,
+    options.homeDir,
+  );
+  return clampPreflightHint({
+    site: options.site,
+    capabilityId: options.capabilityId,
+    installed: options.installed,
+    active: options.active,
+    verified: options.verified,
+    loginRequired: LOGIN_REQUIRED_ROUTE_CAPABILITIES.has(options.capabilityId),
+    ...(profileConfigured === undefined ? {} : { profileConfigured }),
+    ...(mediaTools.length > 0 ? { mediaToolsRequired: [...mediaTools] } : {}),
+    ...(options.recoveryCommand ? { recoveryCommand: options.recoveryCommand } : {}),
+    ...(options.suggestedCommand ? { suggestedCommand: options.suggestedCommand } : {}),
+  });
+}
+
+function findUnavailableCapabilityForUrl(
+  actual: URL,
+  requestedId: string | undefined,
+  homeDir: string,
+): { id: string; bundled: boolean } | undefined {
+  const hostname = actual.hostname.toLowerCase();
+  const isBundledId = (candidateId: string) =>
+    Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, candidateId);
+  if (requestedId) {
+    const local = inspectCapabilityInstallState(requestedId, homeDir);
+    if (local.installed || isBundledId(requestedId)) {
+      return { id: requestedId, bundled: isBundledId(requestedId) };
+    }
+    return undefined;
+  }
+
+  const allKnown = loadLearnedWorkflows(homeDir, {
+    includeCandidates: true,
+    includeBundled: true,
+  });
+  const matched = matchLearnedWorkflows(allKnown, { url: actual.href }).filter(
+    (entry) => entry.urlMatch && entry.urlMatch.specificity !== 'host',
+  );
+  if (matched.length > 0) {
+    const chosen = matched[0];
+    return { id: chosen.id, bundled: isBundledId(chosen.id) };
+  }
+
+  for (const [bundledId, routeSpecs] of Object.entries(BUNDLED_RECIPE_ROUTES)) {
+    if (!routeSpecs) continue;
+    const syntheticRoutes = declaredSkillRoutes(bundledId);
+    const synthetic: LearnedWorkflowSummary = {
+      id: bundledId,
+      kind: 'skill',
+      status: 'bundled',
+      name: bundledId,
+      description: '',
+      domains: routeSpecs.flatMap((spec) => [...spec.hosts]),
+      keywords: [],
+      routes: syntheticRoutes,
+      inputs: Object.create(null),
+      command: routeCommand(bundledId),
+      sourcePath: '',
+    };
+    const scored = bestUrlRoute(synthetic, actual);
+    if (scored && scored.rank.urlMatch && scored.rank.urlMatch.specificity !== 'host') {
+      return { id: bundledId, bundled: true };
+    }
+  }
+
+  for (const [bundledId, routeSpecs] of Object.entries(BUNDLED_RECIPE_ROUTES)) {
+    if (routeSpecs?.some((spec) => spec.hosts.some((host) => domainMatchesHost(hostname, host)))) {
+      return { id: bundledId, bundled: true };
+    }
+  }
+  return undefined;
+}
+
 function captureRouteInputs(route: WorkflowRoute, actual: URL, entry: LearnedWorkflowSummary) {
   const inputs: Record<string, string> = Object.create(null);
   const capture = (template: string, value: string) => {
@@ -1491,6 +1732,7 @@ export function resolvePluginRoute(
   const actual = new URL(url);
   if (!/^https?:$/.test(actual.protocol) || actual.username || actual.password)
     throw new CommandError('Use an HTTP(S) URL without credentials.');
+  const siteLabel = actual.hostname.toLowerCase().replace(/^www\./, '');
   const matches = matchLearnedWorkflows(routableWorkflows(homeDir), { url }).filter(
     (entry) => entry.urlMatch && entry.urlMatch.specificity !== 'host' && (!id || entry.id === id),
   );
@@ -1505,9 +1747,57 @@ export function resolvePluginRoute(
     );
   const selected = matches[0];
   if (!selected || matches[1]?.score === selected.score) {
-    return { preview: { reason: selected ? 'choose --id' : 'no match', choices, fallback } };
+    if (selected) {
+      const local = inspectCapabilityInstallState(selected.id, homeDir);
+      const preflight = buildCompactPreflightHint({
+        site: siteLabel,
+        capabilityId: selected.id,
+        installed: local.installed,
+        active: local.active,
+        verified: local.verified || selected.status === 'bundled',
+        suggestedCommand: choices[0],
+        homeDir,
+      });
+      return {
+        preview: {
+          reason: 'choose --id',
+          choices,
+          fallback,
+          preflight,
+        },
+      };
+    }
+    const unavailable = findUnavailableCapabilityForUrl(actual, id, homeDir);
+    if (unavailable) {
+      const local = inspectCapabilityInstallState(unavailable.id, homeDir);
+      const recoveryCommand = local.candidateOnly
+        ? `browserpaw recipe validate ${unavailable.id}`
+        : !local.installed && unavailable.bundled
+          ? `browserpaw plugin install ${unavailable.id} --yes`
+          : fallback;
+      const preflight = buildCompactPreflightHint({
+        site: siteLabel,
+        capabilityId: unavailable.id,
+        installed: local.installed,
+        active: local.active,
+        verified: local.verified || (!local.installed && unavailable.bundled),
+        recoveryCommand,
+        homeDir,
+      });
+      return {
+        preview: {
+          reason: 'no match',
+          choices,
+          fallback,
+          recoveryCommand,
+          preflight,
+        },
+      };
+    }
+    return { preview: { reason: 'no match', choices, fallback } };
   }
   const route = bestUrlRoute(selected, actual)!.route;
+  const localSelected = inspectCapabilityInstallState(selected.id, homeDir);
   const trusted =
     selected.kind === 'skill' &&
     isTrustedBundledReadOnlySkill(
@@ -1519,9 +1809,47 @@ export function resolvePluginRoute(
     !actual.port &&
     (Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, selected.id) ||
       (id && selected.status === 'active' && selected.routes[0] === route));
-  if (!trusted) return { preview: { reason: 'review with recipe show first', choices, fallback } };
+  if (!trusted) {
+    const recoveryCommand = `browserpaw recipe show ${selected.id}`;
+    const preflight = buildCompactPreflightHint({
+      site: siteLabel,
+      capabilityId: selected.id,
+      installed: localSelected.installed,
+      active: localSelected.active,
+      verified: localSelected.verified,
+      recoveryCommand,
+      homeDir,
+    });
+    return {
+      preview: {
+        reason: 'review with recipe show first',
+        choices,
+        fallback,
+        recoveryCommand,
+        preflight,
+      },
+    };
+  }
   const inputs = captureRouteInputs(route, actual, selected);
-  if (!inputs) return { preview: { reason: 'reader does not cover this URL', fallback } };
+  if (!inputs) {
+    const preflight = buildCompactPreflightHint({
+      site: siteLabel,
+      capabilityId: selected.id,
+      installed: localSelected.installed,
+      active: localSelected.active,
+      verified: localSelected.verified || selected.status === 'bundled',
+      recoveryCommand: fallback,
+      homeDir,
+    });
+    return {
+      preview: {
+        reason: 'reader does not cover this URL',
+        fallback,
+        recoveryCommand: fallback,
+        preflight,
+      },
+    };
+  }
   const overrides = parseRecipeKeyValues(operands);
   for (const [key, value] of Object.entries(overrides)) {
     if (
@@ -1536,11 +1864,31 @@ export function resolvePluginRoute(
       ([key, spec]) => spec.required !== false && spec.default === undefined && !(key in inputs),
     )
     .map(([key]) => key);
-  const preview = { id: selected.id, inputs: Object.keys(inputs), missing, fallback };
-  if (missing.length) return { preview: { ...preview, reason: 'supply missing KEY=VALUE inputs' } };
+  const profileConfigured = hasConfiguredProfileForCapability(selected.id, homeDir);
+  const suggestedCommand = routeCommand(selected.id);
+  const preflight = buildCompactPreflightHint({
+    site: siteLabel,
+    capabilityId: selected.id,
+    installed: localSelected.installed,
+    active: localSelected.active,
+    verified: localSelected.verified || selected.status === 'bundled',
+    ...(profileConfigured === false ? { recoveryCommand: fallback } : {}),
+    suggestedCommand,
+    homeDir,
+  });
+  const preview = {
+    id: selected.id,
+    inputs: Object.keys(inputs),
+    missing,
+    fallback,
+    preflight,
+  };
+  if (missing.length) {
+    return { preview: { ...preview, reason: 'supply missing KEY=VALUE inputs' } };
+  }
   coerceWorkflowInputs(inputs, selected.inputs);
   return {
-    preview: { ...preview, command: routeCommand(selected.id) },
+    preview: { ...preview, command: suggestedCommand },
     args: [selected.id, ...Object.entries(inputs).map(([key, value]) => `${key}=${value}`)],
   };
 }

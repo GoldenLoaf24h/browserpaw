@@ -118,12 +118,34 @@ function loadMediaPromptState(): MediaPromptState {
   }
 }
 
-function rememberMediaPrompt(pluginId: string): void {
+function mediaPromptKey(pluginId: string, taskId?: string): string {
+  const trimmedTask = typeof taskId === 'string' && taskId.trim() ? taskId.trim() : '';
+  return trimmedTask ? `${pluginId}::${trimmedTask}` : pluginId;
+}
+
+function rememberMediaPrompt(pluginId: string, taskId?: string): void {
   const state = loadMediaPromptState();
-  state.readPrompts[pluginId] = new Date().toISOString();
+  state.readPrompts[mediaPromptKey(pluginId, taskId)] = new Date().toISOString();
   const file = mediaPromptStatePath();
   ensureDirectory(dirname(file));
   atomicWrite(file, JSON.stringify(state, null, 2) + '\n');
+}
+
+function clearMediaPromptState(pluginId: string): boolean {
+  const state = loadMediaPromptState();
+  const prefix = `${pluginId}::`;
+  let changed = false;
+  for (const key of Object.keys(state.readPrompts)) {
+    if (key === pluginId || key.startsWith(prefix)) {
+      delete state.readPrompts[key];
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  const file = mediaPromptStatePath();
+  ensureDirectory(dirname(file));
+  atomicWrite(file, JSON.stringify(state, null, 2) + '\n');
+  return true;
 }
 
 function isFields(value: unknown): value is Fields {
@@ -168,6 +190,12 @@ export function buildFailureHint(
   if (code === 3 && commandName !== 'status')
     return 'Run browserpaw status and check the BrowserPaw extension.';
   if (code === 2) {
+    const preflight = isFields(fields?.preflight) ? fields.preflight : undefined;
+    const recoveryCommand =
+      nonEmptyString(preflight?.recoveryCommand) ?? nonEmptyString(fields?.recoveryCommand);
+    if (errorCode === 'route_unavailable' && recoveryCommand) {
+      return `Run: ${recoveryCommand}`;
+    }
     if (/Run browserpaw help\b/i.test(message)) return undefined;
     return commandName && Object.prototype.hasOwnProperty.call(COMMANDS, commandName)
       ? `Run browserpaw help ${commandName} to check usage and options.`
@@ -1381,21 +1409,31 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         );
         const intent =
           command.options.intent === undefined ? 'read' : String(command.options.intent);
+        const taskId = typeof command.options.task === 'string' ? command.options.task : undefined;
+        const promptKey = mediaPromptKey(pluginId, taskId);
         const state = loadMediaPromptState();
+        if (missing.length === 0) {
+          clearMediaPromptState(pluginId);
+        }
         const shouldPrompt =
-          missing.length > 0 && (intent === 'download' || !state.readPrompts[pluginId]);
-        if (shouldPrompt && intent === 'read') rememberMediaPrompt(pluginId);
+          missing.length > 0 && (intent === 'download' || !state.readPrompts[promptKey]);
+        if (shouldPrompt && intent === 'read') rememberMediaPrompt(pluginId, taskId);
         const suggestedCommands = missing.map(
           (tool) => `browserpaw plugin media install ${pluginId} --tool ${tool} --yes`,
         );
         body.data = {
           pluginId,
           intent,
+          ...(taskId ? { taskId } : {}),
           declared,
           missing,
           prompt: shouldPrompt,
           ...(missing.length ? { suggestedCommands } : {}),
         };
+      }
+      if (command.name === 'plugin media install') {
+        const pluginId = command.operands[0];
+        clearMediaPromptState(pluginId);
       }
       writeReceipt(
         { ok: true, command: command.name, requestId, outcome: 'done', data: body.data },

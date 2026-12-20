@@ -71,7 +71,11 @@ export function runLearningCommand(command: ParsedCommand, homeDir = browserPawH
         throw new CommandError('Learning suggestion not found. Run context learn run and suggest.');
       }
       const saved = saveRecipeCandidate(
-        { ...recordedRecipe(id, suggestion.steps), domains: [suggestion.host] },
+        {
+          ...recordedRecipe(id, suggestion.steps),
+          origin: 'learned',
+          domains: [suggestion.host],
+        },
         homeDir,
         { createOnly: true },
       );

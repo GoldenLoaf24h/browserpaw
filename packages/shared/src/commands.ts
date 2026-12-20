@@ -145,10 +145,10 @@ export const COMMANDS = {
     ...metadata({}, {}),
   },
   'plugin media check': {
-    usage: 'plugin media check ID [--intent read|download]',
+    usage: 'plugin media check ID [--intent read|download] [--task ID]',
     summary: 'Check a plugin media dependency and decide whether the agent should prompt.',
     keywords: ['check plugin dependency', '检查插件依赖'],
-    ...metadata({}, { intent: 'value' }),
+    ...metadata({ task: true }, { intent: 'value' }),
   },
   'plugin media install': {
     usage: 'plugin media install ID --tool TOOL [--yes]',

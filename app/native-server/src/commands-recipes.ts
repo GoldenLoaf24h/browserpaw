@@ -323,7 +323,11 @@ export async function dispatchRecipe(
           isError: true,
         };
       }
-      if (!activateRecipeCandidate(definition, homeDir)) {
+      const verifiedDefinition: SavedRecipe = {
+        ...definition,
+        verifiedAt: new Date().toISOString(),
+      };
+      if (!activateRecipeCandidate(verifiedDefinition, homeDir)) {
         return {
           content: [],
           structuredContent: {

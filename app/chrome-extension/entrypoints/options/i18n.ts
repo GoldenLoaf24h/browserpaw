@@ -156,6 +156,21 @@ const en = {
   xhsHandoffDismiss: 'Dismiss handoff',
   xhsHandoffDismissed: 'Transient QR handoff cleared.',
   xhsHandoffOpenLocal: 'Open local handoff page',
+  learningCapabilitiesTitle: 'Learned capabilities',
+  learningCapabilitiesDesc:
+    'Candidate workflows stay separate until independently verified. Active capabilities can roll back to a previous verified revision.',
+  learningCapabilitiesEmpty: 'No learned capabilities saved yet.',
+  learningActivateButton: 'Activate',
+  learningRollbackButton: 'Roll back',
+  learningActivatedNotice: ({ id = '{id}' }) => `Activated verified capability: ${id}`,
+  learningRolledBackNotice: ({ id = '{id}' }) =>
+    `Rolled back capability to previous revision: ${id}`,
+  learningVerificationRequiredHint: 'Requires independent verification before activation',
+  verificationStateVerified: 'Verified',
+  verificationStateCandidate: 'Candidate',
+  verificationStateUnverified: 'Unverified',
+  pluginRemovedWithLearned: ({ records = '{records}' }) =>
+    `Plugin removed (cleaned ${records} learned records).`,
 } satisfies Record<string, OptionsMessage>;
 
 type OptionsKey = keyof typeof en;
@@ -308,6 +323,20 @@ const zhCN: Record<OptionsKey, OptionsMessage> = {
   xhsHandoffDismiss: '清除交接',
   xhsHandoffDismissed: '临时二维码交接已清除。',
   xhsHandoffOpenLocal: '打开本地交接页',
+  learningCapabilitiesTitle: '已学习能力',
+  learningCapabilitiesDesc:
+    '候选学习能力在完成独立验证前与生效能力隔离；已激活能力可随时回滚到上一个已验证版本。',
+  learningCapabilitiesEmpty: '暂无已保存的学习能力。',
+  learningActivateButton: '激活',
+  learningRollbackButton: '回滚',
+  learningActivatedNotice: ({ id = '{id}' }) => `已激活通过验证的能力：${id}`,
+  learningRolledBackNotice: ({ id = '{id}' }) => `已回滚至上一已验证版本：${id}`,
+  learningVerificationRequiredHint: '需先完成独立验证方可激活',
+  verificationStateVerified: '已验证',
+  verificationStateCandidate: '候选',
+  verificationStateUnverified: '未验证',
+  pluginRemovedWithLearned: ({ records = '{records}' }) =>
+    `已卸载插件（同时清理 ${records} 条学习记录）。`,
 };
 
 function isOptionsKey(key: TranslationKey | OptionsKey): key is OptionsKey {

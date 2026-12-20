@@ -875,6 +875,77 @@ export function clearLearning(
   }
 }
 
+export function clearLearningForHosts(
+  hosts: readonly string[],
+  homeDir = browserPawHome(),
+  now = Date.now(),
+): {
+  clearedSites: number;
+  clearedTraces: number;
+  clearedSuggestions: number;
+} {
+  const normalized = [
+    ...new Set(
+      hosts
+        .map((host) => normalizeLearningHost(host))
+        .filter((host): host is string => Boolean(host)),
+    ),
+  ];
+  if (normalized.length === 0) {
+    return { clearedSites: 0, clearedTraces: 0, clearedSuggestions: 0 };
+  }
+  const matchesTarget = (candidateHost: string): boolean => {
+    const clean = candidateHost
+      .trim()
+      .toLowerCase()
+      .replace(/^www\./, '');
+    return normalized.some((target) => {
+      const targetClean = target.replace(/^www\./, '');
+      return (
+        clean === targetClean ||
+        clean.endsWith(`.${targetClean}`) ||
+        targetClean.endsWith(`.${clean}`)
+      );
+    });
+  };
+  const home = browserPawHome(homeDir);
+  const file = activityLearningPath(home);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.isSymbolicLink()) {
+    return { clearedSites: 0, clearedTraces: 0, clearedSuggestions: 0 };
+  }
+  const unlock = acquireLock(activityLearningLockPath(home), {
+    timeoutMs: 2_000,
+    retryDelayMs: 25,
+  });
+  try {
+    const { store } = readStoreInternal(home, now);
+    let clearedSites = 0;
+    let clearedTraces = 0;
+    for (const host of Object.keys(store.sites)) {
+      if (matchesTarget(host)) {
+        delete store.sites[host];
+        clearedSites += 1;
+      }
+    }
+    for (const [id, trace] of Object.entries(store.traces)) {
+      if (matchesTarget(trace.host)) {
+        delete store.traces[id];
+        clearedTraces += 1;
+      }
+    }
+    const beforeSuggestions = store.suggestions.length;
+    store.suggestions = store.suggestions.filter((suggestion) => !matchesTarget(suggestion.host));
+    const clearedSuggestions = beforeSuggestions - store.suggestions.length;
+    if (clearedSites > 0 || clearedTraces > 0 || clearedSuggestions > 0) {
+      writeStore(home, store, now);
+    }
+    return { clearedSites, clearedTraces, clearedSuggestions };
+  } finally {
+    unlock();
+  }
+}
+
 function isPrefix(shorter: readonly LearningStep[], longer: readonly LearningStep[]): boolean {
   if (shorter.length > longer.length) return false;
   return shorter.every(

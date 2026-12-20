@@ -66,6 +66,8 @@ const {
   installPlugin,
   togglePlugin,
   uninstallPlugin,
+  activateLearnedCapability,
+  rollbackLearnedCapability,
   pluginSource,
   searchCoreConfig,
   toggleResearchPlugin,
@@ -157,6 +159,12 @@ function isPluginInResearch(plugin: MarketplacePluginView): boolean {
     plugin.researchEnabled === true ||
     (searchCoreConfig.value?.researchPluginIds ?? []).includes(plugin.id)
   );
+}
+
+function verificationBadgeLabel(plugin: MarketplacePluginView): string {
+  if (plugin.verificationState === 'verified') return t('verificationStateVerified');
+  if (plugin.verificationState === 'candidate') return t('verificationStateCandidate');
+  return t('verificationStateUnverified');
 }
 
 function cancelAnimations() {
@@ -947,6 +955,12 @@ function handleImportFile(event: Event) {
                   >
                     {{ sourceBadgeFor(pluginSourceLabel(plugin)).label }}
                   </span>
+                  <span
+                    v-if="plugin.verificationState && pluginSourceLabel(plugin) !== 'official'"
+                    class="site-mini-tag"
+                  >
+                    {{ verificationBadgeLabel(plugin) }}
+                  </span>
                 </div>
                 <span
                   v-if="plugin.installed"
@@ -996,6 +1010,15 @@ function handleImportFile(event: Event) {
                   {{ t(pendingReader === plugin.id ? 'mediaContinue' : 'pluginInstall') }}
                 </button>
                 <button
+                  v-else-if="plugin.hasCandidate"
+                  class="primary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="activateLearnedCapability(plugin)"
+                >
+                  {{ t('learningActivateButton') }}
+                </button>
+                <button
                   v-else
                   class="secondary-button small"
                   type="button"
@@ -1003,6 +1026,15 @@ function handleImportFile(event: Event) {
                   @click="togglePlugin(plugin)"
                 >
                   {{ plugin.active ? t('pluginDisable') : t('pluginEnable') }}
+                </button>
+                <button
+                  v-if="plugin.installed && plugin.canRollback"
+                  class="secondary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="rollbackLearnedCapability(plugin)"
+                >
+                  {{ t('learningRollbackButton') }}
                 </button>
                 <button
                   v-if="plugin.installed"
@@ -1534,8 +1566,9 @@ function handleImportFile(event: Event) {
   color: var(--success-text);
 }
 .trust-pill[data-tone='imported'] {
-  background: var(--violet-tint);
-  color: var(--violet);
+  background: var(--surface-sunken);
+  color: var(--ink-primary);
+  border: 1px solid var(--line-strong);
 }
 .installed-empty {
   display: grid;

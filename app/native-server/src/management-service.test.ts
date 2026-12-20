@@ -1630,5 +1630,289 @@ describe('Native management backend', () => {
       );
       expect(dismissed).toMatchObject({ ok: true, data: { dismissed: true } });
     });
+
+    it('FX-16: enforces independent verification for learned activation, supports rollback, preserves all 5 source labels, and reports removed learned records on uninstall', async () => {
+      const { configureLearning, appendLearningStep, runLearning } =
+        await import('./activity-learning');
+      const { runLearningCommand } = await import('./commands-learning');
+      const { parseCommand } = await import('chrome-mcp-shared');
+
+      // Seed reviewed third-party community catalog entry alongside official catalog entry
+      const reviewedDef = definitionFor('community-x-reader', 'Community X Reader');
+      reviewedDef.domains = ['x.com'];
+      reviewedDef.startUrl = 'https://x.com/?q={{query}}';
+      const reviewedJson = JSON.stringify(reviewedDef);
+      fs.writeFileSync(
+        path.join(path.dirname(catalogPath), 'community-catalog.json'),
+        JSON.stringify({
+          version: 1,
+          plugins: [
+            {
+              id: 'community-x-reader',
+              name: 'Community X Reader',
+              nameZh: '社区 X 阅读器',
+              description: 'Reviewed third-party X capability',
+              descriptionZh: '审核第三方 X 能力',
+              category: 'social',
+              iconKey: 'cat-social',
+              domains: ['x.com'],
+              version: '1.0.0',
+              sha256: sha256(reviewedJson),
+              recipePath: 'community-x-reader.json',
+              trustTier: 'reviewed-third-party',
+              author: 'Community Author',
+              sourceUrl: 'https://github.com/example/community-x-reader',
+            },
+          ],
+        }),
+      );
+
+      // Record local learning activity on example.com and promote to a learned candidate recipe
+      const baseNow = Date.now() - 10_000;
+      configureLearning({ cliEnabled: true, excludedHosts: [] }, homeDir, baseNow);
+      for (const taskNum of [1, 2, 3]) {
+        const taskId = `task-${taskNum}-private-session-xyz`;
+        appendLearningStep(
+          taskId,
+          'example.com',
+          { argv: ['open', '--', '{{url}}'], inputs: [{ name: 'url' }] },
+          {
+            homeDir,
+            now: baseNow + 1_000 + taskNum * 10,
+            startedAt: baseNow + 1_000 + taskNum * 10,
+          },
+        );
+        appendLearningStep(
+          taskId,
+          'example.com',
+          { argv: ['text'], inputs: [] },
+          {
+            homeDir,
+            now: baseNow + 1_000 + taskNum * 10 + 1,
+            startedAt: baseNow + 1_000 + taskNum * 10,
+          },
+        );
+      }
+      runLearning({ homeDir, now: baseNow + 2_000 });
+      const suggested = runLearningCommand(
+        parseCommand(['context', 'learn', 'suggest']),
+        homeDir,
+      ) as { suggestions: Array<{ id: string }> };
+      expect(suggested.suggestions.length).toBeGreaterThan(0);
+      const promoted = runLearningCommand(
+        parseCommand([
+          'context',
+          'learn',
+          'promote',
+          suggested.suggestions[0].id,
+          '--id',
+          'learned-example-flow',
+        ]),
+        homeDir,
+      );
+      expect(promoted).toMatchObject({ status: 'candidate' });
+
+      // Candidate stays separate from active and appears in marketplace & learning.status
+      const statusBefore = await handleManagementOperation(
+        { action: 'learning.status' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(statusBefore.ok).toBe(true);
+      const capabilitiesBefore = (
+        statusBefore.data as { capabilities: Array<Record<string, unknown>> }
+      ).capabilities;
+      expect(capabilitiesBefore.find((item) => item.id === 'learned-example-flow')).toMatchObject({
+        id: 'learned-example-flow',
+        kind: 'recipe',
+        sourceLabel: 'learned',
+        status: 'candidate',
+        hasCandidate: true,
+        candidateVerified: false,
+        canRollback: false,
+        verifyCommand: 'browserpaw recipe validate learned-example-flow',
+      });
+
+      // Activation refuses unverified candidate (independent verification contract)
+      const deniedActivate = await handleManagementOperation(
+        { action: 'learning.activate', params: { id: 'learned-example-flow' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(deniedActivate).toMatchObject({ ok: false, code: 'verification_required' });
+
+      // After independent verification stamps verifiedAt, activation succeeds
+      const candidatePath = path.join(homeDir, 'recipes', 'learned-example-flow.candidate.json');
+      const candidateJson = JSON.parse(fs.readFileSync(candidatePath, 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      candidateJson.verifiedAt = '2026-12-20T01:00:00.000Z';
+      fs.writeFileSync(candidatePath, JSON.stringify(candidateJson, null, 2));
+
+      const activated = await handleManagementOperation(
+        { action: 'learning.activate', params: { id: 'learned-example-flow' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(activated.ok).toBe(true);
+      expect(
+        (
+          activated.data as { state: { plugins: Array<Record<string, unknown>> } }
+        ).state.plugins.find((item) => item.id === 'learned-example-flow'),
+      ).toMatchObject({
+        id: 'learned-example-flow',
+        sourceLabel: 'learned',
+        active: true,
+        verificationState: 'verified',
+      });
+
+      // Save a second verified candidate revision, activate it, then roll back to revision 1
+      fs.writeFileSync(
+        candidatePath,
+        JSON.stringify(
+          {
+            ...candidateJson,
+            name: 'Learned Example Flow v2',
+            steps: [['open', '--', '{{url_1}}'], ['observe']],
+            verifiedAt: '2026-12-20T02:00:00.000Z',
+          },
+          null,
+          2,
+        ),
+      );
+      const activatedV2 = await handleManagementOperation(
+        { action: 'learning.activate', params: { id: 'learned-example-flow' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(activatedV2.ok).toBe(true);
+      expect(
+        (
+          activatedV2.data as { state: { plugins: Array<Record<string, unknown>> } }
+        ).state.plugins.find((item) => item.id === 'learned-example-flow'),
+      ).toMatchObject({
+        name: 'Learned Example Flow v2',
+        canRollback: true,
+      });
+
+      const rolledBack = await handleManagementOperation(
+        { action: 'learning.rollback', params: { id: 'learned-example-flow' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(rolledBack.ok).toBe(true);
+      const restoredRecipe = JSON.parse(
+        fs.readFileSync(path.join(homeDir, 'recipes', 'learned-example-flow.json'), 'utf8'),
+      ) as { steps: string[][] };
+      expect(restoredRecipe.steps).toEqual([['open', '--', '{{url_1}}'], ['text']]);
+
+      // Learned skill with verified v1 + unverified v2 candidate enforces verification and rollback
+      const skillDefV1 = definitionFor('learned-x-skill', 'Learned X Skill v1');
+      skillDefV1.domains = ['x.com'];
+      skillDefV1.startUrl = 'https://x.com/?q={{query}}';
+      skillDefV1.source = { type: 'agent', urls: ['https://x.com/explore'] };
+      const skillDefV2 = { ...skillDefV1, name: 'Learned X Skill v2' };
+      fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+      const learnedSkillFile = path.join(homeDir, 'skills', 'learned-x-skill.json');
+      fs.writeFileSync(
+        learnedSkillFile,
+        JSON.stringify({
+          id: 'learned-x-skill',
+          activeVersion: 1,
+          versions: [
+            {
+              version: 1,
+              status: 'active',
+              verifiedAt: '2026-12-20T01:00:00.000Z',
+              definition: skillDefV1,
+            },
+            {
+              version: 2,
+              status: 'candidate',
+              definition: skillDefV2,
+            },
+          ],
+        }),
+      );
+      expect(
+        await handleManagementOperation(
+          { action: 'learning.activate', params: { id: 'learned-x-skill' } },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: false, code: 'verification_required' });
+
+      // Mark v2 independently verified -> activate -> rollback to v1
+      const skillRecordJson = JSON.parse(fs.readFileSync(learnedSkillFile, 'utf8')) as {
+        versions: Array<Record<string, unknown>>;
+      };
+      skillRecordJson.versions[1].verifiedAt = '2026-12-20T03:00:00.000Z';
+      fs.writeFileSync(learnedSkillFile, JSON.stringify(skillRecordJson, null, 2));
+      const skillActivated = await handleManagementOperation(
+        { action: 'learning.activate', params: { id: 'learned-x-skill' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(skillActivated).toMatchObject({ ok: true, data: { kind: 'skill', version: 2 } });
+      const skillRolledBack = await handleManagementOperation(
+        { action: 'learning.rollback', params: { id: 'learned-x-skill' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(skillRolledBack).toMatchObject({ ok: true, data: { kind: 'skill', version: 1 } });
+
+      // Add custom recipe + imported third-party skill to confirm all 5 distinct source labels coexist
+      fs.writeFileSync(
+        path.join(homeDir, 'recipes', 'custom-x-flow.json'),
+        JSON.stringify({
+          id: 'custom-x-flow',
+          name: 'Custom X Flow',
+          status: 'active',
+          domains: ['x.com'],
+          steps: [['open', 'https://x.com/explore']],
+        }),
+      );
+      const importedDef = definitionFor('imported-x-helper', 'Imported X Helper');
+      importedDef.domains = ['x.com'];
+      importedDef.startUrl = 'https://x.com/?q={{query}}';
+      importedDef.source = { type: 'builtin', urls: ['https://x.com/'] };
+      expect(
+        await handleManagementOperation(
+          { action: 'marketplace_import', params: { jsonText: JSON.stringify(importedDef) } },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: true });
+
+      const listed = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(listed.ok).toBe(true);
+      const allPlugins = (listed.data as { plugins: Array<Record<string, unknown>> }).plugins;
+      expect(allPlugins.find((item) => item.id === 'race-skill')?.sourceLabel).toBe('official');
+      expect(allPlugins.find((item) => item.id === 'learned-example-flow')?.sourceLabel).toBe(
+        'learned',
+      );
+      expect(allPlugins.find((item) => item.id === 'custom-x-flow')?.sourceLabel).toBe('custom');
+      expect(allPlugins.find((item) => item.id === 'community-x-reader')?.sourceLabel).toBe(
+        'reviewed-third-party',
+      );
+      expect(allPlugins.find((item) => item.id === 'imported-x-helper')?.sourceLabel).toBe(
+        'imported-third-party',
+      );
+      const rawLearningStore = fs.readFileSync(
+        path.join(homeDir, 'activity-learning.json'),
+        'utf8',
+      );
+      expect(rawLearningStore).not.toContain('private-session-xyz');
+
+      // Uninstalling learned-example-flow removes its recipe files + example.com learned records and reports what was removed
+      const uninstalled = await handleManagementOperation(
+        { action: 'marketplace_uninstall', params: { id: 'learned-example-flow' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(uninstalled.ok).toBe(true);
+      expect((uninstalled.data as { removed: Record<string, unknown> }).removed).toMatchObject({
+        id: 'learned-example-flow',
+        skillRemoved: false,
+        recipeFilesRemoved: ['active', 'previous'],
+        clearedLearningSites: 1,
+        clearedLearningTraces: 3,
+        clearedLearningSuggestions: 1,
+      });
+    });
   });
 });

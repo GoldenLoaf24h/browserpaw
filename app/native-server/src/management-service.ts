@@ -25,6 +25,8 @@ import {
   type DiagnosticsDoctorPayload,
   type DiagnosticsSummaryPayload,
   type ExtensionSettingsBackup,
+  type LearnedCapabilityView,
+  type LearningStatus,
   type MarketplaceCatalogEntry,
   type MarketplaceCategory,
   type MarketplaceImportPreviewPayload,
@@ -40,6 +42,7 @@ import {
   type MediaToolStatusItem,
   type MediaToolsStatusPayload,
   type NativePreferences,
+  type RemovedCapabilitySummary,
   type SearchCoreRequest,
   type SiteIconFetchPayload,
   type XiaohongshuCapability,
@@ -58,6 +61,7 @@ import {
 import {
   addLearningClick,
   clearLearning,
+  clearLearningForHosts,
   configureLearning,
   getLearningStatus,
   runLearning,
@@ -68,13 +72,16 @@ import { tryParseCallResult } from './browser-task-results';
 import { computeInsights, readRecentEvents } from './event-log';
 import { safeLookup } from './file-handler';
 import {
+  activateRecipeCandidate,
   assertNoStoredCredentials,
   browserPawHome,
+  candidateRecipeFilePath,
   inferDomainsFromSteps,
   loadLearnedWorkflows,
   recipesDirectory,
   removeSavedRecipe,
   resolveBundledRecipesDirectory,
+  rollbackSavedRecipe,
   savedRecipeFilePath,
   serializeSavedRecipe,
   skillsDirectory,
@@ -538,6 +545,113 @@ function jsonDirectoryIds(directory: string): string[] {
   }
 }
 
+function recipeDirectoryIds(directory: string): string[] {
+  try {
+    const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return [];
+    const ids = new Set<string>();
+    for (const name of fs.readdirSync(directory)) {
+      const match = /^([a-z][a-z0-9-]{0,63})(?:\.candidate)?\.json$/.exec(name);
+      if (match) ids.add(match[1]);
+    }
+    return [...ids].sort();
+  } catch {
+    return [];
+  }
+}
+
+function previousRecipePath(homeDir: string, id: string): string {
+  return savedRecipeFilePath(id, homeDir).replace(/\.json$/, '.previous.json');
+}
+
+function hasValidIsoTimestamp(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0 && !Number.isNaN(Date.parse(value));
+}
+
+function inspectCapabilityLifecycle(
+  homeDir: string,
+  id: string,
+  sourceType: 'builtin' | 'agent' | 'recipe',
+): {
+  hasCandidate: boolean;
+  candidateVerified: boolean;
+  canRollback: boolean;
+  activeVersionNumber?: number;
+  candidateVersionNumber?: number;
+  previousVersionNumber?: number;
+} {
+  if (sourceType !== 'recipe') {
+    const record = readSkillRecord(homeDir, id);
+    if (!record) {
+      return { hasCandidate: false, candidateVerified: false, canRollback: false };
+    }
+    const versions = skillVersions(record);
+    const activeVersionNumber =
+      typeof record.activeVersion === 'number' ? record.activeVersion : undefined;
+    const activeVersion =
+      activeVersionNumber !== undefined
+        ? versions.find((item) => item.version === activeVersionNumber && item.status === 'active')
+        : undefined;
+    const candidateVersions = versions
+      .filter(
+        (item) =>
+          typeof item.version === 'number' &&
+          item.version !== activeVersionNumber &&
+          (item.status === 'candidate' ||
+            (activeVersionNumber !== undefined &&
+              item.version > activeVersionNumber &&
+              item.status !== 'disabled')),
+      )
+      .sort((left, right) => Number(right.version) - Number(left.version));
+    const latestCandidate = candidateVersions[0];
+    const previousVerified = versions
+      .filter(
+        (item) =>
+          typeof item.version === 'number' &&
+          item.version !== activeVersionNumber &&
+          hasValidIsoTimestamp(item.verifiedAt) &&
+          item.status !== 'disabled',
+      )
+      .sort((left, right) => Number(right.version) - Number(left.version));
+    return {
+      hasCandidate: Boolean(latestCandidate),
+      candidateVerified: Boolean(
+        latestCandidate && hasValidIsoTimestamp(latestCandidate.verifiedAt),
+      ),
+      canRollback: Boolean(activeVersion && previousVerified.length > 0),
+      ...(activeVersionNumber !== undefined ? { activeVersionNumber } : {}),
+      ...(typeof latestCandidate?.version === 'number'
+        ? { candidateVersionNumber: latestCandidate.version }
+        : {}),
+      ...(typeof previousVerified[0]?.version === 'number'
+        ? { previousVersionNumber: previousVerified[0].version }
+        : {}),
+    };
+  }
+  const activeRaw = readJsonRegular(
+    path.join(recipesDirectory(homeDir), `${id}.json`),
+    MAX_RECIPE_BYTES,
+  );
+  const candidateRaw = readJsonRegular(
+    path.join(recipesDirectory(homeDir), `${id}.candidate.json`),
+    MAX_RECIPE_BYTES,
+  );
+  const previousRaw = readJsonRegular(previousRecipePath(homeDir, id), MAX_RECIPE_BYTES);
+  const hasCandidate =
+    isRecord(candidateRaw) || (isRecord(activeRaw) && activeRaw.status === 'candidate');
+  const candidateVerified = isRecord(candidateRaw)
+    ? hasValidIsoTimestamp(candidateRaw.verifiedAt)
+    : isRecord(activeRaw) && activeRaw.status === 'candidate'
+      ? hasValidIsoTimestamp(activeRaw.verifiedAt)
+      : false;
+  const canRollback =
+    isRecord(activeRaw) &&
+    activeRaw.status !== 'candidate' &&
+    isRecord(previousRaw) &&
+    previousRaw.status !== 'candidate';
+  return { hasCandidate, candidateVerified, canRollback };
+}
+
 function readSkillRecord(homeDir: string, id: string): SkillRecordLike | undefined {
   if (!SKILL_ID_PATTERN.test(id)) return undefined;
   const raw = readJsonRegular(path.join(skillsDirectory(homeDir), `${id}.json`), 4 * 1024 * 1024);
@@ -582,7 +696,20 @@ function skillState(homeDir: string, id: string): InstalledState {
 
 function recipeState(homeDir: string, id: string): InstalledState {
   const raw = readJsonRegular(path.join(recipesDirectory(homeDir), `${id}.json`), MAX_RECIPE_BYTES);
-  if (!isRecord(raw)) return { installed: false, active: false, disabled: false };
+  if (!isRecord(raw)) {
+    const candidate = readJsonRegular(
+      path.join(recipesDirectory(homeDir), `${id}.candidate.json`),
+      MAX_RECIPE_BYTES,
+    );
+    if (!isRecord(candidate)) return { installed: false, active: false, disabled: false };
+    return {
+      installed: true,
+      active: false,
+      disabled: true,
+      ...(typeof candidate.name === 'string' ? { name: candidate.name } : {}),
+      sourceType: 'recipe',
+    };
+  }
   const status = typeof raw.status === 'string' ? raw.status : 'active';
   return {
     installed: true,
@@ -703,12 +830,13 @@ function recordImportProvenance(homeDir: string, id: string, entry: ImportProven
   atomicWrite(importProvenancePath(homeDir), `${JSON.stringify(map, null, 2)}\n`);
 }
 
-function removeImportProvenance(homeDir: string, id: string): void {
+function removeImportProvenance(homeDir: string, id: string): boolean {
   const file = importProvenancePath(homeDir);
   const map = readImportProvenanceMap(homeDir);
-  if (!Object.prototype.hasOwnProperty.call(map, id)) return;
+  if (!Object.prototype.hasOwnProperty.call(map, id)) return false;
   delete map[id];
   atomicWrite(file, `${JSON.stringify(map, null, 2)}\n`);
+  return true;
 }
 
 function customPluginView(
@@ -730,7 +858,11 @@ function customPluginView(
     : [];
   const recipe =
     state.sourceType === 'recipe'
-      ? readJsonRegular(path.join(recipesDirectory(homeDir), `${id}.json`), MAX_RECIPE_BYTES)
+      ? (readJsonRegular(path.join(recipesDirectory(homeDir), `${id}.json`), MAX_RECIPE_BYTES) ??
+        readJsonRegular(
+          path.join(recipesDirectory(homeDir), `${id}.candidate.json`),
+          MAX_RECIPE_BYTES,
+        ))
       : undefined;
   const recipeDomains =
     isRecord(recipe) && Array.isArray(recipe.domains) && recipe.domains.length
@@ -752,7 +884,9 @@ function customPluginView(
   const resolvedDomains = state.sourceType === 'recipe' ? recipeDomains : domains;
   const sourceType = state.sourceType ?? 'agent';
   const isImportedThirdParty = Boolean(provenance || sourceUrl);
-  const isLearned = !isImportedThirdParty && sourceType === 'agent';
+  const isLearned =
+    !isImportedThirdParty &&
+    (sourceType === 'agent' || (isRecord(recipe) && recipe.origin === 'learned'));
   const sourceLabel: MarketplaceSourceLabel = isImportedThirdParty
     ? 'imported-third-party'
     : isLearned
@@ -762,11 +896,16 @@ function customPluginView(
     ? 'imported-third-party'
     : undefined;
   const category = inferCategoryFromDomains(resolvedDomains);
+  const lifecycle = inspectCapabilityLifecycle(homeDir, id, sourceType);
   const verificationState: MarketplacePluginView['verificationState'] = state.active
     ? 'verified'
-    : state.disabled
-      ? 'candidate'
-      : 'unverified';
+    : lifecycle.hasCandidate
+      ? lifecycle.candidateVerified
+        ? 'verified'
+        : 'candidate'
+      : state.disabled
+        ? 'candidate'
+        : 'unverified';
   return {
     id,
     name,
@@ -805,6 +944,17 @@ function customPluginView(
       : {}),
     verificationState,
     ...(isLearned ? { learnedId: id } : {}),
+    ...(lifecycle.hasCandidate ? { hasCandidate: true } : {}),
+    ...(lifecycle.canRollback ? { canRollback: true } : {}),
+    ...(lifecycle.activeVersionNumber !== undefined
+      ? { activeVersionNumber: lifecycle.activeVersionNumber }
+      : {}),
+    ...(lifecycle.candidateVersionNumber !== undefined
+      ? { candidateVersionNumber: lifecycle.candidateVersionNumber }
+      : {}),
+    ...(lifecycle.previousVersionNumber !== undefined
+      ? { previousVersionNumber: lifecycle.previousVersionNumber }
+      : {}),
   };
 }
 
@@ -851,7 +1001,7 @@ function marketplaceState(
     );
     if (plugins.length >= MAX_LISTED_CUSTOM_ITEMS) break;
   }
-  for (const id of jsonDirectoryIds(recipesDirectory(homeDir))) {
+  for (const id of recipeDirectoryIds(recipesDirectory(homeDir))) {
     if (catalogIds.has(id) || plugins.some((plugin) => plugin.id === id)) continue;
     const state = recipeState(homeDir, id);
     if (!state.installed) continue;
@@ -1352,21 +1502,261 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
   throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
 }
 
-function uninstallPlugin(homeDir: string, id: string): void {
+function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
+  const provenanceMap = readImportProvenanceMap(homeDir);
+  const capabilities: LearnedCapabilityView[] = [];
+  const seen = new Set<string>();
+
+  for (const id of jsonDirectoryIds(skillsDirectory(homeDir))) {
+    const state = skillState(homeDir, id);
+    if (!state.installed) continue;
+    const view = customPluginView(homeDir, id, state, new Set(), provenanceMap[id], {});
+    const lifecycle = inspectCapabilityLifecycle(homeDir, id, state.sourceType ?? 'agent');
+    if (view.sourceLabel !== 'learned' && !lifecycle.hasCandidate && !lifecycle.canRollback) {
+      continue;
+    }
+    seen.add(id);
+    capabilities.push({
+      id,
+      kind: 'skill',
+      name: view.name,
+      domains: view.domains,
+      sourceLabel: view.sourceLabel ?? 'learned',
+      status: state.active ? 'active' : lifecycle.hasCandidate ? 'candidate' : 'disabled',
+      verificationState: view.verificationState ?? 'unverified',
+      hasCandidate: lifecycle.hasCandidate,
+      candidateVerified: lifecycle.candidateVerified,
+      canRollback: lifecycle.canRollback,
+      ...(lifecycle.activeVersionNumber !== undefined
+        ? { activeVersion: lifecycle.activeVersionNumber }
+        : {}),
+      ...(lifecycle.candidateVersionNumber !== undefined
+        ? { candidateVersion: lifecycle.candidateVersionNumber }
+        : {}),
+      ...(lifecycle.previousVersionNumber !== undefined
+        ? { previousVersion: lifecycle.previousVersionNumber }
+        : {}),
+      ...(lifecycle.hasCandidate && !lifecycle.candidateVerified
+        ? { verifyCommand: `browserpaw recipe show ${id}` }
+        : {}),
+    });
+  }
+
+  for (const id of recipeDirectoryIds(recipesDirectory(homeDir))) {
+    if (seen.has(id)) continue;
+    const state = recipeState(homeDir, id);
+    if (!state.installed) continue;
+    const view = customPluginView(homeDir, id, state, new Set(), provenanceMap[id], {});
+    const lifecycle = inspectCapabilityLifecycle(homeDir, id, 'recipe');
+    if (view.sourceLabel !== 'learned' && !lifecycle.hasCandidate && !lifecycle.canRollback) {
+      continue;
+    }
+    capabilities.push({
+      id,
+      kind: 'recipe',
+      name: view.name,
+      domains: view.domains,
+      sourceLabel: view.sourceLabel ?? 'custom',
+      status: state.active ? 'active' : lifecycle.hasCandidate ? 'candidate' : 'disabled',
+      verificationState: view.verificationState ?? 'unverified',
+      hasCandidate: lifecycle.hasCandidate,
+      candidateVerified: lifecycle.candidateVerified,
+      canRollback: lifecycle.canRollback,
+      ...(lifecycle.hasCandidate && !lifecycle.candidateVerified
+        ? { verifyCommand: `browserpaw recipe validate ${id}` }
+        : {}),
+    });
+  }
+
+  return capabilities;
+}
+
+function buildLearningStatus(homeDir: string): LearningStatus {
+  return {
+    ...getLearningStatus(homeDir),
+    capabilities: listLearnedCapabilities(homeDir),
+  };
+}
+
+function activateLearnedCapability(
+  homeDir: string,
+  id: string,
+  requestedVersion?: number,
+): { id: string; kind: 'skill' | 'recipe'; version?: number } {
+  const skillFile = path.join(skillsDirectory(homeDir), `${id}.json`);
+  const skillRaw = readJsonRegular(skillFile, 4 * 1024 * 1024);
+  if (isRecord(skillRaw) && Array.isArray(skillRaw.versions)) {
+    const record = skillRaw as Record<string, unknown> & SkillRecordLike;
+    const versions = skillVersions(record);
+    const activeVersionNumber =
+      typeof record.activeVersion === 'number' ? record.activeVersion : undefined;
+    const candidates = versions
+      .filter(
+        (item) =>
+          typeof item.version === 'number' &&
+          item.version !== activeVersionNumber &&
+          (requestedVersion !== undefined
+            ? item.version === requestedVersion
+            : item.status === 'candidate' ||
+              (activeVersionNumber !== undefined &&
+                item.version > activeVersionNumber &&
+                item.status !== 'disabled')),
+      )
+      .sort((left, right) => Number(right.version) - Number(left.version));
+    const target = candidates[0];
+    if (!target || typeof target.version !== 'number') {
+      throw new ManagementError(`No candidate version found for ${id}.`, 'candidate_not_found');
+    }
+    if (!hasValidIsoTimestamp(target.verifiedAt)) {
+      throw new ManagementError(
+        `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe show ${id}`,
+        'verification_required',
+      );
+    }
+    for (const version of versions) {
+      if (version.status === 'active') version.status = 'verified';
+    }
+    target.status = 'active';
+    delete target.userDisabled;
+    delete target.degraded;
+    delete target.lastError;
+    delete target.failureCount;
+    record.activeVersion = target.version;
+    delete record.userDisabled;
+    atomicWrite(skillFile, `${JSON.stringify(record, null, 2)}\n`);
+    return { id, kind: 'skill', version: target.version };
+  }
+
+  const candidateFile = candidateRecipeFilePath(id, homeDir);
+  const candidateRaw = readJsonRegular(candidateFile, MAX_RECIPE_BYTES);
+  const activeFile = savedRecipeFilePath(id, homeDir);
+  const activeRaw = readJsonRegular(activeFile, MAX_RECIPE_BYTES);
+  const targetRaw = isRecord(candidateRaw)
+    ? candidateRaw
+    : isRecord(activeRaw) && activeRaw.status === 'candidate'
+      ? activeRaw
+      : undefined;
+  if (!targetRaw) {
+    throw new ManagementError(`No candidate revision found for ${id}.`, 'candidate_not_found');
+  }
+  let definition: SavedRecipe;
+  try {
+    definition = validateSavedRecipe(targetRaw);
+  } catch (error) {
+    throw new ManagementError(
+      error instanceof Error ? error.message : String(error),
+      'invalid_definition',
+    );
+  }
+  if (!hasValidIsoTimestamp(definition.verifiedAt)) {
+    throw new ManagementError(
+      `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe validate ${id}`,
+      'verification_required',
+    );
+  }
+  if (isRecord(candidateRaw)) {
+    const activated = activateRecipeCandidate(definition, homeDir);
+    if (!activated) {
+      throw new ManagementError(
+        `Candidate ${id} changed during activation. Review and verify it again.`,
+        'candidate_changed',
+      );
+    }
+  } else {
+    atomicWrite(activeFile, serializeSavedRecipe({ ...definition, status: 'active' }));
+  }
+  return { id, kind: 'recipe' };
+}
+
+function rollbackLearnedCapability(
+  homeDir: string,
+  id: string,
+  requestedVersion?: number,
+): { id: string; kind: 'skill' | 'recipe'; version?: number } {
+  const skillFile = path.join(skillsDirectory(homeDir), `${id}.json`);
+  const skillRaw = readJsonRegular(skillFile, 4 * 1024 * 1024);
+  if (isRecord(skillRaw) && Array.isArray(skillRaw.versions)) {
+    const record = skillRaw as Record<string, unknown> & SkillRecordLike;
+    const versions = skillVersions(record);
+    const activeVersionNumber =
+      typeof record.activeVersion === 'number' ? record.activeVersion : undefined;
+    const eligible = versions
+      .filter(
+        (item) =>
+          typeof item.version === 'number' &&
+          item.version !== activeVersionNumber &&
+          hasValidIsoTimestamp(item.verifiedAt) &&
+          item.status !== 'disabled' &&
+          (requestedVersion === undefined || item.version === requestedVersion),
+      )
+      .sort((left, right) => Number(right.version) - Number(left.version));
+    const target = eligible[0];
+    if (!target || typeof target.version !== 'number') {
+      throw new ManagementError(
+        `Capability ${id} has no previous independently verified revision.`,
+        'revision_not_found',
+      );
+    }
+    for (const version of versions) {
+      if (version.status === 'active') version.status = 'verified';
+    }
+    target.status = 'active';
+    delete target.userDisabled;
+    record.activeVersion = target.version;
+    record.autoUpdatePolicy = 'pinned';
+    delete record.userDisabled;
+    atomicWrite(skillFile, `${JSON.stringify(record, null, 2)}\n`);
+    return { id, kind: 'skill', version: target.version };
+  }
+
+  const activeFile = savedRecipeFilePath(id, homeDir);
+  if (readJsonRegular(activeFile, MAX_RECIPE_BYTES) !== undefined) {
+    try {
+      rollbackSavedRecipe(id, homeDir);
+      return { id, kind: 'recipe' };
+    } catch (error) {
+      throw new ManagementError(
+        error instanceof Error ? error.message : String(error),
+        'revision_not_found',
+      );
+    }
+  }
+  throw new ManagementError(
+    `Capability ${id} has no previous independently verified revision.`,
+    'revision_not_found',
+  );
+}
+
+function uninstallPlugin(
+  homeDir: string,
+  id: string,
+): {
+  skillRemoved: boolean;
+  recipeFilesRemoved: Array<'active' | 'candidate' | 'previous'>;
+} {
+  let skillRemoved = false;
+  const recipeFilesRemoved: Array<'active' | 'candidate' | 'previous'> = [];
   const skillFile = path.join(skillsDirectory(homeDir), `${id}.json`);
   const fileStat = fs.lstatSync(skillFile, { throwIfNoEntry: false });
   if (fileStat) {
     if (fileStat.isSymbolicLink() || !fileStat.isFile())
       throw new ManagementError(`Skill ${id} record is not a regular file.`, 'unsafe_path');
     fs.rmSync(skillFile, { force: true });
-    return;
+    skillRemoved = true;
   }
-  const recipeFile = path.join(recipesDirectory(homeDir), `${id}.json`);
-  if (readJsonRegular(recipeFile, MAX_RECIPE_BYTES) !== undefined) {
+  const activeFile = savedRecipeFilePath(id, homeDir);
+  const candidateFile = candidateRecipeFilePath(id, homeDir);
+  const previousFile = previousRecipePath(homeDir, id);
+  if (fs.lstatSync(activeFile, { throwIfNoEntry: false })) recipeFilesRemoved.push('active');
+  if (fs.lstatSync(candidateFile, { throwIfNoEntry: false })) recipeFilesRemoved.push('candidate');
+  if (fs.lstatSync(previousFile, { throwIfNoEntry: false })) recipeFilesRemoved.push('previous');
+  if (recipeFilesRemoved.length > 0) {
     removeSavedRecipe(id, homeDir);
-    return;
   }
-  throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
+  if (!skillRemoved && recipeFilesRemoved.length === 0) {
+    throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
+  }
+  return { skillRemoved, recipeFilesRemoved };
 }
 
 function sanitizeHost(value: unknown): string | undefined {
@@ -2783,14 +3173,14 @@ const managementHandlers: Record<string, ManagementHandler> = {
       },
     };
   },
-  'learning.status': (_params, homeDir) => ({ ok: true, data: getLearningStatus(homeDir) }),
+  'learning.status': (_params, homeDir) => ({ ok: true, data: buildLearningStatus(homeDir) }),
   'learning.configure': (params, homeDir) => {
     configureLearning(params, homeDir);
-    return { ok: true, data: getLearningStatus(homeDir) };
+    return { ok: true, data: buildLearningStatus(homeDir) };
   },
   'learning.run': (_params, homeDir) => {
     runLearning({ homeDir });
-    return { ok: true, data: getLearningStatus(homeDir) };
+    return { ok: true, data: buildLearningStatus(homeDir) };
   },
   'learning.clear': (params, homeDir) => {
     if (params.confirm !== true) {
@@ -2800,7 +3190,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       );
     }
     clearLearning(homeDir);
-    return { ok: true, data: getLearningStatus(homeDir) };
+    return { ok: true, data: buildLearningStatus(homeDir) };
   },
   'learning.capture': (params, homeDir) => ({
     ok: true,
@@ -2809,6 +3199,40 @@ const managementHandlers: Record<string, ManagementHandler> = {
   'learning.tick': (_params, homeDir) => {
     runLearning({ homeDir, scheduled: true });
     return { ok: true };
+  },
+  'learning.activate': (params, homeDir, context) => {
+    const id = requireId(params);
+    const version =
+      typeof params.version === 'number' && Number.isInteger(params.version)
+        ? params.version
+        : undefined;
+    const activated = activateLearnedCapability(homeDir, id, version);
+    syncLearnedRouting(homeDir);
+    return {
+      ok: true,
+      data: {
+        ...activated,
+        status: buildLearningStatus(homeDir),
+        state: marketplaceState(homeDir, context.catalogPath, context.host),
+      },
+    };
+  },
+  'learning.rollback': (params, homeDir, context) => {
+    const id = requireId(params);
+    const version =
+      typeof params.version === 'number' && Number.isInteger(params.version)
+        ? params.version
+        : undefined;
+    const rolledBack = rollbackLearnedCapability(homeDir, id, version);
+    syncLearnedRouting(homeDir);
+    return {
+      ok: true,
+      data: {
+        ...rolledBack,
+        status: buildLearningStatus(homeDir),
+        state: marketplaceState(homeDir, context.catalogPath, context.host),
+      },
+    };
   },
   get_insights: (_params, homeDir) => {
     const active = loadLearnedWorkflows(homeDir, {
@@ -2883,17 +3307,47 @@ const managementHandlers: Record<string, ManagementHandler> = {
   },
   marketplace_uninstall: (params, homeDir, context) => {
     const id = requireId(params);
-    uninstallPlugin(homeDir, id);
-    removeImportProvenance(homeDir, id);
+    const beforeState = marketplaceState(homeDir, context.catalogPath, context.host);
+    const targetPlugin = beforeState.plugins.find((plugin) => plugin.id === id);
+    const targetDomains = targetPlugin?.domains ?? [];
+    const { skillRemoved, recipeFilesRemoved } = uninstallPlugin(homeDir, id);
+    const provenanceRemoved = removeImportProvenance(homeDir, id);
     const searchConfig = loadSearchCoreConfig(homeDir);
-    if (searchConfig.researchPluginIds.includes(id)) {
+    const researchCandidateRemoved = searchConfig.researchPluginIds.includes(id);
+    if (researchCandidateRemoved) {
       toggleResearchPluginCandidate(id, false, homeDir);
     }
     syncLearnedRouting(homeDir);
+    const remainingState = marketplaceState(homeDir, context.catalogPath, context.host);
+    const remainingInstalledHosts = new Set(
+      remainingState.plugins
+        .filter((plugin) => plugin.installed)
+        .flatMap((plugin) =>
+          plugin.domains.map((domain) => domain.toLowerCase().replace(/^www\./, '')),
+        ),
+    );
+    const hostsToClear =
+      params.clearLearnedRecords === false
+        ? []
+        : targetDomains.filter(
+            (domain) => !remainingInstalledHosts.has(domain.toLowerCase().replace(/^www\./, '')),
+          );
+    const clearedLearning = clearLearningForHosts(hostsToClear, homeDir);
+    const removed: RemovedCapabilitySummary = {
+      id,
+      skillRemoved,
+      recipeFilesRemoved,
+      provenanceRemoved,
+      researchCandidateRemoved,
+      clearedLearningSites: clearedLearning.clearedSites,
+      clearedLearningTraces: clearedLearning.clearedTraces,
+      clearedLearningSuggestions: clearedLearning.clearedSuggestions,
+    };
     return {
       ok: true,
       data: {
-        state: marketplaceState(homeDir, context.catalogPath, context.host),
+        removed,
+        state: remainingState,
       } satisfies MarketplaceMutationPayload,
     };
   },
@@ -2925,7 +3379,10 @@ const managementHandlers: Record<string, ManagementHandler> = {
       importedId = requireId({ id: definition.id });
       await validateAndStoreSkillDefinition(homeDir, definition);
     } else if (Array.isArray(parsed.steps)) {
-      const recipe = validateSavedRecipe(parsed);
+      const sanitized = { ...parsed };
+      delete sanitized.verifiedAt;
+      delete sanitized.origin;
+      const recipe = validateSavedRecipe(sanitized);
       assertNoStoredCredentials(parsed);
       ensureDirectory(recipesDirectory(homeDir));
       atomicWrite(

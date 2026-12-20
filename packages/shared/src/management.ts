@@ -118,6 +118,11 @@ export interface MarketplacePluginView {
   selectedProfileDirectory?: string;
   verificationState?: 'verified' | 'candidate' | 'unverified';
   learnedId?: string;
+  hasCandidate?: boolean;
+  canRollback?: boolean;
+  activeVersionNumber?: number;
+  candidateVersionNumber?: number;
+  previousVersionNumber?: number;
 }
 
 export function resolveMarketplaceSourceLabel(
@@ -203,10 +208,22 @@ export interface MarketplaceStatePayload {
   capabilitySummary?: MarketplaceCapabilitySummary;
 }
 
+export interface RemovedCapabilitySummary {
+  id: string;
+  skillRemoved: boolean;
+  recipeFilesRemoved: Array<'active' | 'candidate' | 'previous'>;
+  provenanceRemoved: boolean;
+  researchCandidateRemoved: boolean;
+  clearedLearningSites: number;
+  clearedLearningTraces: number;
+  clearedLearningSuggestions: number;
+}
+
 export interface MarketplaceMutationPayload {
   plugin?: MarketplacePluginView;
   installSource?: 'mirror' | 'github' | 'bundled' | 'custom';
   warnings?: string[];
+  removed?: RemovedCapabilitySummary;
   state: MarketplaceStatePayload;
 }
 
@@ -381,11 +398,29 @@ export function learningHostAllowed(
   return !policy.excludedHosts.some((domain) => host === domain || host.endsWith(`.${domain}`));
 }
 
+export interface LearnedCapabilityView {
+  id: string;
+  kind: 'skill' | 'recipe';
+  name: string;
+  domains: string[];
+  sourceLabel: MarketplaceSourceLabel;
+  status: 'active' | 'candidate' | 'disabled';
+  verificationState: 'verified' | 'candidate' | 'unverified';
+  hasCandidate: boolean;
+  candidateVerified: boolean;
+  canRollback: boolean;
+  activeVersion?: number;
+  candidateVersion?: number;
+  previousVersion?: number;
+  verifyCommand?: string;
+}
+
 export interface LearningStatus {
   settings: LearningSettings;
   eventCount: number;
   suggestionCount: number;
   suggestions?: Array<{ id: string; host: string; count: number; commands: string[] }>;
+  capabilities?: LearnedCapabilityView[];
   lastRunAt?: string;
   sites: Array<{
     host: string;
