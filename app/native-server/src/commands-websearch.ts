@@ -10,11 +10,16 @@ import {
   WEBSEARCH_MAX_LIMIT,
   WEBSEARCH_PROVIDERS,
   type WebsearchFetchFormat,
+  type WebsearchIntent,
+  type WebsearchProviderName,
   type WebsearchProviderSelection,
+  type WebsearchSourcePolicy,
   type WebsearchTimeRange,
 } from './websearch';
 
 const VALID_PROVIDERS = new Set<string>(['auto', ...WEBSEARCH_PROVIDERS]);
+const VALID_SOURCE_POLICIES = new Set<string>(['auto', 'keyless_only', 'api_only', 'all_enabled']);
+const VALID_INTENTS = new Set<string>(['auto', 'research', 'site', 'url', 'download']);
 const VALID_TIMES = new Set<string>(['day', 'week', 'month', 'year']);
 const DOMAIN_PATTERN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const LANG_PATTERN = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
@@ -25,6 +30,50 @@ function parseProvider(value: unknown): WebsearchProviderSelection {
     return value.toLowerCase() as WebsearchProviderSelection;
   }
   throw new CommandError(`--provider must be one of: auto, ${WEBSEARCH_PROVIDERS.join(', ')}.`);
+}
+
+function parseProvidersList(value: unknown): WebsearchProviderName[] | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new CommandError(
+      `--providers requires a comma-separated list from: ${WEBSEARCH_PROVIDERS.join(', ')}.`,
+    );
+  }
+  const parsed: WebsearchProviderName[] = [];
+  for (const raw of value.split(',')) {
+    const name = raw.trim().toLowerCase();
+    if (!name) continue;
+    if (!(WEBSEARCH_PROVIDERS as readonly string[]).includes(name)) {
+      throw new CommandError(
+        `--providers entries must be drawn from: ${WEBSEARCH_PROVIDERS.join(', ')}.`,
+      );
+    }
+    if (!parsed.includes(name as WebsearchProviderName)) {
+      parsed.push(name as WebsearchProviderName);
+    }
+  }
+  if (parsed.length === 0) {
+    throw new CommandError(
+      `--providers requires at least one provider from: ${WEBSEARCH_PROVIDERS.join(', ')}.`,
+    );
+  }
+  return parsed;
+}
+
+function parseSourcePolicy(value: unknown): WebsearchSourcePolicy | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'string' && VALID_SOURCE_POLICIES.has(value.toLowerCase())) {
+    return value.toLowerCase() as WebsearchSourcePolicy;
+  }
+  throw new CommandError('--sources must be one of: auto, keyless_only, api_only, all_enabled.');
+}
+
+function parseIntent(value: unknown): WebsearchIntent | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'string' && VALID_INTENTS.has(value.toLowerCase())) {
+    return value.toLowerCase() as WebsearchIntent;
+  }
+  throw new CommandError('--intent must be one of: auto, research, site, url, download.');
 }
 
 function parseTimeRange(value: unknown): WebsearchTimeRange | undefined {
@@ -76,6 +125,9 @@ export async function dispatchWebsearch(
       ? WEBSEARCH_DEFAULT_LIMIT
       : integer(command.options.limit, 'Result limit', 1, WEBSEARCH_MAX_LIMIT);
   const provider = parseProvider(command.options.provider);
+  const providers = parseProvidersList(command.options.providers);
+  const sourcePolicy = parseSourcePolicy(command.options.sources);
+  const intent = parseIntent(command.options.intent);
   const site = parseSite(command.options.site);
   const time = parseTimeRange(command.options.time);
   const lang = parseLang(command.options.lang);
@@ -105,6 +157,9 @@ export async function dispatchWebsearch(
       query,
       limit,
       provider,
+      ...(providers ? { providers } : {}),
+      ...(sourcePolicy ? { sourcePolicy } : {}),
+      ...(intent ? { intent } : {}),
       site,
       time,
       lang,

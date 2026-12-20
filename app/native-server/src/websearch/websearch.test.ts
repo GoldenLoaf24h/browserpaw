@@ -346,10 +346,9 @@ describe('websearch parsers and provider orchestration', () => {
     expect(
       resolveProviderOrder('auto', {
         EXA_API_KEY: 'exa-key',
-        BROWSERPAW_SEARXNG_URL: 'http://127.0.0.1:8080',
         BRAVE_SEARCH_API_KEY: 'brave-key',
       }),
-    ).toEqual(['searxng', 'brave', 'exa', 'bing', 'duckduckgo']);
+    ).toEqual(['brave', 'exa', 'bing', 'duckduckgo']);
     expect(resolveProviderOrder('duckduckgo', { BRAVE_SEARCH_API_KEY: 'brave-key' })).toEqual([
       'duckduckgo',
     ]);
@@ -462,55 +461,23 @@ describe('websearch parsers and provider orchestration', () => {
     );
   });
 
-  it('supports searxng subpath URLs and validates non-http protocols', async () => {
-    let seenUrl = '';
-    const fetchImpl = fetchMock(async (url) => {
-      seenUrl = url;
-      return makeResponse(
-        JSON.stringify({
-          results: [
-            {
-              title: 'SearXNG Hit',
-              url: 'https://docs.example.org/searx',
-              content: 'Self-hosted hit',
-              publishedDate: '2026-12-02',
-            },
-          ],
-        }),
-        200,
-        { 'content-type': 'application/json' },
-      );
-    });
-
-    const ok = await websearchModule.runWebsearch(
-      { query: 'self hosted', provider: 'searxng', time: 'month', lang: 'en', noThrottle: true },
-      new AbortController().signal,
-      {
-        fetchImpl,
-        lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
-        env: { BROWSERPAW_SEARXNG_URL: 'http://127.0.0.1:8888/searxng' },
-      },
-    );
-    expect(ok.ok).toBe(true);
-    expect(seenUrl).toContain('http://127.0.0.1:8888/searxng/search?');
-    expect(seenUrl).toContain('format=json');
-    expect(ok.results[0]).toMatchObject({
-      title: 'SearXNG Hit',
-      publishedAt: '2026-12-02',
-      provider: 'searxng',
-    });
-
+  it('rejects external searxng provider cleanly in BrowserPaw Search Core', async () => {
     const invalid = await websearchModule.runWebsearch(
-      { query: 'bad url', provider: 'searxng', noThrottle: true },
+      {
+        query: 'native search',
+        provider: 'searxng' as unknown as websearchModule.WebsearchProviderSelection,
+        noThrottle: true,
+      },
       new AbortController().signal,
       {
-        fetchImpl,
+        fetchImpl: fetchMock(async () => makeResponse('')),
         lookupImpl: publicLookup,
-        env: { BROWSERPAW_SEARXNG_URL: 'file:///etc/passwd' },
+        env: {},
       },
     );
     expect(invalid.ok).toBe(false);
-    expect(invalid.code).toBe('INVALID_QUERY');
+    expect(invalid.code).toBe('INVALID_INPUT');
+    expect(invalid.error).toContain('Unsupported search provider');
   });
 
   it.each([

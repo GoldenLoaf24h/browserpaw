@@ -1,125 +1,78 @@
-import type { FetchDeps } from '../webfetch/fetch';
-import type {
-  WebfetchDeps,
-  WebfetchEscalation,
-  WebfetchResult,
-  WebfetchRunOptions,
-  WebfetchTier,
-} from '../webfetch';
+import type { WebfetchEscalation } from '../webfetch';
+import {
+  SearchCoreProviderError,
+  type RawSourceHit,
+  type SearchCoreCitation,
+  type SearchCoreDeps,
+  type SearchCoreErrorCode,
+  type SearchCoreFallbackHint,
+  type SearchCoreFetchFormat,
+  type SearchCoreIntent,
+  type SearchCoreProviderName,
+  type SearchCoreProviderSelection,
+  type SearchCoreRequest,
+  type SearchCoreResponse,
+  type SearchCoreResultItem,
+  type SearchCoreSourceAttempt,
+  type SearchCoreSourcePolicy,
+  type SearchCoreTimeRange,
+  type SearchFetchedPage,
+} from '../search-core/types';
 
-export type WebsearchProviderName =
-  'bing' | 'duckduckgo' | 'searxng' | 'brave' | 'tavily' | 'exa' | 'serper';
+export type WebsearchProviderName = SearchCoreProviderName;
+export type WebsearchProviderSelection = SearchCoreProviderSelection;
+export type WebsearchTimeRange = SearchCoreTimeRange;
+export type WebsearchFetchFormat = SearchCoreFetchFormat;
+export type WebsearchErrorCode = SearchCoreErrorCode;
+export type WebsearchIntent = SearchCoreIntent;
+export type WebsearchSourcePolicy = SearchCoreSourcePolicy;
 
-export type WebsearchProviderSelection = 'auto' | WebsearchProviderName;
-export type WebsearchTimeRange = 'day' | 'week' | 'month' | 'year';
-export type WebsearchFetchFormat = 'markdown' | 'text';
-
-export type WebsearchErrorCode =
-  | 'INVALID_QUERY'
-  | 'MISSING_API_KEY'
-  | 'ANTI_BOT'
-  | 'RATE_LIMITED'
-  | 'TIMEOUT'
-  | 'NETWORK_ERROR'
-  | 'HTTP_ERROR'
-  | 'PARSE_ERROR'
-  | 'NO_RESULTS'
-  | 'CIRCUIT_OPEN'
-  | 'ALL_PROVIDERS_FAILED';
-
-export class WebsearchProviderError extends Error {
-  constructor(
-    message: string,
-    readonly code: WebsearchErrorCode,
-    readonly provider: WebsearchProviderName,
-    readonly retryAfterMs?: number,
-  ) {
-    super(message);
-    this.name = 'WebsearchProviderError';
-  }
-}
-
-export interface RawSearchHit {
-  title: string;
-  url: string;
-  snippet: string;
-  publishedAt?: string;
-  provider: WebsearchProviderName;
-}
-
-export interface WebsearchFetchedPage {
-  status: 'ok' | 'escalated' | 'blocked' | 'error';
-  finalUrl?: string;
-  httpStatus?: number;
-  title?: string;
-  format?: WebsearchFetchFormat;
-  tier?: WebfetchTier;
-  content?: string;
-  bytes?: number;
-  truncated?: boolean;
-  durationMs?: number;
-  escalation?: WebfetchEscalation;
-  code?: string;
-  error?: string;
-}
+export const WebsearchProviderError = SearchCoreProviderError;
+export type RawSearchHit = RawSourceHit;
+export type WebsearchFetchedPage = SearchFetchedPage;
 
 export interface WebsearchResultItem {
   rank: number;
   title: string;
   url: string;
+  canonicalUrl?: string;
   domain: string;
   snippet: string;
   publishedAt?: string;
-  provider: WebsearchProviderName;
+  score?: number;
+  freshnessScore?: number;
+  relevanceScore?: number;
+  provider: WebsearchProviderName | string;
+  sources?: SearchCoreResultItem['sources'];
+  coverage?: SearchCoreResultItem['coverage'];
+  extractionStatus?: SearchCoreResultItem['extractionStatus'];
+  pluginCapability?: SearchCoreResultItem['pluginCapability'];
   fetched?: WebsearchFetchedPage;
 }
 
-export interface WebsearchProviderAttempt {
-  provider: WebsearchProviderName;
-  ok: boolean;
-  resultCount?: number;
-  code?: WebsearchErrorCode;
-  reason?: string;
-  retryAfterMs?: number;
-  note?: string;
-  durationMs: number;
+export interface WebsearchProviderAttempt extends Omit<SearchCoreSourceAttempt, 'sourceKind'> {
+  sourceKind?: SearchCoreSourceAttempt['sourceKind'];
 }
 
-export interface WebsearchCitation {
-  index: number;
-  title: string;
-  url: string;
-  domain: string;
-  fetched: boolean;
+export interface WebsearchCitation extends Omit<SearchCoreCitation, 'canonicalUrl' | 'sources'> {
+  canonicalUrl?: string;
+  sources?: string[];
 }
 
-export interface WebsearchFallbackHint {
-  url: string;
-  code: string;
-  reason: string;
-  suggestedCommand: string;
-}
-
-export interface WebsearchRunOptions {
-  query: string;
-  limit?: number;
-  provider?: WebsearchProviderSelection;
-  site?: string;
-  time?: WebsearchTimeRange;
-  lang?: string;
-  fetchCount?: number;
-  fetchChars?: number;
-  format?: WebsearchFetchFormat;
-  timeoutMs?: number;
-  noThrottle?: boolean;
-  noMemory?: boolean;
-}
+export type WebsearchFallbackHint = SearchCoreFallbackHint;
+export type WebsearchRunOptions = SearchCoreRequest;
 
 export interface WebsearchResult {
   ok: boolean;
   query: string;
+  normalizedQuery?: string;
   effectiveQuery: string;
-  provider?: WebsearchProviderName;
+  intent?: SearchCoreIntent;
+  selectedPath?: SearchCoreResponse['selectedPath'];
+  provider?: WebsearchProviderName | string;
+  providersUsed?: string[];
+  pluginCapabilityUsed?: SearchCoreResponse['pluginCapabilityUsed'];
+  attemptedSources?: SearchCoreSourceAttempt[];
   attemptedProviders: WebsearchProviderAttempt[];
   results: WebsearchResultItem[];
   citations: WebsearchCitation[];
@@ -132,22 +85,9 @@ export interface WebsearchResult {
   partial?: boolean;
   fetchFailures?: number;
   aborted?: boolean;
+  timedOut?: boolean;
   cached?: boolean;
+  dedupedCount?: number;
 }
 
-export interface WebsearchDeps extends FetchDeps {
-  runWebfetch?: (
-    options: WebfetchRunOptions,
-    signal: AbortSignal,
-    deps?: WebfetchDeps,
-  ) => Promise<WebfetchResult>;
-  env?: NodeJS.ProcessEnv;
-  now?: () => number;
-  homeDir?: string;
-  siteMemory?: false;
-  disableCache?: boolean;
-  enableRuntimeCache?: boolean;
-  disableCircuitBreaker?: boolean;
-  enableCircuitBreaker?: boolean;
-  totalFetchBudgetMs?: number;
-}
+export type WebsearchDeps = SearchCoreDeps;

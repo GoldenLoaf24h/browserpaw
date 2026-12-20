@@ -251,9 +251,9 @@ export const COMMANDS = {
   },
   websearch: {
     usage:
-      'websearch QUERY... [--limit N] [--provider NAME] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-throttle] [--no-memory]',
+      'websearch QUERY... [--limit N] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-throttle] [--no-memory]',
     summary:
-      'Search the web without opening a browser tab, with automatic provider failover and optional parallel webfetch extraction.',
+      'Aggregate multi-source web search locally with deduplication, rank fusion, API key rotation, and optional parallel webfetch extraction.',
     keywords: [
       'web search',
       'search web',
@@ -268,6 +268,9 @@ export const COMMANDS = {
       {
         limit: 'value',
         provider: 'value',
+        providers: 'value',
+        sources: 'value',
+        intent: 'value',
         site: 'value',
         time: 'value',
         lang: 'value',
