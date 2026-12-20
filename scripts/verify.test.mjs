@@ -18,6 +18,7 @@ import {
   findNativeTestFiles,
   repoRoot,
   needsIsolatedPytest,
+  spawnCommand,
 } from './verify.mjs';
 
 it('selects isolated pytest only for unavailable default dependencies', () => {
@@ -28,6 +29,16 @@ it('selects isolated pytest only for unavailable default dependencies', () => {
   assert.equal(needsIsolatedPytest({ error: { code: 'ENOENT' } }, false), true);
   assert.equal(needsIsolatedPytest({ stderr: 'test failed' }, false), false);
   assert.equal(needsIsolatedPytest({ stderr: "No module named 'pytest'" }, 'chosen-python'), false);
+});
+
+it('captures async command output and exit status', async () => {
+  const result = await spawnCommand(process.execPath, [
+    '-e',
+    "process.stdout.write('verify-async')",
+  ]);
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, 'verify-async');
+  assert.equal(result.stderr, '');
 });
 
 describe('Verification Runner Core Contract', () => {

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -155,6 +155,80 @@ export function runPnpm(args, options = {}) {
   }
   const cmd = isWin ? 'pnpm.cmd' : 'pnpm';
   return spawnSync(cmd, args, {
+    ...spawnOptions,
+    shell: isWin,
+  });
+}
+
+// Async counterpart used for independent verification gates. Keeping the same
+// command resolution as runPnpm avoids platform-specific pnpm drift while
+// allowing unrelated suites to overlap.
+export function spawnCommand(command, args = [], options = {}) {
+  const { encoding = 'utf-8', maxBuffer = DEFAULT_MAX_BUFFER, ...spawnOptions } = options;
+  return new Promise((resolve) => {
+    const stdout = [];
+    const stderr = [];
+    let outputBytes = 0;
+    let outputOverflow;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        ...result,
+        stdout: Buffer.concat(stdout).toString(encoding),
+        stderr: Buffer.concat(stderr).toString(encoding),
+      });
+    };
+
+    let child;
+    try {
+      child = spawn(command, args, {
+        ...spawnOptions,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      finish({ status: null, error });
+      return;
+    }
+
+    const collectOutput = (target, chunk) => {
+      if (outputOverflow) return;
+      const buffer = Buffer.from(chunk);
+      outputBytes += buffer.length;
+      if (outputBytes > maxBuffer) {
+        outputOverflow = new Error(`Command output exceeded ${maxBuffer} bytes`);
+        child.kill();
+        return;
+      }
+      target.push(buffer);
+    };
+    child.stdout?.on('data', (chunk) => collectOutput(stdout, chunk));
+    child.stderr?.on('data', (chunk) => collectOutput(stderr, chunk));
+    child.once('error', (error) => finish({ status: null, error }));
+    child.once('close', (status, signal) =>
+      finish({ status: outputOverflow ? null : status, signal, error: outputOverflow }),
+    );
+  });
+}
+
+export function runPnpmAsync(args, options = {}) {
+  const isWin = process.platform === 'win32';
+  const npmExecPath = process.env.npm_execpath;
+  const spawnOptions = { ...options };
+  if (npmExecPath && fs.existsSync(npmExecPath)) {
+    if (npmExecPath.endsWith('.exe')) {
+      return spawnCommand(npmExecPath, args, spawnOptions);
+    }
+    if (
+      npmExecPath.endsWith('.js') ||
+      npmExecPath.endsWith('.mjs') ||
+      npmExecPath.endsWith('.cjs')
+    ) {
+      return spawnCommand(process.execPath, [npmExecPath, ...args], spawnOptions);
+    }
+  }
+  return spawnCommand(isWin ? 'pnpm.cmd' : 'pnpm', args, {
     ...spawnOptions,
     shell: isWin,
   });
@@ -456,6 +530,67 @@ export async function executeSteps(root = repoRoot) {
     }
   };
 
+  const recordParallelSteps = async (entries) => {
+    const firstStepIdx = steps.length + 1;
+    entries.forEach((entry, offset) => {
+      console.log(
+        `[verify] Step ${firstStepIdx + offset}/${REQUIRED_STEP_NAMES.length}: ${entry.name} ...`,
+      );
+    });
+    const results = await Promise.all(
+      entries.map(async (entry) => {
+        const t0 = Date.now();
+        try {
+          const details = await entry.runFn();
+          return {
+            ...entry,
+            status: 'passed',
+            durationMs: Date.now() - t0,
+            details: details || {},
+          };
+        } catch (err) {
+          return {
+            ...entry,
+            status: 'failed',
+            durationMs: Date.now() - t0,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }),
+    );
+
+    for (const [offset, result] of results.entries()) {
+      const stepIdx = firstStepIdx + offset;
+      if (result.status === 'passed') {
+        console.log(
+          `[verify] Step ${stepIdx}/${REQUIRED_STEP_NAMES.length}: ${result.name} PASSED (${result.durationMs}ms)`,
+        );
+      } else {
+        console.error(
+          `[verify] Step ${stepIdx}/${REQUIRED_STEP_NAMES.length}: ${result.name} FAILED (${result.durationMs}ms): ${result.error}`,
+        );
+      }
+      steps.push({
+        name: result.name,
+        status: result.status,
+        command: result.command,
+        durationMs: result.durationMs,
+        ...(result.status === 'passed' ? { details: result.details } : { error: result.error }),
+      });
+    }
+
+    const failures = results.filter((result) => result.status === 'failed');
+    if (failures.length > 0) {
+      const errorWithContext = new Error(
+        `Parallel verification failed: ${failures.map((failure) => `${failure.name}: ${failure.error}`).join(' | ')}`,
+      );
+      errorWithContext.steps = steps;
+      errorWithContext.testCounts = testCounts;
+      throw errorWithContext;
+    }
+    return results.map((result) => result.details);
+  };
+
   try {
     // Step 1: Check Node version
     recordStep('node-version-check', 'checkNodeVersion()', () => {
@@ -496,56 +631,68 @@ export async function executeSteps(root = repoRoot) {
       },
     );
 
-    // Step 4: Typecheck root
-    recordStep(
-      'typecheck-root',
-      'pnpm -r --filter="!browserpaw-workspace" exec tsc --noEmit',
-      () => {
-        const res = runPnpm(['-r', '--filter=!browserpaw-workspace', 'exec', 'tsc', '--noEmit'], {
-          cwd: root,
-        });
-        if (res.status !== 0) {
-          throw new Error(`Root tsc failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
-        }
-        return { status: 0 };
+    // Steps 4-7 are read-only and independent after preparation, so run them
+    // together while preserving their individual release-gate records.
+    await recordParallelSteps([
+      {
+        name: 'typecheck-root',
+        command: 'pnpm -r --filter="!browserpaw-workspace" exec tsc --noEmit',
+        runFn: async () => {
+          const res = await runPnpmAsync(
+            ['-r', '--filter=!browserpaw-workspace', 'exec', 'tsc', '--noEmit'],
+            { cwd: root },
+          );
+          if (res.status !== 0) {
+            throw new Error(`Root tsc failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
+          }
+          return { status: 0 };
+        },
       },
-    );
-
-    // Step 5: Typecheck extension
-    recordStep('typecheck-extension', 'pnpm --dir app/chrome-extension compile', () => {
-      const res = runPnpm(['--dir', 'app/chrome-extension', 'compile'], { cwd: root });
-      if (res.status !== 0) {
-        throw new Error(
-          `Extension vue-tsc compile failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
-        );
-      }
-      return { status: 0 };
-    });
-
-    // Step 6: Lint
-    recordStep('lint', 'pnpm lint', () => {
-      const res = runPnpm(['lint'], { cwd: root });
-      if (res.status !== 0) {
-        throw new Error(`Lint failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
-      }
-      return { status: 0 };
-    });
-
-    // Step 7: Static architectural and security invariants
-    recordStep('invariants-check', 'node scripts/check-invariants.mjs', () => {
-      const scriptPath = path.resolve(root, 'scripts/check-invariants.mjs');
-      const res = spawnSync(process.execPath, [scriptPath], {
-        cwd: root,
-        encoding: 'utf-8',
-      });
-      if (res.error) throw new Error(`Failed to spawn check-invariants.mjs: ${res.error.message}`);
-      if (res.status !== 0) {
-        throw new Error(
-          `invariants-check failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
-        );
-      }
-      return { status: 0 };
-    });
+      {
+        name: 'typecheck-extension',
+        command: 'pnpm --dir app/chrome-extension compile',
+        runFn: async () => {
+          const res = await runPnpmAsync(['--dir', 'app/chrome-extension', 'compile'], {
+            cwd: root,
+          });
+          if (res.status !== 0) {
+            throw new Error(
+              `Extension vue-tsc compile failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
+            );
+          }
+          return { status: 0 };
+        },
+      },
+      {
+        name: 'lint',
+        command: 'pnpm lint',
+        runFn: async () => {
+          const res = await runPnpmAsync(['lint'], { cwd: root });
+          if (res.status !== 0) {
+            throw new Error(`Lint failed (exit ${res.status}): \n${res.stdout + res.stderr}`);
+          }
+          return { status: 0 };
+        },
+      },
+      {
+        name: 'invariants-check',
+        command: 'node scripts/check-invariants.mjs',
+        runFn: async () => {
+          const scriptPath = path.resolve(root, 'scripts/check-invariants.mjs');
+          const res = await spawnCommand(process.execPath, [scriptPath], {
+            cwd: root,
+          });
+          if (res.error)
+            throw new Error(`Failed to spawn check-invariants.mjs: ${res.error.message}`);
+          if (res.status !== 0) {
+            throw new Error(
+              `invariants-check failed (exit ${res.status}): \n${res.stdout + res.stderr}`,
+            );
+          }
+          return { status: 0 };
+        },
+      },
+    ]);
 
     // Step 7: Root script tests (disallows new skips)
     recordStep('root-script-tests', 'node --test <scripts and shared package test files>', () => {
@@ -572,101 +719,102 @@ export async function executeSteps(root = repoRoot) {
       return { suiteFiles: testFiles.length };
     });
 
-    // Step 8: Extension Vitest (exec vitest run directly, exit 0 check even if report exists)
-    recordStep(
-      'extension-vitest',
-      'pnpm --dir app/chrome-extension exec vitest run --reporter=default --reporter=json --outputFile=<tmp>',
-      () => {
-        const expectedFiles = findExtensionTestFiles(root);
-        const jsonReportPath = path.join(tempDir, 'vitest-report.json');
-        const res = runPnpm(
-          [
-            '--dir',
-            'app/chrome-extension',
-            'exec',
-            'vitest',
-            'run',
-            '--reporter=default',
-            '--reporter=json',
-            `--outputFile=${jsonReportPath}`,
-          ],
-          { cwd: root },
-        );
-        if (res.error) {
-          throw new Error(`Failed to spawn vitest: ${res.error.message}`);
-        }
-        if (res.status !== 0) {
-          throw new Error(
-            `Vitest exited with non-zero code ${res.status}: \n${res.stdout + res.stderr}`,
+    // Steps 8-10 are independent test suites. Running them concurrently keeps
+    // the same report and skip gates while removing their serial wait time.
+    await recordParallelSteps([
+      {
+        name: 'extension-vitest',
+        command:
+          'pnpm --dir app/chrome-extension exec vitest run --reporter=default --reporter=json --outputFile=<tmp>',
+        runFn: async () => {
+          const expectedFiles = findExtensionTestFiles(root);
+          const jsonReportPath = path.join(tempDir, 'vitest-report.json');
+          const res = await runPnpmAsync(
+            [
+              '--dir',
+              'app/chrome-extension',
+              'exec',
+              'vitest',
+              'run',
+              '--reporter=default',
+              '--reporter=json',
+              `--outputFile=${jsonReportPath}`,
+            ],
+            { cwd: root },
           );
-        }
-        if (!fs.existsSync(jsonReportPath)) {
-          throw new Error(`Vitest succeeded with exit 0 but failed to produce report file`);
-        }
-        const rawJson = fs.readFileSync(jsonReportPath, 'utf-8');
-        const parsed = parseVitestReport(rawJson, expectedFiles, root);
-        testCounts.extension = parsed;
-        return parsed;
+          if (res.error) throw new Error(`Failed to spawn vitest: ${res.error.message}`);
+          if (res.status !== 0) {
+            throw new Error(
+              `Vitest exited with non-zero code ${res.status}: \n${res.stdout + res.stderr}`,
+            );
+          }
+          if (!fs.existsSync(jsonReportPath)) {
+            throw new Error(`Vitest succeeded with exit 0 but failed to produce report file`);
+          }
+          const parsed = parseVitestReport(
+            fs.readFileSync(jsonReportPath, 'utf-8'),
+            expectedFiles,
+            root,
+          );
+          testCounts.extension = parsed;
+          return parsed;
+        },
       },
-    );
-
-    // Step 9: Native Jest (exit 0 check even if report exists)
-    recordStep(
-      'native-jest',
-      'pnpm --dir app/native-server exec jest --runInBand --json --outputFile=<tmp>',
-      () => {
-        const expectedFiles = findNativeTestFiles(root);
-        const jsonReportPath = path.join(tempDir, 'jest-report.json');
-        const res = runPnpm(
-          [
-            '--dir',
-            'app/native-server',
-            'exec',
-            'jest',
-            '--runInBand',
-            '--json',
-            `--outputFile=${jsonReportPath}`,
-          ],
-          { cwd: root },
-        );
-        if (res.error) {
-          throw new Error(`Failed to spawn jest: ${res.error.message}`);
-        }
-        if (res.status !== 0) {
-          throw new Error(
-            `Jest exited with non-zero code ${res.status}: \n${res.stdout + res.stderr}`,
+      {
+        name: 'native-jest',
+        command: 'pnpm --dir app/native-server exec jest --runInBand --json --outputFile=<tmp>',
+        runFn: async () => {
+          const expectedFiles = findNativeTestFiles(root);
+          const jsonReportPath = path.join(tempDir, 'jest-report.json');
+          const res = await runPnpmAsync(
+            [
+              '--dir',
+              'app/native-server',
+              'exec',
+              'jest',
+              '--runInBand',
+              '--json',
+              `--outputFile=${jsonReportPath}`,
+            ],
+            { cwd: root },
           );
-        }
-        if (!fs.existsSync(jsonReportPath)) {
-          throw new Error(`Jest succeeded with exit 0 but failed to produce report file`);
-        }
-        const rawJson = fs.readFileSync(jsonReportPath, 'utf-8');
-        const parsed = parseJestReport(rawJson, expectedFiles, root);
-        testCounts.native = parsed;
-        return parsed;
+          if (res.error) throw new Error(`Failed to spawn jest: ${res.error.message}`);
+          if (res.status !== 0) {
+            throw new Error(
+              `Jest exited with non-zero code ${res.status}: \n${res.stdout + res.stderr}`,
+            );
+          }
+          if (!fs.existsSync(jsonReportPath)) {
+            throw new Error(`Jest succeeded with exit 0 but failed to produce report file`);
+          }
+          const parsed = parseJestReport(
+            fs.readFileSync(jsonReportPath, 'utf-8'),
+            expectedFiles,
+            root,
+          );
+          testCounts.native = parsed;
+          return parsed;
+        },
       },
-    );
-
-    recordStep(
-      'hermes-pytest',
-      'python -m pytest plugins/browserpaw-hermes/tests --junitxml=<tmp>',
-      () => {
-        const junitXmlPath = path.join(tempDir, 'pytest-junit.xml');
-        const python = process.env.PYTHON || 'python';
-        const probe = spawnSync(python, ['-c', 'import pytest'], {
-          cwd: root,
-          encoding: 'utf-8',
-        });
-        const useIsolatedPytest = needsIsolatedPytest(probe);
-        if (!useIsolatedPytest && (probe.error || probe.status !== 0)) {
-          throw new Error(
-            `Python pytest dependency check failed: ${probe.error?.message || probe.stdout + probe.stderr}`,
-          );
-        }
-        const res = useIsolatedPytest
-          ? spawnSync(
-              'uv',
-              [
+      {
+        name: 'hermes-pytest',
+        command: 'python -m pytest plugins/browserpaw-hermes/tests --junitxml=<tmp>',
+        runFn: async () => {
+          const junitXmlPath = path.join(tempDir, 'pytest-junit.xml');
+          const python = process.env.PYTHON || 'python';
+          const probe = spawnSync(python, ['-c', 'import pytest'], {
+            cwd: root,
+            encoding: 'utf-8',
+          });
+          const useIsolatedPytest = needsIsolatedPytest(probe);
+          if (!useIsolatedPytest && (probe.error || probe.status !== 0)) {
+            throw new Error(
+              `Python pytest dependency check failed: ${probe.error?.message || probe.stdout + probe.stderr}`,
+            );
+          }
+          const command = useIsolatedPytest ? 'uv' : python;
+          const args = useIsolatedPytest
+            ? [
                 'run',
                 '--with',
                 'pytest',
@@ -675,17 +823,8 @@ export async function executeSteps(root = repoRoot) {
                 '-o',
                 `cache_dir=${path.join(tempDir, 'pytest_cache')}`,
                 `--junitxml=${junitXmlPath}`,
-              ],
-              {
-                cwd: root,
-                encoding: 'utf-8',
-                maxBuffer: DEFAULT_MAX_BUFFER,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-              },
-            )
-          : spawnSync(
-              python,
-              [
+              ]
+            : [
                 '-B',
                 '-m',
                 'pytest',
@@ -693,26 +832,24 @@ export async function executeSteps(root = repoRoot) {
                 '-o',
                 `cache_dir=${path.join(tempDir, 'pytest_cache')}`,
                 `--junitxml=${junitXmlPath}`,
-              ],
-              {
-                cwd: root,
-                encoding: 'utf-8',
-                maxBuffer: DEFAULT_MAX_BUFFER,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-              },
-            );
-        if (res.error) throw new Error(`Failed to spawn pytest: ${res.error.message}`);
-        if (res.status !== 0) {
-          throw new Error(`pytest exited with code ${res.status}: \n${res.stdout + res.stderr}`);
-        }
-        if (!fs.existsSync(junitXmlPath)) {
-          throw new Error('pytest succeeded with exit 0 but failed to produce JUnit XML');
-        }
-        const parsed = parsePytestJunit(fs.readFileSync(junitXmlPath, 'utf-8'));
-        testCounts.hermes = parsed;
-        return parsed;
+              ];
+          const res = await spawnCommand(command, args, {
+            cwd: root,
+            env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+          });
+          if (res.error) throw new Error(`Failed to spawn pytest: ${res.error.message}`);
+          if (res.status !== 0) {
+            throw new Error(`pytest exited with code ${res.status}: \n${res.stdout + res.stderr}`);
+          }
+          if (!fs.existsSync(junitXmlPath)) {
+            throw new Error('pytest succeeded with exit 0 but failed to produce JUnit XML');
+          }
+          const parsed = parsePytestJunit(fs.readFileSync(junitXmlPath, 'utf-8'));
+          testCounts.hermes = parsed;
+          return parsed;
+        },
       },
-    );
+    ]);
 
     // Step 11: Build the local distribution for the package smoke test.
     recordStep('build', 'pnpm build', () => {
