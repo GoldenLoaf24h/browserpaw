@@ -144,6 +144,7 @@ function createOptionsCenter() {
   const refreshingCatalog = ref(false);
   const marketplaceBusy = ref('');
   const marketplaceError = ref('');
+  const marketplaceRecoveryCommand = ref('');
   const mirrorEnabled = ref(false);
   const customMirrorBase = ref('');
   const savingMirror = ref(false);
@@ -436,6 +437,7 @@ function createOptionsCenter() {
   ) {
     marketplaceBusy.value = plugin.id;
     marketplaceError.value = '';
+    marketplaceRecoveryCommand.value = '';
     const params: Record<string, unknown> = { id: plugin.id };
     if (action === 'marketplace_install' && plugin.sha256) params.sha256 = plugin.sha256;
     if (enabled !== undefined) params.enabled = enabled;
@@ -454,6 +456,8 @@ function createOptionsCenter() {
       void loadInsights();
     } else {
       marketplaceError.value = responseError(response, t('installFailed'));
+      if (action === 'marketplace_uninstall')
+        marketplaceRecoveryCommand.value = `browserpaw plugin uninstall ${plugin.id} --yes`;
     }
     marketplaceBusy.value = '';
   }
@@ -1117,6 +1121,7 @@ function createOptionsCenter() {
     refreshCatalog,
     marketplaceBusy,
     marketplaceError,
+    marketplaceRecoveryCommand,
     mirrorEnabled,
     customMirrorBase,
     savingMirror,

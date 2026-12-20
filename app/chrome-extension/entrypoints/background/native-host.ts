@@ -1474,7 +1474,7 @@ export const initNativeHostListener = () => {
 
       const action = message.payload?.action;
       const timeout =
-        action === 'marketplace_install_media'
+        action === 'marketplace_install_media' || action === 'marketplace_uninstall_media'
           ? 300_000
           : action === 'marketplace_install'
             ? 30_000

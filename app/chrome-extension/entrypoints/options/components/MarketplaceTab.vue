@@ -4,6 +4,7 @@ import { GITHUB_REPO_URL, type MarketplacePluginView } from 'chrome-mcp-shared';
 import CategoryGlyph from './CategoryGlyph.vue';
 import SiteIcon from './SiteIcon.vue';
 import ViewStack from './ViewStack.vue';
+import AnimatedNumber from './AnimatedNumber.vue';
 import MediaDependency from './MediaDependency.vue';
 import { hasMediaExport, pluginMediaTools, type PluginSite } from '../plugin-sites';
 import {
@@ -46,6 +47,7 @@ const {
   categoryFilter,
   categoryCounts,
   marketplaceError,
+  marketplaceRecoveryCommand,
   pluginDisplayName,
   pluginStatus,
   pluginDescription,
@@ -54,6 +56,7 @@ const {
   togglePlugin,
   uninstallPlugin,
   pluginSource,
+  copyText,
 } = useOptionsCenterContext();
 
 const stageRef = ref<HTMLElement>();
@@ -380,12 +383,9 @@ function handleImportFile(event: Event) {
           >
             <i-lucide-download aria-hidden="true" />
             <span>{{ t('navMarketplaceInstalled') }}</span>
-            <small
-              v-if="installedPluginCount > 0"
-              class="pop-in-text"
-              :key="installedPluginCount"
-              >{{ installedPluginCount }}</small
-            >
+            <small v-if="installedPluginCount > 0" class="market-count" role="status">
+              <AnimatedNumber :value="installedPluginCount" :locale="language" />
+            </small>
           </button>
         </div>
 
@@ -670,9 +670,10 @@ function handleImportFile(event: Event) {
                   {{ option.label }}
                 </button>
               </div>
-              <span class="plugin-count pop-in-text" :key="filteredPlugins.length" role="status">{{
-                t('pluginsCount', { count: filteredPlugins.length })
-              }}</span>
+              <span class="plugin-count" role="status">
+                <AnimatedNumber :value="filteredPlugins.length" :locale="language" />
+                <span>{{ t('pluginsLabel') }}</span>
+              </span>
               <div class="sort-slot" :inert="marketplaceView !== 'discover'">
                 <button
                   class="secondary-button small sort-toggle"
@@ -703,7 +704,18 @@ function handleImportFile(event: Event) {
           <p v-if="marketplaceError && !showImportPanel" class="form-error" role="alert">{{
             marketplaceError
           }}</p>
-          <ViewStack :backward="marketplaceView === 'discover'">
+          <div v-if="marketplaceRecoveryCommand && !showImportPanel" class="market-recovery">
+            <span>{{ t('uninstallGuide') }}</span>
+            <code>{{ marketplaceRecoveryCommand }}</code>
+            <button
+              type="button"
+              class="secondary-button small"
+              @click="copyText(marketplaceRecoveryCommand, t('copied'))"
+            >
+              {{ t('uninstallCommand') }} · {{ t('copy') }}
+            </button>
+          </div>
+          <ViewStack motion="soft" :backward="marketplaceView === 'discover'">
             <p v-if="marketplaceLoading" key="loading" class="muted-copy">{{ t('loading') }}</p>
             <div
               v-else-if="!filteredPlugins.length && marketplaceView === 'installed'"
@@ -839,6 +851,17 @@ function handleImportFile(event: Event) {
               ><i-lucide-route aria-hidden="true" />{{ t('pluginRouting') }}</p
             >
             <p v-if="marketplaceError" class="form-error" role="alert">{{ marketplaceError }}</p>
+            <div v-if="marketplaceRecoveryCommand" class="market-recovery">
+              <span>{{ t('uninstallGuide') }}</span>
+              <code>{{ marketplaceRecoveryCommand }}</code>
+              <button
+                type="button"
+                class="secondary-button small"
+                @click="copyText(marketplaceRecoveryCommand, t('copied'))"
+              >
+                {{ t('uninstallCommand') }} · {{ t('copy') }}
+              </button>
+            </div>
             <MediaDependency
               v-if="sharedReader"
               class="shared-tools"
@@ -922,6 +945,24 @@ function handleImportFile(event: Event) {
 .route-hint svg {
   color: var(--accent-text);
   flex: none;
+}
+.market-recovery {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--warning-fill) 35%, var(--line));
+  border-radius: var(--r-control);
+  color: var(--warning-text);
+  background: var(--warning-tint);
+}
+.market-recovery code {
+  overflow-x: auto;
+  padding: 6px 8px;
+  border-radius: var(--r-chip);
+  color: var(--ink);
+  background: var(--surface-raised);
+  white-space: nowrap;
 }
 @keyframes catalog-spin {
   to {
@@ -1040,6 +1081,10 @@ function handleImportFile(event: Event) {
   height: 14px;
 }
 .market-subtab small {
+  display: inline-flex;
+  align-items: center;
+  min-width: 20px;
+  justify-content: center;
   padding: 0 6px;
   border-radius: var(--r-pill);
   background: var(--accent-tint);
@@ -1047,6 +1092,9 @@ function handleImportFile(event: Event) {
   font-size: 11px;
   font-weight: var(--weight-semibold);
   font-variant-numeric: tabular-nums;
+}
+.market-count .animated-number {
+  min-width: 1ch;
 }
 .market-subtab.active {
   background: var(--surface-raised);
@@ -1274,6 +1322,21 @@ function handleImportFile(event: Event) {
   background: var(--surface-sunken);
   border: 1px solid var(--line);
 }
+.plugin-count {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 104px;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.plugin-count .animated-number {
+  color: var(--ink);
+  font-weight: var(--weight-bold);
+}
 .source-pill {
   height: 26px;
   padding: 0 9px;
@@ -1336,6 +1399,9 @@ function handleImportFile(event: Event) {
     box-shadow var(--duration-hover-in) var(--ease-smooth-out),
     border-color var(--duration-hover-in) var(--ease-smooth-out),
     opacity var(--duration-quick) var(--ease-out);
+}
+.plugin-grid {
+  contain: layout paint;
 }
 @media (hover: hover) and (pointer: fine) {
   .site-card:hover {

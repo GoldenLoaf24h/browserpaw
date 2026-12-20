@@ -47,6 +47,9 @@ const progressLabel = computed(() => {
     .join(' · ');
 });
 const error = ref('');
+const uninstallingTool = ref<MediaDependencyTool | ''>('');
+const manualTool = ref<MediaDependencyTool | ''>('');
+const manualCopied = ref(false);
 
 function receiveProgress(
   message: { type?: string; payload?: MediaInstallProgress },
@@ -118,13 +121,77 @@ const descriptorList = computed(() =>
 );
 
 function toggleTool(tool: MediaDependencyTool) {
-  if (phase.value === 'busy' || installedTools.value[tool]?.installed) return;
+  if (phase.value === 'busy' || uninstallingTool.value) return;
+  if (installedTools.value[tool]?.installed) {
+    void uninstallTool(tool);
+    return;
+  }
   if (selectedTools.value.includes(tool)) {
     selectedTools.value = selectedTools.value.filter((item) => item !== tool);
   } else {
     selectedTools.value = [...selectedTools.value, tool];
   }
   if (phase.value === 'done') phase.value = 'idle';
+}
+
+const manualCommand = computed(() => {
+  const tool = manualTool.value;
+  if (!tool) return '';
+  const status = installedTools.value[tool];
+  if (tool === 'ffmpeg' && status?.source === 'winget')
+    return 'winget uninstall --id Gyan.FFmpeg -e';
+  if (tool === 'ffmpeg' && status?.source === 'python')
+    return 'python -m pip uninstall -y imageio-ffmpeg';
+  const moduleName = tool === 'gallery-dl' ? 'gallery_dl' : 'yt_dlp';
+  return `python -m pip uninstall -y ${moduleName}`;
+});
+const uninstallingLabel = computed(() =>
+  uninstallingTool.value ? MEDIA_TOOL_DESCRIPTORS[uninstallingTool.value].label : '',
+);
+
+async function copyManualCommand() {
+  if (!manualCommand.value) return;
+  try {
+    await navigator.clipboard.writeText(manualCommand.value);
+    manualCopied.value = true;
+    window.setTimeout(() => {
+      manualCopied.value = false;
+    }, 1400);
+  } catch {
+    // The command remains visible for manual selection when clipboard access is unavailable.
+  }
+}
+
+async function uninstallTool(tool: MediaDependencyTool) {
+  if (uninstallingTool.value || phase.value === 'busy') return;
+  if (!window.confirm(t('mediaUninstallConfirm', { tool: MEDIA_TOOL_DESCRIPTORS[tool].label })))
+    return;
+  uninstallingTool.value = tool;
+  manualTool.value = '';
+  manualCopied.value = false;
+  error.value = '';
+  const response = await callManagement<{
+    installed: boolean;
+    status?: MediaToolStatusItem;
+  }>('marketplace_uninstall_media', {
+    id: props.id,
+    tool,
+    confirm: true,
+  });
+  if (response.ok && response.data?.installed === false) {
+    installedTools.value = {
+      ...installedTools.value,
+      [tool]: response.data.status ?? { tool, installed: false, source: 'missing' },
+    };
+    selectedTools.value = [...selectedTools.value, tool].filter(
+      (item, index, list) => !installedTools.value[item]?.installed && list.indexOf(item) === index,
+    );
+  } else {
+    manualTool.value = tool;
+    error.value =
+      response.error || t('mediaUninstallFailed', { tool: MEDIA_TOOL_DESCRIPTORS[tool].label });
+  }
+  uninstallingTool.value = '';
 }
 
 function toggleSelectAll() {
@@ -146,6 +213,7 @@ async function installSelected() {
   if (!queue.length || phase.value === 'busy') return;
   phase.value = 'busy';
   error.value = '';
+  manualTool.value = '';
   for (const [index, tool] of queue.entries()) {
     activeInstallTool.value = tool;
     queuePosition.value = queue.length > 1 ? `${index + 1}/${queue.length}` : '';
@@ -235,7 +303,13 @@ async function installSelected() {
           ready: item.installed,
         }"
         :aria-pressed="item.installed || selectedTools.includes(item.tool)"
-        :disabled="phase === 'busy' || item.installed"
+        :aria-label="
+          item.installed
+            ? `${item.label} · ${t('mediaUninstall')}`
+            : `${item.label} · ${t('mediaSelectOptional')}`
+        "
+        :title="item.installed ? t('mediaUninstall') : undefined"
+        :disabled="phase === 'busy' || Boolean(uninstallingTool)"
         @click="toggleTool(item.tool)"
       >
         <i-lucide-check
@@ -243,7 +317,9 @@ async function installSelected() {
           aria-hidden="true"
         />
         <span>{{ item.label }}</span>
-        <em v-if="item.installed" class="tool-installed-tag">{{ t('mediaInstalledBadge') }}</em>
+        <em v-if="item.installed" class="tool-installed-tag">
+          {{ t('mediaInstalledBadge') }}
+        </em>
       </button>
       <button
         v-if="uninstalledTools.length > 1"
@@ -257,19 +333,28 @@ async function installSelected() {
     </div>
 
     <div class="media-footer">
-      <span v-if="allReady && phase !== 'done'" class="media-ready-pill pop-in-text" role="status">
+      <span
+        v-if="allReady && phase !== 'done' && !uninstallingTool"
+        class="media-ready-pill pop-in-text"
+        role="status"
+      >
         <i-lucide-check aria-hidden="true" />
         {{ t('mediaAllReady') }}
       </span>
       <button
-        v-else-if="selectedTools.length > 0 || phase !== 'idle'"
+        v-else-if="selectedTools.length > 0 || phase !== 'idle' || uninstallingTool"
         type="button"
         class="tool-pill"
         :data-phase="phase"
-        :disabled="phase !== 'idle' || selectedTools.length === 0"
+        :disabled="phase !== 'idle' || selectedTools.length === 0 || Boolean(uninstallingTool)"
         @click="installSelected"
       >
-        <template v-if="phase === 'busy'">
+        <template v-if="uninstallingTool">
+          <span class="tool-stage" role="status">
+            {{ t('mediaUninstalling', { tool: uninstallingLabel }) }}
+          </span>
+        </template>
+        <template v-else-if="phase === 'busy'">
           <span
             v-if="progress?.percent !== undefined"
             class="tool-progress"
@@ -290,6 +375,15 @@ async function installSelected() {
       </button>
     </div>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+    <div v-if="manualTool && manualCommand" class="media-recovery" role="region">
+      <p>{{ t('mediaUninstallGuide') }}</p>
+      <div class="media-recovery-command">
+        <code>{{ manualCommand }}</code>
+        <button type="button" class="secondary-button small" @click="copyManualCommand">
+          {{ manualCopied ? t('copied') : t('copyCommand') }}
+        </button>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -407,7 +501,12 @@ async function installSelected() {
   border-color: color-mix(in srgb, var(--success-fill) 35%, transparent);
   background: var(--success-tint);
   color: var(--success-text);
-  cursor: default;
+  cursor: pointer;
+}
+.tool-chip.ready:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--danger-fill) 42%, var(--line));
+  background: var(--danger-tint);
+  color: var(--danger-text);
 }
 .tool-installed-tag {
   font-style: normal;
@@ -486,6 +585,32 @@ async function installSelected() {
   transform-origin: left;
   opacity: 0.16;
   background: var(--accent);
+}
+.media-recovery {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--warning-fill) 35%, var(--line));
+  border-radius: var(--r-control);
+  background: var(--warning-tint);
+  color: var(--warning-text);
+}
+.media-recovery-command {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.media-recovery-command code {
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  padding: 5px 7px;
+  border-radius: var(--r-chip);
+  background: var(--surface-raised);
+  color: var(--ink);
+  font-size: 11px;
+  white-space: nowrap;
 }
 [data-phase='done'] {
   width: 116px;

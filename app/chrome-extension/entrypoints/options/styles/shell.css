@@ -315,11 +315,47 @@
   transition: color var(--duration-hover-in) var(--ease-smooth-out);
 }
 
+.sidebar-links .github-star-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 10px 0 8px;
+  border: 1px solid color-mix(in srgb, var(--warning-fill) 40%, var(--line));
+  border-radius: var(--r-pill);
+  color: var(--warning-text);
+  background: color-mix(in srgb, var(--warning-tint) 70%, transparent);
+  font-weight: var(--weight-semibold);
+  text-decoration: none;
+  transition:
+    color var(--duration-hover-in) var(--ease-smooth-out),
+    background-color var(--duration-hover-in) var(--ease-smooth-out),
+    border-color var(--duration-hover-in) var(--ease-smooth-out),
+    transform var(--duration-press) var(--ease-smooth-out);
+}
+
+.github-star-link svg {
+  width: 15px;
+  height: 15px;
+  fill: currentColor;
+  stroke-width: 1.8;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .sidebar-links a:hover {
     color: var(--accent-text);
     text-decoration: none;
   }
+  .sidebar-links .github-star-link:hover {
+    border-color: color-mix(in srgb, var(--warning-fill) 70%, var(--line));
+    color: var(--warning-text);
+    background: var(--warning-tint);
+    transform: translateY(-1px);
+  }
+}
+
+.github-star-link:active {
+  transform: scale(0.97);
 }
 
 /* ─── Main canvas ───────────────────────────────────────────────── */

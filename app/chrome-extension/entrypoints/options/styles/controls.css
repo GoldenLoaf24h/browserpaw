@@ -156,7 +156,7 @@
   min-height: 40px;
   padding: 0 var(--space-3);
   border: 1px solid var(--line);
-  border-radius: var(--r-control);
+  border-radius: var(--r-pill);
   background: var(--surface-raised);
   font-size: var(--text-base);
   font-weight: var(--weight-medium);
@@ -272,13 +272,13 @@
   z-index: 8;
   inset: calc(100% + 6px) 0 auto;
   display: grid;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
-  padding: var(--space-1);
+  padding: 6px;
   max-height: min(16rem, 48vh);
   overflow-y: auto;
   border: 1px solid var(--line);
-  border-radius: var(--r-panel);
+  border-radius: 18px;
   color: var(--ink);
   background: var(--surface-overlay);
   backdrop-filter: saturate(160%) blur(20px);
@@ -319,7 +319,7 @@
   gap: var(--space-2);
   min-height: 36px;
   padding: 0 var(--space-2);
-  border-radius: var(--r-chip);
+  border-radius: 12px;
   cursor: pointer;
   font-size: var(--text-base);
   font-weight: var(--weight-medium);

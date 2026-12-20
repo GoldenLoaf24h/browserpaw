@@ -962,65 +962,48 @@ onBeforeUnmount(() => widthObserver?.disconnect());
       </div>
     </section>
 
-    <!-- ── Capability donut ── -->
+    <!-- ── Command distribution ── -->
     <section class="surface-card bento-donut chart-card" aria-labelledby="insight-donut-title">
       <header class="panel-heading compact">
         <h2 id="insight-donut-title">{{ t('capability') }}</h2>
+        <span class="panel-chip">{{ t('commands') }} · {{ donutTotal }}</span>
       </header>
-      <div class="donut-layout">
-        <svg viewBox="0 0 160 160" role="img" :aria-label="t('capability')">
-          <circle cx="80" cy="80" :r="donutRadius" class="donut-track" />
-          <g transform="rotate(-90 80 80)">
-            <circle
-              v-for="segment in donutSegments"
-              :key="segment.key"
-              cx="80"
-              cy="80"
-              :r="donutRadius"
-              fill="none"
-              :stroke="segment.color"
-              :stroke-width="activeCategory?.key === segment.key ? 19 : 15"
-              :stroke-dasharray="`${segment.length} ${donutCircumference}`"
-              :stroke-dashoffset="-segment.offset"
-              class="donut-segment"
-              :class="{ dimmed: activeCategory && activeCategory.key !== segment.key }"
-              @mouseenter="hoverCategory = segment.key"
-              @mouseleave="hoverCategory = null"
-            />
-          </g>
-          <text x="80" y="78" text-anchor="middle" class="donut-value">
-            {{ activeCategory ? activeCategory.count : donutTotal }}
-          </text>
-          <text x="80" y="97" text-anchor="middle" class="donut-caption">
-            {{ activeCategory ? activeCategory.label : t('commands') }}
-          </text>
-        </svg>
-        <ul class="donut-legend">
-          <li
-            v-for="segment in donutSegments"
-            :key="segment.key"
-            :class="{ active: activeCategory?.key === segment.key }"
+      <div class="distribution-summary">
+        <strong>{{ activeCategory ? activeCategory.count : donutTotal }}</strong>
+        <span>{{ activeCategory ? activeCategory.label : t('commands') }}</span>
+      </div>
+      <ul class="distribution-list">
+        <li
+          v-for="segment in donutSegments"
+          :key="segment.key"
+          :class="{ active: activeCategory?.key === segment.key }"
+        >
+          <button
+            type="button"
+            :aria-pressed="selectedCategory === segment.key"
             @mouseenter="hoverCategory = segment.key"
             @mouseleave="hoverCategory = null"
+            @focus="hoverCategory = segment.key"
+            @blur="hoverCategory = null"
+            @click="selectedCategory = selectedCategory === segment.key ? null : segment.key"
           >
-            <button
-              type="button"
-              :aria-pressed="selectedCategory === segment.key"
-              @focus="hoverCategory = segment.key"
-              @blur="hoverCategory = null"
-              @click="selectedCategory = selectedCategory === segment.key ? null : segment.key"
-            >
-              <i
-                class="legend-swatch"
-                :style="{ '--swatch': segment.color }"
-                aria-hidden="true"
-              ></i>
-              <span>{{ segment.label }}</span>
-              <strong>{{ Math.round(segment.share * 100) }}%</strong>
-            </button>
-          </li>
-        </ul>
-      </div>
+            <span class="distribution-row-head">
+              <i class="legend-swatch" :style="{ '--swatch': segment.color }" aria-hidden="true" />
+              <span>
+                <strong>{{ segment.label }}</strong>
+                <small>{{ segment.count }} {{ t('commands') }}</small>
+              </span>
+              <b>{{ Math.round(segment.share * 100) }}%</b>
+            </span>
+            <span class="distribution-track" aria-hidden="true">
+              <span
+                class="distribution-fill"
+                :style="{ width: `${Math.round(segment.share * 100)}%`, background: segment.color }"
+              ></span>
+            </span>
+          </button>
+        </li>
+      </ul>
     </section>
 
     <!-- ── Rank bars ── -->

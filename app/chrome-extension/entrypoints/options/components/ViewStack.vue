@@ -1,9 +1,30 @@
 <script setup lang="ts">
-const props = defineProps<{ backward?: boolean; scrollOffset?: number; heading?: boolean }>();
+const props = withDefaults(
+  defineProps<{
+    backward?: boolean;
+    scrollOffset?: number;
+    heading?: boolean;
+    motion?: 'slide' | 'soft';
+  }>(),
+  { motion: 'slide' },
+);
 
-let entering: Animation | undefined;
+const running = new Map<Element, Animation>();
+
+function stop(element: Element, commit = false) {
+  const animation = running.get(element);
+  if (!animation) return;
+  try {
+    if (commit) animation.commitStyles();
+    animation.cancel();
+  } catch {
+    // The browser can cancel an animation while Vue is removing its element.
+  }
+  running.delete(element);
+}
 
 function play(element: Element, done: () => void, leaving: boolean) {
+  stop(element, true);
   if (leaving) {
     element.setAttribute('inert', '');
     if (element instanceof HTMLElement) {
@@ -16,22 +37,29 @@ function play(element: Element, done: () => void, leaving: boolean) {
     return;
   }
 
-  const distance = (props.backward ? -12 : 12) * (leaving ? -1 : 1);
+  const soft = props.motion === 'soft';
+  const distance = (props.backward ? -12 : 12) * (leaving ? -1 : 1) * (soft ? 0.35 : 1);
   const edge = {
     opacity: 0,
     transform: `translateY(${distance}px) scale(${props.heading ? 0.97 : 1})`,
+    filter: soft ? `blur(${leaving ? 2 : 3}px)` : 'none',
   };
   const animation = element.animate(
-    leaving ? [{ ...edge, offset: 1 }] : [edge, { opacity: 1, transform: 'none' }],
+    leaving
+      ? [
+          { opacity: 1, transform: 'none', filter: 'none' },
+          { ...edge, offset: 1 },
+        ]
+      : [edge, { opacity: 1, transform: 'none', filter: 'none' }],
     {
-      duration: leaving ? 160 : 290,
+      duration: leaving ? (soft ? 120 : 160) : soft ? 220 : 290,
       easing: leaving ? 'ease-out' : 'cubic-bezier(0.24, 0.72, 0.24, 1)',
       fill: leaving ? 'forwards' : 'none',
     },
   );
-  if (!leaving) entering = animation;
+  running.set(element, animation);
   const finish = () => {
-    if (entering === animation) entering = undefined;
+    if (running.get(element) === animation) running.delete(element);
     done();
   };
   animation.finished.then(finish, finish);
@@ -45,10 +73,12 @@ function leave(element: Element, done: () => void) {
   play(element, done, true);
 }
 
-function interrupt() {
-  if (entering?.playState !== 'running') return;
-  entering.commitStyles();
-  entering.cancel();
+function interrupt(element?: Element) {
+  if (element) {
+    stop(element, true);
+    return;
+  }
+  for (const item of running.keys()) stop(item, true);
 }
 </script>
 

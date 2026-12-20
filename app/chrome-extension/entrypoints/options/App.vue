@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { GITHUB_REPO_URL } from 'chrome-mcp-shared';
 import SettingsSelect from './components/SettingsSelect.vue';
+import AnimatedNumber from './components/AnimatedNumber.vue';
 import ViewStack from './components/ViewStack.vue';
 import WelcomeModal from './components/WelcomeModal.vue';
 import OverviewTab from './components/OverviewTab.vue';
@@ -22,6 +23,7 @@ const {
   navIconTone,
   appIconUrl,
   version,
+  language,
   languagePreference,
   themePreference,
   languageChoices,
@@ -149,10 +151,13 @@ const {
                       <span class="nav-label">{{ t('navMarketplaceInstalled') }}</span>
                       <span
                         v-if="installedPluginCount > 0 || (insights?.activePluginsCount ?? 0) > 0"
-                        class="nav-badge pop-in-text"
-                        :key="installedPluginCount || insights?.activePluginsCount"
+                        class="nav-badge"
+                        role="status"
                       >
-                        {{ installedPluginCount || insights?.activePluginsCount }}
+                        <AnimatedNumber
+                          :value="installedPluginCount || insights?.activePluginsCount || 0"
+                          :locale="language"
+                        />
                       </span>
                     </button>
                   </div>
@@ -180,9 +185,15 @@ const {
           @update:model-value="setTheme"
         />
         <div class="sidebar-links">
-          <a :href="GITHUB_REPO_URL" target="_blank" rel="noopener noreferrer">{{
-            t('starGithub')
-          }}</a>
+          <a
+            class="github-star-link"
+            :href="GITHUB_REPO_URL"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <i-lucide-star aria-hidden="true" />
+            <span>{{ t('starGithub') }}</span>
+          </a>
           <a :href="installGuide" target="_blank" rel="noopener noreferrer">{{
             t('setupGuide')
           }}</a>

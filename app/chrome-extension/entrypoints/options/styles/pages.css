@@ -189,6 +189,27 @@ button.kpi-card:is(:focus-visible, :hover) .kpi-link {
   font-size: var(--text-sm);
 }
 
+/* Copy feedback follows the same icon morph everywhere in Options. */
+.icon-swap-enter-active,
+.icon-swap-leave-active {
+  transition:
+    opacity var(--duration-quick) var(--ease-smooth-out),
+    transform var(--duration-quick) var(--ease-smooth-out),
+    filter var(--duration-quick) var(--ease-smooth-out);
+}
+
+.icon-swap-enter-from {
+  opacity: 0;
+  transform: scale(0.62) rotate(-18deg);
+  filter: blur(var(--blur-small));
+}
+
+.icon-swap-leave-to {
+  opacity: 0;
+  transform: scale(1.18) rotate(18deg);
+  filter: blur(var(--blur-small));
+}
+
 /* ─── Marketplace ───────────────────────────────────────────────── */
 
 .mirror-banner {

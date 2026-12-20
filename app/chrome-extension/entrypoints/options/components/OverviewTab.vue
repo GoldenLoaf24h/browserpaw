@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import InsightCharts from './InsightCharts.vue';
+import AnimatedNumber from './AnimatedNumber.vue';
 import { successRate } from '../chart-model';
 import { useOptionsCenterContext } from '../composables/useOptionsCenter';
 
@@ -51,21 +52,29 @@ const number = computed(() => new Intl.NumberFormat(language.value));
       </div>
       <div class="kpi-card">
         <small><i-lucide-terminal aria-hidden="true" />{{ t('metricCommands') }}</small>
-        <span :key="insights?.totalCommands" class="kpi-value pop-in-text">{{
-          insights ? number.format(insights.totalCommands) : '—'
-        }}</span>
+        <span class="kpi-value">
+          <AnimatedNumber
+            v-if="insights"
+            :value="insights.totalCommands"
+            :locale="language"
+            :aria-label="number.format(insights.totalCommands)"
+          />
+          <span v-else>—</span>
+        </span>
       </div>
       <div class="kpi-card">
         <small><i-lucide-circle-check aria-hidden="true" />{{ t('chartBrushSuccessRate') }}</small>
-        <span :key="completion ?? 'empty'" class="kpi-value pop-in-text">{{
-          completion === null ? '—' : `${completion}%`
-        }}</span>
+        <span class="kpi-value">
+          <AnimatedNumber v-if="completion !== null" :value="completion" suffix="%" />
+          <span v-else>—</span>
+        </span>
       </div>
       <button type="button" class="kpi-card" @click="selectMarketplaceView('installed')">
         <small><i-lucide-box aria-hidden="true" />{{ t('metricActivePlugins') }}</small>
-        <span :key="insights?.activePluginsCount" class="kpi-value pop-in-text">{{
-          insights?.activePluginsCount ?? '—'
-        }}</span>
+        <span class="kpi-value">
+          <AnimatedNumber v-if="insights" :value="insights.activePluginsCount" :locale="language" />
+          <span v-else>—</span>
+        </span>
         <i-lucide-arrow-up-right class="kpi-link" aria-hidden="true" />
       </button>
     </section>
