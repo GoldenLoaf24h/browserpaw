@@ -1818,7 +1818,8 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           '--timeout',
           false,
         );
-        const result = await rollbackHost(root, { slotId, verifyTimeoutMs });
+        const force = command.options.force === true;
+        const result = await rollbackHost(root, { slotId, verifyTimeoutMs, force });
         if (result.ok) {
           writeReceipt(
             { ok: true, command: command.name, requestId, outcome: 'done', data: result },
@@ -1826,9 +1827,15 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           );
           return 0;
         }
+        const code =
+          result.outcome === 'deferred_busy'
+            ? 'host_busy'
+            : result.outcome === 'rollback_unverified'
+              ? 'rollback_unverified'
+              : (result.reason ?? result.outcome);
         return failure(
           result.outcome === 'no_rollback_slot' ? 2 : 1,
-          result.reason ?? result.outcome,
+          code,
           `Host rollback failed (${result.outcome}): ${result.reason ?? 'unknown error'}`,
           result,
         );
@@ -1956,7 +1963,11 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           : typeof handshakeIdentity?.extensionBuildId === 'string'
             ? handshakeIdentity.extensionBuildId
             : undefined;
-      const nativeProtocol = isFields(data.nativeProtocol) ? data.nativeProtocol : undefined;
+      const nativeProtocol = isFields(data.nativeProtocol)
+        ? data.nativeProtocol
+        : isFields(extension?.protocol)
+          ? extension.protocol
+          : undefined;
       const nativeDegradedReasons = Array.isArray(nativeProtocol?.degradedReasons)
         ? nativeProtocol.degradedReasons.filter((item): item is string => typeof item === 'string')
         : [];

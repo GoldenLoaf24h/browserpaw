@@ -771,12 +771,22 @@ export async function manageInstallation(
             legacyPeerCapabilities: LEGACY_HOST_CLI_CAPABILITIES,
           })
       : undefined;
+    const hostExtensionRecord =
+      hostRecord?.extension &&
+      typeof hostRecord.extension === 'object' &&
+      !Array.isArray(hostRecord.extension)
+        ? (hostRecord.extension as Record<string, unknown>)
+        : undefined;
     const nativeProtocol =
       hostRecord?.nativeProtocol &&
       typeof hostRecord.nativeProtocol === 'object' &&
       !Array.isArray(hostRecord.nativeProtocol)
         ? (hostRecord.nativeProtocol as Record<string, unknown>)
-        : undefined;
+        : hostExtensionRecord?.protocol &&
+            typeof hostExtensionRecord.protocol === 'object' &&
+            !Array.isArray(hostExtensionRecord.protocol)
+          ? (hostExtensionRecord.protocol as Record<string, unknown>)
+          : undefined;
     const handshakeIdentity =
       hostRecord?.extensionHandshakeIdentity &&
       typeof hostRecord.extensionHandshakeIdentity === 'object' &&

@@ -89,11 +89,11 @@ export const COMMANDS = {
     ...metadata({}, { slot: 'value', 'wait-idle': 'value', timeout: 'value', force: 'flag' }),
   },
   'host rollback': {
-    usage: 'host rollback [--slot SLOT_ID] [--timeout MS]',
+    usage: 'host rollback [--slot SLOT_ID] [--timeout MS] [--force]',
     summary:
       'Roll back the active Native Host to the last known good slot and verify reconnection.',
     keywords: ['rollback host', 'restore host', '回滚Host', '恢复上一版本'],
-    ...metadata({}, { slot: 'value', timeout: 'value' }),
+    ...metadata({}, { slot: 'value', timeout: 'value', force: 'flag' }),
   },
   'host upgrade-launcher': {
     usage: 'host upgrade-launcher',

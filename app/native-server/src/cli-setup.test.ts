@@ -691,7 +691,17 @@ describe('BrowserPaw setup transaction', () => {
         connected: true,
         version: CURRENT_VERSION,
         hostSlotId: state.activeSlotId,
-        extension: { manifestVersion: CURRENT_VERSION },
+        extension: {
+          manifestVersion: CURRENT_VERSION,
+          protocol: {
+            ok: true,
+            channel: 'native',
+            mode: 'legacy_fallback',
+            protocolVersion: 1,
+            capabilities: [],
+            degradedReasons: ['legacy_peer_without_negotiation'],
+          },
+        },
       }),
     );
 
@@ -707,6 +717,14 @@ describe('BrowserPaw setup transaction', () => {
         diskHost: { hostSlotId: state.activeSlotId },
         runningHost: { hostSlotId: state.activeSlotId },
       },
+      protocols: {
+        native: {
+          ok: true,
+          mode: 'legacy_fallback',
+          protocolVersion: 1,
+        },
+      },
+      degradedReasons: expect.arrayContaining(['legacy_peer_without_negotiation']),
     });
   });
 });

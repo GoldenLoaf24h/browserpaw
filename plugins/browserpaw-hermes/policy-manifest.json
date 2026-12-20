@@ -470,7 +470,13 @@
       "timeout": true,
       "wait-idle": true
     },
-    "host rollback": { "help": false, "json": false, "slot": true, "timeout": true },
+    "host rollback": {
+      "force": false,
+      "help": false,
+      "json": false,
+      "slot": true,
+      "timeout": true
+    },
     "host stage": {
       "check": false,
       "force": false,

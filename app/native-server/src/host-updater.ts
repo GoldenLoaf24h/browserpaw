@@ -180,10 +180,17 @@ export interface HostActivationResult {
 
 export interface HostRollbackResult {
   ok: boolean;
-  outcome: 'rolled_back' | 'no_rollback_slot' | 'lock_busy' | 'failed';
+  outcome:
+    | 'rolled_back'
+    | 'deferred_busy'
+    | 'rollback_unverified'
+    | 'no_rollback_slot'
+    | 'lock_busy'
+    | 'failed';
   targetSlotId?: string;
   previousActiveSlotId?: string;
   reason?: string;
+  busyReasons?: string[];
   reconnected?: boolean;
   verified?: {
     pid?: number;
@@ -1608,11 +1615,13 @@ async function verifyLiveHostCandidate(
               const runningVersion =
                 typeof status.version === 'string' ? status.version : undefined;
               const connected = status.connected === true;
+              const extension = isRecord(status.extension) ? status.extension : undefined;
               const nativeProtocol = isRecord(status.nativeProtocol)
                 ? status.nativeProtocol
-                : undefined;
+                : isRecord(extension?.protocol)
+                  ? extension.protocol
+                  : undefined;
               const nativeProtocolOk = nativeProtocol ? nativeProtocol.ok === true : connected;
-              const extension = isRecord(status.extension) ? status.extension : undefined;
               const handshakeId = isRecord(status.extensionHandshakeIdentity)
                 ? status.extensionHandshakeIdentity
                 : undefined;
@@ -1623,6 +1632,9 @@ async function verifyLiveHostCandidate(
                   : undefined);
               const extensionBuildId =
                 (typeof extension?.buildId === 'string' ? extension.buildId : undefined) ??
+                (typeof handshakeId?.extensionBuildId === 'string'
+                  ? handshakeId.extensionBuildId
+                  : undefined) ??
                 (typeof handshakeId?.buildId === 'string' ? handshakeId.buildId : undefined);
 
               if (runningFingerprint !== targetSlot.fingerprint) {
@@ -1999,6 +2011,9 @@ export async function activateStagedHost(
         : undefined;
       const extVersion =
         (typeof ext?.manifestVersion === 'string' ? ext.manifestVersion : undefined) ??
+        (typeof handshake?.extensionVersion === 'string'
+          ? handshake.extensionVersion
+          : undefined) ??
         (typeof handshake?.manifestVersion === 'string' ? handshake.manifestVersion : undefined);
       if (extVersion && !isCompatibleExtensionVersion(extVersion)) {
         return {
@@ -2015,6 +2030,9 @@ export async function activateStagedHost(
         (typeof handshake?.extensionId === 'string' ? handshake.extensionId : undefined);
       expectedExtensionBuildId =
         (typeof ext?.buildId === 'string' ? ext.buildId : undefined) ??
+        (typeof handshake?.extensionBuildId === 'string'
+          ? handshake.extensionBuildId
+          : undefined) ??
         (typeof handshake?.buildId === 'string' ? handshake.buildId : undefined);
     } catch (error) {
       return {
@@ -2343,6 +2361,7 @@ export async function rollbackHost(
     slotId?: string;
     verifyTimeoutMs?: number;
     suppressPreviousActive?: boolean;
+    force?: boolean;
     reason?: string;
     hooks?: UpdaterRuntimeHooks;
   } = {},
@@ -2387,6 +2406,45 @@ export async function rollbackHost(
     }
 
     const previousActiveSlotId = state.activeSlotId;
+    const discovery = readHostDiscoveryRaw(homeDir);
+    const port = resolveHostPortForHome(homeDir);
+    const migrated = isLauncherMigrated(homeDir);
+    const needsLiveSwitch = Boolean(
+      discovery && migrated && discovery.buildFingerprint !== targetSlot.fingerprint,
+    );
+
+    if (needsLiveSwitch && !options.force) {
+      try {
+        const idleRes = await authenticatedHostRequest(
+          homeDir,
+          port,
+          '/v1/updater/idle',
+          { method: 'GET', timeoutMs: 2500 },
+          hooks,
+        );
+        if (idleRes.ok) {
+          const idleBody = await idleRes.json().catch(() => undefined);
+          if (isRecord(idleBody) && idleBody.idle === false) {
+            const busyReasons = Array.isArray(idleBody.reasons)
+              ? idleBody.reasons.filter((item): item is string => typeof item === 'string')
+              : ['host_busy'];
+            return {
+              ok: false,
+              outcome: 'deferred_busy',
+              targetSlotId: targetSlot.slotId,
+              ...(previousActiveSlotId ? { previousActiveSlotId } : {}),
+              reason: busyReasons[0] ?? 'host_busy',
+              busyReasons: busyReasons.length ? busyReasons : ['host_busy'],
+              reconnected: false,
+              diagnostics: getRedactedHostUpdateDiagnostics(homeDir, state),
+            };
+          }
+        }
+      } catch {
+        // If the running host is hung or unreachable, allow rollback to proceed.
+      }
+    }
+
     const suppressedSlots = { ...state.suppressedSlots };
     delete suppressedSlots[targetSlot.slotId];
     const reason = sanitizeReason(options.reason) ?? 'manual_rollback';
@@ -2433,13 +2491,51 @@ export async function rollbackHost(
     syncCompatMetadataFromSlot(homeDir, targetSlot);
     writeHostUpdaterState(homeDir, nextState);
 
-    const discovery = readHostDiscoveryRaw(homeDir);
-    const port = resolveHostPortForHome(homeDir);
     let reconnected = false;
     let verified: HostRollbackResult['verified'];
-    if (discovery && isLauncherMigrated(homeDir)) {
+    if (discovery && migrated) {
       if (discovery.buildFingerprint !== targetSlot.fingerprint) {
-        await requestGracefulHandoffOrTerminate(homeDir, port, discovery.pid, true, hooks);
+        if (options.force) {
+          await requestGracefulHandoffOrTerminate(homeDir, port, discovery.pid, true, hooks);
+        } else {
+          const handoff = await requestGracefulHandoffOrTerminate(
+            homeDir,
+            port,
+            discovery.pid,
+            false,
+            hooks,
+          );
+          if (!handoff.accepted) {
+            if (handoff.busyReasons?.length) {
+              writeHostUpdaterState(homeDir, state);
+              if (previousActiveSlotId && state.slots[previousActiveSlotId]) {
+                syncCompatMetadataFromSlot(homeDir, state.slots[previousActiveSlotId]);
+              }
+              return {
+                ok: false,
+                outcome: 'deferred_busy',
+                targetSlotId: targetSlot.slotId,
+                ...(previousActiveSlotId ? { previousActiveSlotId } : {}),
+                reason: handoff.reason ?? handoff.busyReasons[0] ?? 'host_busy',
+                busyReasons: handoff.busyReasons,
+                reconnected: false,
+                diagnostics: getRedactedHostUpdateDiagnostics(homeDir, state),
+              };
+            }
+            if (discovery.pid && discovery.pid > 0 && discovery.pid !== process.pid) {
+              const killProcess =
+                hooks.killProcess ??
+                ((pid: number) => {
+                  try {
+                    process.kill(pid);
+                  } catch {
+                    // Process already exited.
+                  }
+                });
+              killProcess(discovery.pid);
+            }
+          }
+        }
       }
       const check = await verifyLiveHostCandidate(
         homeDir,
@@ -2454,6 +2550,17 @@ export async function rollbackHost(
         hooks,
       );
       reconnected = check.ok;
+      if (!check.ok) {
+        return {
+          ok: false,
+          outcome: 'rollback_unverified',
+          targetSlotId: targetSlot.slotId,
+          ...(previousActiveSlotId ? { previousActiveSlotId } : {}),
+          reason: sanitizeReason(check.reason) ?? 'reconnect_timeout',
+          reconnected: false,
+          diagnostics: getRedactedHostUpdateDiagnostics(homeDir, nextState),
+        };
+      }
       if (check.verified) {
         verified = {
           pid: check.verified.pid,

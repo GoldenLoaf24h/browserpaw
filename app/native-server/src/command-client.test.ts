@@ -1842,6 +1842,43 @@ describe('PR 1: CLI-Host protocol negotiation and status diagnostics', () => {
       ok: false,
       error: { code: 'protocol_incompatible', hint: 'Reload a compatible extension.' },
     });
+
+    stdout.length = 0;
+    statusBody = {
+      protocol: 1,
+      protocolRange: { min: 1, max: 1 },
+      capabilities: ['cli.run.v1'],
+      version: CURRENT_VERSION,
+      connected: true,
+      extension: {
+        manifestVersion: CURRENT_VERSION,
+        extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        buildId: 'paw-fallback-proto',
+        protocol: {
+          ok: true,
+          channel: 'native',
+          mode: 'legacy_fallback',
+          protocolVersion: 1,
+          capabilities: [],
+          degradedReasons: ['legacy_peer_without_negotiation'],
+        },
+      },
+    };
+    expect(await runCommands(['status', '--json'])).toBe(0);
+    const fallbackStatusReceipt = JSON.parse(stdout[0]!) as {
+      ok: boolean;
+      data: {
+        protocols?: { native?: Record<string, unknown> };
+        degradedReasons?: string[];
+      };
+    };
+    expect(fallbackStatusReceipt.ok).toBe(true);
+    expect(fallbackStatusReceipt.data.protocols?.native).toMatchObject({
+      ok: true,
+      mode: 'legacy_fallback',
+      protocolVersion: 1,
+    });
+    expect(fallbackStatusReceipt.data.degradedReasons).toContain('legacy_peer_without_negotiation');
   });
 
   it('uses Host /v1/route when cli.unified_route_summary.v1 is negotiated and falls back cleanly for legacy Hosts', async () => {
@@ -2111,6 +2148,33 @@ describe('PR 1: CLI-Host protocol negotiation and status diagnostics', () => {
     expect(JSON.parse(stdout.pop()!)).toMatchObject({
       ok: false,
       error: { code: 'no_previous_known_good_slot' },
+    });
+
+    // 5b. host rollback defers with host_busy while tasks are active, and --force bypasses the busy gate
+    expect(
+      await runCommands(['host', 'rollback', '--slot', staged.data.slot.slotId, '--json']),
+    ).toBe(1);
+    expect(JSON.parse(stdout.pop()!)).toMatchObject({
+      ok: false,
+      error: { code: 'host_busy' },
+      data: { outcome: 'deferred_busy', busyReasons: ['active_tasks'] },
+    });
+    expect(
+      await runCommands([
+        'host',
+        'rollback',
+        '--slot',
+        staged.data.slot.slotId,
+        '--force',
+        '--timeout',
+        '150',
+        '--json',
+      ]),
+    ).toBe(1);
+    expect(JSON.parse(stdout.pop()!)).toMatchObject({
+      ok: false,
+      error: { code: 'rollback_unverified' },
+      data: { outcome: 'rollback_unverified' },
     });
 
     // 6. host stage --check returns disabled when BROWSERPAW_NO_UPDATE_CHECK=1

@@ -725,4 +725,357 @@ describe('host-updater: side-by-side slots, launcher fallback, activation, and r
     // Suppress unused warning guard if jest is imported
     expect(jest).toBeDefined();
   });
+
+  it('uses extensionHandshakeIdentity extensionVersion and extensionBuildId when extension doctor fields are absent', async () => {
+    const distA = makeDistDir(sourcesDir, 'hs-slotA', '// handshake slot A\n');
+    const distB = makeDistDir(sourcesDir, 'hs-slotB', '// handshake slot B\n');
+    const distC = makeDistDir(sourcesDir, 'hs-slotC', '// handshake slot C\n');
+    const setupA = registerInstalledSlotFromSetup(homeDir, distA, CURRENT_VERSION, 'setup');
+    const slotA = setupA.activeSlot;
+    const slotB = stageHostCandidate(homeDir, distB, CURRENT_VERSION, {
+      source: 'local-dir',
+    }).slot!;
+
+    const port = 12306;
+    let liveHost = {
+      slot: slotA,
+      pid: 42001,
+      instanceId: 'inst-hs-1',
+      extensionVersion: '4.0.0',
+      extensionBuildId: 'paw-handshake-1',
+    };
+    const writeDiscovery = () => {
+      writeFileSync(
+        join(homeDir, 'host.json'),
+        JSON.stringify({
+          port,
+          pid: liveHost.pid,
+          instanceId: liveHost.instanceId,
+          version: liveHost.slot.version,
+          buildFingerprint: liveHost.slot.fingerprint,
+          hostSlotId: liveHost.slot.slotId,
+        }),
+      );
+    };
+    writeDiscovery();
+
+    let nextOnHandoff: (() => void) | undefined;
+    let clock = 2_000_000;
+    const hooks: UpdaterRuntimeHooks = {
+      now: () => clock,
+      sleep: async (ms: number) => {
+        clock += ms;
+      },
+      killProcess: () => {
+        if (nextOnHandoff) {
+          const callback = nextOnHandoff;
+          nextOnHandoff = undefined;
+          callback();
+        }
+      },
+      request: async (_reqPort, requestPath, options) => {
+        if (requestPath === '/ping') {
+          return jsonResponse(200, {
+            status: 'ok',
+            service: 'browserpaw-native-host',
+            version: liveHost.slot.version,
+            protocol: 1,
+            protocolRange: { min: 1, max: 1 },
+            capabilities: [
+              'cli.run.v1',
+              'cli.status.fresh.v1',
+              'cli.unified_route_summary.v1',
+              'cli.host_staged_update.v1',
+            ],
+            instanceId: liveHost.instanceId,
+            pid: liveHost.pid,
+            hostSlotId: liveHost.slot.slotId,
+          });
+        }
+        if (requestPath === '/v1/status?fresh=1') {
+          return jsonResponse(200, {
+            version: liveHost.slot.version,
+            buildFingerprint: liveHost.slot.fingerprint,
+            hostSlotId: liveHost.slot.slotId,
+            instanceId: liveHost.instanceId,
+            pid: liveHost.pid,
+            connected: true,
+            nativeProtocol: { ok: true, protocolVersion: 1 },
+            extension: { healthy: true },
+            extensionHandshakeIdentity: {
+              extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              extensionVersion: liveHost.extensionVersion,
+              extensionBuildId: liveHost.extensionBuildId,
+            },
+          });
+        }
+        if (requestPath === '/v1/updater/idle') {
+          return jsonResponse(200, { idle: true, reasons: [], details: {} });
+        }
+        if (requestPath === '/v1/updater/handoff' && options.method === 'POST') {
+          if (nextOnHandoff) {
+            const callback = nextOnHandoff;
+            nextOnHandoff = undefined;
+            callback();
+          }
+          return jsonResponse(202, { accepted: true, draining: true });
+        }
+        if (requestPath === '/v1/capabilities') {
+          return jsonResponse(200, {
+            pluginsMandatory: false,
+            hostBuildFingerprint: liveHost.slot.fingerprint,
+          });
+        }
+        if (requestPath === '/v1/run' && options.method === 'POST') {
+          return jsonResponse(200, { result: { isError: false, content: [] } });
+        }
+        return jsonResponse(404, { code: 'not_found' });
+      },
+    };
+
+    // 1. Incompatible extensionVersion on extensionHandshakeIdentity is rejected before handoff
+    const incompatible = await activateStagedHost(homeDir, {
+      waitIdleMs: 100,
+      verifyTimeoutMs: 500,
+      hooks,
+    });
+    expect(incompatible).toMatchObject({
+      ok: false,
+      outcome: 'ineligible',
+      reason: 'extension_incompatible',
+    });
+
+    // 2. Compatible extensionVersion and matching extensionBuildId commit cleanly
+    liveHost.extensionVersion = CURRENT_VERSION;
+    nextOnHandoff = () => {
+      liveHost = {
+        ...liveHost,
+        slot: slotB,
+        pid: 42002,
+        instanceId: 'inst-hs-2',
+      };
+      writeDiscovery();
+    };
+    const committed = await activateStagedHost(homeDir, {
+      waitIdleMs: 100,
+      verifyTimeoutMs: 500,
+      hooks,
+    });
+    expect(committed).toMatchObject({
+      ok: true,
+      outcome: 'committed',
+      activeSlotId: slotB.slotId,
+      verified: {
+        extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        extensionBuildId: 'paw-handshake-1',
+      },
+    });
+
+    // 3. Mismatched extensionBuildId post-switch triggers automatic rollback
+    const slotC = stageHostCandidate(homeDir, distC, CURRENT_VERSION, {
+      source: 'local-dir',
+    }).slot!;
+    nextOnHandoff = () => {
+      liveHost = {
+        ...liveHost,
+        slot: slotC,
+        pid: 42003,
+        instanceId: 'inst-hs-3',
+        extensionBuildId: 'paw-handshake-unexpected',
+      };
+      writeDiscovery();
+      nextOnHandoff = () => {
+        liveHost = {
+          ...liveHost,
+          slot: slotB,
+          pid: 42004,
+          instanceId: 'inst-hs-4',
+          extensionBuildId: 'paw-handshake-1',
+        };
+        writeDiscovery();
+      };
+    };
+    const mismatched = await activateStagedHost(homeDir, {
+      waitIdleMs: 100,
+      verifyTimeoutMs: 500,
+      hooks,
+    });
+    expect(mismatched).toMatchObject({
+      ok: false,
+      outcome: 'rolled_back',
+      activeSlotId: slotB.slotId,
+      reason: 'extension_build_changed',
+      rollbackVerified: true,
+    });
+  });
+
+  it('defers rollbackHost while busy unless force is set and fails when live reconnect verification does not succeed', async () => {
+    const distA = makeDistDir(sourcesDir, 'rb-slotA', '// rollback slot A\n');
+    const distB = makeDistDir(sourcesDir, 'rb-slotB', '// rollback slot B\n');
+    const setupA = registerInstalledSlotFromSetup(homeDir, distA, CURRENT_VERSION, 'setup');
+    const slotA = setupA.activeSlot;
+    const setupB = registerInstalledSlotFromSetup(homeDir, distB, CURRENT_VERSION, 'setup');
+    const slotB = setupB.activeSlot;
+
+    const port = 12306;
+    let liveHost = {
+      slot: slotB,
+      pid: 43001,
+      instanceId: 'inst-rb-1',
+      idle: false,
+      idleReasons: ['active_tasks'],
+      handoffStatus: 409,
+      handoffBody: { code: 'busy', reasons: ['active_tasks'] } as Record<string, unknown>,
+      httpListening: true,
+    };
+    const writeDiscovery = () => {
+      writeFileSync(
+        join(homeDir, 'host.json'),
+        JSON.stringify({
+          port,
+          pid: liveHost.pid,
+          instanceId: liveHost.instanceId,
+          version: liveHost.slot.version,
+          buildFingerprint: liveHost.slot.fingerprint,
+          hostSlotId: liveHost.slot.slotId,
+        }),
+      );
+    };
+    writeDiscovery();
+
+    let nextOnKill: (() => void) | undefined;
+    const killedPids: number[] = [];
+    let clock = 3_000_000;
+    const hooks: UpdaterRuntimeHooks = {
+      now: () => clock,
+      sleep: async (ms: number) => {
+        clock += ms;
+      },
+      killProcess: (pid: number) => {
+        killedPids.push(pid);
+        if (nextOnKill) {
+          const callback = nextOnKill;
+          nextOnKill = undefined;
+          callback();
+        }
+      },
+      request: async (_reqPort, requestPath, options) => {
+        if (!liveHost.httpListening) {
+          throw new Error('connect ECONNREFUSED 127.0.0.1');
+        }
+        if (requestPath === '/ping') {
+          return jsonResponse(200, {
+            status: 'ok',
+            service: 'browserpaw-native-host',
+            version: liveHost.slot.version,
+            protocol: 1,
+            protocolRange: { min: 1, max: 1 },
+            capabilities: [
+              'cli.run.v1',
+              'cli.status.fresh.v1',
+              'cli.unified_route_summary.v1',
+              'cli.host_staged_update.v1',
+            ],
+            instanceId: liveHost.instanceId,
+            pid: liveHost.pid,
+            hostSlotId: liveHost.slot.slotId,
+          });
+        }
+        if (requestPath === '/v1/status?fresh=1') {
+          return jsonResponse(200, {
+            version: liveHost.slot.version,
+            buildFingerprint: liveHost.slot.fingerprint,
+            hostSlotId: liveHost.slot.slotId,
+            instanceId: liveHost.instanceId,
+            pid: liveHost.pid,
+            connected: true,
+            nativeProtocol: { ok: true, protocolVersion: 1 },
+            extension: {
+              manifestVersion: CURRENT_VERSION,
+              extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              buildId: 'ext-build-rb',
+            },
+          });
+        }
+        if (requestPath === '/v1/updater/idle') {
+          return jsonResponse(200, {
+            idle: liveHost.idle,
+            reasons: liveHost.idleReasons,
+            details: {},
+          });
+        }
+        if (requestPath === '/v1/updater/handoff' && options.method === 'POST') {
+          return jsonResponse(liveHost.handoffStatus, liveHost.handoffBody);
+        }
+        if (requestPath === '/v1/capabilities') {
+          return jsonResponse(200, {
+            pluginsMandatory: false,
+            hostBuildFingerprint: liveHost.slot.fingerprint,
+          });
+        }
+        if (requestPath === '/v1/run' && options.method === 'POST') {
+          return jsonResponse(200, { result: { isError: false, content: [] } });
+        }
+        return jsonResponse(404, { code: 'not_found' });
+      },
+    };
+
+    // 1. Busy host defers rollbackHost without force and keeps state/process untouched
+    const busyResult = await rollbackHost(homeDir, { verifyTimeoutMs: 400, hooks });
+    expect(busyResult).toMatchObject({
+      ok: false,
+      outcome: 'deferred_busy',
+      targetSlotId: slotA.slotId,
+      busyReasons: ['active_tasks'],
+      reconnected: false,
+    });
+    expect(killedPids).toEqual([]);
+    expect(readHostUpdaterState(homeDir).activeSlotId).toBe(slotB.slotId);
+
+    // 2. Force rollback succeeds while busy, but reports rollback_unverified if reconnect never arrives
+    nextOnKill = () => {
+      liveHost.httpListening = false;
+    };
+    const unverified = await rollbackHost(homeDir, {
+      force: true,
+      verifyTimeoutMs: 400,
+      hooks,
+    });
+    expect(unverified).toMatchObject({
+      ok: false,
+      outcome: 'rollback_unverified',
+      targetSlotId: slotA.slotId,
+      reconnected: false,
+      reason: 'reconnect_timeout',
+    });
+    expect(killedPids).toEqual([43001]);
+    expect(readHostUpdaterState(homeDir).activeSlotId).toBe(slotA.slotId);
+
+    // 3. Force rollback verifies cleanly when rolled-back host reconnects
+    liveHost = {
+      ...liveHost,
+      slot: slotA,
+      pid: 43002,
+      instanceId: 'inst-rb-2',
+      httpListening: true,
+    };
+    writeDiscovery();
+    const verifiedRollback = await rollbackHost(homeDir, {
+      slotId: slotA.slotId,
+      force: true,
+      verifyTimeoutMs: 500,
+      hooks,
+    });
+    expect(verifiedRollback).toMatchObject({
+      ok: true,
+      outcome: 'rolled_back',
+      targetSlotId: slotA.slotId,
+      reconnected: true,
+      verified: {
+        pid: 43002,
+        buildFingerprint: slotA.fingerprint,
+        readOnlyTabsProbeOk: true,
+      },
+    });
+  });
 });
