@@ -1,7 +1,9 @@
 import {
   normalizeLearningHost,
   pluginMediaToolsFor,
+  resolveMarketplaceSourceLabel,
   type MarketplacePluginView,
+  type MarketplaceSourceLabel,
   type MediaDependencyTool,
 } from 'chrome-mcp-shared';
 
@@ -39,6 +41,75 @@ export function pluginSite(plugin: MarketplacePluginView) {
 }
 
 export type PluginSite = ReturnType<typeof pluginSite> & { plugins: MarketplacePluginView[] };
+
+export const SITE_SOURCE_LABEL_ORDER: readonly MarketplaceSourceLabel[] = [
+  'official',
+  'learned',
+  'custom',
+  'reviewed-third-party',
+  'imported-third-party',
+];
+
+export function pluginSourceLabel(plugin: MarketplacePluginView): MarketplaceSourceLabel {
+  if (plugin.trustTier === 'reviewed-third-party') return 'reviewed-third-party';
+  if (plugin.trustTier === 'imported-third-party') return 'imported-third-party';
+  if (
+    plugin.sourceLabel &&
+    SITE_SOURCE_LABEL_ORDER.includes(plugin.sourceLabel) &&
+    !(plugin.sourceLabel === 'official' && plugin.trustTier && plugin.trustTier !== 'official')
+  ) {
+    return plugin.sourceLabel;
+  }
+  return resolveMarketplaceSourceLabel(plugin);
+}
+
+export interface SiteBlockSummary {
+  totalCount: number;
+  installedCount: number;
+  activeCount: number;
+  sourceLabels: MarketplaceSourceLabel[];
+  hasLoginRequired: boolean;
+  hasProfileRequired: boolean;
+  mediaTools: MediaDependencyTool[];
+  researchCapableCount: number;
+  researchEnabledCount: number;
+}
+
+export function summarizeSiteBlock(site: PluginSite): SiteBlockSummary {
+  const labelSet = new Set<MarketplaceSourceLabel>();
+  const mediaSet = new Set<MediaDependencyTool>();
+  let installedCount = 0;
+  let activeCount = 0;
+  let hasLoginRequired = false;
+  let hasProfileRequired = false;
+  let researchCapableCount = 0;
+  let researchEnabledCount = 0;
+
+  for (const plugin of site.plugins) {
+    labelSet.add(pluginSourceLabel(plugin));
+    if (plugin.installed) installedCount += 1;
+    if (plugin.active) activeCount += 1;
+    if (plugin.loginRequired) hasLoginRequired = true;
+    if (plugin.profileRequired) hasProfileRequired = true;
+    if (plugin.researchCapable !== false && plugin.domains.length > 0) {
+      researchCapableCount += 1;
+    }
+    if (plugin.researchEnabled) researchEnabledCount += 1;
+    for (const tool of pluginMediaTools(plugin)) mediaSet.add(tool);
+  }
+
+  return {
+    totalCount: site.plugins.length,
+    installedCount,
+    activeCount,
+    sourceLabels: SITE_SOURCE_LABEL_ORDER.filter((label) => labelSet.has(label)),
+    hasLoginRequired,
+    hasProfileRequired,
+    mediaTools: [...mediaSet],
+    researchCapableCount,
+    researchEnabledCount,
+  };
+}
 
 export function groupPlugins(plugins: MarketplacePluginView[]): PluginSite[] {
   const groups = new Map<string, PluginSite>();

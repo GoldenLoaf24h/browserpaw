@@ -21,8 +21,13 @@ import type {
   MarketplaceImportPreviewPayload,
   MarketplaceMutationPayload,
   MarketplacePluginView,
+  MarketplaceSourceLabel,
   MarketplaceStatePayload,
   NativePreferences,
+  SearchCoreApiProvider,
+  SearchCoreConfigView,
+  SearchCoreProviderName,
+  SearchCoreResponse,
 } from 'chrome-mcp-shared';
 import { normalizeAgentSitePolicy } from '@/common/agent-policy';
 import { useConnectionStatus } from '@/common/connection-status';
@@ -30,11 +35,45 @@ import { callManagement } from '@/common/management-client';
 import { formatDuration } from '@/common/i18n';
 import type { SelectSwatch } from '../components/select-types';
 import { useOptionsI18n } from '../i18n';
-import { groupPlugins, pluginSite } from '../plugin-sites';
+import { groupPlugins, pluginSite, pluginSourceLabel } from '../plugin-sites';
 
 export type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics';
 export type MarketplaceView = 'discover' | 'installed';
-export type MarketplaceSourceFilter = 'all' | 'official' | 'third-party';
+export type MarketplaceSourceFilter = 'all' | 'official' | 'learned' | 'custom' | 'third-party';
+export type CombinedSearchIntent = 'auto' | 'research' | 'site' | 'url';
+
+export interface LocalManagementStatusView {
+  listenHost: string;
+  port: number | null;
+  manageUrl: string | null;
+  remoteTransportEnabled: false;
+  remoteTransportInterface: string;
+  tokenRequired: boolean;
+}
+
+export interface CombinedSearchOutput {
+  ok?: boolean;
+  selectedPath?: 'native_http' | 'search_core' | 'site_plugin' | 'browser_escalation';
+  durationMs?: number;
+  partial?: boolean;
+  cached?: boolean;
+  providersUsed?: string[];
+  pluginCapabilityUsed?: { pluginId: string; capability: string; domain: string; coverage: string };
+  results?: SearchCoreResponse['results'];
+  searchResult?: SearchCoreResponse;
+  url?: string;
+  title?: string;
+  content?: string;
+  coverage?: string;
+  error?: string;
+  recoveryCommand?: string;
+  escalation?: {
+    recommended: true;
+    reason: string;
+    code?: string;
+    suggestedCommand?: string;
+  };
+}
 
 type NavGroupId = 'insights' | 'control' | 'ecosystem';
 
@@ -139,6 +178,18 @@ function createOptionsCenter() {
 
   const insights = ref<InsightsPayload | null>(null);
   const insightsLoading = ref(true);
+  const searchCoreConfig = ref<SearchCoreConfigView | null>(null);
+  const searchCoreLoading = ref(false);
+  const searchCoreError = ref('');
+  const localManagementStatus = ref<LocalManagementStatusView | null>(null);
+  const combinedSearchQuery = ref('');
+  const combinedSearchIntent = ref<CombinedSearchIntent>('auto');
+  const combinedSearchSite = ref('');
+  const combinedSearchRunning = ref(false);
+  const combinedSearchCancelled = ref(false);
+  const combinedSearchError = ref('');
+  const combinedSearchResult = ref<CombinedSearchOutput | null>(null);
+  let combinedSearchSeq = 0;
   const marketplace = ref<MarketplaceStatePayload | null>(null);
   const marketplaceLoading = ref(false);
   const refreshingCatalog = ref(false);
@@ -173,7 +224,6 @@ function createOptionsCenter() {
       { value: 'video', label: t('video') },
       { value: 'community', label: t('community') },
       { value: 'research', label: t('research') },
-      { value: 'custom', label: t('pluginSourceCustom') },
     ],
   );
   const categoryCounts = computed<Record<string, number>>(() => {
@@ -194,10 +244,11 @@ function createOptionsCenter() {
 
   function matchesSourceFilter(plugin: MarketplacePluginView): boolean {
     if (sourceFilter.value === 'all') return true;
-    const tier =
-      plugin.trustTier ?? (plugin.category === 'custom' ? 'imported-third-party' : 'official');
-    if (sourceFilter.value === 'official') return tier === 'official';
-    return tier !== 'official';
+    const label: MarketplaceSourceLabel = pluginSourceLabel(plugin);
+    if (sourceFilter.value === 'official') return label === 'official';
+    if (sourceFilter.value === 'learned') return label === 'learned';
+    if (sourceFilter.value === 'custom') return label === 'custom';
+    return label === 'reviewed-third-party' || label === 'imported-third-party';
   }
 
   const installedPluginCount = computed(
@@ -774,10 +825,185 @@ function createOptionsCenter() {
   }
 
   function pluginSource(plugin: MarketplacePluginView): string {
-    if (plugin.sourceType === 'builtin') return t('pluginSourceBuiltin');
-    if (plugin.category === 'custom' || plugin.installSource === 'custom')
-      return t('pluginSourceCustom');
-    return t('pluginSourceMarketplace');
+    const label = pluginSourceLabel(plugin);
+    if (label === 'official') return t('sourceLabelOfficial');
+    if (label === 'learned') return t('sourceLabelLearned');
+    if (label === 'custom') return t('sourceLabelCustom');
+    if (label === 'reviewed-third-party') return t('sourceLabelReviewedThirdParty');
+    return t('sourceLabelImportedThirdParty');
+  }
+
+  async function loadSearchCoreConfig() {
+    searchCoreLoading.value = true;
+    searchCoreError.value = '';
+    const [configRes, statusRes] = await Promise.all([
+      callManagement<SearchCoreConfigView>('search_config_get'),
+      callManagement<LocalManagementStatusView>('local_management_status'),
+    ]);
+    if (configRes.ok && configRes.data) {
+      searchCoreConfig.value = configRes.data;
+    } else {
+      searchCoreError.value = responseError(configRes, t('settingSaveFailed'));
+    }
+    if (statusRes.ok && statusRes.data) {
+      localManagementStatus.value = statusRes.data;
+    }
+    searchCoreLoading.value = false;
+  }
+
+  async function toggleSearchProvider(provider: SearchCoreProviderName, enabled: boolean) {
+    searchCoreError.value = '';
+    const response = await callManagement<SearchCoreConfigView>('search_provider_set', {
+      provider,
+      enabled,
+    });
+    if (response.ok && response.data) {
+      searchCoreConfig.value = response.data;
+      notify(t('settingsSaved'));
+    } else {
+      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+    }
+  }
+
+  async function addSearchApiKey(
+    provider: SearchCoreApiProvider,
+    label: string,
+    secret: string,
+  ): Promise<boolean> {
+    searchCoreError.value = '';
+    const response = await callManagement<{ config: SearchCoreConfigView }>('search_key_add', {
+      provider,
+      label,
+      secret,
+    });
+    if (response.ok && response.data?.config) {
+      searchCoreConfig.value = response.data.config;
+      notify(t('searchHubKeyAdded'));
+      return true;
+    }
+    searchCoreError.value = responseError(response, t('settingSaveFailed'));
+    return false;
+  }
+
+  async function toggleSearchApiKey(keyId: string, enabled: boolean) {
+    searchCoreError.value = '';
+    const response = await callManagement<{ config: SearchCoreConfigView }>('search_key_toggle', {
+      id: keyId,
+      enabled,
+    });
+    if (response.ok && response.data?.config) {
+      searchCoreConfig.value = response.data.config;
+      notify(t('settingsSaved'));
+    } else {
+      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+    }
+  }
+
+  async function removeSearchApiKey(keyId: string) {
+    searchCoreError.value = '';
+    const response = await callManagement<{ config: SearchCoreConfigView }>('search_key_remove', {
+      id: keyId,
+    });
+    if (response.ok && response.data?.config) {
+      searchCoreConfig.value = response.data.config;
+      notify(t('searchHubKeyRemoved'));
+    } else {
+      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+    }
+  }
+
+  async function resetSearchProvider(provider: SearchCoreApiProvider) {
+    searchCoreError.value = '';
+    const response = await callManagement<{ config: SearchCoreConfigView }>(
+      'search_provider_reset',
+      { provider, confirm: true },
+    );
+    if (response.ok && response.data?.config) {
+      searchCoreConfig.value = response.data.config;
+      notify(t('settingsSaved'));
+    } else {
+      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+    }
+  }
+
+  async function setAutoAddResearchPlugins(enabled: boolean) {
+    searchCoreError.value = '';
+    const response = await callManagement<SearchCoreConfigView>('search_config_set', {
+      autoAddResearchPlugins: enabled,
+    });
+    if (response.ok && response.data) {
+      searchCoreConfig.value = response.data;
+      notify(t('settingsSaved'));
+    } else {
+      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+    }
+  }
+
+  async function toggleResearchPlugin(pluginId: string, enabled: boolean) {
+    searchCoreError.value = '';
+    const response = await callManagement<SearchCoreConfigView>('search_config_set', {
+      togglePluginId: pluginId,
+      togglePluginEnabled: enabled,
+    });
+    if (response.ok && response.data) {
+      searchCoreConfig.value = response.data;
+      if (marketplace.value) {
+        marketplace.value = {
+          ...marketplace.value,
+          plugins: marketplace.value.plugins.map((item) =>
+            item.id === pluginId ? { ...item, researchEnabled: enabled } : item,
+          ),
+        };
+      }
+      notify(t('settingsSaved'));
+    } else {
+      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+    }
+  }
+
+  async function runCombinedSearch() {
+    const query = combinedSearchQuery.value.trim();
+    if (!query) return;
+    const seq = ++combinedSearchSeq;
+    combinedSearchRunning.value = true;
+    combinedSearchCancelled.value = false;
+    combinedSearchError.value = '';
+
+    const intent = combinedSearchIntent.value;
+    const site = combinedSearchSite.value.trim() || undefined;
+    const isUrlLike = /^https?:\/\//i.test(query);
+    const useWebfetch = intent === 'url' || intent === 'site' || isUrlLike;
+
+    const response = useWebfetch
+      ? await callManagement<CombinedSearchOutput>('webfetch_execute', {
+          ...(isUrlLike ? { url: query } : { input: query }),
+          intent,
+          ...(site ? { site } : {}),
+          allowSearch: true,
+          limit: 6,
+        })
+      : await callManagement<CombinedSearchOutput>('search_execute', {
+          query,
+          intent,
+          ...(site ? { site } : {}),
+          limit: 6,
+        });
+
+    if (seq !== combinedSearchSeq) return;
+    combinedSearchRunning.value = false;
+    if (response.ok && response.data) {
+      combinedSearchResult.value = response.data;
+    } else {
+      combinedSearchResult.value = null;
+      combinedSearchError.value = responseError(response, t('searchHubNoResults'));
+    }
+  }
+
+  function cancelCombinedSearch() {
+    if (!combinedSearchRunning.value) return;
+    combinedSearchSeq += 1;
+    combinedSearchRunning.value = false;
+    combinedSearchCancelled.value = true;
   }
 
   function clearSearch() {
@@ -1073,7 +1299,7 @@ function createOptionsCenter() {
 
   onMounted(() => {
     chrome.storage.onChanged.addListener(handleStorageChange);
-    void Promise.all([loadInsights(), loadMarketplace(), readSettings()]);
+    void Promise.all([loadInsights(), loadMarketplace(), loadSearchCoreConfig(), readSettings()]);
     void maybeOpenWelcome();
     syncTabFromHash();
     window.addEventListener('hashchange', syncTabFromHash);
@@ -1115,6 +1341,17 @@ function createOptionsCenter() {
     commands,
     insights,
     insightsLoading,
+    searchCoreConfig,
+    searchCoreLoading,
+    searchCoreError,
+    localManagementStatus,
+    combinedSearchQuery,
+    combinedSearchIntent,
+    combinedSearchSite,
+    combinedSearchRunning,
+    combinedSearchCancelled,
+    combinedSearchError,
+    combinedSearchResult,
     marketplace,
     marketplaceLoading,
     refreshingCatalog,
@@ -1192,6 +1429,16 @@ function createOptionsCenter() {
     copyText,
     copyCliCommand,
     loadInsights,
+    loadSearchCoreConfig,
+    toggleSearchProvider,
+    addSearchApiKey,
+    toggleSearchApiKey,
+    removeSearchApiKey,
+    resetSearchProvider,
+    setAutoAddResearchPlugins,
+    toggleResearchPlugin,
+    runCombinedSearch,
+    cancelCombinedSearch,
     applyMarketplaceState,
     loadMarketplace,
     runPluginAction,

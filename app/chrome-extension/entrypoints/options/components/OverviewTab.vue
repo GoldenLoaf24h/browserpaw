@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import InsightCharts from './InsightCharts.vue';
+import SearchCorePanel from './SearchCorePanel.vue';
 import AnimatedNumber from './AnimatedNumber.vue';
 import { successRate } from '../chart-model';
 import { useOptionsCenterContext } from '../composables/useOptionsCenter';
@@ -78,6 +79,8 @@ const number = computed(() => new Intl.NumberFormat(language.value));
         <i-lucide-arrow-up-right class="kpi-link" aria-hidden="true" />
       </button>
     </section>
+
+    <SearchCorePanel />
 
     <InsightCharts :insights="insights" :loading="insightsLoading" />
 

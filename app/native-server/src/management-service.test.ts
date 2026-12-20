@@ -20,6 +20,7 @@ import {
 } from './preferences';
 import { DOM_EXTRACTION_OUTPUT_SCHEMA, createDomExtractionStep } from './skill-read-program';
 import { loadLearnedWorkflows, resolvePluginRoute, syncLearnedRouting } from './learned-recipes';
+import { InMemoryCredentialVault, searchCoreConfigPath } from './search-core';
 
 jest.mock('./scripts/browser-config', () => {
   const actual = jest.requireActual<typeof import('./scripts/browser-config')>(
@@ -1331,6 +1332,208 @@ describe('Native management backend', () => {
       expect(result.ok).toBe(true);
       const tools = (result.data as { tools: Array<{ tool: string; installed: boolean }> }).tools;
       expect(tools.map((item) => item.tool)).toEqual(['yt-dlp', 'ffmpeg', 'gallery-dl']);
+    });
+
+    it('manages Search Core settings, OS key profiles without leaking secrets, and opt-in auto-add', async () => {
+      const vault = new InMemoryCredentialVault();
+      const initial = await handleManagementOperation(
+        { action: 'search_config_get' },
+        { homeDir, vault },
+      );
+      expect(initial.ok).toBe(true);
+      expect(initial.data).toMatchObject({
+        autoAddResearchPlugins: false,
+        researchPluginIds: [],
+        localManagement: {
+          listenHost: '127.0.0.1',
+          remoteTransportEnabled: false,
+          remoteTransportInterface: 'reserved_v1',
+        },
+      });
+
+      const rawSecret = 'exa_live_secret_9876543210';
+      const added = await handleManagementOperation(
+        {
+          action: 'search_key_add',
+          params: { provider: 'exa', label: 'Primary Exa', secret: rawSecret },
+        },
+        { homeDir, vault },
+      );
+      expect(added.ok).toBe(true);
+      const serializedAdded = JSON.stringify(added);
+      expect(serializedAdded).not.toContain(rawSecret);
+      const keyId = (added.data as { key: { id: string; maskedHint: string } }).key.id;
+      expect((added.data as { key: { maskedHint: string } }).key.maskedHint).toBe('••••3210');
+      expect(fs.readFileSync(searchCoreConfigPath(homeDir), 'utf8')).not.toContain(rawSecret);
+
+      const toggled = await handleManagementOperation(
+        { action: 'search_key_toggle', params: { id: keyId, enabled: false } },
+        { homeDir, vault },
+      );
+      expect(toggled.ok).toBe(true);
+      expect(JSON.stringify(toggled)).not.toContain(rawSecret);
+      const exaAfterToggle = (
+        toggled.data as {
+          config: {
+            providers: Array<{
+              provider: string;
+              keys: Array<{ id: string; enabled: boolean; health: string }>;
+            }>;
+          };
+        }
+      ).config.providers.find((item) => item.provider === 'exa');
+      expect(exaAfterToggle?.keys.find((item) => item.id === keyId)).toMatchObject({
+        enabled: false,
+        health: 'disabled',
+      });
+
+      const resetDenied = await handleManagementOperation(
+        { action: 'search_provider_reset', params: { provider: 'exa' } },
+        { homeDir, vault },
+      );
+      expect(resetDenied).toMatchObject({ ok: false, code: 'confirmation_required' });
+
+      const resetAllowed = await handleManagementOperation(
+        { action: 'search_provider_reset', params: { provider: 'exa', confirm: true } },
+        { homeDir, vault },
+      );
+      expect(resetAllowed.ok).toBe(true);
+      expect((resetAllowed.data as { removedKeys: number }).removedKeys).toBe(1);
+
+      // autoAddResearchPlugins defaults OFF: installing a plugin must NOT add it automatically.
+      const skillJson = JSON.stringify(definitionFor('demo-research', 'Demo Research'));
+      fs.mkdirSync(bundledDir, { recursive: true });
+      fs.writeFileSync(path.join(bundledDir, 'demo-research.json'), skillJson);
+      const secondJson = JSON.stringify(definitionFor('demo-research-two', 'Demo Research Two'));
+      fs.writeFileSync(path.join(bundledDir, 'demo-research-two.json'), secondJson);
+      const localCatalog = writeCatalog(path.join(homeDir, 'catalog-search'), [
+        { id: 'demo-research', sha256: sha256(skillJson) },
+        { id: 'demo-research-two', sha256: sha256(secondJson) },
+      ]);
+
+      const firstInstall = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'demo-research' } },
+        { homeDir, catalogPath: localCatalog, bundledDir },
+      );
+      expect(firstInstall.ok).toBe(true);
+      expect(
+        (firstInstall.data as { plugin?: { researchEnabled?: boolean; sourceLabel?: string } })
+          .plugin,
+      ).toMatchObject({
+        sourceLabel: 'official',
+        researchEnabled: false,
+      });
+
+      // Explicit opt-in enables auto-add for subsequent installs.
+      const optedIn = await handleManagementOperation(
+        { action: 'search_config_set', params: { autoAddResearchPlugins: true } },
+        { homeDir },
+      );
+      expect(optedIn.ok).toBe(true);
+
+      const secondInstall = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'demo-research-two' } },
+        { homeDir, catalogPath: localCatalog, bundledDir },
+      );
+      expect(secondInstall.ok).toBe(true);
+      expect(
+        (secondInstall.data as { plugin?: { researchEnabled?: boolean } }).plugin?.researchEnabled,
+      ).toBe(true);
+
+      // Uninstalling cleans the researchPluginIds entry.
+      const uninstalled = await handleManagementOperation(
+        { action: 'marketplace_uninstall', params: { id: 'demo-research-two' } },
+        { homeDir, catalogPath: localCatalog, bundledDir },
+      );
+      expect(uninstalled.ok).toBe(true);
+      const afterUninstall = await handleManagementOperation(
+        { action: 'search_config_get' },
+        { homeDir },
+      );
+      expect(
+        (afterUninstall.data as { researchPluginIds: string[] }).researchPluginIds,
+      ).not.toContain('demo-research-two');
+    });
+
+    it('preserves distinct sourceLabel and import provenance for learned, custom, and imported third-party plugins', async () => {
+      // 1) Imported third-party plugin via marketplace_import (without inline sourceUrl)
+      const importedDef = definitionFor('third-party-imported', 'Third Party Imported');
+      importedDef.domains = ['x.com'];
+      importedDef.startUrl = 'https://x.com/?q={{query}}';
+      importedDef.source = { type: 'builtin', urls: ['https://x.com/'] };
+      const importedJson = JSON.stringify(importedDef);
+      const imported = await handleManagementOperation(
+        { action: 'marketplace_import', params: { jsonText: importedJson } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(imported.ok).toBe(true);
+      expect((imported.data as { plugin?: Record<string, unknown> }).plugin).toMatchObject({
+        id: 'third-party-imported',
+        sourceLabel: 'imported-third-party',
+        trustTier: 'imported-third-party',
+        sha256: sha256(importedJson),
+        category: 'social',
+      });
+
+      // 2) Locally learned agent skill (no import provenance)
+      const learnedDef = definitionFor('learned-x-helper', 'Learned X Helper');
+      learnedDef.domains = ['x.com'];
+      learnedDef.startUrl = 'https://x.com/?q={{query}}';
+      learnedDef.source = { type: 'agent', urls: ['https://x.com/explore'] };
+      fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+      fs.writeFileSync(
+        path.join(homeDir, 'skills', 'learned-x-helper.json'),
+        JSON.stringify({
+          id: 'learned-x-helper',
+          activeVersion: 1,
+          versions: [{ version: 1, status: 'active', definition: learnedDef }],
+        }),
+      );
+
+      // 3) Locally created custom recipe (no import provenance)
+      fs.mkdirSync(path.join(homeDir, 'recipes'), { recursive: true });
+      fs.writeFileSync(
+        path.join(homeDir, 'recipes', 'custom-x-recipe.json'),
+        JSON.stringify({
+          id: 'custom-x-recipe',
+          name: 'Custom X Recipe',
+          status: 'active',
+          domains: ['x.com'],
+          steps: [['open', 'https://x.com/explore']],
+        }),
+      );
+
+      const state = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(state.ok).toBe(true);
+      const plugins = (state.data as { plugins: Array<Record<string, unknown>> }).plugins;
+      expect(plugins.find((item) => item.id === 'third-party-imported')).toMatchObject({
+        sourceLabel: 'imported-third-party',
+        trustTier: 'imported-third-party',
+        category: 'social',
+      });
+      expect(plugins.find((item) => item.id === 'learned-x-helper')).toMatchObject({
+        sourceLabel: 'learned',
+        learnedId: 'learned-x-helper',
+        category: 'social',
+      });
+      expect(plugins.find((item) => item.id === 'custom-x-recipe')).toMatchObject({
+        sourceLabel: 'custom',
+        category: 'social',
+      });
+
+      // Uninstalling imported plugin clears its provenance entry
+      const removed = await handleManagementOperation(
+        { action: 'marketplace_uninstall', params: { id: 'third-party-imported' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(removed.ok).toBe(true);
+      const provenanceRaw = JSON.parse(
+        fs.readFileSync(path.join(homeDir, 'import-provenance.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      expect(provenanceRaw['third-party-imported']).toBeUndefined();
     });
   });
 });

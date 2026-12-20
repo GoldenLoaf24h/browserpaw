@@ -5,6 +5,7 @@ import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { Script } from 'node:vm';
 import { commandHelp, parseCommand } from 'chrome-mcp-shared';
 
 const directory = mkdtempSync(join(tmpdir(), 'browserpaw-command-test-'));
@@ -13,7 +14,7 @@ jest.mock('node:os', () => ({
   homedir: () => directory,
 }));
 
-import { Server, getBridgeToken } from './index';
+import { DEFAULT_LOCAL_ONLY_TRANSPORT, Server, getBridgeToken } from './index';
 import { TOKEN_DIR } from './token';
 import type { NativeMessagingHost } from '../native-messaging-host';
 import { dispatchCommand } from '../command-dispatch';
@@ -1374,5 +1375,173 @@ describe('CLI host transport', () => {
       else rmSync(tasksFile, { force: true });
       await isolatedServer.stop();
     }
+  });
+
+  it('FX-11: serves /manage with strict CSP and enforces loopback Host, Origin, token, and zero secret exposure', async () => {
+    const base = `http://127.0.0.1:${server.port}`;
+    const token = getBridgeToken();
+
+    const rawReq = (path: string, method: string, headers: Record<string, string>, body?: string) =>
+      new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>(
+        (resolveReq, rejectReq) => {
+          const req = http.request(
+            { host: '127.0.0.1', port: server.port, path, method, headers },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+              res.on('end', () =>
+                resolveReq({
+                  status: res.statusCode ?? 0,
+                  headers: res.headers,
+                  body: Buffer.concat(chunks).toString('utf8'),
+                }),
+              );
+            },
+          );
+          req.on('error', rejectReq);
+          if (body) req.write(body);
+          req.end();
+        },
+      );
+
+    // 1. Remote transport seam stays disabled and loopback-only.
+    expect(DEFAULT_LOCAL_ONLY_TRANSPORT.enabled).toBe(false);
+    expect(DEFAULT_LOCAL_ONLY_TRANSPORT.listenHost).toBe('127.0.0.1');
+    expect(DEFAULT_LOCAL_ONLY_TRANSPORT.describe()).toEqual({
+      listenHost: '127.0.0.1',
+      remoteTransportEnabled: false,
+      remoteTransportInterface: 'reserved_v1',
+    });
+    expect(DEFAULT_LOCAL_ONLY_TRANSPORT.authorizeRequest?.({} as http.IncomingMessage)).toEqual({
+      allowed: false,
+      reason: expect.any(String),
+    });
+
+    // 2. GET /manage renders HTML with strict nonce CSP and never leaks bridge token.
+    const manageOk = await rawReq('/manage', 'GET', {
+      host: `127.0.0.1:${server.port}`,
+      'sec-fetch-site': 'none',
+    });
+    expect(manageOk.status).toBe(200);
+    expect(String(manageOk.headers['content-type'])).toContain('text/html');
+    expect(manageOk.headers['x-frame-options']).toBe('DENY');
+    expect(String(manageOk.headers['cache-control'])).toContain('no-store');
+    const csp = String(manageOk.headers['content-security-policy'] ?? '');
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toMatch(/script-src 'nonce-[A-Za-z0-9+/=]+'/);
+    expect(csp).toMatch(/style-src 'nonce-[A-Za-z0-9+/=]+'/);
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(manageOk.body).toContain('BrowserPaw Local Management');
+    expect(manageOk.body).not.toContain(token);
+    const scriptMatch = manageOk.body.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    expect(() => new Script(scriptMatch![1])).not.toThrow();
+
+    // 3. Reject non-loopback Host, foreign Origin, and cross-site fetch on /manage.
+    expect((await rawReq('/manage', 'GET', { host: `localhost:${server.port}` })).status).toBe(403);
+    expect(
+      (
+        await rawReq('/manage', 'GET', {
+          host: `127.0.0.1:${server.port}`,
+          origin: 'https://evil.example',
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await rawReq('/manage', 'GET', {
+          host: `127.0.0.1:${server.port}`,
+          'sec-fetch-site': 'cross-site',
+        })
+      ).status,
+    ).toBe(403);
+
+    // 4. /v1/search, /v1/webfetch, /v1/management require token and reject foreign Origin.
+    for (const route of ['/v1/search', '/v1/webfetch', '/v1/management']) {
+      const noToken = await rawReq(
+        route,
+        'POST',
+        { host: `127.0.0.1:${server.port}`, 'content-type': 'application/json' },
+        JSON.stringify({ query: 'hello' }),
+      );
+      expect(noToken.status).toBe(401);
+
+      const foreignOrigin = await rawReq(
+        route,
+        'POST',
+        {
+          host: `127.0.0.1:${server.port}`,
+          origin: 'https://evil.example',
+          'x-browserpaw-token': token,
+          'content-type': 'application/json',
+        },
+        JSON.stringify({ query: 'hello' }),
+      );
+      expect(foreignOrigin.status).toBe(403);
+    }
+
+    // 5. Loopback and Chrome extension Origins succeed with valid token on /v1/management,
+    //    and invalid /v1/search or /v1/webfetch payloads return 400.
+    const loopbackStatus = await rawReq(
+      '/v1/management',
+      'POST',
+      {
+        host: `127.0.0.1:${server.port}`,
+        origin: `http://127.0.0.1:${server.port}`,
+        'x-browserpaw-token': token,
+        'content-type': 'application/json',
+      },
+      JSON.stringify({ action: 'local_management_status' }),
+    );
+    expect(loopbackStatus.status).toBe(200);
+    expect(JSON.parse(loopbackStatus.body)).toEqual({
+      ok: true,
+      data: {
+        listenHost: '127.0.0.1',
+        port: server.port,
+        manageUrl: `${base}/manage`,
+        remoteTransportEnabled: false,
+        remoteTransportInterface: 'reserved_v1',
+        tokenRequired: true,
+      },
+    });
+
+    const extStatus = await rawReq(
+      '/v1/management',
+      'POST',
+      {
+        host: `127.0.0.1:${server.port}`,
+        origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'x-browserpaw-token': token,
+        'content-type': 'application/json',
+      },
+      JSON.stringify({ action: 'search_config_get' }),
+    );
+    expect(extStatus.status).toBe(200);
+    const extConfig = JSON.parse(extStatus.body);
+    expect(extConfig.ok).toBe(true);
+    expect(extConfig.data.autoAddResearchPlugins).toBe(false);
+
+    const emptySearch = await fetch(`${base}/v1/search`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-browserpaw-token': token,
+        origin: `http://127.0.0.1:${server.port}`,
+      },
+      body: JSON.stringify({ query: '   ' }),
+    });
+    expect(emptySearch.status).toBe(400);
+
+    const emptyWebfetch = await fetch(`${base}/v1/webfetch`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-browserpaw-token': token,
+        origin: `http://127.0.0.1:${server.port}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(emptyWebfetch.status).toBe(400);
   });
 });

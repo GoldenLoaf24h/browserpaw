@@ -1,12 +1,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { GITHUB_REPO_URL, type MarketplacePluginView } from 'chrome-mcp-shared';
+import {
+  GITHUB_REPO_URL,
+  type MarketplacePluginView,
+  type MarketplaceSourceLabel,
+} from 'chrome-mcp-shared';
 import CategoryGlyph from './CategoryGlyph.vue';
 import SiteIcon from './SiteIcon.vue';
 import ViewStack from './ViewStack.vue';
 import AnimatedNumber from './AnimatedNumber.vue';
 import MediaDependency from './MediaDependency.vue';
-import { hasMediaExport, pluginMediaTools, type PluginSite } from '../plugin-sites';
+import {
+  hasMediaExport,
+  pluginMediaTools,
+  pluginSourceLabel,
+  summarizeSiteBlock,
+  type PluginSite,
+} from '../plugin-sites';
 import {
   useOptionsCenterContext,
   type MarketplaceSourceFilter,
@@ -56,6 +66,8 @@ const {
   togglePlugin,
   uninstallPlugin,
   pluginSource,
+  searchCoreConfig,
+  toggleResearchPlugin,
   copyText,
 } = useOptionsCenterContext();
 
@@ -89,6 +101,8 @@ const pluginDevDocsUrl = `${GITHUB_REPO_URL}/blob/main/docs/development/SITE_PLU
 const sourceFilters = computed<Array<{ value: MarketplaceSourceFilter; label: string }>>(() => [
   { value: 'all', label: t('marketplaceSourceAll') },
   { value: 'official', label: t('marketplaceSourceOfficial') },
+  { value: 'learned', label: t('marketplaceSourceLearned') },
+  { value: 'custom', label: t('marketplaceSourceCustom') },
   { value: 'third-party', label: t('marketplaceSourceThirdParty') },
 ]);
 
@@ -97,7 +111,7 @@ const showFeaturedStrip = computed(
     marketplaceView.value === 'discover' &&
     !searchQuery.value.trim() &&
     categoryFilter.value === 'all' &&
-    sourceFilter.value !== 'third-party' &&
+    (sourceFilter.value === 'all' || sourceFilter.value === 'official') &&
     featuredSites.value.length > 0,
 );
 
@@ -121,16 +135,27 @@ const sharedReader = computed(() => {
     : undefined;
 });
 
-function siteTrustBadge(site: PluginSite): { label: string; tone: string } {
-  const tiers = new Set(
-    site.plugins.map(
-      (plugin) =>
-        plugin.trustTier ?? (plugin.category === 'custom' ? 'imported-third-party' : 'official'),
-    ),
+function sourceBadgeFor(label: MarketplaceSourceLabel): { label: string; tone: string } {
+  if (label === 'official') return { label: t('sourceLabelOfficial'), tone: 'official' };
+  if (label === 'learned') return { label: t('sourceLabelLearned'), tone: 'learned' };
+  if (label === 'custom') return { label: t('sourceLabelCustom'), tone: 'custom' };
+  if (label === 'reviewed-third-party')
+    return { label: t('sourceLabelReviewedThirdParty'), tone: 'reviewed' };
+  return { label: t('sourceLabelImportedThirdParty'), tone: 'imported' };
+}
+
+function siteSourceBadges(site: PluginSite): Array<{ key: string; label: string; tone: string }> {
+  return summarizeSiteBlock(site).sourceLabels.map((key) => ({
+    key,
+    ...sourceBadgeFor(key),
+  }));
+}
+
+function isPluginInResearch(plugin: MarketplacePluginView): boolean {
+  return (
+    plugin.researchEnabled === true ||
+    (searchCoreConfig.value?.researchPluginIds ?? []).includes(plugin.id)
   );
-  if (tiers.has('official')) return { label: t('trustOfficial'), tone: 'official' };
-  if (tiers.has('reviewed-third-party')) return { label: t('trustReviewed'), tone: 'reviewed' };
-  return { label: t('trustImported'), tone: 'imported' };
 }
 
 function cancelAnimations() {
@@ -624,9 +649,16 @@ function handleImportFile(event: Event) {
                     <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
                     <small>{{ t('siteCapabilities', { count: site.plugins.length }) }}</small>
                   </div>
-                  <span class="trust-pill" :data-tone="siteTrustBadge(site).tone">{{
-                    siteTrustBadge(site).label
-                  }}</span>
+                  <span class="site-source-badges">
+                    <span
+                      v-for="badge in siteSourceBadges(site)"
+                      :key="badge.key"
+                      class="trust-pill"
+                      :data-tone="badge.tone"
+                    >
+                      {{ badge.label }}
+                    </span>
+                  </span>
                 </button>
               </article>
             </div>
@@ -775,20 +807,52 @@ function handleImportFile(event: Event) {
                   <span class="plugin-title-stack">
                     <span class="site-name-row">
                       <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
-                      <span class="trust-pill" :data-tone="siteTrustBadge(site).tone">{{
-                        siteTrustBadge(site).label
-                      }}</span>
+                      <span class="site-source-badges">
+                        <span
+                          v-for="badge in siteSourceBadges(site)"
+                          :key="badge.key"
+                          class="trust-pill"
+                          :data-tone="badge.tone"
+                        >
+                          {{ badge.label }}
+                        </span>
+                      </span>
                     </span>
-                    <span class="plugin-meta"
-                      >{{ t('siteCapabilities', { count: site.plugins.length }) }}
-                      <template v-if="site.plugins.some((item) => item.active)">
+                    <span class="plugin-meta">
+                      {{ t('siteCapabilities', { count: summarizeSiteBlock(site).totalCount }) }}
+                      <template v-if="summarizeSiteBlock(site).installedCount > 0">
                         ·
                         {{
-                          t('siteEnabled', {
-                            count: site.plugins.filter((item) => item.active).length,
+                          t('siteInstalledCount', {
+                            count: summarizeSiteBlock(site).installedCount,
                           })
                         }}
                       </template>
+                      <template v-if="summarizeSiteBlock(site).activeCount > 0">
+                        ·
+                        {{ t('siteEnabled', { count: summarizeSiteBlock(site).activeCount }) }}
+                      </template>
+                    </span>
+                    <span class="site-capability-tags">
+                      <span v-if="summarizeSiteBlock(site).hasLoginRequired" class="site-mini-tag">
+                        {{ t('siteLoginRequired') }}
+                      </span>
+                      <span v-if="summarizeSiteBlock(site).mediaTools.length" class="site-mini-tag">
+                        {{ summarizeSiteBlock(site).mediaTools.join(' · ') }}
+                      </span>
+                      <span
+                        v-if="summarizeSiteBlock(site).researchEnabledCount > 0"
+                        class="site-mini-tag accent"
+                      >
+                        {{
+                          t('siteResearchEnabled', {
+                            count: summarizeSiteBlock(site).researchEnabledCount,
+                          })
+                        }}
+                      </span>
+                    </span>
+                    <span v-if="site.plugins[0]" class="site-card-summary">
+                      {{ pluginDescription(site.plugins[0]) }}
                     </span>
                   </span>
                   <i-lucide-arrow-up-right class="site-open-icon" aria-hidden="true" />
@@ -871,7 +935,15 @@ function handleImportFile(event: Event) {
             />
             <section v-for="plugin in activeSite.plugins" :key="plugin.id" class="capability">
               <div class="setting-title-row">
-                <h3>{{ pluginDisplayName(plugin) }}</h3>
+                <div class="capability-title-group">
+                  <h3>{{ pluginDisplayName(plugin) }}</h3>
+                  <span
+                    class="trust-pill"
+                    :data-tone="sourceBadgeFor(pluginSourceLabel(plugin)).tone"
+                  >
+                    {{ sourceBadgeFor(pluginSourceLabel(plugin)).label }}
+                  </span>
+                </div>
                 <span
                   v-if="plugin.installed"
                   class="plugin-status"
@@ -884,7 +956,22 @@ function handleImportFile(event: Event) {
               <p class="muted-copy">{{ pluginDescription(plugin) }}</p>
               <div class="domain-pills">
                 <span v-for="domain in plugin.domains" :key="domain">{{ domain }}</span>
+                <span v-if="plugin.loginRequired">{{ t('siteLoginRequired') }}</span>
+                <span v-if="plugin.profileRequired">{{ t('siteProfileRequired') }}</span>
               </div>
+              <label
+                v-if="plugin.installed && plugin.researchCapable !== false"
+                class="capability-research-toggle"
+              >
+                <input
+                  type="checkbox"
+                  :checked="isPluginInResearch(plugin)"
+                  @change="
+                    toggleResearchPlugin(plugin.id, ($event.target as HTMLInputElement).checked)
+                  "
+                />
+                <span>{{ t('siteResearchCandidateToggle') }}</span>
+              </label>
               <MediaDependency
                 v-if="!sharedReader && hasMediaExport(plugin)"
                 :id="plugin.id"
@@ -1360,8 +1447,59 @@ function handleImportFile(event: Event) {
 .site-name-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
+}
+.site-source-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.site-capability-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.site-capability-tags:empty {
+  display: none;
+}
+.site-mini-tag {
+  padding: 1px 6px;
+  border-radius: var(--r-chip);
+  background: var(--surface-sunken);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: var(--weight-medium);
+}
+.site-mini-tag.accent {
+  background: var(--accent-tint);
+  color: var(--accent-text);
+}
+.site-card-summary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+.capability-title-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.capability-research-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  cursor: pointer;
 }
 .trust-pill {
   flex: none;
@@ -1375,6 +1513,14 @@ function handleImportFile(event: Event) {
 .trust-pill[data-tone='official'] {
   background: var(--accent-tint);
   color: var(--accent-text);
+}
+.trust-pill[data-tone='learned'] {
+  background: var(--violet-tint);
+  color: var(--violet);
+}
+.trust-pill[data-tone='custom'] {
+  background: var(--warning-tint);
+  color: var(--warning-text);
 }
 .trust-pill[data-tone='reviewed'] {
   background: var(--success-tint);

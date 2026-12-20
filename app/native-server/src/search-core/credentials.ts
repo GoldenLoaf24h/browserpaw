@@ -352,6 +352,9 @@ export function selectOrderedApiKeyCandidates(options: {
     const leftUsed = left.lastUsedAt ? Date.parse(left.lastUsedAt) : 0;
     const rightUsed = right.lastUsedAt ? Date.parse(right.lastUsedAt) : 0;
     if (leftUsed !== rightUsed) return leftUsed - rightUsed;
+    const leftCreated = left.createdAt ? Date.parse(left.createdAt) : 0;
+    const rightCreated = right.createdAt ? Date.parse(right.createdAt) : 0;
+    if (leftCreated !== rightCreated) return leftCreated - rightCreated;
     return left.id.localeCompare(right.id);
   });
 

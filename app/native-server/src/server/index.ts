@@ -14,8 +14,10 @@ import {
   summarizeNegotiation,
   CURRENT_VERSION,
   TOOL_NAMES,
+  isSearchCoreProviderName,
   type ParsedCommand,
   type ManagementRequestPayload,
+  type SearchCoreRequest,
 } from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
 import {
@@ -45,8 +47,21 @@ import {
   resolveHostBundlePathFromEnv,
   type HostIdleSnapshot,
 } from '../host-updater';
+import {
+  runSearchCore,
+  runWebfetchCapability,
+  type WebfetchCapabilityRequest,
+} from '../search-core';
+import { renderLocalManagementPage } from './local-management';
+import { DEFAULT_LOCAL_ONLY_TRANSPORT, type RemoteAccessTransportHook } from './remote-transport';
 
 export { getBridgeToken, isValidBridgeToken } from './token';
+export {
+  DEFAULT_LOCAL_ONLY_TRANSPORT,
+  createLocalOnlyTransportHook,
+  type RemoteAccessTransportHook,
+} from './remote-transport';
+export { buildLocalManagementCsp, renderLocalManagementPage } from './local-management';
 
 class CommandLockError extends Error {
   constructor(
@@ -63,6 +78,156 @@ const EXTENSION_STATUS_TTL_MS = 2000;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const BODY_READ_TIMEOUT_MS = 15_000;
 const CONFIRMATION_WINDOW_MS = 30_000;
+const EXTENSION_ORIGIN_PATTERN = /^(?:chrome-extension|extension):\/\/[a-p]{32}$/;
+const ORIGIN_AWARE_API_PATHS = new Set([
+  '/v1/search',
+  '/v1/webfetch',
+  '/v1/management',
+  '/v1/status',
+  '/v1/capabilities',
+]);
+
+function allowedLoopbackOriginsFor(port: number): string[] {
+  return port === 80 ? ['http://127.0.0.1', 'http://127.0.0.1:80'] : [`http://127.0.0.1:${port}`];
+}
+
+function isAllowedApiOrigin(origin: string, port: number): boolean {
+  return allowedLoopbackOriginsFor(port).includes(origin) || EXTENSION_ORIGIN_PATTERN.test(origin);
+}
+
+function parseSearchRequestBody(body: Record<string, unknown>): SearchCoreRequest {
+  const query = typeof body.query === 'string' ? body.query.trim() : '';
+  if (!query) throw new CommandError('Search query is required.');
+  const request: SearchCoreRequest = { query };
+  if (
+    body.intent === 'auto' ||
+    body.intent === 'research' ||
+    body.intent === 'site' ||
+    body.intent === 'url' ||
+    body.intent === 'download'
+  ) {
+    request.intent = body.intent;
+  }
+  if (typeof body.site === 'string' && body.site.trim()) request.site = body.site.trim();
+  if (typeof body.lang === 'string' && body.lang.trim()) request.lang = body.lang.trim();
+  if (
+    body.time === 'day' ||
+    body.time === 'week' ||
+    body.time === 'month' ||
+    body.time === 'year'
+  ) {
+    request.time = body.time;
+  }
+  if (typeof body.limit === 'number' && Number.isFinite(body.limit)) request.limit = body.limit;
+  if (typeof body.fetchCount === 'number' && Number.isFinite(body.fetchCount)) {
+    request.fetchCount = body.fetchCount;
+  }
+  if (typeof body.fetchChars === 'number' && Number.isFinite(body.fetchChars)) {
+    request.fetchChars = body.fetchChars;
+  }
+  if (body.format === 'markdown' || body.format === 'text') request.format = body.format;
+  if (
+    body.sourcePolicy === 'auto' ||
+    body.sourcePolicy === 'keyless_only' ||
+    body.sourcePolicy === 'api_only' ||
+    body.sourcePolicy === 'all_enabled' ||
+    body.sourcePolicy === 'plugin_only'
+  ) {
+    request.sourcePolicy = body.sourcePolicy;
+  }
+  if (body.provider === 'auto' || isSearchCoreProviderName(body.provider)) {
+    request.provider = body.provider;
+  }
+  if (Array.isArray(body.providers)) {
+    const providers = body.providers.filter(isSearchCoreProviderName);
+    if (providers.length) request.providers = providers;
+  }
+  if (typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)) {
+    request.timeoutMs = body.timeoutMs;
+  }
+  if (
+    body.browserEscalationPolicy === 'auto' ||
+    body.browserEscalationPolicy === 'never' ||
+    body.browserEscalationPolicy === 'prefer_browser'
+  ) {
+    request.browserEscalationPolicy = body.browserEscalationPolicy;
+  }
+  if (
+    body.pluginCandidatePolicy === 'auto' ||
+    body.pluginCandidatePolicy === 'enabled_only' ||
+    body.pluginCandidatePolicy === 'disabled'
+  ) {
+    request.pluginCandidatePolicy = body.pluginCandidatePolicy;
+  }
+  if (typeof body.noThrottle === 'boolean') request.noThrottle = body.noThrottle;
+  if (typeof body.noMemory === 'boolean') request.noMemory = body.noMemory;
+  return request;
+}
+
+function parseWebfetchRequestBody(body: Record<string, unknown>): WebfetchCapabilityRequest {
+  const url = typeof body.url === 'string' ? body.url.trim() : '';
+  const input = typeof body.input === 'string' ? body.input.trim() : '';
+  const pluginId = typeof body.pluginId === 'string' ? body.pluginId.trim() : '';
+  if (!url && !input && !pluginId) {
+    throw new CommandError('Webfetch url, input, or pluginId is required.');
+  }
+  const request: WebfetchCapabilityRequest = {
+    ...(url ? { url } : {}),
+    ...(input ? { input } : {}),
+    ...(pluginId ? { pluginId } : {}),
+  };
+  if (
+    body.intent === 'auto' ||
+    body.intent === 'research' ||
+    body.intent === 'site' ||
+    body.intent === 'url' ||
+    body.intent === 'download'
+  ) {
+    request.intent = body.intent;
+  }
+  if (typeof body.site === 'string' && body.site.trim()) request.site = body.site.trim();
+  if (body.format === 'markdown' || body.format === 'text') request.format = body.format;
+  if (typeof body.maxChars === 'number' && Number.isFinite(body.maxChars)) {
+    request.maxChars = body.maxChars;
+  }
+  if (typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)) {
+    request.timeoutMs = body.timeoutMs;
+  }
+  if (typeof body.limit === 'number' && Number.isFinite(body.limit)) request.limit = body.limit;
+  if (typeof body.raw === 'boolean') request.raw = body.raw;
+  if (typeof body.noThrottle === 'boolean') request.noThrottle = body.noThrottle;
+  if (typeof body.noMemory === 'boolean') request.noMemory = body.noMemory;
+  if (typeof body.allowSearch === 'boolean') request.allowSearch = body.allowSearch;
+  if (typeof body.allowPlugin === 'boolean') request.allowPlugin = body.allowPlugin;
+  if (
+    body.pluginInputs &&
+    typeof body.pluginInputs === 'object' &&
+    !Array.isArray(body.pluginInputs)
+  ) {
+    request.pluginInputs = body.pluginInputs as Record<string, unknown>;
+  }
+  if (Array.isArray(body.providers)) {
+    const providers = body.providers.filter(isSearchCoreProviderName);
+    if (providers.length) request.providers = providers;
+  }
+  if (
+    body.sourcePolicy === 'auto' ||
+    body.sourcePolicy === 'keyless_only' ||
+    body.sourcePolicy === 'api_only' ||
+    body.sourcePolicy === 'all_enabled' ||
+    body.sourcePolicy === 'plugin_only'
+  ) {
+    request.sourcePolicy = body.sourcePolicy;
+  }
+  if (
+    body.browserEscalationPolicy === 'auto' ||
+    body.browserEscalationPolicy === 'never' ||
+    body.browserEscalationPolicy === 'prefer_browser'
+  ) {
+    request.browserEscalationPolicy = body.browserEscalationPolicy;
+  }
+  return request;
+}
 
 function readRuntimeLauncherInfo(): {
   hostSlotId?: string;
@@ -181,6 +346,7 @@ export class Server {
   private handoffExitHandler?: () => Promise<void> | void;
   private buildFingerprint?: string;
   private extensionStatus?: ExtensionStatusProbe;
+  private readonly remoteTransport: RemoteAccessTransportHook = DEFAULT_LOCAL_ONLY_TRANSPORT;
   private readonly requests = new Map<string, RequestState>();
   private readonly context = new Set<string>();
   private readonly discoveryPath = join(TOKEN_DIR, 'host.json');
@@ -650,10 +816,51 @@ export class Server {
 
   private async dispatch(request: IncomingMessage, reply: ServerResponse) {
     const host = request.headers.host;
-    const port = this.port;
-    const allowedHosts = port === 80 ? ['127.0.0.1', '127.0.0.1:80'] : [`127.0.0.1:${port}`];
-    if (!host || !allowedHosts.includes(host) || request.headers.origin)
+    const port = this.port ?? 0;
+    const pathname = (() => {
+      try {
+        return new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
+      } catch {
+        return request.url ?? '/';
+      }
+    })();
+    const allowedHosts =
+      port === 80 ? ['127.0.0.1', '127.0.0.1:80'] : port > 0 ? [`127.0.0.1:${port}`] : [];
+    if (!host || !allowedHosts.includes(host))
       return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
+    const originHeader = request.headers.origin;
+    if (originHeader !== undefined) {
+      const origin = Array.isArray(originHeader) ? '' : originHeader;
+      const isManagePath = pathname === '/manage' || pathname === '/manage/';
+      const originAllowed = isManagePath
+        ? allowedLoopbackOriginsFor(port).includes(origin)
+        : ORIGIN_AWARE_API_PATHS.has(pathname) && isAllowedApiOrigin(origin, port);
+      if (!originAllowed) {
+        return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
+      }
+    }
+    if (request.method === 'GET' && (pathname === '/manage' || pathname === '/manage/')) {
+      const fetchSite = request.headers['sec-fetch-site'];
+      if (
+        fetchSite !== undefined &&
+        (Array.isArray(fetchSite) || !['none', 'same-origin', 'same-site'].includes(fetchSite))
+      ) {
+        return send(reply, 403, {
+          code: 'forbidden',
+          message: 'Local management page is restricted to loopback navigation.',
+        });
+      }
+      const rendered = renderLocalManagementPage({
+        port,
+        version: CURRENT_VERSION,
+        boundary: this.remoteTransport.describe(),
+      });
+      if (!reply.destroyed && !reply.writableEnded) {
+        reply.writeHead(200, rendered.headers);
+        reply.end(rendered.html);
+      }
+      return;
+    }
     if (request.method === 'GET' && request.url === '/ping') {
       const fetchSite = request.headers['sec-fetch-site'];
       if (fetchSite !== undefined && (Array.isArray(fetchSite) || fetchSite !== 'none'))
@@ -793,9 +1000,41 @@ export class Server {
           action: body.action as ManagementRequestPayload['action'],
           ...(body.params === undefined ? {} : { params: body.params as Record<string, unknown> }),
         },
-        { host: this.host },
+        { host: this.host, server: this },
       );
       return send(reply, 200, result);
+    }
+    if (request.url === '/v1/search') {
+      const body = await readJsonBody(request);
+      const searchRequest = parseSearchRequestBody(body);
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      request.once('aborted', onAbort);
+      reply.once('close', () => {
+        if (!reply.writableEnded) controller.abort();
+      });
+      try {
+        const result = await runSearchCore(searchRequest, controller.signal);
+        return send(reply, 200, result);
+      } finally {
+        request.removeListener('aborted', onAbort);
+      }
+    }
+    if (request.url === '/v1/webfetch') {
+      const body = await readJsonBody(request);
+      const webfetchRequest = parseWebfetchRequestBody(body);
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      request.once('aborted', onAbort);
+      reply.once('close', () => {
+        if (!reply.writableEnded) controller.abort();
+      });
+      try {
+        const result = await runWebfetchCapability(webfetchRequest, controller.signal);
+        return send(reply, 200, result);
+      } finally {
+        request.removeListener('aborted', onAbort);
+      }
     }
     if (request.url === '/v1/restart') {
       if (this.restarting)

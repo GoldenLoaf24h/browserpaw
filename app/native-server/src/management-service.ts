@@ -12,8 +12,11 @@ import {
   GITHUB_REPO_OWNER,
   NativeMessageType,
   TOOL_NAMES,
+  isSearchCoreApiProvider,
+  isSearchCoreProviderName,
   normalizeLearningHost,
   pluginMediaToolsFor,
+  resolveMarketplaceSourceLabel,
   summarizeNegotiation,
   type BackupImportResult,
   type BackupPreviewPayload,
@@ -27,6 +30,7 @@ import {
   type MarketplaceImportPreviewPayload,
   type MarketplaceMutationPayload,
   type MarketplacePluginView,
+  type MarketplaceSourceLabel,
   type MarketplaceStatePayload,
   type MarketplaceTrustTier,
   type ManagementRequestPayload,
@@ -36,6 +40,7 @@ import {
   type MediaToolStatusItem,
   type MediaToolsStatusPayload,
   type NativePreferences,
+  type SearchCoreRequest,
   type SiteIconFetchPayload,
 } from 'chrome-mcp-shared';
 import type { Server } from './server';
@@ -74,6 +79,23 @@ import {
   writeNativePreferences,
 } from './preferences';
 import { buildUnifiedCapabilitySummary } from './host-presentation';
+import {
+  LOCAL_MANAGEMENT_BOUNDARY,
+  addApiKeyProfile,
+  defaultProviderSettings,
+  getSearchCoreConfigView,
+  loadSearchCoreConfig,
+  removeApiKeyProfile,
+  removeProviderKeyProfiles,
+  runSearchCore,
+  runWebfetchCapability,
+  toggleApiKeyProfile,
+  toggleResearchPluginCandidate,
+  updateSearchCoreSettings,
+  updateSearchProviderSettings,
+  type OsCredentialVault,
+  type WebfetchCapabilityRequest,
+} from './search-core';
 
 const MAX_SKILL_BYTES = 256 * 1024;
 const MAX_RECIPE_BYTES = 256 * 1024;
@@ -105,6 +127,69 @@ const FEATURED_PLUGIN_IDS = new Set([
   'zhihu-question-read',
   'xiaohongshu-visible-search',
 ]);
+const LOGIN_REQUIRED_PREFIXES = ['xiaohongshu-', 'x-', 'zhihu-'];
+const PROFILE_REQUIRED_PREFIXES = ['xiaohongshu-'];
+
+function inferCategoryFromDomains(domains: readonly string[]): MarketplaceCategory {
+  const normalized = domains
+    .map((domain) => normalizeLearningHost(domain)?.replace(/^www\./, ''))
+    .filter((domain): domain is string => Boolean(domain));
+  for (const host of normalized) {
+    if (
+      host === 'x.com' ||
+      host.endsWith('.x.com') ||
+      host === 'twitter.com' ||
+      host.endsWith('.twitter.com') ||
+      host === 'xiaohongshu.com' ||
+      host.endsWith('.xiaohongshu.com') ||
+      host === 'xhslink.com' ||
+      host === 'zhihu.com' ||
+      host.endsWith('.zhihu.com')
+    ) {
+      return 'social';
+    }
+    if (
+      host === 'github.com' ||
+      host.endsWith('.github.com') ||
+      host === 'npmjs.com' ||
+      host === 'npmjs.org'
+    ) {
+      return 'code';
+    }
+    if (
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'youtu.be' ||
+      host === 'bilibili.com' ||
+      host.endsWith('.bilibili.com')
+    ) {
+      return 'video';
+    }
+    if (
+      host === 'reddit.com' ||
+      host.endsWith('.reddit.com') ||
+      host === 'v2ex.com' ||
+      host.endsWith('.v2ex.com') ||
+      host === 'douban.com' ||
+      host.endsWith('.douban.com') ||
+      host === 'news.ycombinator.com'
+    ) {
+      return 'community';
+    }
+    if (host === 'arxiv.org' || host.endsWith('.arxiv.org') || host === 'developer.mozilla.org') {
+      return 'research';
+    }
+  }
+  return 'custom';
+}
+
+function pluginRequiresLogin(id: string): boolean {
+  return LOGIN_REQUIRED_PREFIXES.some((prefix) => id.startsWith(prefix));
+}
+
+function pluginRequiresProfile(id: string): boolean {
+  return PROFILE_REQUIRED_PREFIXES.some((prefix) => id.startsWith(prefix));
+}
 const CATALOG_CATEGORIES = new Set<MarketplaceCategory>([
   'social',
   'code',
@@ -510,9 +595,24 @@ function pluginView(
   entry: ExtendedCatalogEntry,
   state: InstalledState,
   defaultTrustTier: MarketplaceTrustTier = 'official',
+  researchPluginIds: ReadonlySet<string> = new Set(),
 ): MarketplacePluginView {
   const trustTier = entry.trustTier ?? defaultTrustTier;
   const mediaTools = pluginMediaToolsFor(entry.id, entry.category);
+  const sourceType = state.sourceType ?? 'builtin';
+  const sourceLabel: MarketplaceSourceLabel = resolveMarketplaceSourceLabel({
+    sourceType,
+    trustTier,
+    category: entry.category,
+  });
+  const researchCapable = entry.domains.length > 0;
+  const verificationState: MarketplacePluginView['verificationState'] = state.active
+    ? 'verified'
+    : state.disabled
+      ? 'candidate'
+      : trustTier === 'official'
+        ? 'verified'
+        : 'unverified';
   return {
     id: entry.id,
     name: entry.name,
@@ -527,19 +627,75 @@ function pluginView(
     installed: state.installed,
     active: state.active,
     disabled: state.disabled,
-    sourceType: state.sourceType ?? 'builtin',
+    sourceType,
     trustTier,
+    sourceLabel,
     author: entry.author ?? (trustTier === 'official' ? 'BrowserPaw' : undefined),
     ...(entry.sourceUrl ? { sourceUrl: entry.sourceUrl } : {}),
     featured: entry.featured === true || FEATURED_PLUGIN_IDS.has(entry.id),
     ...(mediaTools.length ? { mediaTools } : {}),
+    researchCapable,
+    researchEnabled: researchPluginIds.has(entry.id),
+    loginRequired: pluginRequiresLogin(entry.id),
+    profileRequired: pluginRequiresProfile(entry.id),
+    verificationState,
   };
+}
+
+interface ImportProvenanceEntry {
+  sha256: string;
+  importedAt: string;
+  sourceUrl?: string;
+  author?: string;
+}
+
+function importProvenancePath(homeDir: string): string {
+  return path.join(homeDir, 'import-provenance.json');
+}
+
+function readImportProvenanceMap(homeDir: string): Record<string, ImportProvenanceEntry> {
+  const raw = readJsonRegular(importProvenancePath(homeDir), MAX_SKILL_BYTES);
+  if (!isRecord(raw)) return {};
+  const out: Record<string, ImportProvenanceEntry> = {};
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!SKILL_ID_PATTERN.test(id) || !isRecord(entry) || typeof entry.sha256 !== 'string') {
+      continue;
+    }
+    out[id] = {
+      sha256: entry.sha256,
+      importedAt: typeof entry.importedAt === 'string' ? entry.importedAt : '',
+      ...(typeof entry.sourceUrl === 'string' && entry.sourceUrl.trim()
+        ? { sourceUrl: entry.sourceUrl.trim() }
+        : {}),
+      ...(typeof entry.author === 'string' && entry.author.trim()
+        ? { author: entry.author.trim() }
+        : {}),
+    };
+  }
+  return out;
+}
+
+function recordImportProvenance(homeDir: string, id: string, entry: ImportProvenanceEntry): void {
+  const map = readImportProvenanceMap(homeDir);
+  map[id] = entry;
+  ensureDirectory(homeDir);
+  atomicWrite(importProvenancePath(homeDir), `${JSON.stringify(map, null, 2)}\n`);
+}
+
+function removeImportProvenance(homeDir: string, id: string): void {
+  const file = importProvenancePath(homeDir);
+  const map = readImportProvenanceMap(homeDir);
+  if (!Object.prototype.hasOwnProperty.call(map, id)) return;
+  delete map[id];
+  atomicWrite(file, `${JSON.stringify(map, null, 2)}\n`);
 }
 
 function customPluginView(
   homeDir: string,
   id: string,
   state: InstalledState,
+  researchPluginIds: ReadonlySet<string> = new Set(),
+  provenance?: ImportProvenanceEntry,
 ): MarketplacePluginView {
   const record = readSkillRecord(homeDir, id);
   const chosen = record
@@ -563,12 +719,32 @@ function customPluginView(
   const name =
     state.name ?? (isRecord(recipe) && typeof recipe.name === 'string' ? recipe.name : id);
   const author =
+    provenance?.author ??
     (def && typeof def.author === 'string' ? def.author : undefined) ??
     (isRecord(recipe) && typeof recipe.author === 'string' ? recipe.author : undefined);
   const sourceUrl =
+    provenance?.sourceUrl ??
     (def && typeof def.sourceUrl === 'string' ? def.sourceUrl : undefined) ??
     (isRecord(recipe) && typeof recipe.sourceUrl === 'string' ? recipe.sourceUrl : undefined);
   const mediaTools = pluginMediaToolsFor(id);
+  const resolvedDomains = state.sourceType === 'recipe' ? recipeDomains : domains;
+  const sourceType = state.sourceType ?? 'agent';
+  const isImportedThirdParty = Boolean(provenance || sourceUrl);
+  const isLearned = !isImportedThirdParty && sourceType === 'agent';
+  const sourceLabel: MarketplaceSourceLabel = isImportedThirdParty
+    ? 'imported-third-party'
+    : isLearned
+      ? 'learned'
+      : 'custom';
+  const trustTier: MarketplaceTrustTier | undefined = isImportedThirdParty
+    ? 'imported-third-party'
+    : undefined;
+  const category = inferCategoryFromDomains(resolvedDomains);
+  const verificationState: MarketplacePluginView['verificationState'] = state.active
+    ? 'verified'
+    : state.disabled
+      ? 'candidate'
+      : 'unverified';
   return {
     id,
     name,
@@ -577,21 +753,30 @@ function customPluginView(
       (def && typeof def.description === 'string' ? def.description : undefined) ??
       (isRecord(recipe) && typeof recipe.description === 'string' ? recipe.description : ''),
     descriptionZh: '',
-    category: 'custom',
-    iconKey: 'cat-custom',
-    domains: state.sourceType === 'recipe' ? recipeDomains : domains,
+    category,
+    iconKey: category === 'custom' ? 'cat-custom' : `cat-${category}`,
+    domains: resolvedDomains,
     version:
       (def && typeof def.version === 'string' ? def.version : undefined) ??
       (isRecord(recipe) && typeof recipe.version === 'string' ? recipe.version : undefined) ??
       'custom',
+    ...(provenance?.sha256 ? { sha256: provenance.sha256 } : {}),
     installed: state.installed,
     active: state.active,
     disabled: state.disabled,
-    sourceType: state.sourceType ?? 'agent',
-    trustTier: 'imported-third-party',
+    sourceType,
+    ...(isImportedThirdParty ? {} : { installSource: 'custom' as const }),
+    ...(trustTier ? { trustTier } : {}),
+    sourceLabel,
     ...(author ? { author } : {}),
     ...(sourceUrl ? { sourceUrl } : {}),
     ...(mediaTools.length ? { mediaTools } : {}),
+    researchCapable: resolvedDomains.length > 0,
+    researchEnabled: researchPluginIds.has(id),
+    loginRequired: pluginRequiresLogin(id),
+    profileRequired: pluginRequiresProfile(id),
+    verificationState,
+    ...(isLearned ? { learnedId: id } : {}),
   };
 }
 
@@ -602,29 +787,37 @@ function marketplaceState(
 ): MarketplaceStatePayload {
   const catalog = readCatalog(homeDir, catalogPath);
   const community = readCommunityCatalog(homeDir, catalogPath);
+  const searchConfig = loadSearchCoreConfig(homeDir);
+  const researchPluginIds = new Set(searchConfig.researchPluginIds);
+  const provenanceMap = readImportProvenanceMap(homeDir);
   const plugins: MarketplacePluginView[] = catalog.entries.map((entry) =>
-    pluginView(entry, installedState(homeDir, entry.id, 'catalog'), 'official'),
+    pluginView(entry, installedState(homeDir, entry.id, 'catalog'), 'official', researchPluginIds),
   );
   const catalogIds = new Set(catalog.entries.map((entry) => entry.id));
   for (const entry of community.entries) {
     if (catalogIds.has(entry.id)) continue;
     catalogIds.add(entry.id);
     plugins.push(
-      pluginView(entry, installedState(homeDir, entry.id, 'catalog'), 'reviewed-third-party'),
+      pluginView(
+        entry,
+        installedState(homeDir, entry.id, 'catalog'),
+        'reviewed-third-party',
+        researchPluginIds,
+      ),
     );
   }
   for (const id of jsonDirectoryIds(skillsDirectory(homeDir))) {
     if (catalogIds.has(id)) continue;
     const state = skillState(homeDir, id);
     if (!state.installed) continue;
-    plugins.push(customPluginView(homeDir, id, state));
+    plugins.push(customPluginView(homeDir, id, state, researchPluginIds, provenanceMap[id]));
     if (plugins.length >= MAX_LISTED_CUSTOM_ITEMS) break;
   }
   for (const id of jsonDirectoryIds(recipesDirectory(homeDir))) {
     if (catalogIds.has(id) || plugins.some((plugin) => plugin.id === id)) continue;
     const state = recipeState(homeDir, id);
     if (!state.installed) continue;
-    plugins.push(customPluginView(homeDir, id, state));
+    plugins.push(customPluginView(homeDir, id, state, researchPluginIds, provenanceMap[id]));
     if (plugins.length >= MAX_LISTED_CUSTOM_ITEMS) break;
   }
   const nativeNegotiation =
@@ -1597,6 +1790,7 @@ export interface ManagementContext {
   homeDir?: string;
   catalogPath?: string;
   bundledDir?: string;
+  vault?: OsCredentialVault;
 }
 
 async function installBundledForRestore(
@@ -2262,7 +2456,9 @@ function buildImportPreview(
     warnings.push('This definition does not declare any target domains.');
   }
   const existing = installedState(homeDir, id, 'custom');
-  const existingPlugin = existing.installed ? customPluginView(homeDir, id, existing) : undefined;
+  const existingPlugin = existing.installed
+    ? customPluginView(homeDir, id, existing, new Set(), readImportProvenanceMap(homeDir)[id])
+    : undefined;
   if (existing.installed) {
     warnings.push(`Plugin ${id} is already installed and will be updated.`);
   }
@@ -2612,6 +2808,10 @@ const managementHandlers: Record<string, ManagementHandler> = {
     const result = await installPlugin(homeDir, entry, {
       bundledDir: context.bundledDir,
     });
+    const searchConfig = loadSearchCoreConfig(homeDir);
+    if (searchConfig.autoAddResearchPlugins === true && entry.domains.length > 0) {
+      toggleResearchPluginCandidate(id, true, homeDir);
+    }
     syncLearnedRouting(homeDir);
     const state = marketplaceState(homeDir, context.catalogPath, context.host);
     const plugin = state.plugins.find((item) => item.id === id);
@@ -2642,6 +2842,11 @@ const managementHandlers: Record<string, ManagementHandler> = {
   marketplace_uninstall: (params, homeDir, context) => {
     const id = requireId(params);
     uninstallPlugin(homeDir, id);
+    removeImportProvenance(homeDir, id);
+    const searchConfig = loadSearchCoreConfig(homeDir);
+    if (searchConfig.researchPluginIds.includes(id)) {
+      toggleResearchPluginCandidate(id, false, homeDir);
+    }
     syncLearnedRouting(homeDir);
     return {
       ok: true,
@@ -2689,6 +2894,18 @@ const managementHandlers: Record<string, ManagementHandler> = {
     } else {
       throw new ManagementError('Unsupported import payload.', 'invalid_definition');
     }
+    recordImportProvenance(homeDir, importedId, {
+      sha256: payload.sha256,
+      importedAt: new Date().toISOString(),
+      ...(payload.sourceUrl
+        ? { sourceUrl: payload.sourceUrl }
+        : typeof parsed.sourceUrl === 'string' && parsed.sourceUrl.trim()
+          ? { sourceUrl: parsed.sourceUrl.trim() }
+          : {}),
+      ...(typeof parsed.author === 'string' && parsed.author.trim()
+        ? { author: parsed.author.trim() }
+        : {}),
+    });
     syncLearnedRouting(homeDir);
     const state = marketplaceState(homeDir, context.catalogPath, context.host);
     const plugin = state.plugins.find((item) => item.id === importedId);
@@ -2817,6 +3034,245 @@ const managementHandlers: Record<string, ManagementHandler> = {
         latencyMs,
         serverStatus,
       } satisfies DiagnosticsDoctorPayload,
+    };
+  },
+  search_config_get: (_params, homeDir) => ({
+    ok: true,
+    data: getSearchCoreConfigView({ homeDir }),
+  }),
+  search_config_set: (params, homeDir) => {
+    if (
+      typeof params.togglePluginId === 'string' &&
+      typeof params.togglePluginEnabled === 'boolean'
+    ) {
+      const pluginId = params.togglePluginId.trim();
+      if (!pluginId) throw new ManagementError('togglePluginId is required.', 'invalid_params');
+      toggleResearchPluginCandidate(pluginId, params.togglePluginEnabled, homeDir);
+      return {
+        ok: true,
+        data: getSearchCoreConfigView({ homeDir }),
+      };
+    }
+    const patch: Parameters<typeof updateSearchCoreSettings>[0] = {};
+    if (typeof params.autoAddResearchPlugins === 'boolean') {
+      patch.autoAddResearchPlugins = params.autoAddResearchPlugins;
+    }
+    if (Array.isArray(params.researchPluginIds)) {
+      patch.researchPluginIds = params.researchPluginIds.filter(
+        (item): item is string => typeof item === 'string',
+      );
+    }
+    if (typeof params.maxConcurrentSources === 'number') {
+      patch.maxConcurrentSources = params.maxConcurrentSources;
+    }
+    if (typeof params.defaultTimeoutMs === 'number') {
+      patch.defaultTimeoutMs = params.defaultTimeoutMs;
+    }
+    if (typeof params.defaultLimit === 'number') {
+      patch.defaultLimit = params.defaultLimit;
+    }
+    if (typeof params.domainDiversityCap === 'number') {
+      patch.domainDiversityCap = params.domainDiversityCap;
+    }
+    updateSearchCoreSettings(patch, homeDir);
+    return {
+      ok: true,
+      data: getSearchCoreConfigView({ homeDir }),
+    };
+  },
+  search_provider_set: (params, homeDir) => {
+    if (!isSearchCoreProviderName(params.provider)) {
+      throw new ManagementError('Valid search provider is required.', 'invalid_params');
+    }
+    const patch: Parameters<typeof updateSearchProviderSettings>[1] = {};
+    if (typeof params.enabled === 'boolean') patch.enabled = params.enabled;
+    if (typeof params.weight === 'number') patch.weight = params.weight;
+    if (typeof params.timeoutMs === 'number') patch.timeoutMs = params.timeoutMs;
+    updateSearchProviderSettings(params.provider, patch, homeDir);
+    return {
+      ok: true,
+      data: getSearchCoreConfigView({ homeDir }),
+    };
+  },
+  search_key_add: (params, homeDir, context) => {
+    if (!isSearchCoreApiProvider(params.provider)) {
+      throw new ManagementError('Valid API search provider is required.', 'invalid_params');
+    }
+    if (typeof params.secret !== 'string' || params.secret.trim().length < 4) {
+      throw new ManagementError('API key must be at least 4 characters long.', 'invalid_params');
+    }
+    const label = typeof params.label === 'string' ? params.label : `${params.provider} key`;
+    const key = addApiKeyProfile({
+      provider: params.provider,
+      label,
+      secret: params.secret,
+      homeDir,
+      vault: context.vault,
+    });
+    return {
+      ok: true,
+      data: {
+        key,
+        config: getSearchCoreConfigView({ homeDir }),
+      },
+    };
+  },
+  search_key_toggle: (params, homeDir) => {
+    const keyId =
+      typeof params.id === 'string'
+        ? params.id.trim()
+        : typeof params.keyId === 'string'
+          ? params.keyId.trim()
+          : '';
+    if (!keyId || typeof params.enabled !== 'boolean') {
+      throw new ManagementError('Key id and enabled boolean are required.', 'invalid_params');
+    }
+    try {
+      toggleApiKeyProfile({ keyId, enabled: params.enabled, homeDir });
+    } catch (error) {
+      throw new ManagementError(errorMessage(error), 'key_not_found');
+    }
+    return {
+      ok: true,
+      data: {
+        config: getSearchCoreConfigView({ homeDir }),
+      },
+    };
+  },
+  search_key_remove: (params, homeDir, context) => {
+    const keyId =
+      typeof params.id === 'string'
+        ? params.id.trim()
+        : typeof params.keyId === 'string'
+          ? params.keyId.trim()
+          : '';
+    if (!keyId) {
+      throw new ManagementError('Key id is required.', 'invalid_params');
+    }
+    const removed = removeApiKeyProfile({ keyId, homeDir, vault: context.vault });
+    return {
+      ok: true,
+      data: {
+        removed,
+        config: getSearchCoreConfigView({ homeDir }),
+      },
+    };
+  },
+  search_provider_reset: (params, homeDir, context) => {
+    if (!isSearchCoreApiProvider(params.provider)) {
+      throw new ManagementError('Valid API search provider is required.', 'invalid_params');
+    }
+    if (params.confirm !== true) {
+      throw new ManagementError(
+        'Explicit confirmation is required before removing provider keys.',
+        'confirmation_required',
+      );
+    }
+    const removedKeys = removeProviderKeyProfiles({
+      provider: params.provider,
+      homeDir,
+      vault: context.vault,
+    });
+    updateSearchProviderSettings(
+      params.provider,
+      defaultProviderSettings(params.provider),
+      homeDir,
+    );
+    return {
+      ok: true,
+      data: {
+        removedKeys,
+        config: getSearchCoreConfigView({ homeDir }),
+      },
+    };
+  },
+  search_execute: async (params, homeDir, context) => {
+    const query = typeof params.query === 'string' ? params.query.trim() : '';
+    if (!query) throw new ManagementError('Search query is required.', 'invalid_params');
+    const request: SearchCoreRequest = {
+      query,
+      ...(typeof params.site === 'string' && params.site.trim()
+        ? { site: params.site.trim() }
+        : {}),
+      ...(params.intent === 'auto' ||
+      params.intent === 'research' ||
+      params.intent === 'site' ||
+      params.intent === 'url' ||
+      params.intent === 'download'
+        ? { intent: params.intent }
+        : {}),
+      ...(typeof params.limit === 'number' && Number.isFinite(params.limit)
+        ? { limit: params.limit }
+        : {}),
+      ...(params.provider === 'auto' || isSearchCoreProviderName(params.provider)
+        ? { provider: params.provider }
+        : {}),
+      ...(params.sourcePolicy === 'auto' ||
+      params.sourcePolicy === 'keyless_only' ||
+      params.sourcePolicy === 'api_only' ||
+      params.sourcePolicy === 'all_enabled' ||
+      params.sourcePolicy === 'plugin_only'
+        ? { sourcePolicy: params.sourcePolicy }
+        : {}),
+    };
+    const controller = new AbortController();
+    const result = await runSearchCore(request, controller.signal, {
+      homeDir,
+      credentialVault: context.vault,
+    });
+    return { ok: true, data: result };
+  },
+  webfetch_execute: async (params, homeDir, context) => {
+    const url = typeof params.url === 'string' ? params.url.trim() : '';
+    const input = typeof params.input === 'string' ? params.input.trim() : '';
+    const pluginId = typeof params.pluginId === 'string' ? params.pluginId.trim() : '';
+    if (!url && !input && !pluginId) {
+      throw new ManagementError('Webfetch url, input, or pluginId is required.', 'invalid_params');
+    }
+    const request: WebfetchCapabilityRequest = {
+      ...(url ? { url } : {}),
+      ...(input ? { input } : {}),
+      ...(pluginId ? { pluginId } : {}),
+      ...(typeof params.site === 'string' && params.site.trim()
+        ? { site: params.site.trim() }
+        : {}),
+      ...(params.intent === 'auto' ||
+      params.intent === 'research' ||
+      params.intent === 'site' ||
+      params.intent === 'url' ||
+      params.intent === 'download'
+        ? { intent: params.intent }
+        : {}),
+      ...(typeof params.allowSearch === 'boolean' ? { allowSearch: params.allowSearch } : {}),
+      ...(typeof params.allowPlugin === 'boolean' ? { allowPlugin: params.allowPlugin } : {}),
+      ...(typeof params.limit === 'number' && Number.isFinite(params.limit)
+        ? { limit: params.limit }
+        : {}),
+    };
+    const controller = new AbortController();
+    const result = await runWebfetchCapability(request, controller.signal, {
+      homeDir,
+      bundledDir: context.bundledDir,
+      searchDeps: { homeDir, credentialVault: context.vault },
+    });
+    return { ok: true, data: result };
+  },
+  local_management_status: (_params, homeDir, context) => {
+    let port = context.server?.port ?? 0;
+    if (!port) {
+      const hostInfo = readJsonRegular(path.join(homeDir, 'host.json'), 16 * 1024);
+      if (isRecord(hostInfo) && typeof hostInfo.port === 'number' && hostInfo.port > 0) {
+        port = hostInfo.port;
+      }
+    }
+    return {
+      ok: true,
+      data: {
+        ...LOCAL_MANAGEMENT_BOUNDARY,
+        port: port || null,
+        manageUrl: port ? `http://${LOCAL_MANAGEMENT_BOUNDARY.listenHost}:${port}/manage` : null,
+        tokenRequired: true,
+      },
     };
   },
 };
