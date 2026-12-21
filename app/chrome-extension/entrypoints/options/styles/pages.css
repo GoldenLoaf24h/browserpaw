@@ -552,6 +552,8 @@ button.kpi-card:is(:focus-visible, :hover) .kpi-link {
   background: var(--surface-sunken);
   font-size: var(--text-xs);
   font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .plugin-status i {
@@ -564,6 +566,11 @@ button.kpi-card:is(:focus-visible, :hover) .kpi-link {
 .plugin-status.active {
   color: var(--success-text);
   background: var(--success-tint);
+}
+
+.plugin-status.warning {
+  color: var(--warning-text);
+  background: var(--warning-tint);
 }
 
 .plugin-desc {
@@ -1288,6 +1295,58 @@ button.kpi-card:is(:focus-visible, :hover) .kpi-link {
   background: var(--accent-tint);
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
+}
+
+.learning-capability-row {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3) var(--space-1);
+  border-bottom: 1px solid var(--line);
+}
+
+.learning-capability-head {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.learning-capability-name {
+  min-width: 0;
+  color: var(--ink);
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
+  overflow-wrap: break-word;
+}
+
+.learning-capability-meta {
+  min-width: 0;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.learning-capability-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.learning-capability-hint {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.learning-capability-hint code {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .learning-time {

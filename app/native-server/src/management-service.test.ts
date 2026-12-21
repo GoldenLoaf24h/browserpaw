@@ -1884,12 +1884,36 @@ describe('Native management backend', () => {
           ],
         }),
       );
+      const skillStatusBefore = await handleManagementOperation(
+        { action: 'learning.status' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(skillStatusBefore.ok).toBe(true);
+      expect(
+        (
+          skillStatusBefore.data as { capabilities: Array<Record<string, unknown>> }
+        ).capabilities.find((item) => item.id === 'learned-x-skill'),
+      ).toMatchObject({
+        id: 'learned-x-skill',
+        kind: 'skill',
+        status: 'active',
+        verificationState: 'verified',
+        hasCandidate: true,
+        candidateVerified: false,
+        activeVersion: 1,
+        candidateVersion: 2,
+        verifyCommand: 'browserpaw recipe validate learned-x-skill',
+      });
       expect(
         await handleManagementOperation(
           { action: 'learning.activate', params: { id: 'learned-x-skill' } },
           { homeDir, catalogPath, bundledDir },
         ),
-      ).toMatchObject({ ok: false, code: 'verification_required' });
+      ).toMatchObject({
+        ok: false,
+        code: 'verification_required',
+        error: expect.stringContaining('browserpaw recipe validate learned-x-skill'),
+      });
 
       // Mark v2 independently verified -> activate -> rollback to v1
       const skillRecordJson = JSON.parse(fs.readFileSync(learnedSkillFile, 'utf8')) as {

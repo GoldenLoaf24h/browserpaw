@@ -225,6 +225,29 @@ function verificationLabel(state: LearnedCapabilityView['verificationState']): s
   return t('verificationStateUnverified');
 }
 
+function candidateCapabilityBadge(item: LearnedCapabilityView): string {
+  if (item.candidateVerified) {
+    return item.candidateVersion !== undefined
+      ? t('learningCandidateVersionVerified', { version: item.candidateVersion })
+      : t('learningCandidateVerified');
+  }
+  return item.candidateVersion !== undefined
+    ? t('learningCandidateVersionPending', { version: item.candidateVersion })
+    : t('learningCandidatePending');
+}
+
+function primaryCapabilityBadge(item: LearnedCapabilityView): string {
+  if (item.status === 'active' && item.verificationState === 'verified') {
+    return item.activeVersion !== undefined
+      ? t('learningActiveVersionVerified', { version: item.activeVersion })
+      : verificationLabel(item.verificationState);
+  }
+  if (item.status !== 'active' && item.hasCandidate) {
+    return candidateCapabilityBadge(item);
+  }
+  return verificationLabel(item.verificationState);
+}
+
 function lastRunLabel(): string {
   return status.value?.lastRunAt ? formatTime(status.value.lastRunAt) : t('never');
 }
@@ -532,24 +555,41 @@ onMounted(() => void load());
           <li
             v-for="item in status.capabilities"
             :key="`${item.kind}-${item.id}`"
-            class="learning-site-row"
+            class="learning-capability-row"
           >
-            <div class="setting-title-row">
-              <strong class="learning-site-host">{{ item.name }}</strong>
-              <span class="plugin-status" :class="{ active: item.status === 'active' }">
-                {{ verificationLabel(item.verificationState) }}
+            <div class="learning-capability-head">
+              <strong class="learning-capability-name">{{ item.name }}</strong>
+              <small class="learning-capability-meta">
+                <code>{{ item.id }}</code>
+                <template v-if="item.domains.length"> · {{ item.domains.join(', ') }}</template>
+              </small>
+            </div>
+            <div class="learning-capability-badges">
+              <span
+                class="plugin-status"
+                :class="{
+                  active:
+                    (item.status === 'active' && item.verificationState === 'verified') ||
+                    (item.status !== 'active' && item.hasCandidate && item.candidateVerified),
+                  warning: item.status !== 'active' && item.hasCandidate && !item.candidateVerified,
+                }"
+              >
+                {{ primaryCapabilityBadge(item) }}
+              </span>
+              <span
+                v-if="item.hasCandidate && item.status === 'active'"
+                class="plugin-status"
+                :class="item.candidateVerified ? 'active' : 'warning'"
+              >
+                {{ candidateCapabilityBadge(item) }}
               </span>
             </div>
-            <small class="learning-site-meta">
-              <code>{{ item.id }}</code>
-              <template v-if="item.domains.length"> · {{ item.domains.join(', ') }}</template>
-            </small>
-            <div class="inline-actions">
+            <div v-if="item.hasCandidate || item.canRollback" class="inline-actions">
               <button
                 v-if="item.hasCandidate"
                 type="button"
                 class="primary-button small"
-                :disabled="busy"
+                :disabled="busy || !item.candidateVerified"
                 @click="activateCapability(item)"
               >
                 {{ t('learningActivateButton') }}
@@ -564,7 +604,7 @@ onMounted(() => void load());
                 {{ t('learningRollbackButton') }}
               </button>
             </div>
-            <p v-if="item.verifyCommand" class="muted-copy">
+            <p v-if="item.verifyCommand" class="learning-capability-hint">
               {{ t('learningVerificationRequiredHint') }}: <code>{{ item.verifyCommand }}</code>
             </p>
           </li>

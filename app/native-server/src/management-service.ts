@@ -1520,7 +1520,7 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
         (selected.status === 'candidate' || isAgentSkillDefinition(selected.definition))
       ) {
         throw new ManagementError(
-          `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe show ${id}`,
+          `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe validate ${id}`,
           'verification_required',
         );
       }
@@ -1598,7 +1598,7 @@ function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
         ? { previousVersion: lifecycle.previousVersionNumber }
         : {}),
       ...(lifecycle.hasCandidate && !lifecycle.candidateVerified
-        ? { verifyCommand: `browserpaw recipe show ${id}` }
+        ? { verifyCommand: `browserpaw recipe validate ${id}` }
         : {}),
     });
   }
@@ -1669,7 +1669,7 @@ function activateLearnedCapability(
     }
     if (!hasValidIsoTimestamp(target.verifiedAt)) {
       throw new ManagementError(
-        `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe show ${id}`,
+        `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe validate ${id}`,
         'verification_required',
       );
     }

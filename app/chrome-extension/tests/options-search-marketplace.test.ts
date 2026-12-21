@@ -234,6 +234,9 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(learningPanelSource).toContain("'learning.activate'");
     expect(learningPanelSource).toContain("'learning.rollback'");
     expect(learningPanelSource).toContain('item.verifyCommand');
+    expect(learningPanelSource).toContain('learning-capability-row');
+    expect(learningPanelSource).toContain('!item.candidateVerified');
+    expect(learningPanelSource).toContain('candidateCapabilityBadge');
     expect(marketplaceSource).toContain('activateLearnedCapability');
     expect(marketplaceSource).toContain('rollbackLearnedCapability');
     expect(marketplaceSource).toContain('verificationBadgeLabel');
