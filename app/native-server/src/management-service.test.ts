@@ -1914,5 +1914,222 @@ describe('Native management backend', () => {
         clearedLearningSuggestions: 1,
       });
     });
+
+    it('blocks marketplace_toggle from activating unverified learned candidates and skips secret-bearing backup items', async () => {
+      fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+      fs.mkdirSync(path.join(homeDir, 'recipes'), { recursive: true });
+
+      const unverifiedSkillDef = definitionFor('unverified-learned-skill', 'Unverified Learned');
+      unverifiedSkillDef.source = { type: 'agent', urls: ['https://example.com/'] };
+      const disabledSkillDef = definitionFor('unverified-learned-skill', 'Disabled Verified');
+      disabledSkillDef.source = { type: 'agent', urls: ['https://example.com/'] };
+      fs.writeFileSync(
+        path.join(homeDir, 'skills', 'unverified-learned-skill.json'),
+        JSON.stringify({
+          id: 'unverified-learned-skill',
+          versions: [
+            {
+              version: 1,
+              status: 'disabled',
+              verifiedAt: '2026-12-20T01:00:00.000Z',
+              hash: createHash('sha256').update(JSON.stringify(disabledSkillDef)).digest('hex'),
+              definition: disabledSkillDef,
+            },
+            {
+              version: 2,
+              status: 'candidate',
+              hash: createHash('sha256').update(JSON.stringify(unverifiedSkillDef)).digest('hex'),
+              definition: unverifiedSkillDef,
+            },
+          ],
+        }),
+      );
+      expect(
+        await handleManagementOperation(
+          {
+            action: 'marketplace_toggle',
+            params: { id: 'unverified-learned-skill', enabled: true },
+          },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: false, code: 'verification_required' });
+      expect(
+        await handleManagementOperation(
+          {
+            action: 'marketplace_toggle',
+            params: { id: 'unverified-learned-skill', enabled: false },
+          },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: true });
+      expect(
+        await handleManagementOperation(
+          {
+            action: 'marketplace_toggle',
+            params: { id: 'unverified-learned-skill', enabled: true },
+          },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: false, code: 'verification_required' });
+      expect(
+        await handleManagementOperation(
+          {
+            action: 'learning.activate',
+            params: { id: 'unverified-learned-skill', version: 1 },
+          },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: false, code: 'candidate_not_found' });
+
+      fs.writeFileSync(
+        path.join(homeDir, 'recipes', 'unverified-learned-recipe.json'),
+        JSON.stringify({
+          id: 'unverified-learned-recipe',
+          name: 'Unverified Learned Recipe',
+          status: 'candidate',
+          origin: 'learned',
+          domains: ['example.com'],
+          steps: [['open', 'https://example.com/']],
+        }),
+      );
+      expect(
+        await handleManagementOperation(
+          {
+            action: 'marketplace_toggle',
+            params: { id: 'unverified-learned-recipe', enabled: true },
+          },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: false, code: 'verification_required' });
+
+      const leakySkillDef = definitionFor('leaky-backup-skill', 'Leaky Backup Skill');
+      leakySkillDef.description = 'Bearer super_secret_bearer_token_123456';
+      const leakySkillHash = createHash('sha256')
+        .update(JSON.stringify(leakySkillDef))
+        .digest('hex');
+      const unverifiedAgentSkillDef = definitionFor('forged-learned-skill', 'Forged Learned');
+      unverifiedAgentSkillDef.source = { type: 'agent', urls: ['https://example.com/'] };
+      const unverifiedAgentSkillHash = createHash('sha256')
+        .update(JSON.stringify(unverifiedAgentSkillDef))
+        .digest('hex');
+      const restoreHome = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-sec-restore-'));
+      try {
+        const imported = await handleManagementOperation(
+          {
+            action: 'backup_import',
+            params: {
+              bundle: {
+                format: 'browserpaw-backup',
+                schemaVersion: 1,
+                appVersion: '5.2.0',
+                exportedAt: '2026-12-20T04:00:00.000Z',
+                extensionSettings: {},
+                nativePreferences: { pureCore: false, mirrorEnabled: false },
+                installedSkillIds: [],
+                customSkills: [
+                  {
+                    id: 'leaky-backup-skill',
+                    record: {
+                      id: 'leaky-backup-skill',
+                      activeVersion: 1,
+                      versions: [
+                        {
+                          version: 1,
+                          status: 'active',
+                          hash: leakySkillHash,
+                          definition: leakySkillDef,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    id: 'forged-learned-skill',
+                    record: {
+                      id: 'forged-learned-skill',
+                      activeVersion: 1,
+                      versions: [
+                        {
+                          version: 1,
+                          status: 'active',
+                          hash: unverifiedAgentSkillHash,
+                          definition: unverifiedAgentSkillDef,
+                        },
+                      ],
+                    },
+                  },
+                ],
+                customRecipes: [
+                  {
+                    id: 'leaky-backup-recipe',
+                    recipe: {
+                      id: 'leaky-backup-recipe',
+                      name: 'Leaky Recipe',
+                      status: 'active',
+                      domains: ['example.com'],
+                      steps: [
+                        ['open', 'https://example.com/?api_key=sk-proj-secret1234567890abcdef'],
+                      ],
+                    },
+                  },
+                  {
+                    id: 'qr-backup-recipe',
+                    recipe: {
+                      id: 'qr-backup-recipe',
+                      name: 'QR Recipe',
+                      status: 'active',
+                      domains: ['example.com'],
+                      description: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+                      steps: [['open', 'https://example.com/']],
+                    },
+                  },
+                  {
+                    id: 'unverified-backup-recipe',
+                    recipe: {
+                      id: 'unverified-backup-recipe',
+                      name: 'Unverified Learned Backup Recipe',
+                      status: 'candidate',
+                      origin: 'learned',
+                      domains: ['example.com'],
+                      steps: [['open', 'https://example.com/']],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+          { homeDir: restoreHome, catalogPath, bundledDir },
+        );
+        expect(imported.ok).toBe(true);
+        const data = imported.data as {
+          restoredCustomSkills: string[];
+          restoredCustomRecipes: string[];
+          warnings: string[];
+        };
+        expect(data.restoredCustomSkills).toEqual([]);
+        expect(data.restoredCustomRecipes).toEqual(['unverified-backup-recipe']);
+        expect(data.warnings).toHaveLength(4);
+        const restoredLearnedRecipe = JSON.parse(
+          fs.readFileSync(
+            path.join(restoreHome, 'recipes', 'unverified-backup-recipe.json'),
+            'utf8',
+          ),
+        ) as Record<string, unknown>;
+        expect(restoredLearnedRecipe.status).toBe('candidate');
+        expect(fs.existsSync(path.join(restoreHome, 'skills', 'leaky-backup-skill.json'))).toBe(
+          false,
+        );
+        expect(fs.existsSync(path.join(restoreHome, 'skills', 'forged-learned-skill.json'))).toBe(
+          false,
+        );
+        expect(fs.existsSync(path.join(restoreHome, 'recipes', 'leaky-backup-recipe.json'))).toBe(
+          false,
+        );
+        expect(fs.existsSync(path.join(restoreHome, 'recipes', 'qr-backup-recipe.json'))).toBe(
+          false,
+        );
+      } finally {
+        fs.rmSync(restoreHome, { recursive: true, force: true });
+      }
+    });
   });
 });

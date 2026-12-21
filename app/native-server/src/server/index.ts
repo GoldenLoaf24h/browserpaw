@@ -350,6 +350,7 @@ export class Server {
   private readonly requests = new Map<string, RequestState>();
   private readonly context = new Set<string>();
   private readonly discoveryPath = join(TOKEN_DIR, 'host.json');
+  private requestedPortValue?: number;
   private readonly server = createServer((request, reply) => {
     void this.dispatch(request, reply).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -388,6 +389,10 @@ export class Server {
   get port() {
     const address = this.server.address();
     return address && typeof address !== 'string' ? address.port : undefined;
+  }
+
+  get requestedPort(): number | undefined {
+    return this.requestedPortValue;
   }
 
   getBuildFingerprint(): string | undefined {
@@ -433,25 +438,50 @@ export class Server {
     }
   }
 
+  private listenOnce(targetPort: number): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const onError = (error: unknown) => {
+        this.server.removeListener('listening', onListening);
+        reject(error);
+      };
+      const onListening = () => {
+        this.server.removeListener('error', onError);
+        resolve();
+      };
+      this.server.once('error', onError);
+      this.server.once('listening', onListening);
+      try {
+        this.server.listen(targetPort, '127.0.0.1');
+      } catch (error) {
+        this.server.removeListener('listening', onListening);
+        this.server.removeListener('error', onError);
+        reject(error);
+      }
+    });
+  }
+
   private async performStart(port: number, signal: AbortSignal): Promise<void> {
     try {
       await initializeBridgeToken();
       if (signal.aborted) return;
+      const canFallbackOnEacces = !process.env.BROWSERPAW_PORT?.trim();
       const maxAttempts = port > 0 ? 15 : 1;
+      let listenPort = port;
+      let usedEaccesFallback = false;
       for (let attempt = 1; ; attempt++) {
         try {
-          await new Promise<void>((resolve, reject) => {
-            const onError = (error: unknown) => reject(error);
-            this.server.once('error', onError);
-            this.server.listen(port, '127.0.0.1', () => {
-              this.server.removeListener('error', onError);
-              resolve();
-            });
-          });
+          await this.listenOnce(listenPort);
           break;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE' && attempt < maxAttempts) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'EADDRINUSE' && listenPort > 0 && attempt < maxAttempts) {
             await delay(150);
+            if (signal.aborted) return;
+            continue;
+          }
+          if (code === 'EACCES' && listenPort > 0 && canFallbackOnEacces && !usedEaccesFallback) {
+            usedEaccesFallback = true;
+            listenPort = 0;
             if (signal.aborted) return;
             continue;
           }
@@ -461,6 +491,12 @@ export class Server {
       if (signal.aborted) {
         await this.closeServerConnections();
         return;
+      }
+      this.requestedPortValue = port;
+      if (usedEaccesFallback && this.port !== undefined) {
+        console.error(
+          `[NativeHost] Port 127.0.0.1:${port} was denied (EACCES); listening on fallback port 127.0.0.1:${this.port}`,
+        );
       }
       this.buildFingerprint ??= await this.computeBuildFingerprint();
       if (signal.aborted) {
@@ -538,6 +574,7 @@ export class Server {
   }
 
   private async closeServerConnections(): Promise<void> {
+    this.requestedPortValue = undefined;
     if (!this.server.listening) return;
     await new Promise<void>((resolve, reject) => {
       this.server.close((error) => (error ? reject(error) : resolve()));

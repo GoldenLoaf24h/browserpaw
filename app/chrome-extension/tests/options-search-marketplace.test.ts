@@ -117,6 +117,7 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     path.join(optionsRoot, 'components/SearchCorePanel.vue'),
     'utf8',
   );
+  const baseCssSource = fs.readFileSync(path.join(optionsRoot, 'styles/base.css'), 'utf8');
   const animatedNumberSource = fs.readFileSync(
     path.join(optionsRoot, 'components/AnimatedNumber.vue'),
     'utf8',
@@ -153,6 +154,16 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(searchPanelSource).toContain("keyDraftSecret[provider] = ''");
     expect(searchPanelSource).toContain('cancelCombinedSearch');
     expect(searchPanelSource).toContain('search-escalation-box');
+    expect(searchPanelSource).toContain('safeHttpUrl(');
+    expect(searchPanelSource).toContain('chrome.tabs.create');
+    expect(searchPanelSource.indexOf('local-manage-bar')).toBeGreaterThan(-1);
+    const headerBlock = searchPanelSource.slice(
+      searchPanelSource.indexOf('search-hub-head-actions'),
+      searchPanelSource.indexOf('</form>'),
+    );
+    expect(headerBlock).not.toContain('manageUrl');
+    expect(baseCssSource).toContain("input[type='password']");
+    expect(baseCssSource).toContain("[type='password']");
     expect(searchPanelSource).toContain('@media (prefers-reduced-motion: reduce)');
   });
 
@@ -173,6 +184,11 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(marketplaceSource).toContain('siteSourceBadges(site)');
     expect(marketplaceSource).toContain('summarizeSiteBlock(site)');
     expect(marketplaceSource).toContain('toggleResearchPlugin');
+    expect(marketplaceSource).not.toContain('<ViewStack');
+    expect(marketplaceSource).not.toContain(':key="`grid-');
+    expect(marketplaceSource).toContain('height: 148px');
+    expect(marketplaceSource).toContain('text-overflow: ellipsis');
+    expect(marketplaceSource).toContain('grid-auto-rows: 1fr');
     for (const action of [
       'search_config_get',
       'search_config_set',
@@ -200,6 +216,8 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(xhsPanelSource).toContain('SettingsSelect');
     expect(xhsPanelSource).toContain('xhsHandoff.qrImageDataUrl');
     expect(xhsPanelSource).toContain('dismissXhsHandoff');
+    expect(xhsPanelSource).toContain('safeHttpUrl(');
+    expect(xhsPanelSource).toContain('chrome.tabs.create');
     expect(xhsPanelSource).toContain('@media (prefers-reduced-motion: reduce)');
 
     // FX-16: learned capability activation & rollback presentation in LearningPanel and MarketplaceTab
@@ -216,5 +234,8 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(marketplaceSource).toContain('activateLearnedCapability');
     expect(marketplaceSource).toContain('rollbackLearnedCapability');
     expect(marketplaceSource).toContain('verificationBadgeLabel');
+    expect(marketplaceSource).toMatch(
+      /plugin\.installed\s*&&\s*\(plugin\.active\s*\|\|\s*!plugin\.hasCandidate\)/,
+    );
   });
 });

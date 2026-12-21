@@ -507,6 +507,126 @@ describe('CLI host transport', () => {
     }
   });
 
+  it('falls back to an OS-assigned loopback port on EACCES when BROWSERPAW_PORT is unset', async () => {
+    const previousPort = process.env.BROWSERPAW_PORT;
+    delete process.env.BROWSERPAW_PORT;
+    const fallbackServer = new Server();
+    const internalServer = (fallbackServer as unknown as { server: http.Server }).server;
+    const initialErrorListeners = internalServer.listenerCount('error');
+    const initialListeningListeners = internalServer.listenerCount('listening');
+    const originalListen = internalServer.listen.bind(internalServer);
+    const listenSpy = jest.spyOn(internalServer, 'listen').mockImplementation(((
+      ...args: unknown[]
+    ) => {
+      if (args[0] === 12307) {
+        queueMicrotask(() => {
+          internalServer.emit(
+            'error',
+            Object.assign(new Error('listen EACCES: permission denied 127.0.0.1:12307'), {
+              code: 'EACCES',
+            }),
+          );
+        });
+        return internalServer;
+      }
+      return (originalListen as (...inner: unknown[]) => http.Server)(...args);
+    }) as typeof internalServer.listen);
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await fallbackServer.start(12307, host);
+      const boundPort = fallbackServer.port;
+      expect(boundPort).toBeGreaterThan(0);
+      expect(boundPort).not.toBe(12307);
+      expect(fallbackServer.requestedPort).toBe(12307);
+      expect(listenSpy).toHaveBeenNthCalledWith(1, 12307, '127.0.0.1');
+      expect(listenSpy).toHaveBeenNthCalledWith(2, 0, '127.0.0.1');
+      expect(internalServer.listenerCount('error')).toBe(initialErrorListeners);
+      expect(internalServer.listenerCount('listening')).toBe(initialListeningListeners);
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(`127.0.0.1:${boundPort}`));
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('127.0.0.1:12307'));
+      const discovery = JSON.parse(readFileSync(join(TOKEN_DIR, 'host.json'), 'utf8')) as {
+        port: number;
+        instanceId: string;
+      };
+      expect(discovery.port).toBe(boundPort);
+      expect(discovery.instanceId).toBe(fallbackServer.instanceId);
+      const ping = await fetch(`http://127.0.0.1:${boundPort}/ping`);
+      expect(ping.status).toBe(200);
+      expect(await ping.json()).toMatchObject({
+        status: 'ok',
+        service: 'browserpaw-native-host',
+        instanceId: fallbackServer.instanceId,
+      });
+    } finally {
+      errorSpy.mockRestore();
+      listenSpy.mockRestore();
+      if (previousPort === undefined) delete process.env.BROWSERPAW_PORT;
+      else process.env.BROWSERPAW_PORT = previousPort;
+      await fallbackServer.stop();
+      expect(fallbackServer.requestedPort).toBeUndefined();
+    }
+  });
+
+  it('does not fall back on EACCES when BROWSERPAW_PORT is pinned or port is ephemeral', async () => {
+    const previousPort = process.env.BROWSERPAW_PORT;
+    const pinnedServer = new Server();
+    const pinnedInternal = (pinnedServer as unknown as { server: http.Server }).server;
+    const initialPinnedErrorListeners = pinnedInternal.listenerCount('error');
+    const initialPinnedListeningListeners = pinnedInternal.listenerCount('listening');
+    const pinnedListenSpy = jest.spyOn(pinnedInternal, 'listen').mockImplementation((() => {
+      queueMicrotask(() => {
+        pinnedInternal.emit(
+          'error',
+          Object.assign(new Error('listen EACCES: permission denied 127.0.0.1:12307'), {
+            code: 'EACCES',
+          }),
+        );
+      });
+      return pinnedInternal;
+    }) as typeof pinnedInternal.listen);
+    const ephemeralServer = new Server();
+    const ephemeralInternal = (ephemeralServer as unknown as { server: http.Server }).server;
+    const initialEphemeralErrorListeners = ephemeralInternal.listenerCount('error');
+    const initialEphemeralListeningListeners = ephemeralInternal.listenerCount('listening');
+    const ephemeralListenSpy = jest.spyOn(ephemeralInternal, 'listen').mockImplementation((() => {
+      queueMicrotask(() => {
+        ephemeralInternal.emit(
+          'error',
+          Object.assign(new Error('listen EACCES: permission denied 127.0.0.1:0'), {
+            code: 'EACCES',
+          }),
+        );
+      });
+      return ephemeralInternal;
+    }) as typeof ephemeralInternal.listen);
+    try {
+      process.env.BROWSERPAW_PORT = '12307';
+      await expect(pinnedServer.start(12307, host)).rejects.toMatchObject({ code: 'EACCES' });
+      expect(pinnedListenSpy).toHaveBeenCalledTimes(1);
+      expect(pinnedListenSpy).toHaveBeenCalledWith(12307, '127.0.0.1');
+      expect(pinnedServer.isRunning).toBe(false);
+      expect(pinnedServer.requestedPort).toBeUndefined();
+      expect(pinnedInternal.listenerCount('error')).toBe(initialPinnedErrorListeners);
+      expect(pinnedInternal.listenerCount('listening')).toBe(initialPinnedListeningListeners);
+
+      delete process.env.BROWSERPAW_PORT;
+      await expect(ephemeralServer.start(0, host)).rejects.toMatchObject({ code: 'EACCES' });
+      expect(ephemeralListenSpy).toHaveBeenCalledTimes(1);
+      expect(ephemeralListenSpy).toHaveBeenCalledWith(0, '127.0.0.1');
+      expect(ephemeralServer.isRunning).toBe(false);
+      expect(ephemeralServer.requestedPort).toBeUndefined();
+      expect(ephemeralInternal.listenerCount('error')).toBe(initialEphemeralErrorListeners);
+      expect(ephemeralInternal.listenerCount('listening')).toBe(initialEphemeralListeningListeners);
+    } finally {
+      pinnedListenSpy.mockRestore();
+      ephemeralListenSpy.mockRestore();
+      if (previousPort === undefined) delete process.env.BROWSERPAW_PORT;
+      else process.env.BROWSERPAW_PORT = previousPort;
+      await pinnedServer.stop();
+      await ephemeralServer.stop();
+    }
+  });
+
   it('latches restarting state and rejects run and restart requests while draining', async () => {
     const holder = new Server();
     let releaseReload!: () => void;
@@ -1433,6 +1553,7 @@ describe('CLI host transport', () => {
     expect(csp).toContain("frame-ancestors 'none'");
     expect(manageOk.body).toContain('BrowserPaw Local Management');
     expect(manageOk.body).not.toContain(token);
+    expect(manageOk.body).toContain('safeHttpHref');
     const scriptMatch = manageOk.body.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
     expect(scriptMatch).not.toBeNull();
     expect(() => new Script(scriptMatch![1])).not.toThrow();

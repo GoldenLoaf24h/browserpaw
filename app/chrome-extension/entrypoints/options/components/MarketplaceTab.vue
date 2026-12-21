@@ -7,7 +7,6 @@ import {
 } from 'chrome-mcp-shared';
 import CategoryGlyph from './CategoryGlyph.vue';
 import SiteIcon from './SiteIcon.vue';
-import ViewStack from './ViewStack.vue';
 import AnimatedNumber from './AnimatedNumber.vue';
 import MediaDependency from './MediaDependency.vue';
 import XiaohongshuProfilePanel from './XiaohongshuProfilePanel.vue';
@@ -756,7 +755,7 @@ function handleImportFile(event: Event) {
               {{ t('uninstallCommand') }} · {{ t('copy') }}
             </button>
           </div>
-          <ViewStack motion="soft" :backward="marketplaceView === 'discover'">
+          <div class="market-grid-region">
             <p v-if="marketplaceLoading" key="loading" class="muted-copy">{{ t('loading') }}</p>
             <div
               v-else-if="!filteredPlugins.length && marketplaceView === 'installed'"
@@ -792,11 +791,7 @@ function handleImportFile(event: Event) {
             <div v-else-if="!filteredPlugins.length" key="empty" class="empty-state">{{
               t('noPlugins')
             }}</div>
-            <div
-              v-else
-              :key="`grid-${marketplaceView}-${sourceFilter}-${categoryFilter}`"
-              class="plugin-grid"
-            >
+            <div v-else class="plugin-grid">
               <article
                 v-for="site in filteredPlugins"
                 :key="site.key"
@@ -815,7 +810,9 @@ function handleImportFile(event: Event) {
                   <SiteIcon :site="site" />
                   <span class="plugin-title-stack">
                     <span class="site-name-row">
-                      <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
+                      <strong :title="language === 'zh-CN' ? site.nameZh : site.name">{{
+                        language === 'zh-CN' ? site.nameZh : site.name
+                      }}</strong>
                       <span class="site-source-badges">
                         <span
                           v-for="badge in siteSourceBadges(site)"
@@ -843,15 +840,28 @@ function handleImportFile(event: Event) {
                       </template>
                     </span>
                     <span class="site-capability-tags">
-                      <span v-if="summarizeSiteBlock(site).hasLoginRequired" class="site-mini-tag">
+                      <span
+                        v-if="summarizeSiteBlock(site).hasLoginRequired"
+                        class="site-mini-tag"
+                        :title="t('siteLoginRequired')"
+                      >
                         {{ t('siteLoginRequired') }}
                       </span>
-                      <span v-if="summarizeSiteBlock(site).mediaTools.length" class="site-mini-tag">
+                      <span
+                        v-if="summarizeSiteBlock(site).mediaTools.length"
+                        class="site-mini-tag"
+                        :title="summarizeSiteBlock(site).mediaTools.join(' · ')"
+                      >
                         {{ summarizeSiteBlock(site).mediaTools.join(' · ') }}
                       </span>
                       <span
                         v-if="summarizeSiteBlock(site).researchEnabledCount > 0"
                         class="site-mini-tag accent"
+                        :title="
+                          t('siteResearchEnabled', {
+                            count: summarizeSiteBlock(site).researchEnabledCount,
+                          })
+                        "
                       >
                         {{
                           t('siteResearchEnabled', {
@@ -860,15 +870,20 @@ function handleImportFile(event: Event) {
                         }}
                       </span>
                     </span>
-                    <span v-if="site.plugins[0]" class="site-card-summary">
+                    <span
+                      v-if="site.plugins[0]"
+                      class="site-card-summary"
+                      :title="pluginDescription(site.plugins[0])"
+                    >
                       {{ pluginDescription(site.plugins[0]) }}
                     </span>
+                    <span v-else class="site-card-summary"></span>
                   </span>
                   <i-lucide-arrow-up-right class="site-open-icon" aria-hidden="true" />
                 </button>
               </article>
             </div>
-          </ViewStack>
+          </div>
         </div>
       </div>
     </section>
@@ -1010,7 +1025,7 @@ function handleImportFile(event: Event) {
                   {{ t(pendingReader === plugin.id ? 'mediaContinue' : 'pluginInstall') }}
                 </button>
                 <button
-                  v-else-if="plugin.hasCandidate"
+                  v-if="plugin.installed && plugin.hasCandidate"
                   class="primary-button small"
                   type="button"
                   :disabled="!!marketplaceBusy"
@@ -1019,7 +1034,7 @@ function handleImportFile(event: Event) {
                   {{ t('learningActivateButton') }}
                 </button>
                 <button
-                  v-else
+                  v-if="plugin.installed && (plugin.active || !plugin.hasCandidate)"
                   class="secondary-button small"
                   type="button"
                   :disabled="!!marketplaceBusy"
@@ -1322,29 +1337,21 @@ function handleImportFile(event: Event) {
   cursor: pointer;
 }
 .featured-fold {
-  display: grid;
-  grid-template-rows: 0fr;
-  transition: grid-template-rows 320ms cubic-bezier(0.38, 0, 0.23, 1);
+  display: none;
 }
 .featured-fold[data-open='true'] {
-  grid-template-rows: 1fr;
+  display: grid;
 }
 .featured-strip {
   display: grid;
   min-height: 0;
   overflow: clip;
   overflow-clip-margin: 10px;
-  opacity: 0;
-  transform: translateY(-8px);
-  transition:
-    opacity 170ms ease-out,
-    transform 260ms ease-out;
   gap: var(--space-2);
 }
 .featured-fold[data-open='true'] .featured-strip {
   opacity: 1;
   transform: none;
-  transition-delay: 70ms, 0ms;
 }
 .sort-slot {
   interpolate-size: allow-keywords;
@@ -1394,6 +1401,8 @@ function handleImportFile(event: Event) {
   padding-bottom: var(--space-4);
 }
 .featured-card {
+  height: 72px;
+  overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--r-panel);
   background: var(--surface-raised);
@@ -1412,6 +1421,7 @@ function handleImportFile(event: Event) {
 }
 .featured-btn {
   width: 100%;
+  height: 100%;
   border: 0;
   background: transparent;
   padding: var(--space-3);
@@ -1420,6 +1430,7 @@ function handleImportFile(event: Event) {
   gap: var(--space-3);
   text-align: start;
   cursor: pointer;
+  overflow: hidden;
 }
 .featured-copy {
   flex: 1;
@@ -1438,6 +1449,9 @@ function handleImportFile(event: Event) {
 .featured-copy small {
   font-size: 11px;
   color: var(--ink-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .source-filter-pills {
   display: inline-flex;
@@ -1486,25 +1500,44 @@ function handleImportFile(event: Event) {
 .site-name-row {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   min-width: 0;
+  overflow: hidden;
+}
+.site-name-row strong {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .site-source-badges {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 .site-capability-tags {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 4px;
-}
-.site-capability-tags:empty {
-  display: none;
+  min-width: 0;
+  height: 20px;
+  overflow: hidden;
 }
 .site-mini-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 6px;
   border-radius: var(--r-chip);
   background: var(--surface-sunken);
@@ -1521,6 +1554,9 @@ function handleImportFile(event: Event) {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  height: 36px;
   color: var(--ink-secondary);
   font-size: var(--text-xs);
   line-height: 1.45;
@@ -1541,7 +1577,12 @@ function handleImportFile(event: Event) {
   cursor: pointer;
 }
 .trust-pill {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 6px;
   border-radius: var(--r-pill);
   font-size: 10px;
@@ -1577,7 +1618,10 @@ function handleImportFile(event: Event) {
   padding: var(--space-8) var(--space-4);
 }
 .site-card {
-  align-self: start;
+  align-self: stretch;
+  height: 148px;
+  display: flex;
+  overflow: hidden;
   gap: 0;
   padding: 0;
   transition:
@@ -1588,6 +1632,10 @@ function handleImportFile(event: Event) {
 }
 .plugin-grid {
   contain: layout paint;
+  grid-auto-rows: 1fr;
+}
+.market-grid-region {
+  min-width: 0;
 }
 @media (hover: hover) and (pointer: fine) {
   .site-card:hover {
@@ -1599,6 +1647,7 @@ function handleImportFile(event: Event) {
   background: transparent;
   border: 0;
   width: 100%;
+  height: 100%;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: var(--space-3);
@@ -1606,11 +1655,22 @@ function handleImportFile(event: Event) {
   text-align: start;
   border-radius: inherit;
   padding: var(--space-4);
+  overflow: hidden;
 }
 .plugin-title-stack {
   display: grid;
+  grid-template-rows: 22px 18px 20px 36px;
+  align-content: center;
   gap: var(--space-1);
-  overflow-wrap: anywhere;
+  min-width: 0;
+  overflow: hidden;
+}
+.plugin-title-stack .plugin-meta {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .site-open-icon {
   width: 16px;

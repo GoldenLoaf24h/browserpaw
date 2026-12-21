@@ -441,4 +441,49 @@ describe('native messaging regressions', () => {
     await expect(req1).resolves.toEqual({ status: 'success', data: { ok: 1 } });
     await expect(req2).resolves.toEqual({ status: 'error', error: 'aborted' });
   });
+
+  it('reuses an active EACCES fallback server for the same requested port and restarts on a different port', async () => {
+    const host = new NativeMessagingHost();
+    const stop = jest.fn(async () => undefined);
+    const start = jest.fn(async () => undefined);
+    const fakeServer = {
+      isRunning: true,
+      port: 54321,
+      requestedPort: 12307,
+      instanceId: 'fallback-instance',
+      stop,
+      start,
+    };
+    host.setServer(fakeServer as unknown as Parameters<NativeMessagingHost['setServer']>[0]);
+    const send = jest.spyOn(host, 'sendMessage').mockImplementation(() => undefined);
+
+    await (host as unknown as { handleMessage(message: unknown): Promise<void> }).handleMessage({
+      type: NativeMessageType.START,
+      payload: {
+        port: 12307,
+        protocolRange: NATIVE_PROTOCOL_RANGE,
+        capabilities: [...EXTENSION_NATIVE_CAPABILITIES],
+      },
+    });
+    expect(stop).not.toHaveBeenCalled();
+    expect(start).toHaveBeenCalledWith(12307, host);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: NativeMessageType.SERVER_STARTED,
+        payload: expect.objectContaining({ port: 54321 }),
+      }),
+    );
+
+    send.mockClear();
+    await (host as unknown as { handleMessage(message: unknown): Promise<void> }).handleMessage({
+      type: NativeMessageType.START,
+      payload: {
+        port: 12507,
+        protocolRange: NATIVE_PROTOCOL_RANGE,
+        capabilities: [...EXTENSION_NATIVE_CAPABILITIES],
+      },
+    });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledWith(12507, host);
+  });
 });

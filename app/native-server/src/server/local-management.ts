@@ -439,6 +439,16 @@ export function renderLocalManagementPage(
         while (node.firstChild) node.removeChild(node.firstChild);
       }
 
+      function safeHttpHref(raw) {
+        if (typeof raw !== 'string') return '';
+        try {
+          const parsed = new URL(raw);
+          return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '';
+        } catch {
+          return '';
+        }
+      }
+
       function el(tag, props, text) {
         const node = document.createElement(tag);
         if (props) {
@@ -931,7 +941,10 @@ export function renderLocalManagementPage(
           if (items.length) {
             for (const item of items) {
               const card = el('article', { className: 'result-item' });
-              const link = el('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer' }, item.title || item.url);
+              const safeHref = safeHttpHref(item.url);
+              const link = safeHref
+                ? el('a', { href: safeHref, target: '_blank', rel: 'noopener noreferrer' }, item.title || safeHref)
+                : el('strong', null, item.title || item.url || '');
               card.appendChild(link);
               if (item.snippet) card.appendChild(el('p', { className: 'muted' }, item.snippet));
               const pills = el('div', { className: 'badges' });

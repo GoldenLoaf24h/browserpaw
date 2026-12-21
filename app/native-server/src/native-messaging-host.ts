@@ -917,7 +917,7 @@ export class NativeMessagingHost {
     try {
       // A requested port change must actually move the listener; otherwise the
       // extension would keep talking to a stale port.
-      if (server.isRunning && server.port !== port) {
+      if (server.isRunning && server.port !== port && server.requestedPort !== port) {
         await server.stop();
       }
       await server.start(port, this);

@@ -568,6 +568,10 @@ function hasValidIsoTimestamp(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0 && !Number.isNaN(Date.parse(value));
 }
 
+function isAgentSkillDefinition(definition: unknown): boolean {
+  return isRecord(definition) && isRecord(definition.source) && definition.source.type === 'agent';
+}
+
 function inspectCapabilityLifecycle(
   homeDir: string,
   id: string,
@@ -1474,6 +1478,15 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
       latestSkillVersion(record);
     if (!selected) throw new ManagementError(`Skill ${id} has no versions.`, 'state_failed');
     if (enabled) {
+      if (
+        !hasValidIsoTimestamp(selected.verifiedAt) &&
+        (selected.status === 'candidate' || isAgentSkillDefinition(selected.definition))
+      ) {
+        throw new ManagementError(
+          `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe show ${id}`,
+          'verification_required',
+        );
+      }
       selected.status = 'active';
       delete selected.userDisabled;
       delete selected.degraded;
@@ -1493,6 +1506,17 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
   const recipeRaw = readJsonRegular(recipeFile, MAX_RECIPE_BYTES);
   if (isRecord(recipeRaw) && Array.isArray(recipeRaw.steps)) {
     const recipe = validateSavedRecipe(recipeRaw);
+    if (
+      enabled &&
+      recipe.status === 'candidate' &&
+      recipe.origin === 'learned' &&
+      !hasValidIsoTimestamp(recipe.verifiedAt)
+    ) {
+      throw new ManagementError(
+        `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe validate ${id}`,
+        'verification_required',
+      );
+    }
     atomicWrite(
       recipeFile,
       serializeSavedRecipe({ ...recipe, status: enabled ? 'active' : 'candidate' }),
@@ -1595,12 +1619,11 @@ function activateLearnedCapability(
         (item) =>
           typeof item.version === 'number' &&
           item.version !== activeVersionNumber &&
+          item.status !== 'disabled' &&
           (requestedVersion !== undefined
             ? item.version === requestedVersion
             : item.status === 'candidate' ||
-              (activeVersionNumber !== undefined &&
-                item.version > activeVersionNumber &&
-                item.status !== 'disabled')),
+              (activeVersionNumber !== undefined && item.version > activeVersionNumber)),
       )
       .sort((left, right) => Number(right.version) - Number(left.version));
     const target = candidates[0];
@@ -2168,6 +2191,16 @@ function restoreCustomSkill(
       warnings.push(`Skipped custom skill ${id}: definition hash does not match.`);
       return false;
     }
+    if (
+      isAgentSkillDefinition(definition) &&
+      !hasValidIsoTimestamp(version.verifiedAt) &&
+      (version.status === 'active' || record.activeVersion === version.version)
+    ) {
+      warnings.push(
+        `Skipped custom skill ${id}: unverified learned version cannot be restored as active.`,
+      );
+      return false;
+    }
   }
   try {
     assertNoStoredCredentials(record);
@@ -2205,11 +2238,12 @@ function restoreCustomRecipe(
     warnings.push(`Skipped custom recipe ${itemId}: recipe id does not match.`);
     return false;
   }
+  const status =
+    recipe.origin === 'learned' && !hasValidIsoTimestamp(recipe.verifiedAt)
+      ? 'candidate'
+      : 'active';
   ensureDirectory(recipesDirectory(homeDir));
-  atomicWrite(
-    savedRecipeFilePath(recipe.id, homeDir),
-    serializeSavedRecipe({ ...recipe, status: 'active' }),
-  );
+  atomicWrite(savedRecipeFilePath(recipe.id, homeDir), serializeSavedRecipe({ ...recipe, status }));
   return true;
 }
 

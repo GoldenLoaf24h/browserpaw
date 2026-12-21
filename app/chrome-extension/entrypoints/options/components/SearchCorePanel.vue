@@ -139,6 +139,31 @@ function clearQuery() {
   combinedSearchQuery.value = '';
   queryInputRef.value?.focus();
 }
+
+function safeHttpUrl(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function openLocalManageUrl(event: MouseEvent, raw?: string | null) {
+  const safe = safeHttpUrl(raw);
+  if (!safe) {
+    event.preventDefault();
+    return;
+  }
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+    return;
+  }
+  if (typeof chrome !== 'undefined' && typeof chrome.tabs?.create === 'function') {
+    event.preventDefault();
+    void chrome.tabs.create({ url: safe });
+  }
+}
 </script>
 
 <template>
@@ -174,17 +199,6 @@ function clearQuery() {
             aria-hidden="true"
           />
         </button>
-        <a
-          v-if="localManagementStatus?.manageUrl"
-          class="secondary-button small"
-          :href="localManagementStatus.manageUrl"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <i-lucide-globe aria-hidden="true" />
-          <span>{{ t('searchHubLocalManage') }}</span>
-          <i-lucide-external-link aria-hidden="true" />
-        </a>
       </div>
     </div>
 
@@ -354,9 +368,15 @@ function clearQuery() {
         <ul v-if="previewItems.length" class="search-result-list">
           <li v-for="item in previewItems" :key="item.canonicalUrl || item.url">
             <div class="search-result-head">
-              <a :href="item.url" target="_blank" rel="noopener noreferrer">
+              <a
+                v-if="safeHttpUrl(item.url)"
+                :href="safeHttpUrl(item.url)"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
                 {{ item.title || item.url }}
               </a>
+              <strong v-else>{{ item.title || item.url }}</strong>
               <span v-if="item.domain" class="search-badge">{{ item.domain }}</span>
             </div>
             <p v-if="item.snippet" class="muted-copy search-result-snippet">{{ item.snippet }}</p>
@@ -651,23 +671,35 @@ function clearQuery() {
                   localManagementStatus.manageUrl
                 }}</code>
               </div>
-              <button
-                v-if="localManagementStatus.manageUrl"
-                type="button"
-                class="icon-button"
-                :class="{ copied: copiedCommand === localManagementStatus.manageUrl }"
-                :aria-label="t('searchHubCopyUrl')"
-                @click="copyCliCommand(localManagementStatus.manageUrl)"
-              >
-                <Transition name="icon-swap" mode="out-in">
-                  <i-lucide-check
-                    v-if="copiedCommand === localManagementStatus.manageUrl"
-                    key="ok"
-                    aria-hidden="true"
-                  />
-                  <i-lucide-copy v-else key="cp" aria-hidden="true" />
-                </Transition>
-              </button>
+              <div v-if="localManagementStatus.manageUrl" class="local-manage-actions">
+                <a
+                  v-if="safeHttpUrl(localManagementStatus.manageUrl)"
+                  class="secondary-button small"
+                  :href="safeHttpUrl(localManagementStatus.manageUrl)"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  @click="openLocalManageUrl($event, localManagementStatus.manageUrl)"
+                >
+                  <i-lucide-external-link aria-hidden="true" />
+                  <span>{{ t('searchHubLocalManageOpen') }}</span>
+                </a>
+                <button
+                  type="button"
+                  class="icon-button"
+                  :class="{ copied: copiedCommand === localManagementStatus.manageUrl }"
+                  :aria-label="t('searchHubCopyUrl')"
+                  @click="copyCliCommand(localManagementStatus.manageUrl)"
+                >
+                  <Transition name="icon-swap" mode="out-in">
+                    <i-lucide-check
+                      v-if="copiedCommand === localManagementStatus.manageUrl"
+                      key="ok"
+                      aria-hidden="true"
+                    />
+                    <i-lucide-copy v-else key="cp" aria-hidden="true" />
+                  </Transition>
+                </button>
+              </div>
             </div>
           </template>
         </div>
@@ -1037,6 +1069,11 @@ function clearQuery() {
   border-radius: var(--r-panel);
   border: 1px solid var(--line);
   background: var(--surface-sunken);
+}
+.local-manage-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 @media (prefers-reduced-motion: reduce) {
   .card-resize-disclosure,
