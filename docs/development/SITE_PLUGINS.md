@@ -88,11 +88,21 @@ basic reader dependency-free and let users opt in explicitly.
 
 ## 4. Join the marketplace
 
-BrowserPaw distinguishes three trust tiers in **Options → Marketplace**:
+BrowserPaw groups capabilities by primary website in **Options → Marketplace** rather than putting
+custom or third-party entries in separate top-level categories. Inside each website block, every
+capability carries one of five explicit source labels:
 
 - **Official (`official`)**: bundled in `skills/browserpaw/assets/marketplace/catalog.json` and covered by full contract tests.
+- **Learned (`learned`)**: site workflows proposed locally by opt-in self-learning (`source.type === 'agent'` or `origin === 'learned'`). Candidates must pass independent verification (`verifiedAt`) before activation via `learning.activate`; unverified candidates cannot be activated through `marketplace_toggle` or `backup_import`, and previously verified versions remain eligible for `learning.rollback`.
+- **Custom (`custom`)**: user-authored local recipes or skills saved outside the official and community catalogs without third-party import provenance.
 - **Reviewed third-party (`reviewed-third-party`)**: community plugins listed in `skills/browserpaw/assets/marketplace/community-catalog.json` with `author`, `sourceUrl`, and SHA-256 digest.
 - **Imported third-party (`imported-third-party`)**: installed directly by users from a local `.json` file, pasted JSON, or a GitHub URL (`https://github.com/<owner>/<repo>/blob/<ref>/*.json` or `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/*.json`). Before installation, BrowserPaw fetches a preview (`marketplace_preview_import`) showing domains, author metadata, and the computed SHA-256 checksum, and enforces `expectedSha256` on install.
+
+### Research candidates, backups, and local management boundaries
+
+- **Search Core integration**: installed and enabled plugins with declared domains can be opted into BrowserPaw's combined research candidate list (`autoAddResearchPlugins` defaults to `false`). The plugin bridge validates installation state, enabled status, declared domains, and output schema; plugins cannot inject installer commands, arbitrary headers, stored secrets, or unvalidated recipe execution.
+- **Backups and learning privacy**: backup export/import excludes API keys, session credentials, QR handoff images, and secret-bearing custom skills or recipes. Uninstalling a plugin removes its skill/recipe artifacts, clears import provenance and research-candidate membership, and reports removed learning traces for domains no longer served by another installed plugin.
+- **Local management page**: Native Host serves `/manage` and `/v1/*` strictly on loopback (`127.0.0.1`) with Host, Origin, CSP, and timing-safe Bridge Token verification, without exposing stored secrets back to the browser or Agent.
 
 ### Publishing a third-party plugin
 
