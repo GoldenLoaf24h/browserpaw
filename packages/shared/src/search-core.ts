@@ -242,7 +242,8 @@ export const XIAOHONGSHU_LOGIN_STATES = [
 
 export type XiaohongshuLoginState = (typeof XIAOHONGSHU_LOGIN_STATES)[number];
 
-export type XiaohongshuCapability = 'search' | 'note_detail' | 'author_summary' | 'media_discovery';
+export type XiaohongshuCapability =
+  'search' | 'dots_search' | 'note_detail' | 'author_summary' | 'media_discovery';
 
 export interface ChromeProfileEntry {
   id: string;

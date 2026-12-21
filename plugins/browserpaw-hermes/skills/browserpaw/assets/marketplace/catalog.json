@@ -77,6 +77,19 @@
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-visible-search.json"
     },
     {
+      "id": "xiaohongshu-dots-search",
+      "name": "Xiaohongshu Dots AI search",
+      "nameZh": "小红书点点 AI 搜索",
+      "description": "Ask Xiaohongshu Dots AI for a summarized answer with cited note and web source links, inline citation numbers, and login/captcha detection.",
+      "descriptionZh": "调用小红书内置「点点」AI 综合总结问题，解析引用标号与关联笔记/网页来源，并识别登录与验证码。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+      "version": "5.2.0",
+      "sha256": "f08504a4696071dc737d14919f8d35c918e2b6fb28f25c4a2ceffa36c90544a3",
+      "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-dots-search.json"
+    },
+    {
       "id": "xiaohongshu-note-detail",
       "name": "Xiaohongshu note detail",
       "nameZh": "小红书笔记详情",

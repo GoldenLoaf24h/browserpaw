@@ -27,6 +27,7 @@ browserpaw route https://example.com/post --json
 - `websearch --fetch N` runs search and concurrently extracts top results over HTTP, returning `citations` and `fallbackUrls`.
 - `webfetch` enforces SSRF and private-network checks, per-host throttling, anti-bot detection, and local site memory (`--format markdown|text|html`, `--max-chars N`, `--raw`, `--header KEY:VALUE`, `--timeout MS`, `--no-throttle`, `--no-memory`).
 - For site-specific tasks (such as X or Xiaohongshu), run `browserpaw route URL --json` or `browserpaw search INTENT --brief --limit 3` for a concise capability preflight hint before opening generic tabs.
+- On Xiaohongshu, bundled capabilities cover visible search (`xiaohongshu-visible-search`), Dots AI summarized search (`xiaohongshu-dots-search`, returning citation-linked answers with tracking and session parameters stripped), note detail (`xiaohongshu-note-detail`), author summary (`xiaohongshu-author-summary`), and media discovery (`xiaohongshu-media-discovery`). All require a user-selected Chrome Profile and surface login/QR states privately without exposing QR images to the Agent.
 
 ## Tier 3: Browser Escalation (`task`)
 

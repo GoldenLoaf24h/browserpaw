@@ -186,7 +186,8 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(marketplaceSource).toContain('toggleResearchPlugin');
     expect(marketplaceSource).not.toContain('<ViewStack');
     expect(marketplaceSource).not.toContain(':key="`grid-');
-    expect(marketplaceSource).toContain('height: 148px');
+    expect(marketplaceSource).toContain('height: 106px');
+    expect(marketplaceSource).toContain('height: 56px');
     expect(marketplaceSource).toContain('text-overflow: ellipsis');
     expect(marketplaceSource).toContain('grid-auto-rows: 1fr');
     for (const action of [
@@ -213,7 +214,9 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
       'utf8',
     );
     expect(marketplaceSource).toContain('<XiaohongshuProfilePanel');
+    expect(marketplaceSource).toMatch(/<XiaohongshuProfilePanel[\s\S]*?class="shared-tools"/);
     expect(xhsPanelSource).toContain('SettingsSelect');
+    expect(xhsPanelSource).toContain('.xhs-profile-panel .secondary-button');
     expect(xhsPanelSource).toContain('xhsHandoff.qrImageDataUrl');
     expect(xhsPanelSource).toContain('dismissXhsHandoff');
     expect(xhsPanelSource).toContain('safeHttpUrl(');

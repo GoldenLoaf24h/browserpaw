@@ -332,7 +332,15 @@ async function installSelected() {
       </button>
     </div>
 
-    <div class="media-footer">
+    <div
+      v-if="
+        (allReady && phase !== 'done' && !uninstallingTool) ||
+        selectedTools.length > 0 ||
+        phase !== 'idle' ||
+        uninstallingTool
+      "
+      class="media-footer"
+    >
       <span
         v-if="allReady && phase !== 'done' && !uninstallingTool"
         class="media-ready-pill pop-in-text"

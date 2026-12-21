@@ -17,6 +17,7 @@ import {
 export const XIAOHONGSHU_CAPABILITY_PLUGIN_MAP: Readonly<Record<XiaohongshuCapability, string>> =
   Object.freeze({
     search: 'xiaohongshu-visible-search',
+    dots_search: 'xiaohongshu-dots-search',
     note_detail: 'xiaohongshu-note-detail',
     author_summary: 'xiaohongshu-author-summary',
     media_discovery: 'xiaohongshu-media-discovery',

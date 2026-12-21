@@ -292,6 +292,7 @@ export const PUBLISHED_READ_ONLY_PROGRAMS: Readonly<Record<string, string>> = Ob
   'x-profile-posts': 'fb0869522e1aff847a4a70c124bd42712107bb3ba2b1d061073e2faa55e41064',
   'x-post-detail': '78984214bb468aa11e1a14592be92e2068cd5a1a0a6c1f22d0ba87cb522bbabe',
   'xiaohongshu-author-summary': '56afb9e423af5560976d8c153c69e434b284ed3848fef1cc64915c376b511f4c',
+  'xiaohongshu-dots-search': '0dce41190e32aecce4960a2a55336299c9bf3e13ae0b5005da62df7d5d9f68a8',
   'xiaohongshu-media-discovery': '881c37dcb8b453513ed1c5b7f78129e4b647efd6e53177b2317354d745276273',
   'xiaohongshu-note-detail': '8bf9f387990b6fb3e59f2037d86e8e82ab595b0d405425eba7340d69eaa984a6',
   'xiaohongshu-visible-search': '90f747d255965ae5f2be515b6c917033f9520bfb7ac89c35688a520a341dcb5d',

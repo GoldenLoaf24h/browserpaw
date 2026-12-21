@@ -185,6 +185,12 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
       paths: ['/search_result?keyword={{query}}'],
     },
   ],
+  'xiaohongshu-dots-search': [
+    {
+      hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
+      paths: ['/ai_chat_tab?searchKeyWord={{query}}'],
+    },
+  ],
   'xiaohongshu-note-detail': [
     {
       hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],

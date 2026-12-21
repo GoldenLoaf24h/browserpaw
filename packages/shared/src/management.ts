@@ -53,6 +53,7 @@ export const MEDIA_CAPABLE_PLUGINS: Record<string, readonly MediaDependencyTool[
   'bilibili-popular-videos': ['yt-dlp', 'ffmpeg'],
   'x-post-detail': ['yt-dlp', 'gallery-dl'],
   'xiaohongshu-visible-search': ['gallery-dl', 'yt-dlp'],
+  'xiaohongshu-dots-search': ['gallery-dl', 'yt-dlp'],
   'xiaohongshu-note-detail': ['gallery-dl', 'yt-dlp'],
   'xiaohongshu-author-summary': ['gallery-dl', 'yt-dlp'],
   'xiaohongshu-media-discovery': ['gallery-dl', 'yt-dlp'],

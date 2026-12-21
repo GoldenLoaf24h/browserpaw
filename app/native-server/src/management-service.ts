@@ -419,6 +419,22 @@ function parseRemoteCatalog(raw: unknown, file: CatalogFile): ExtendedCatalogEnt
   });
 }
 
+function isNewerAppVersion(candidate?: string, baseline?: string): boolean {
+  if (!candidate || !baseline) return false;
+  const parse = (value: string): [number, number, number] | undefined => {
+    const match = /^(\d+)\.(\d+)\.(\d+)/.exec(value.trim());
+    if (!match) return undefined;
+    return [Number(match[1]), Number(match[2]), Number(match[3])];
+  };
+  const left = parse(candidate);
+  const right = parse(baseline);
+  if (!left || !right) return false;
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return left[index] > right[index];
+  }
+  return false;
+}
+
 function cachedCatalog(homeDir: string, file: CatalogFile): MarketplaceCatalog | undefined {
   const raw = readJsonRegular(
     path.join(homeDir, 'marketplace-cache', file),
@@ -426,7 +442,11 @@ function cachedCatalog(homeDir: string, file: CatalogFile): MarketplaceCatalog |
   );
   if (!isRecord(raw) || typeof raw.updatedAt !== 'number') return undefined;
   try {
-    return { updatedAt: raw.updatedAt, entries: parseRemoteCatalog(raw, file) };
+    return {
+      updatedAt: raw.updatedAt,
+      ...(typeof raw.appVersion === 'string' ? { appVersion: raw.appVersion } : {}),
+      entries: parseRemoteCatalog(raw, file),
+    };
   } catch {
     return undefined;
   }
@@ -455,7 +475,14 @@ async function refreshCatalog(homeDir: string, file: CatalogFile, force: boolean
       ensureDirectory(directory);
       atomicWrite(
         target,
-        JSON.stringify({ version: 1, updatedAt: Date.now(), plugins: raw.plugins }),
+        JSON.stringify({
+          version: 1,
+          ...(typeof raw.appVersion === 'string' && raw.appVersion.trim()
+            ? { appVersion: raw.appVersion.trim() }
+            : {}),
+          updatedAt: Date.now(),
+          plugins: raw.plugins,
+        }),
       );
       catalogRetryAt.delete(target);
     })
@@ -468,9 +495,7 @@ async function refreshCatalog(homeDir: string, file: CatalogFile, force: boolean
   return refresh;
 }
 
-function readCatalog(homeDir: string, override?: string, localOnly = false): MarketplaceCatalog {
-  const cached = !override && !localOnly && cachedCatalog(homeDir, 'catalog.json');
-  if (cached) return cached;
+function readLocalCatalog(homeDir: string, override?: string): MarketplaceCatalog {
   for (const candidate of catalogCandidates(homeDir, override)) {
     const raw = readJsonRegular(candidate, MAX_CATALOG_BYTES);
     if (!isRecord(raw) || !Array.isArray(raw.plugins)) continue;
@@ -487,6 +512,18 @@ function readCatalog(homeDir: string, override?: string, localOnly = false): Mar
     appVersion: bundledCatalog.appVersion,
     entries: bundledCatalog.plugins.filter(isCatalogEntry),
   };
+}
+
+function readCatalog(homeDir: string, override?: string, localOnly = false): MarketplaceCatalog {
+  const local = readLocalCatalog(homeDir, override);
+  const cached = !override && !localOnly && cachedCatalog(homeDir, 'catalog.json');
+  if (!cached) return local;
+  const localIds = new Set(local.entries.map((entry) => entry.id));
+  const staleSubsetOfLocal =
+    !isNewerAppVersion(cached.appVersion, local.appVersion) &&
+    cached.entries.length < local.entries.length &&
+    cached.entries.every((entry) => localIds.has(entry.id));
+  return staleSubsetOfLocal ? local : cached;
 }
 
 function readCommunityCatalog(homeDir: string, override?: string): MarketplaceCatalog {
@@ -3849,7 +3886,10 @@ const managementHandlers: Record<string, ManagementHandler> = {
   xhs_login_status: (params, homeDir, context) => {
     const rawCap = typeof params.capability === 'string' ? params.capability.trim() : 'search';
     const capability: XiaohongshuCapability =
-      rawCap === 'note_detail' || rawCap === 'author_summary' || rawCap === 'media_discovery'
+      rawCap === 'dots_search' ||
+      rawCap === 'note_detail' ||
+      rawCap === 'author_summary' ||
+      rawCap === 'media_discovery'
         ? rawCap
         : 'search';
     let port = context.server?.port ?? 0;

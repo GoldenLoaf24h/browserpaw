@@ -540,6 +540,60 @@ describe('Native management backend', () => {
       expect(network).toHaveBeenCalledTimes(2);
     });
 
+    it('prefers the bundled catalog over a stale remote cache subset', async () => {
+      fs.rmSync(catalogPath, { force: true });
+      const realCatalogPath = path.resolve(
+        __dirname,
+        '../../../skills/browserpaw/assets/marketplace/catalog.json',
+      );
+      const fullCatalog = JSON.parse(fs.readFileSync(realCatalogPath, 'utf8')) as {
+        appVersion: string;
+        plugins: Array<{ id: string }>;
+      };
+      const staleSubset = fullCatalog.plugins.filter(
+        (entry) =>
+          entry.id !== 'xiaohongshu-dots-search' &&
+          entry.id !== 'xiaohongshu-note-detail' &&
+          entry.id !== 'xiaohongshu-author-summary' &&
+          entry.id !== 'xiaohongshu-media-discovery',
+      );
+      const cacheDir = path.join(homeDir, 'marketplace-cache');
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(cacheDir, 'catalog.json'),
+        JSON.stringify({ version: 1, updatedAt: Date.now(), plugins: staleSubset }),
+      );
+
+      const listed = await handleManagementOperation({ action: 'marketplace_list' }, { homeDir });
+      expect(listed.ok).toBe(true);
+      const ids = (listed.data as { plugins: Array<{ id: string }> }).plugins.map(
+        (plugin) => plugin.id,
+      );
+      expect(ids).toContain('xiaohongshu-visible-search');
+      expect(ids).toContain('xiaohongshu-dots-search');
+      expect(ids).toContain('xiaohongshu-note-detail');
+      expect(ids).toContain('xiaohongshu-author-summary');
+      expect(ids).toContain('xiaohongshu-media-discovery');
+
+      fs.writeFileSync(
+        path.join(cacheDir, 'catalog.json'),
+        JSON.stringify({
+          version: 1,
+          appVersion: '9.0.0',
+          updatedAt: Date.now(),
+          plugins: staleSubset,
+        }),
+      );
+      const newerRemote = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir },
+      );
+      const newerIds = (newerRemote.data as { plugins: Array<{ id: string }> }).plugins.map(
+        (plugin) => plugin.id,
+      );
+      expect(newerIds).not.toContain('xiaohongshu-dots-search');
+    });
+
     it('keeps the selected release active when a newer candidate exists', async () => {
       const install = () =>
         handleManagementOperation(

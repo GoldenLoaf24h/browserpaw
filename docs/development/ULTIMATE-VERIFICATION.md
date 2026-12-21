@@ -6,19 +6,19 @@ modification, no Windows network changes).
 
 ## 1. Active Host Slot & Deployed Build Parity (`LV-01`)
 
-- **Active Native Host slot**: `5.2.0-7c457f2522294272`
-  - Committed via `host activate --slot 5.2.0-7c457f2522294272 --json`
-  - Verified running PID `17240` on `127.0.0.1:12307` (`instanceId`: `d43116da-61e7-45ce-ae4b-d1f9956d85c1`)
-  - `host status --json`: `reachable: true`, `idle: true`, `launcherVersion: 1`, `supportsStagedUpdate: true`, `capabilitiesProbeOk: true`, `readOnlyTabsProbeOk: true`, `nativeProtocolOk: true`
+- **Active Native Host slot**: `5.2.0-afab0ee0629a7756` (previous slot `5.2.0-7c457f2522294272` kept for rollback)
+  - Committed via `host activate --slot 5.2.0-afab0ee0629a7756 --json`
+  - Verified running PID `36244` on `127.0.0.1:12307` (`instanceId`: `b380c3b5-62d7-4d65-a9a2-9c69a4b00506`, `host.cjs` sha256 `afab0ee0629a77565728367699116a1f1ba3e995d5bf29bca683a21e300a2206`)
+  - `host status --json`: `reachable: true`, `idle: true`, `launcherVersion: 1`, `supportsStagedUpdate: true`, `cliHost`/`native` protocol negotiated cleanly
   - Includes the one-shot `EACCES` fallback to `127.0.0.1:0` (when `BROWSERPAW_PORT` is unset) and `requestedPort` reuse on `START`
-- **Native package digest** (`latest.json`): `648055f44919c447c0290aae018cc20ce0684ccb23cec61888bc092e2e99a027`
+- **Native package digest** (`latest.json`): `4d90c303219f2e1602c14c977f7ae310f1c3fe1a7c3869e7eebc453edfee3191`
 - **Deployed extension folder**: `D:\workspace\browserpaw-dev` (`acgijhnbfiojlegncoakpnllhbepgjnf`)
-  - Latest verified & deployed `buildId`: **`paw-6dfacbb3449d`** (`2026-12-21T06:06:51.161Z`)
-  - `sourceHash`: `2594c2a18233b3331f7fab2739f90c7f6f95bec4c6494b7ee1c0fe610e777708`
+  - Latest verified & deployed `buildId`: **`paw-d6ceb47136ba`** (`2026-12-21T07:34:23.652Z`)
+  - `sourceHash`: `e2d02bbd4453cf4b0a6d5b04f0a4f46f125bba821281a0076854748b776af137`
   - `pnpm build:deploy` and `pnpm verify:delivery` both exited `0`
 - **Daily Chrome reload note**:
   - Prior build `paw-bd8cfcb84f68` was reloaded and matched the Host handshake (`buildComparison: match`) during the initial LV pass.
-  - After applying the `input[type='password']` styling fix, `chrome.tabs.create` `/manage` navigation fix, Option A `/manage` entry convergence, Marketplace uniform card sizing, and zero category-switch page transitions, `paw-6dfacbb3449d` was deployed to `D:\workspace\browserpaw-dev`; daily Chrome needs one reload click in `chrome://extensions` to load `paw-6dfacbb3449d`.
+  - Daily Chrome currently reports `actualBuildId: paw-6dfacbb3449d` (`buildComparison: mismatch` against `paw-d6ceb47136ba`). One manual reload click in `chrome://extensions` is needed to load `paw-d6ceb47136ba` (which adds the stale-cache catalog fix, `xiaohongshu-dots-search`, `106px`/`56px` compact Marketplace cards, single-row featured strip, Xiaohongshu modal spacing/button contrast fixes, and empty media-footer hiding).
 
 ## 2. Loopback `/manage` & API Security Probes (`LV-02`)
 
@@ -50,21 +50,22 @@ Note: unauthenticated `/favicon.ico` returns `401` while `/manage` is locked; th
   3. Unit coverage added in `app/chrome-extension/tests/options-search-marketplace.test.ts` (5/5 passed).
   4. Option A `/manage` convergence (`SearchCorePanel.vue`, `i18n.ts`): removed the prominent Overview header `/manage` button and placed the `Open` link (`safeHttpUrl` + `chrome.tabs.create`) beside the copy button inside the expanded Search Core settings drawer (`local-manage-bar`). Verified in isolated Chromium (`paw-6dfacbb3449d`): `headLinks: 0`, `manageBarVisible: true`, `manageHref: http://127.0.0.1:12307/manage`, `hasCopyBtn: true`, `errors: []`.
   5. Marketplace uniform cards & zero category-switch page transitions (`MarketplaceTab.vue`): fixed `.site-card` at `148px` (`grid-auto-rows: 1fr`) and `.featured-card` at `72px` with single-line/two-line ellipsis truncation and `:title` tooltips; removed `<ViewStack>`, the keyed grid remount, and `.featured-fold` / `.featured-strip` animations so switches snap directly. Verified in isolated Chromium (`paw-6dfacbb3449d`): 7/7 site cards at `148px`, 3/3 featured cards at `72px`, `overflowX/overflowY: false`, `0` dual Install+Uninstall rows, and `anims: []`, `sameGridNode: true`, `foldDisplay: none`/`grid` across Social, Code, Video, and All category switches.
+  6. Follow-up after daily Chrome reload (`paw-6dfacbb3449d` -> `paw-d6ceb47136ba`): confirmed `marketplace-cache/catalog.json` (23 entries, no `appVersion`) was shadowing the bundled catalog (26 entries, hiding 3 Xiaohongshu capabilities), updated `readCatalog` in `app/native-server/src/management-service.ts` to prefer the local catalog over a stale remote subset (while preserving `appVersion` in cache writes and letting newer remote `appVersion` or disjoint/expanded catalogs win), added the 5th Xiaohongshu capability `xiaohongshu-dots-search` (`dots_search`, bringing bundled recipes to 27) with conversation API parsing, inline quote marker resolution, sensitive query parameter stripping, DOM fallback, and login/captcha detection, compacted Marketplace cards to `106px` site cards / `56px` featured cards with single-line summary truncation, and aligned `XiaohongshuProfilePanel.vue` CSS tokens.
+  7. Visual polish verified in isolated Chromium (`paw-d6ceb47136ba` against live read-only Host `marketplace_list`, 28 entries = 27 official + 1 community): added `class="shared-tools"` on `XiaohongshuProfilePanel` (`12px` top gap, aligned modal margins), elevated `.xhs-profile-panel .secondary-button` to `--surface-raised` with `--line` border (matching dropdown trigger contrast), matched `--r-control` (`13px`) radius, hid empty `.media-footer` (`128px` -> `92px`), and narrowed `.featured-grid` minimum from `220px` to `196px` so all 4 featured cards sit in one row at `1280px`. Measured: `13/13` site cards at `106px`, `4/4` featured cards at `56px`, zero overflow, `0` category-switch animations (`sameGridNode: true`), Xiaohongshu modal showing all `5` capabilities (including `xiaohongshu-dots-search`) with `0` dual Install+Uninstall rows.
 
 ## 4. Release Gate Checks (`LV-06`)
 
-- `pnpm verify` (`VITEST_MAX_FORKS=6`, `VITEST_MIN_FORKS=2`): **15/15 PASSED** (`367,263` ms)
-- `pnpm build:deploy`: **PASS** (`paw-6dfacbb3449d`)
-- `pnpm verify:delivery`: **PASS** (`paw-6dfacbb3449d`)
+- `pnpm verify` (`VITEST_MAX_FORKS=6`, `VITEST_MIN_FORKS=2`): **15/15 PASSED** (`372,468` ms; scripts `18`, hermes `18/18`, native `926/926`, extension `2426/2426`)
+- `pnpm build:deploy`: **PASS** (`paw-d6ceb47136ba`)
+- `pnpm verify:delivery`: **PASS** (`paw-d6ceb47136ba`)
 - `node scripts/sync-skills.mjs --check`: **PASS**
 - `pnpm release:check`: **PASS** (all package manifests aligned at `5.2.0`)
 - Final doc validation (`node scripts/validate-docs.mjs` + `node scripts/check-invariants.mjs`) recorded after writing this report.
 
 ## 5. Unverified Boundaries & Open Items
 
-- Daily Chrome still needs one manual reload click in `chrome://extensions` to pick up `paw-6dfacbb3449d` (including the rounded API Key input, `chrome.tabs.create` `/manage` fix, converged Search Core settings `/manage` entry, uniform Marketplace cards, and direct category switching) and re-confirm the live click path.
-- Real end-to-end Xiaohongshu QR scan login was not performed during verification (only Profile metadata, privacy contract, unit tests, and UI surface were checked).
-- `XiaohongshuProfilePanel.vue` currently references `--radius-md`, `--border-subtle`, `--surface-subtle`, and `--radius-sm`, which are not declared in `options/styles/`; left unchanged to keep this pass minimal.
+- Daily Chrome still reports `actualBuildId: paw-6dfacbb3449d` (`buildComparison: mismatch`) and needs one manual reload click in `chrome://extensions` to load `paw-d6ceb47136ba`. Automated CUA clicking was paused when active user input was detected in the Chrome window.
+- Real end-to-end Xiaohongshu QR scan login and live Dots AI queries were not performed during verification (only Profile metadata, privacy contract, unit/fixture tests, live Host catalog payload, and isolated Chromium UI rendering were checked).
 - `preflightSiteCapability` scans bundled recipe JSON files on NTFS uncached (~`68.46` ms p50); left as a future optimization candidate.
 - Option A resolved: `/manage` and `/v1/*` remain available on loopback as the future remote/no-extension fallback, while the Overview UI exposes the entry only inside the Search Core settings drawer.
-- Phase 6 changes are committed locally only (`5.2.0` unchanged); nothing has been pushed or tagged.
+- Follow-up changes are local only (`5.2.0` unchanged); nothing has been pushed or tagged.

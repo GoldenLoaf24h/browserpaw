@@ -755,4 +755,197 @@ describe('FX-14 Xiaohongshu official capability fixtures (2+ per capability)', (
       recommendedTools: ['gallery-dl', 'yt-dlp'],
     });
   });
+
+  it('validates two independent fixtures and strips sensitive params for xiaohongshu-dots-search', async () => {
+    const def = loadRecipe('xiaohongshu-dots-search');
+    expect(() => assertNoPersistedSecrets(def, 'recipe')).not.toThrow();
+    const validate = validator.getValidator(def.outputSchema);
+    const runDots = async (
+      input: Record<string, unknown>,
+      href: string,
+      document: Record<string, unknown>,
+      fetchImpl?: (
+        url: string,
+      ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>,
+    ): Promise<Record<string, unknown>> => {
+      const parsed = new URL(href);
+      const location = { origin: parsed.origin, href: parsed.href, pathname: parsed.pathname };
+      const fn = new Function(
+        'input',
+        'location',
+        'document',
+        'URL',
+        'setTimeout',
+        'fetch',
+        'performance',
+        `return (async () => {${def.steps[0].args.code}})();`,
+      ) as (...args: unknown[]) => Promise<unknown>;
+      return (await fn(input, location, document, URL, (cb: () => void) => cb(), fetchImpl, {
+        getEntriesByType: () => [],
+      })) as Record<string, unknown>;
+    };
+
+    const emptyDoc = { querySelector: () => null, querySelectorAll: () => [] };
+    const convId = '11111111-2222-3333-4444-555555555555';
+    const noteId = '0123456789abcdef01234567';
+    const requestedUrls: string[] = [];
+
+    // Fixture 1: Dots conversation API with quote markers and sensitive query params stripped
+    const apiResult = await runDots(
+      { query: 'site:xiaohongshu.com coffee', maxSources: 5 },
+      `https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=coffee&conversationId=${convId}`,
+      emptyDoc,
+      async (url) => {
+        requestedUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 0,
+            data: {
+              messages: [
+                {
+                  msg_id: 'u1',
+                  sender_id: 'user-1',
+                  msg_info: {
+                    payloads: [{ content_type: 4, inputs: [{ info: { text: 'coffee' } }] }],
+                  },
+                },
+                {
+                  msg_id: 'a1',
+                  sender_id: 'diandian-agent',
+                  reply_to: 'u1',
+                  msg_info: {
+                    extra: { finish_reason: 'stop' },
+                    payloads: [
+                      {
+                        content_type: 9,
+                        thinking: {
+                          response: [
+                            {
+                              type: 'note',
+                              entity_id: noteId,
+                              title: '手冲咖啡指南',
+                              time: '2026-12-01T00:00:00Z',
+                              xsec_token: 'SECRET_XSEC',
+                              image_url:
+                                'https://sns-img.xhscdn.com/cover.jpg?xsec_token=SECRET_XSEC',
+                            },
+                            {
+                              type: 'web',
+                              entity_id: 'w1',
+                              title: 'Coffee Wiki',
+                              link: 'https://example.com/coffee?token=SECRET_TOK&lang=zh',
+                            },
+                          ],
+                        },
+                      },
+                      {
+                        content_type: 8,
+                        elements: [
+                          {
+                            element_type: 'markdown',
+                            markdown: {
+                              text: `推荐 92 度水温::dqa:quote:{"params":{"entity_id":"${noteId},w1"}}。`,
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        };
+      },
+    );
+    expect(requestedUrls[0]).toContain(`session_id=${convId}`);
+    expect(validate(apiResult).valid).toBe(true);
+    expect(apiResult).toMatchObject({
+      success: true,
+      coverage: 'authenticated_page',
+      query: 'coffee',
+      finished: true,
+      conversationId: convId,
+      answer: '推荐 92 度水温 [1][2]。',
+      citations: [
+        {
+          index: 1,
+          type: 'note',
+          id: noteId,
+          title: '手冲咖啡指南',
+          url: `https://www.xiaohongshu.com/explore/${noteId}`,
+          imageUrl: 'https://sns-img.xhscdn.com/cover.jpg',
+        },
+        {
+          index: 2,
+          type: 'web',
+          id: 'w1',
+          title: 'Coffee Wiki',
+          url: 'https://example.com/coffee?lang=zh',
+        },
+      ],
+      sources: {
+        api: 'https://edith.xiaohongshu.com/api/sns/agentspark/web/conversation/detail?biz=xhs_dots_pc',
+      },
+    });
+    expect(JSON.stringify(apiResult)).not.toContain('SECRET_XSEC');
+    expect(JSON.stringify(apiResult)).not.toContain('SECRET_TOK');
+    expect(JSON.stringify(apiResult)).not.toContain('session_id');
+
+    // Fixture 2: DOM fallback when conversationId is absent
+    const domFallback = await runDots(
+      { query: 'travel', maxSources: 2, maxWaitMs: 1000 },
+      'https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=travel',
+      {
+        querySelector: (sel: string) =>
+          sel.includes('dots-answer')
+            ? {
+                innerText: '京都三日游建议优先覆盖岚山、伏见稻荷与清水寺。',
+                querySelectorAll: () => [
+                  {
+                    href: `https://www.xiaohongshu.com/explore/${noteId}?xsec_token=SECRET_DOM`,
+                    innerText: '京都路线笔记',
+                  },
+                ],
+              }
+            : null,
+        querySelectorAll: () => [],
+      },
+    );
+    expect(validate(domFallback).valid).toBe(true);
+    expect(domFallback).toMatchObject({
+      success: true,
+      coverage: 'partial_due_to_loading',
+      query: 'travel',
+      finished: false,
+      citations: [
+        {
+          index: 1,
+          type: 'note',
+          id: noteId,
+          url: `https://www.xiaohongshu.com/explore/${noteId}`,
+        },
+      ],
+    });
+    expect(JSON.stringify(domFallback)).not.toContain('SECRET_DOM');
+
+    // Login / captcha failure detection
+    const authFail = await runDots(
+      { query: 'coffee' },
+      `https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=coffee&conversationId=${convId}`,
+      emptyDoc,
+      async () => ({ ok: false, status: 401, json: async () => ({}) }),
+    );
+    expect(authFail).toMatchObject({ success: false, status: 'requires_auth' });
+
+    const captchaFail = await runDots(
+      { query: 'coffee' },
+      `https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=coffee&conversationId=${convId}`,
+      emptyDoc,
+      async () => ({ ok: false, status: 461, json: async () => ({}) }),
+    );
+    expect(captchaFail).toMatchObject({ success: false, status: 'captcha_required' });
+  });
 });

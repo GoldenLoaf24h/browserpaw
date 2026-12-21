@@ -1,0 +1,235 @@
+{
+  "id": "xiaohongshu-dots-search",
+  "name": "Xiaohongshu Dots AI search",
+  "description": "Ask Xiaohongshu Dots AI for a summarized answer with cited note and web source links, inline citation numbers, and login/captcha detection.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=coffee",
+      "https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=travel"
+    ]
+  },
+  "domains": [
+    "www.xiaohongshu.com",
+    "xiaohongshu.com"
+  ],
+  "keywords": [
+    "rednote",
+    "xiaohongshu",
+    "dots",
+    "diandian",
+    "ai",
+    "小红书",
+    "点点",
+    "小红书点点",
+    "AI总结"
+  ],
+  "startUrl": "https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord={{query}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120
+      },
+      "maxSources": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30,
+        "default": 12
+      },
+      "maxWaitMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 45000,
+        "default": 25000
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": {
+        "const": true
+      },
+      "coverage": {
+        "enum": [
+          "authenticated_page",
+          "partial_due_to_loading"
+        ]
+      },
+      "query": {
+        "type": "string",
+        "minLength": 1
+      },
+      "finished": {
+        "type": "boolean"
+      },
+      "answer": {
+        "type": "string",
+        "minLength": 1
+      },
+      "conversationId": {
+        "type": "string"
+      },
+      "citations": {
+        "type": "array",
+        "maxItems": 30,
+        "items": {
+          "type": "object",
+          "properties": {
+            "index": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "type": {
+              "enum": [
+                "note",
+                "web",
+                "other"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1
+            },
+            "url": {
+              "type": "string",
+              "pattern": "^https://"
+            },
+            "time": {
+              "type": "string"
+            },
+            "imageUrl": {
+              "type": "string",
+              "pattern": "^https://"
+            }
+          },
+          "required": [
+            "index",
+            "type",
+            "id",
+            "title"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "string",
+            "pattern": "^https://www\\.xiaohongshu\\.com/ai_chat_tab"
+          },
+          "api": {
+            "type": "string",
+            "pattern": "^https://edith\\.xiaohongshu\\.com/"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "success",
+      "coverage",
+      "query",
+      "finished",
+      "answer",
+      "citations",
+      "sources"
+    ],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const { query, maxSources = 12, maxWaitMs = 25000 } = input;\nconst normalizeQuery = (raw) => {\n  const text = String(raw || '').trim();\n  if (!text) return '';\n  const stripped = text.replace(/(?:^|\\s)site:(?:www\\.)?(?:xiaohongshu\\.com|xhslink\\.com)(?:\\/\\S*)?(?=\\s|$)/gi, ' ').replace(/\\s+/g, ' ').trim();\n  return stripped || text;\n};\nconst normalizedQuery = normalizeQuery(query);\nif (!normalizedQuery) return { success: false, status: 'invalid_query' };\nconst hasVisible = (sel) => Boolean(document.querySelector(sel)?.getClientRects?.().length);\nconst sensitiveParam = /(?:^|[^a-z0-9])(?:password|passwd|secret|token|api[_-]?key|apikey|key|cookie|authorization|auth|auth[_-]?token|oauth|session[_-]?id|credential|xsec_token|xsec_source)(?:$|[^a-z0-9])/i;\nconst stripUrl = (raw) => {\n  try {\n    const parsed = new URL(String(raw || ''));\n    if (parsed.protocol !== 'https:') return '';\n    for (const param of Array.from(parsed.searchParams.keys())) {\n      if (sensitiveParam.test(param)) parsed.searchParams.delete(param);\n    }\n    parsed.hash = '';\n    return parsed.href;\n  } catch {\n    return '';\n  }\n};\nconst extractJsonAt = (text, start) => {\n  if (text[start] !== '{') return null;\n  let depth = 0, inStr = false, escaped = false;\n  for (let i = start; i < text.length; i++) {\n    const ch = text[i];\n    if (inStr) {\n      if (escaped) escaped = false;\n      else if (ch === '\\\\') escaped = true;\n      else if (ch === '\"') inStr = false;\n      continue;\n    }\n    if (ch === '\"') inStr = true;\n    else if (ch === '{') depth++;\n    else if (ch === '}') {\n      depth--;\n      if (depth === 0) {\n        try { return { value: JSON.parse(text.slice(start, i + 1)), end: i + 1 }; } catch { return null; }\n      }\n    }\n  }\n  return null;\n};\nconst compactCitations = (items, limit) => {\n  const seen = new Set();\n  const out = [];\n  for (const item of Array.isArray(items) ? items : []) {\n    if (!item || typeof item !== 'object') continue;\n    const type = item.type === 'note' ? 'note' : item.type === 'web' ? 'web' : 'other';\n    const id = String(item.entity_id ?? item.id ?? '').trim();\n    const key = type + ':' + id;\n    if (!id || seen.has(key)) continue;\n    seen.add(key);\n    const entry = { index: out.length + 1, type, id, title: String(item.title || '').trim() || '未命名来源' };\n    if (item.time) entry.time = String(item.time);\n    if (type === 'note') {\n      if (/^[a-f0-9]{24}$/i.test(id)) entry.url = 'https://www.xiaohongshu.com/explore/' + id.toLowerCase();\n      const imageUrl = stripUrl(item.image_url);\n      if (imageUrl) entry.imageUrl = imageUrl;\n    } else if (type === 'web') {\n      const webUrl = stripUrl(item.link ?? item.url);\n      if (webUrl) entry.url = webUrl;\n    }\n    out.push(entry);\n    if (out.length >= limit) break;\n  }\n  return out;\n};\nconst citationFor = (marker, citations) => {\n  const params = (marker && marker.params) || {};\n  const ids = String(params.entity_id ?? (marker && marker.entity_id) ?? '').split(',').map((part) => part.trim()).filter(Boolean);\n  if (ids.length) {\n    const refs = [];\n    for (const id of ids) {\n      const idx = citations.findIndex((item) => item.id === id);\n      if (idx >= 0) refs.push('[' + (idx + 1) + ']');\n    }\n    if (refs.length) return Array.from(new Set(refs)).join('');\n  }\n  const titles = (Array.isArray(marker && marker.items) ? marker.items : []).map((item) => item && item.title).filter(Boolean);\n  return titles.length ? '来源：' + titles.join('、') : '';\n};\nconst cleanAnswer = (markdown, citations) => {\n  const parts = [];\n  const marker = '::dqa:quote:';\n  let cursor = 0;\n  while (true) {\n    const start = markdown.indexOf(marker, cursor);\n    if (start < 0) { parts.push(markdown.slice(cursor)); break; }\n    parts.push(markdown.slice(cursor, start));\n    const parsed = extractJsonAt(markdown, start + marker.length);\n    if (!parsed) { cursor = start + marker.length; continue; }\n    const cite = citationFor(parsed.value, citations);\n    if (cite) parts.push(' ' + cite);\n    cursor = parsed.end;\n  }\n  return parts.join('').replace(/\\n{3,}/g, '\\n\\n').trim();\n};\nconst parseConversation = (detail, expectedQuery) => {\n  const messages = (detail && detail.data && Array.isArray(detail.data.messages)) ? detail.data.messages : [];\n  const aiSender = 'diandian-agent';\n  const userText = (message) => ((message && message.msg_info && message.msg_info.payloads) || [])\n    .filter((payload) => payload && payload.content_type === 4)\n    .flatMap((payload) => Array.isArray(payload.inputs) ? payload.inputs : [])\n    .map((entry) => (entry && entry.info && entry.info.text) || '')\n    .join(' ');\n  const users = messages.filter((message) => message && message.sender_id !== aiSender && userText(message));\n  const user = users.find((message) => userText(message).includes(expectedQuery)) || users[0];\n  const aiMessages = messages.filter((message) => message && message.sender_id === aiSender && (!user || message.reply_to === user.msg_id));\n  const answerMessage = aiMessages.find((message) => ((message.msg_info && message.msg_info.payloads) || []).some((payload) => payload && payload.content_type === 8));\n  const thinkingMessage = aiMessages.find((message) => ((message.msg_info && message.msg_info.payloads) || []).some((payload) => payload && payload.content_type === 9));\n  const markdown = ((answerMessage && answerMessage.msg_info && answerMessage.msg_info.payloads) || [])\n    .filter((payload) => payload && payload.content_type === 8)\n    .flatMap((payload) => Array.isArray(payload.elements) ? payload.elements : [])\n    .filter((element) => element && element.element_type === 'markdown')\n    .map((element) => (element.markdown && element.markdown.text) || '')\n    .join('\\n\\n').trim();\n  const rawSources = ((thinkingMessage && thinkingMessage.msg_info && thinkingMessage.msg_info.payloads) || [])\n    .filter((payload) => payload && payload.content_type === 9)\n    .flatMap((payload) => (payload.thinking && Array.isArray(payload.thinking.response)) ? payload.thinking.response : []);\n  const finished = Boolean(answerMessage && answerMessage.msg_info && answerMessage.msg_info.extra && answerMessage.msg_info.extra.finish_reason === 'stop');\n  return { markdown, rawSources, finished, messageCount: messages.length };\n};\nconst findConversationId = (page) => {\n  const fromUrl = page.searchParams.get('conversationId') || page.searchParams.get('conversation_id') || '';\n  if (/^[0-9a-f-]{8,64}$/i.test(fromUrl)) return fromUrl;\n  if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {\n    const entries = performance.getEntriesByType('resource') || [];\n    for (let i = entries.length - 1; i >= 0; i--) {\n      const name = String((entries[i] && entries[i].name) || '');\n      if (!/agentspark\\/web\\/conversation\\/detail/i.test(name)) continue;\n      try {\n        const parsed = new URL(name);\n        const found = parsed.searchParams.get('session_id') || '';\n        if (/^[0-9a-f-]{8,64}$/i.test(found)) return found;\n      } catch {}\n    }\n  }\n  const node = typeof document.querySelector === 'function' ? document.querySelector('[data-conversation-id], [data-session-id]') : null;\n  const attr = node && typeof node.getAttribute === 'function' ? (node.getAttribute('data-conversation-id') || node.getAttribute('data-session-id') || '') : '';\n  return /^[0-9a-f-]{8,64}$/i.test(attr) ? attr : '';\n};\nconst readDomFallback = (limit) => {\n  const container = typeof document.querySelector === 'function' ? document.querySelector('[data-testid=dots-answer], [class*=ai-answer], [class*=answer-markdown], [class*=chat-message] [class*=markdown], .markdown-body') : null;\n  const text = String((container && (container.innerText || container.textContent)) || '').trim();\n  if (text.length < 10) return null;\n  const seen = new Set();\n  const citations = [];\n  const links = container && typeof container.querySelectorAll === 'function' ? container.querySelectorAll('a[href]') : [];\n  for (const link of links) {\n    if (citations.length >= limit) break;\n    const rawHref = (link && (link.href || (typeof link.getAttribute === 'function' && link.getAttribute('href')))) || '';\n    const safeHref = stripUrl(rawHref);\n    if (!safeHref) continue;\n    const noteMatch = safeHref.match(/^https:\\/\\/www\\.xiaohongshu\\.com\\/explore\\/([a-f0-9]{24})/i);\n    const type = noteMatch ? 'note' : 'web';\n    const id = noteMatch ? noteMatch[1].toLowerCase() : safeHref;\n    if (seen.has(type + ':' + id)) continue;\n    seen.add(type + ':' + id);\n    const title = String((link.innerText || link.textContent) || '').trim() || (noteMatch ? noteMatch[1] : safeHref);\n    citations.push({ index: citations.length + 1, type, id, title, url: noteMatch ? 'https://www.xiaohongshu.com/explore/' + noteMatch[1].toLowerCase() : safeHref });\n  }\n  return { answer: text, citations };\n};\nconst capSources = Math.max(1, Math.min(30, Number(maxSources) || 12));\nconst deadline = Date.now() + Math.max(1000, Math.min(45000, Number(maxWaitMs) || 25000));\nconst detailBase = 'https://edith.xiaohongshu.com/api/sns/agentspark/web/conversation/detail';\nconst canonicalBase = 'https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=' + encodeURIComponent(normalizedQuery);\nlet stableCount = 0;\nlet lastSig = '';\nlet latest = null;\nlet latestConversationId = '';\nlet errorStreak = 0;\nfor (let attempt = 0; attempt < 40; attempt++) {\n  const page = new URL(location.href);\n  if (hasVisible('.captcha-container, [class*=captcha], #red-captcha') || /captcha/i.test(page.pathname)) return { success: false, status: 'captcha_required' };\n  if (hasVisible('.login-container, .login-modal') || /\\/login\\b|website-login/i.test(page.pathname)) {\n    if (hasVisible('.qrcode-img, [class*=qrcode]')) return { success: false, status: 'qr_login_available' };\n    if (hasVisible('input[type=tel], .sms-login')) return { success: false, status: 'sms_login_available' };\n    return { success: false, status: 'requires_auth' };\n  }\n  if (!/^(?:www\\.)?xiaohongshu\\.com$/i.test(page.hostname) || !page.pathname.startsWith('/ai_chat_tab')) return { success: false, status: 'wrong_page' };\n  const conversationId = findConversationId(page);\n  if (conversationId && typeof fetch === 'function') {\n    latestConversationId = conversationId;\n    const endpoint = detailBase + '?session_id=' + encodeURIComponent(conversationId) + '&biz=xhs_dots_pc&count=20&in_order=false';\n    let detail = null;\n    try {\n      const response = await fetch(endpoint, { credentials: 'include' });\n      if (response.status === 401 || response.status === 403 || response.status === 461) {\n        return { success: false, status: response.status === 461 ? 'captcha_required' : 'requires_auth' };\n      }\n      if (!response.ok) {\n        errorStreak++;\n      } else {\n        detail = await response.json();\n      }\n    } catch {\n      errorStreak++;\n    }\n    if (detail) {\n      if (detail.success === false || (typeof detail.code === 'number' && detail.code !== 0)) {\n        const msg = String(detail.msg || detail.message || '');\n        if (detail.code === -100 || detail.code === 401 || detail.code === 461 || /登录|验证|captcha/i.test(msg)) {\n          return { success: false, status: detail.code === 461 || /验证|captcha/i.test(msg) ? 'captcha_required' : 'requires_auth' };\n        }\n        errorStreak++;\n      } else {\n        errorStreak = 0;\n        const parsed = parseConversation(detail, normalizedQuery);\n        if (parsed.markdown) {\n          latest = parsed;\n          const sig = parsed.markdown.length + ':' + parsed.messageCount;\n          stableCount = sig === lastSig ? stableCount + 1 : 0;\n          lastSig = sig;\n          if (parsed.finished || stableCount >= 3 || Date.now() >= deadline) {\n            const citations = compactCitations(parsed.rawSources, capSources);\n            const answer = cleanAnswer(parsed.markdown, citations);\n            if (answer) {\n              return {\n                success: true,\n                coverage: parsed.finished ? 'authenticated_page' : 'partial_due_to_loading',\n                query: normalizedQuery,\n                finished: Boolean(parsed.finished),\n                answer,\n                conversationId,\n                citations,\n                sources: {\n                  page: canonicalBase + '&conversationId=' + encodeURIComponent(conversationId),\n                  api: detailBase + '?biz=xhs_dots_pc'\n                }\n              };\n            }\n          }\n        }\n      }\n    }\n    if (errorStreak >= 3) break;\n  } else {\n    const domFallback = readDomFallback(capSources);\n    if (domFallback && (attempt >= 2 || Date.now() >= deadline)) {\n      return {\n        success: true,\n        coverage: 'partial_due_to_loading',\n        query: normalizedQuery,\n        finished: false,\n        answer: domFallback.answer,\n        citations: domFallback.citations,\n        sources: { page: canonicalBase }\n      };\n    }\n  }\n  if (Date.now() >= deadline || attempt >= 39) break;\n  await new Promise((resolve) => setTimeout(resolve, 600));\n}\nif (latest && latest.markdown) {\n  const citations = compactCitations(latest.rawSources, capSources);\n  const answer = cleanAnswer(latest.markdown, citations);\n  if (answer) {\n    return {\n      success: true,\n      coverage: latest.finished ? 'authenticated_page' : 'partial_due_to_loading',\n      query: normalizedQuery,\n      finished: Boolean(latest.finished),\n      answer,\n      conversationId: latestConversationId,\n      citations,\n      sources: {\n        page: latestConversationId ? canonicalBase + '&conversationId=' + encodeURIComponent(latestConversationId) : canonicalBase,\n        api: detailBase + '?biz=xhs_dots_pc'\n      }\n    };\n  }\n}\nconst finalDom = readDomFallback(capSources);\nif (finalDom) {\n  return {\n    success: true,\n    coverage: 'partial_due_to_loading',\n    query: normalizedQuery,\n    finished: false,\n    answer: finalDom.answer,\n    citations: finalDom.citations,\n    sources: { page: canonicalBase }\n  };\n}\nreturn { success: false, status: 'loading_timeout' };"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "activeViewportOnly": false
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "query": "coffee"
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "const": "coffee"
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "citations": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "query",
+          "answer",
+          "citations"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "coffee|咖啡|点点"
+      }
+    },
+    {
+      "inputs": {
+        "query": "travel",
+        "maxSources": 5,
+        "maxWaitMs": 15000
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "const": "travel"
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "citations": {
+            "type": "array",
+            "maxItems": 5
+          }
+        },
+        "required": [
+          "query",
+          "answer",
+          "citations"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "travel|旅行|点点"
+      }
+    }
+  ]
+}

@@ -35,6 +35,7 @@ const publishedIds = [
   'v2ex-topic-read',
   'x-profile-posts',
   'x-post-detail',
+  'xiaohongshu-dots-search',
   'xiaohongshu-visible-search',
   'x-search-thread',
   'x-visible-thread',

@@ -959,6 +959,7 @@ function handleImportFile(event: Event) {
             />
             <XiaohongshuProfilePanel
               v-if="activeSite.plugins.some((item) => item.profileRequired)"
+              class="shared-tools"
             />
             <section v-for="plugin in activeSite.plugins" :key="plugin.id" class="capability">
               <div class="setting-title-row">
@@ -1396,12 +1397,13 @@ function handleImportFile(event: Event) {
 }
 .featured-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 196px), 1fr));
   gap: var(--space-3);
   padding-bottom: var(--space-4);
 }
 .featured-card {
-  height: 72px;
+  height: 56px;
+  --site-icon-size: 32px;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--r-panel);
@@ -1424,10 +1426,10 @@ function handleImportFile(event: Event) {
   height: 100%;
   border: 0;
   background: transparent;
-  padding: var(--space-3);
+  padding: 8px 12px;
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: 10px;
   text-align: start;
   cursor: pointer;
   overflow: hidden;
@@ -1528,7 +1530,7 @@ function handleImportFile(event: Event) {
   align-items: center;
   gap: 4px;
   min-width: 0;
-  height: 20px;
+  height: 18px;
   overflow: hidden;
 }
 .site-mini-tag {
@@ -1550,16 +1552,15 @@ function handleImportFile(event: Event) {
   color: var(--accent-text);
 }
 .site-card-summary {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   min-width: 0;
-  height: 36px;
+  height: 18px;
   color: var(--ink-secondary);
   font-size: var(--text-xs);
-  line-height: 1.45;
+  line-height: 18px;
 }
 .capability-title-group {
   display: inline-flex;
@@ -1619,7 +1620,8 @@ function handleImportFile(event: Event) {
 }
 .site-card {
   align-self: stretch;
-  height: 148px;
+  height: 106px;
+  --site-icon-size: 36px;
   display: flex;
   overflow: hidden;
   gap: 0;
@@ -1650,18 +1652,18 @@ function handleImportFile(event: Event) {
   height: 100%;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: var(--space-3);
+  gap: 10px;
   align-items: center;
   text-align: start;
   border-radius: inherit;
-  padding: var(--space-4);
+  padding: 10px 14px;
   overflow: hidden;
 }
 .plugin-title-stack {
   display: grid;
-  grid-template-rows: 22px 18px 20px 36px;
+  grid-template-rows: 20px 16px 18px 18px;
   align-content: center;
-  gap: var(--space-1);
+  gap: 3px;
   min-width: 0;
   overflow: hidden;
 }

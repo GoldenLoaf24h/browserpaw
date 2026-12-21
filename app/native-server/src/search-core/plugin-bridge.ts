@@ -97,6 +97,7 @@ const LOGIN_REQUIRED_PLUGIN_IDS = new Set([
   'x-search-thread',
   'x-visible-thread',
   'xiaohongshu-visible-search',
+  'xiaohongshu-dots-search',
   'xiaohongshu-note-detail',
   'xiaohongshu-author-summary',
   'xiaohongshu-media-discovery',

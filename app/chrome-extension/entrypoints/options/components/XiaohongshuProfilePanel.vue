@@ -187,9 +187,20 @@ onMounted(() => {
   display: grid;
   gap: 12px;
   padding: 14px 16px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-subtle);
+  border-radius: var(--r-control);
+  border: 1px solid var(--line);
+  background: var(--surface-sunken);
+}
+
+.xhs-profile-panel .secondary-button {
+  background: var(--surface-raised);
+  border-color: var(--line);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .xhs-profile-panel .secondary-button:hover:not(:disabled) {
+    border-color: var(--line-strong);
+  }
 }
 
 .xhs-profile-head {
@@ -220,9 +231,9 @@ onMounted(() => {
   display: grid;
   gap: 8px;
   padding: 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface);
+  border-radius: var(--r-chip);
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
 }
 
 .xhs-handoff-meta {
@@ -240,8 +251,8 @@ onMounted(() => {
   width: 184px;
   height: 184px;
   object-fit: contain;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-chip);
+  border: 1px solid var(--line);
   background: #ffffff;
   padding: 8px;
 }
