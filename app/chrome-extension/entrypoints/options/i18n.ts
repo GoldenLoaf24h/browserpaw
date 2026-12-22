@@ -83,10 +83,7 @@ const en = {
   searchHubModeSummary: ({ sources = '{sources}', plugins = '{plugins}' }) =>
     `${sources} sources active · ${plugins} research plugins enabled`,
   searchHubSettingsToggle: 'Search Core settings',
-  searchHubLocalManage: 'Local Web UI',
   searchHubLocalManageHint: 'Loopback only (127.0.0.1) · Remote transport disabled',
-  searchHubCopyUrl: 'Copy URL',
-  searchHubLocalManageOpen: 'Open',
   searchHubNoResults: 'No matching results returned.',
   searchHubPartial: 'Partial result (one or more sources failed)',
   searchHubCached: 'Cached',
@@ -156,7 +153,7 @@ const en = {
     'Cropped QR code is displayed only on this local user surface and never sent to Agents or saved to logs.',
   xhsHandoffDismiss: 'Dismiss handoff',
   xhsHandoffDismissed: 'Transient QR handoff cleared.',
-  xhsHandoffOpenLocal: 'Open local handoff page',
+  sidebarStarGithub: 'Star on GitHub',
   learningCapabilitiesTitle: 'Learned capabilities',
   learningCapabilitiesDesc:
     'Only Agent-analyzed and curated capabilities appear here. Candidate revisions stay separate until independently verified, and active ones can roll back or be deleted.',
@@ -267,10 +264,7 @@ const zhCN: Record<OptionsKey, OptionsMessage> = {
   searchHubModeSummary: ({ sources = '{sources}', plugins = '{plugins}' }) =>
     `${sources} 个搜索源可用 · ${plugins} 个插件已加入搜索`,
   searchHubSettingsToggle: 'Search Core 设置',
-  searchHubLocalManage: '本地 Web 管理页',
   searchHubLocalManageHint: '仅限本机回环（127.0.0.1）· 远程访问通道已禁用',
-  searchHubCopyUrl: '复制地址',
-  searchHubLocalManageOpen: '打开',
   searchHubNoResults: '未返回匹配结果。',
   searchHubPartial: '部分结果（个别搜索源失败）',
   searchHubCached: '缓存命中',
@@ -336,7 +330,7 @@ const zhCN: Record<OptionsKey, OptionsMessage> = {
     '裁剪后的二维码仅在本机用户界面展示，不会发送给 Agent，也不会写入日志或诊断。',
   xhsHandoffDismiss: '清除交接',
   xhsHandoffDismissed: '临时二维码交接已清除。',
-  xhsHandoffOpenLocal: '打开本地交接页',
+  sidebarStarGithub: '在 GitHub 上 Star',
   learningCapabilitiesTitle: '已学习能力',
   learningCapabilitiesDesc:
     '仅展示由 Agent 分析整理生成的学习能力。候选版本需独立验证后才能激活，已激活版本可回滚或删除。',

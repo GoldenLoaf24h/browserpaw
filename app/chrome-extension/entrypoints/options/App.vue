@@ -186,17 +186,28 @@ const {
         />
         <div class="sidebar-links">
           <a
-            class="github-star-link"
+            class="sidebar-link-row github-star-link"
             :href="GITHUB_REPO_URL"
             target="_blank"
             rel="noopener noreferrer"
+            :title="t('starGithub')"
+            :aria-label="t('starGithub')"
           >
-            <i-lucide-star aria-hidden="true" />
-            <span>{{ t('starGithub') }}</span>
+            <i-lucide-star class="sidebar-link-icon star-icon" aria-hidden="true" />
+            <span class="sidebar-link-label">{{ t('sidebarStarGithub') }}</span>
+            <i-lucide-arrow-up-right class="sidebar-link-arrow" aria-hidden="true" />
           </a>
-          <a :href="installGuide" target="_blank" rel="noopener noreferrer">{{
-            t('setupGuide')
-          }}</a>
+          <a
+            class="sidebar-link-row"
+            :href="installGuide"
+            target="_blank"
+            rel="noopener noreferrer"
+            :title="t('setupGuide')"
+          >
+            <i-lucide-book-open class="sidebar-link-icon" aria-hidden="true" />
+            <span class="sidebar-link-label">{{ t('setupGuide') }}</span>
+            <i-lucide-arrow-up-right class="sidebar-link-arrow" aria-hidden="true" />
+          </a>
         </div>
       </div>
     </aside>

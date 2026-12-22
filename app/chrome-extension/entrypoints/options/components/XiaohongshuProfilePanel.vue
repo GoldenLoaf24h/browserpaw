@@ -12,7 +12,6 @@ const {
   profilesError,
   xhsHandoff,
   xhsHandoffLoading,
-  localManagementStatus,
   loadChromeProfiles,
   savePluginProfile,
   loadXhsHandoff,
@@ -60,31 +59,6 @@ async function handleSave() {
 async function handleClear() {
   draftProfile.value = '';
   await savePluginProfile('xiaohongshu', null);
-}
-
-function safeHttpUrl(raw?: string | null): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function openLocalManageUrl(event: MouseEvent, raw?: string | null) {
-  const safe = safeHttpUrl(raw);
-  if (!safe) {
-    event.preventDefault();
-    return;
-  }
-  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
-    return;
-  }
-  if (typeof chrome !== 'undefined' && typeof chrome.tabs?.create === 'function') {
-    event.preventDefault();
-    void chrome.tabs.create({ url: safe });
-  }
 }
 
 onMounted(() => {
@@ -135,16 +109,6 @@ onMounted(() => {
         >
           {{ t('xhsProfileClear') }}
         </button>
-        <a
-          v-if="safeHttpUrl(localManagementStatus?.manageUrl)"
-          class="secondary-button small"
-          :href="safeHttpUrl(localManagementStatus?.manageUrl)"
-          target="_blank"
-          rel="noopener noreferrer"
-          @click="openLocalManageUrl($event, localManagementStatus?.manageUrl)"
-        >
-          {{ t('xhsHandoffOpenLocal') }}
-        </a>
       </div>
     </div>
 

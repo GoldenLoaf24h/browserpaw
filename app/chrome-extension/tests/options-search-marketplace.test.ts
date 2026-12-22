@@ -155,13 +155,10 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(searchPanelSource).toContain('cancelCombinedSearch');
     expect(searchPanelSource).toContain('search-escalation-box');
     expect(searchPanelSource).toContain('safeHttpUrl(');
-    expect(searchPanelSource).toContain('chrome.tabs.create');
-    expect(searchPanelSource.indexOf('local-manage-bar')).toBeGreaterThan(-1);
-    const headerBlock = searchPanelSource.slice(
-      searchPanelSource.indexOf('search-hub-head-actions'),
-      searchPanelSource.indexOf('</form>'),
-    );
-    expect(headerBlock).not.toContain('manageUrl');
+    expect(searchPanelSource).not.toContain('local-manage-bar');
+    expect(searchPanelSource).not.toContain('openLocalManageUrl');
+    expect(searchPanelSource).not.toContain('manageUrl');
+    expect(searchPanelSource).toContain('search-loopback-note');
     expect(baseCssSource).toContain("input[type='password']");
     expect(baseCssSource).toContain("[type='password']");
     expect(searchPanelSource).toContain('@media (prefers-reduced-motion: reduce)');
@@ -184,8 +181,14 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(marketplaceSource).toContain('siteSourceBadges(site)');
     expect(marketplaceSource).toContain('summarizeSiteBlock(site)');
     expect(marketplaceSource).toContain('toggleResearchPlugin');
-    expect(marketplaceSource).not.toContain('<ViewStack');
+    expect(marketplaceSource).toContain('<ViewStack motion="soft"');
+    expect(marketplaceSource).toContain(':key="marketplaceView"');
     expect(marketplaceSource).not.toContain(':key="`grid-');
+    expect(marketplaceSource).not.toContain('isViewSwitching');
+    expect(marketplaceSource).not.toContain('data-animate=');
+    expect(marketplaceSource).toMatch(
+      /\.featured-fold\s*\{[\s\S]*?transition:\s*grid-template-rows\s+320ms/,
+    );
     expect(marketplaceSource).toContain('height: 106px');
     expect(marketplaceSource).toContain('height: 56px');
     expect(marketplaceSource).toContain('text-overflow: ellipsis');
@@ -219,9 +222,23 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(xhsPanelSource).toContain('.xhs-profile-panel .secondary-button');
     expect(xhsPanelSource).toContain('xhsHandoff.qrImageDataUrl');
     expect(xhsPanelSource).toContain('dismissXhsHandoff');
-    expect(xhsPanelSource).toContain('safeHttpUrl(');
-    expect(xhsPanelSource).toContain('chrome.tabs.create');
+    expect(xhsPanelSource).not.toContain('localManagementStatus');
+    expect(xhsPanelSource).not.toContain('manageUrl');
+    expect(xhsPanelSource).not.toContain('openLocalManageUrl');
     expect(xhsPanelSource).toContain('@media (prefers-reduced-motion: reduce)');
+
+    const appSource = fs.readFileSync(path.join(optionsRoot, 'App.vue'), 'utf8');
+    const shellCssSource = fs.readFileSync(path.join(optionsRoot, 'styles/shell.css'), 'utf8');
+    expect(appSource).toContain('sidebar-link-row');
+    expect(appSource).toContain('sidebarStarGithub');
+    expect(appSource).toContain('star-icon');
+    expect(shellCssSource).toMatch(
+      /\.sidebar-footer\s+\.select-trigger\s*\{[\s\S]*?min-height:\s*36px/,
+    );
+    expect(shellCssSource).toMatch(/\.sidebar-link-row\s*\{[\s\S]*?height:\s*36px/);
+    expect(shellCssSource).toMatch(
+      /\.sidebar-link-icon\.star-icon\s+:is\(path,\s*polygon\)\s*\{[\s\S]*?fill:\s*var\(--warning-fill\)/,
+    );
 
     // FX-16: learned capability activation & rollback presentation in LearningPanel and MarketplaceTab
     const learningPanelSource = fs.readFileSync(

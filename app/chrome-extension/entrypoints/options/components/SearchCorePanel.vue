@@ -149,21 +149,6 @@ function safeHttpUrl(raw?: string | null): string | undefined {
     return undefined;
   }
 }
-
-function openLocalManageUrl(event: MouseEvent, raw?: string | null) {
-  const safe = safeHttpUrl(raw);
-  if (!safe) {
-    event.preventDefault();
-    return;
-  }
-  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
-    return;
-  }
-  if (typeof chrome !== 'undefined' && typeof chrome.tabs?.create === 'function') {
-    event.preventDefault();
-    void chrome.tabs.create({ url: safe });
-  }
-}
 </script>
 
 <template>
@@ -663,44 +648,10 @@ function openLocalManageUrl(event: MouseEvent, raw?: string | null) {
               </div>
             </div>
 
-            <div v-if="localManagementStatus" class="local-manage-bar">
-              <div>
-                <strong>{{ t('searchHubLocalManage') }}</strong>
-                <p class="muted-copy">{{ t('searchHubLocalManageHint') }}</p>
-                <code v-if="localManagementStatus.manageUrl">{{
-                  localManagementStatus.manageUrl
-                }}</code>
-              </div>
-              <div v-if="localManagementStatus.manageUrl" class="local-manage-actions">
-                <a
-                  v-if="safeHttpUrl(localManagementStatus.manageUrl)"
-                  class="secondary-button small"
-                  :href="safeHttpUrl(localManagementStatus.manageUrl)"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  @click="openLocalManageUrl($event, localManagementStatus.manageUrl)"
-                >
-                  <i-lucide-external-link aria-hidden="true" />
-                  <span>{{ t('searchHubLocalManageOpen') }}</span>
-                </a>
-                <button
-                  type="button"
-                  class="icon-button"
-                  :class="{ copied: copiedCommand === localManagementStatus.manageUrl }"
-                  :aria-label="t('searchHubCopyUrl')"
-                  @click="copyCliCommand(localManagementStatus.manageUrl)"
-                >
-                  <Transition name="icon-swap" mode="out-in">
-                    <i-lucide-check
-                      v-if="copiedCommand === localManagementStatus.manageUrl"
-                      key="ok"
-                      aria-hidden="true"
-                    />
-                    <i-lucide-copy v-else key="cp" aria-hidden="true" />
-                  </Transition>
-                </button>
-              </div>
-            </div>
+            <p v-if="localManagementStatus" class="muted-copy search-loopback-note">
+              <i-lucide-shield-check aria-hidden="true" />
+              <span>{{ t('searchHubLocalManageHint') }}</span>
+            </p>
           </template>
         </div>
       </div>
@@ -1059,21 +1010,17 @@ function openLocalManageUrl(event: MouseEvent, raw?: string | null) {
   display: grid;
   gap: 2px;
 }
-.local-manage-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-3);
-  border-radius: var(--r-panel);
-  border: 1px solid var(--line);
-  background: var(--surface-sunken);
-}
-.local-manage-actions {
+.search-loopback-note {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 6px;
+  font-size: var(--text-xs);
+}
+.search-loopback-note svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--success-text);
 }
 @media (prefers-reduced-motion: reduce) {
   .card-resize-disclosure,

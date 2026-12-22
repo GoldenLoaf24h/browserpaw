@@ -7,6 +7,7 @@ import {
 } from 'chrome-mcp-shared';
 import CategoryGlyph from './CategoryGlyph.vue';
 import SiteIcon from './SiteIcon.vue';
+import ViewStack from './ViewStack.vue';
 import AnimatedNumber from './AnimatedNumber.vue';
 import MediaDependency from './MediaDependency.vue';
 import XiaohongshuProfilePanel from './XiaohongshuProfilePanel.vue';
@@ -755,135 +756,136 @@ function handleImportFile(event: Event) {
               {{ t('uninstallCommand') }} · {{ t('copy') }}
             </button>
           </div>
-          <div class="market-grid-region">
-            <p v-if="marketplaceLoading" key="loading" class="muted-copy">{{ t('loading') }}</p>
-            <div
-              v-else-if="!filteredPlugins.length && marketplaceView === 'installed'"
-              key="installed-empty"
-              class="empty-state installed-empty"
-            >
-              <strong>{{ t('installedEmptyTitle') }}</strong>
-              <p>{{ t('installedEmptyDesc') }}</p>
-              <button
-                type="button"
-                class="primary-button small learn-hover-btn"
-                @click="selectMarketplaceView('discover')"
+          <ViewStack motion="soft" :backward="marketplaceView === 'discover'">
+            <div :key="marketplaceView" class="market-grid-region">
+              <p v-if="marketplaceLoading" class="muted-copy">{{ t('loading') }}</p>
+              <div
+                v-else-if="!filteredPlugins.length && marketplaceView === 'installed'"
+                class="empty-state installed-empty"
               >
-                <span>{{ t('goToDiscover') }}</span>
-                <span class="learn-arrow" aria-hidden="true">
-                  <svg
-                    viewBox="0 0 14 14"
-                    width="12"
-                    height="12"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.6"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path class="learn-arrow-shaft" d="M2.5 7h8.5" />
-                    <path class="learn-arrow-top" d="M7.5 3.5L11 7" />
-                    <path class="learn-arrow-bottom" d="M7.5 10.5L11 7" />
-                  </svg>
-                </span>
-              </button>
-            </div>
-            <div v-else-if="!filteredPlugins.length" key="empty" class="empty-state">{{
-              t('noPlugins')
-            }}</div>
-            <div v-else class="plugin-grid">
-              <article
-                v-for="site in filteredPlugins"
-                :key="site.key"
-                class="plugin-card site-card"
-                :class="{
-                  active: site.plugins.some((item) => item.active),
-                }"
-              >
+                <strong>{{ t('installedEmptyTitle') }}</strong>
+                <p>{{ t('installedEmptyDesc') }}</p>
                 <button
                   type="button"
-                  class="site-head"
-                  :aria-expanded="activeSiteKey === site.key"
-                  :aria-controls="`capabilities-${site.key}`"
-                  @click="openSite(site.key, $event)"
+                  class="primary-button small learn-hover-btn"
+                  @click="selectMarketplaceView('discover')"
                 >
-                  <SiteIcon :site="site" />
-                  <span class="plugin-title-stack">
-                    <span class="site-name-row">
-                      <strong :title="language === 'zh-CN' ? site.nameZh : site.name">{{
-                        language === 'zh-CN' ? site.nameZh : site.name
-                      }}</strong>
-                      <span class="site-source-badges">
-                        <span
-                          v-for="badge in siteSourceBadges(site)"
-                          :key="badge.key"
-                          class="trust-pill"
-                          :data-tone="badge.tone"
-                        >
-                          {{ badge.label }}
+                  <span>{{ t('goToDiscover') }}</span>
+                  <span class="learn-arrow" aria-hidden="true">
+                    <svg
+                      viewBox="0 0 14 14"
+                      width="12"
+                      height="12"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path class="learn-arrow-shaft" d="M2.5 7h8.5" />
+                      <path class="learn-arrow-top" d="M7.5 3.5L11 7" />
+                      <path class="learn-arrow-bottom" d="M7.5 10.5L11 7" />
+                    </svg>
+                  </span>
+                </button>
+              </div>
+              <div v-else-if="!filteredPlugins.length" class="empty-state">{{
+                t('noPlugins')
+              }}</div>
+              <div v-else class="plugin-grid">
+                <article
+                  v-for="site in filteredPlugins"
+                  :key="site.key"
+                  class="plugin-card site-card"
+                  :class="{
+                    active: site.plugins.some((item) => item.active),
+                  }"
+                >
+                  <button
+                    type="button"
+                    class="site-head"
+                    :aria-expanded="activeSiteKey === site.key"
+                    :aria-controls="`capabilities-${site.key}`"
+                    @click="openSite(site.key, $event)"
+                  >
+                    <SiteIcon :site="site" />
+                    <span class="plugin-title-stack">
+                      <span class="site-name-row">
+                        <strong :title="language === 'zh-CN' ? site.nameZh : site.name">{{
+                          language === 'zh-CN' ? site.nameZh : site.name
+                        }}</strong>
+                        <span class="site-source-badges">
+                          <span
+                            v-for="badge in siteSourceBadges(site)"
+                            :key="badge.key"
+                            class="trust-pill"
+                            :data-tone="badge.tone"
+                          >
+                            {{ badge.label }}
+                          </span>
                         </span>
                       </span>
-                    </span>
-                    <span class="plugin-meta">
-                      {{ t('siteCapabilities', { count: summarizeSiteBlock(site).totalCount }) }}
-                      <template v-if="summarizeSiteBlock(site).installedCount > 0">
-                        ·
-                        {{
-                          t('siteInstalledCount', {
-                            count: summarizeSiteBlock(site).installedCount,
-                          })
-                        }}
-                      </template>
-                      <template v-if="summarizeSiteBlock(site).activeCount > 0">
-                        ·
-                        {{ t('siteEnabled', { count: summarizeSiteBlock(site).activeCount }) }}
-                      </template>
-                    </span>
-                    <span class="site-capability-tags">
-                      <span
-                        v-if="summarizeSiteBlock(site).hasLoginRequired"
-                        class="site-mini-tag"
-                        :title="t('siteLoginRequired')"
-                      >
-                        {{ t('siteLoginRequired') }}
+                      <span class="plugin-meta">
+                        {{ t('siteCapabilities', { count: summarizeSiteBlock(site).totalCount }) }}
+                        <template v-if="summarizeSiteBlock(site).installedCount > 0">
+                          ·
+                          {{
+                            t('siteInstalledCount', {
+                              count: summarizeSiteBlock(site).installedCount,
+                            })
+                          }}
+                        </template>
+                        <template v-if="summarizeSiteBlock(site).activeCount > 0">
+                          ·
+                          {{ t('siteEnabled', { count: summarizeSiteBlock(site).activeCount }) }}
+                        </template>
+                      </span>
+                      <span class="site-capability-tags">
+                        <span
+                          v-if="summarizeSiteBlock(site).hasLoginRequired"
+                          class="site-mini-tag"
+                          :title="t('siteLoginRequired')"
+                        >
+                          {{ t('siteLoginRequired') }}
+                        </span>
+                        <span
+                          v-if="summarizeSiteBlock(site).mediaTools.length"
+                          class="site-mini-tag"
+                          :title="summarizeSiteBlock(site).mediaTools.join(' · ')"
+                        >
+                          {{ summarizeSiteBlock(site).mediaTools.join(' · ') }}
+                        </span>
+                        <span
+                          v-if="summarizeSiteBlock(site).researchEnabledCount > 0"
+                          class="site-mini-tag accent"
+                          :title="
+                            t('siteResearchEnabled', {
+                              count: summarizeSiteBlock(site).researchEnabledCount,
+                            })
+                          "
+                        >
+                          {{
+                            t('siteResearchEnabled', {
+                              count: summarizeSiteBlock(site).researchEnabledCount,
+                            })
+                          }}
+                        </span>
                       </span>
                       <span
-                        v-if="summarizeSiteBlock(site).mediaTools.length"
-                        class="site-mini-tag"
-                        :title="summarizeSiteBlock(site).mediaTools.join(' · ')"
+                        v-if="site.plugins[0]"
+                        class="site-card-summary"
+                        :title="pluginDescription(site.plugins[0])"
                       >
-                        {{ summarizeSiteBlock(site).mediaTools.join(' · ') }}
+                        {{ pluginDescription(site.plugins[0]) }}
                       </span>
-                      <span
-                        v-if="summarizeSiteBlock(site).researchEnabledCount > 0"
-                        class="site-mini-tag accent"
-                        :title="
-                          t('siteResearchEnabled', {
-                            count: summarizeSiteBlock(site).researchEnabledCount,
-                          })
-                        "
-                      >
-                        {{
-                          t('siteResearchEnabled', {
-                            count: summarizeSiteBlock(site).researchEnabledCount,
-                          })
-                        }}
-                      </span>
+                      <span v-else class="site-card-summary"></span>
                     </span>
-                    <span
-                      v-if="site.plugins[0]"
-                      class="site-card-summary"
-                      :title="pluginDescription(site.plugins[0])"
-                    >
-                      {{ pluginDescription(site.plugins[0]) }}
-                    </span>
-                    <span v-else class="site-card-summary"></span>
-                  </span>
-                  <i-lucide-arrow-up-right class="site-open-icon" aria-hidden="true" />
-                </button>
-              </article>
+                    <i-lucide-arrow-up-right class="site-open-icon" aria-hidden="true" />
+                  </button>
+                </article>
+              </div>
             </div>
-          </div>
+          </ViewStack>
         </div>
       </div>
     </section>
@@ -1338,21 +1340,29 @@ function handleImportFile(event: Event) {
   cursor: pointer;
 }
 .featured-fold {
-  display: none;
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 320ms cubic-bezier(0.38, 0, 0.23, 1);
 }
 .featured-fold[data-open='true'] {
-  display: grid;
+  grid-template-rows: 1fr;
 }
 .featured-strip {
   display: grid;
   min-height: 0;
   overflow: clip;
   overflow-clip-margin: 10px;
+  opacity: 0;
+  transform: translateY(-8px);
+  transition:
+    opacity 170ms ease-out,
+    transform 260ms ease-out;
   gap: var(--space-2);
 }
 .featured-fold[data-open='true'] .featured-strip {
   opacity: 1;
   transform: none;
+  transition-delay: 70ms, 0ms;
 }
 .sort-slot {
   interpolate-size: allow-keywords;
@@ -1380,6 +1390,7 @@ function handleImportFile(event: Event) {
   .featured-strip,
   .sort-slot {
     transition: none;
+    transition-delay: 0ms;
   }
 }
 .featured-head {
