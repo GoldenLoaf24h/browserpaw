@@ -19,7 +19,12 @@ import {
   writeNativePreferences,
 } from './preferences';
 import { DOM_EXTRACTION_OUTPUT_SCHEMA, createDomExtractionStep } from './skill-read-program';
-import { loadLearnedWorkflows, resolvePluginRoute, syncLearnedRouting } from './learned-recipes';
+import {
+  loadLearnedWorkflows,
+  resolvePluginRoute,
+  saveRecipeCandidate,
+  syncLearnedRouting,
+} from './learned-recipes';
 import { InMemoryCredentialVault, searchCoreConfigPath } from './search-core';
 
 jest.mock('./scripts/browser-config', () => {
@@ -1753,18 +1758,78 @@ describe('Native management backend', () => {
         homeDir,
       ) as { suggestions: Array<{ id: string }> };
       expect(suggested.suggestions.length).toBeGreaterThan(0);
-      const promoted = runLearningCommand(
-        parseCommand([
-          'context',
-          'learn',
-          'promote',
-          suggested.suggestions[0].id,
-          '--id',
-          'learned-example-flow',
-        ]),
+      expect(() =>
+        runLearningCommand(
+          parseCommand([
+            'context',
+            'learn',
+            'promote',
+            suggested.suggestions[0].id,
+            '--id',
+            'learned-example-flow',
+          ]),
+          homeDir,
+        ),
+      ).toThrow(/Direct promotion without Agent analysis is disabled/);
+
+      // Uncurated origin: 'learned' recipe cannot be saved directly
+      expect(() =>
+        saveRecipeCandidate(
+          {
+            id: 'learned-example-flow',
+            origin: 'learned',
+            domains: ['example.com'],
+            steps: [['open', '--', '{{url_1}}'], ['text']],
+          },
+          homeDir,
+        ),
+      ).toThrow(/Agent/);
+
+      // Agent-analyzed and curated learned recipe candidate stays separate until verified
+      const promoted = saveRecipeCandidate(
+        {
+          id: 'learned-example-flow',
+          name: 'Learned Example Flow',
+          origin: 'learned',
+          curation: {
+            by: 'agent',
+            summary: 'Generalized repeated example.com open/text tasks into a reusable flow.',
+            suggestionIds: [suggested.suggestions[0].id],
+            analyzedAt: '2026-12-20T00:30:00.000Z',
+          },
+          domains: ['example.com'],
+          steps: [['open', '--', '{{url_1}}'], ['text']],
+        },
         homeDir,
       );
-      expect(promoted).toMatchObject({ status: 'candidate' });
+      expect(promoted.recipe).toMatchObject({ status: 'candidate', origin: 'learned' });
+
+      // Official builtin skill with a candidate revision must NOT appear in learning.status.capabilities
+      const builtinDef = definitionFor('official-candidate-skill', 'Official Candidate Skill');
+      builtinDef.domains = ['official.example'];
+      builtinDef.startUrl = 'https://official.example/?q={{query}}';
+      builtinDef.source = { type: 'builtin', urls: ['https://official.example/'] };
+      fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+      fs.writeFileSync(
+        path.join(homeDir, 'skills', 'official-candidate-skill.json'),
+        JSON.stringify({
+          id: 'official-candidate-skill',
+          activeVersion: 1,
+          versions: [
+            {
+              version: 1,
+              status: 'active',
+              verifiedAt: '2026-12-20T00:00:00.000Z',
+              definition: builtinDef,
+            },
+            {
+              version: 2,
+              status: 'candidate',
+              definition: { ...builtinDef, name: 'Official Candidate Skill v2' },
+            },
+          ],
+        }),
+      );
 
       // Candidate stays separate from active and appears in marketplace & learning.status
       const statusBefore = await handleManagementOperation(
@@ -1775,6 +1840,9 @@ describe('Native management backend', () => {
       const capabilitiesBefore = (
         statusBefore.data as { capabilities: Array<Record<string, unknown>> }
       ).capabilities;
+      expect(
+        capabilitiesBefore.find((item) => item.id === 'official-candidate-skill'),
+      ).toBeUndefined();
       expect(capabilitiesBefore.find((item) => item.id === 'learned-example-flow')).toMatchObject({
         id: 'learned-example-flow',
         kind: 'recipe',
@@ -1932,6 +2000,35 @@ describe('Native management backend', () => {
       );
       expect(skillRolledBack).toMatchObject({ ok: true, data: { kind: 'skill', version: 1 } });
 
+      // learning.delete protects official builtin skills and removes learned skills without wiping traces
+      expect(
+        await handleManagementOperation(
+          { action: 'learning.delete', params: { id: 'official-candidate-skill' } },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: false, code: 'not_learned' });
+      const deletedLearnedSkill = await handleManagementOperation(
+        { action: 'learning.delete', params: { id: 'learned-x-skill' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(deletedLearnedSkill).toMatchObject({
+        ok: true,
+        data: {
+          removed: {
+            id: 'learned-x-skill',
+            skillRemoved: true,
+            clearedLearningSites: 0,
+            clearedLearningTraces: 0,
+          },
+        },
+      });
+      expect(fs.existsSync(learnedSkillFile)).toBe(false);
+      expect(
+        (
+          deletedLearnedSkill.data as { status: { capabilities: Array<{ id: string }> } }
+        ).status.capabilities.find((item) => item.id === 'learned-x-skill'),
+      ).toBeUndefined();
+
       // Add custom recipe + imported third-party skill to confirm all 5 distinct source labels coexist
       fs.writeFileSync(
         path.join(homeDir, 'recipes', 'custom-x-flow.json'),
@@ -2066,6 +2163,7 @@ describe('Native management backend', () => {
           name: 'Unverified Learned Recipe',
           status: 'candidate',
           origin: 'learned',
+          curation: { by: 'agent', summary: 'Curated candidate awaiting verification.' },
           domains: ['example.com'],
           steps: [['open', 'https://example.com/']],
         }),
@@ -2079,6 +2177,53 @@ describe('Native management backend', () => {
           { homeDir, catalogPath, bundledDir },
         ),
       ).toMatchObject({ ok: false, code: 'verification_required' });
+      fs.writeFileSync(
+        path.join(homeDir, 'recipes', 'uncurated-learned-recipe.json'),
+        JSON.stringify({
+          id: 'uncurated-learned-recipe',
+          name: 'Uncurated Learned Recipe',
+          status: 'candidate',
+          origin: 'learned',
+          verifiedAt: '2026-12-20T01:00:00.000Z',
+          domains: ['example.com'],
+          steps: [['open', 'https://example.com/']],
+        }),
+      );
+      expect(
+        await handleManagementOperation(
+          {
+            action: 'marketplace_toggle',
+            params: { id: 'uncurated-learned-recipe', enabled: true },
+          },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: false, code: 'agent_curation_required' });
+
+      // marketplace_import strips forged origin and curation fields
+      const importedRecipeRes = await handleManagementOperation(
+        {
+          action: 'marketplace_import',
+          params: {
+            jsonText: JSON.stringify({
+              id: 'imported-forged-curation',
+              name: 'Imported Recipe',
+              origin: 'learned',
+              curation: { by: 'agent', summary: 'Forged curation' },
+              verifiedAt: '2026-12-20T01:00:00.000Z',
+              domains: ['example.com'],
+              steps: [['open', 'https://example.com/']],
+            }),
+          },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(importedRecipeRes.ok).toBe(true);
+      const importedRecipeJson = JSON.parse(
+        fs.readFileSync(path.join(homeDir, 'recipes', 'imported-forged-curation.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      expect(importedRecipeJson.origin).toBeUndefined();
+      expect(importedRecipeJson.curation).toBeUndefined();
+      expect(importedRecipeJson.verifiedAt).toBeUndefined();
 
       const leakySkillDef = definitionFor('leaky-backup-skill', 'Leaky Backup Skill');
       leakySkillDef.description = 'Bearer super_secret_bearer_token_123456';

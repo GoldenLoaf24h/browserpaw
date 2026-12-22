@@ -15,6 +15,7 @@ import {
   coerceWorkflowInputs,
   expandRecipeSteps,
   inspectLearnedWorkflow,
+  isAgentCuratedRecipe,
   isVerifiedSkillPayload,
   parseRecipeKeyValues,
   patchSavedRecipe,
@@ -274,6 +275,21 @@ export async function dispatchRecipe(
         );
       } catch (error) {
         throw new CommandError(error instanceof Error ? error.message : String(error));
+      }
+      if (definition.origin === 'learned' && !isAgentCuratedRecipe(definition)) {
+        return {
+          content: [],
+          structuredContent: {
+            success: false,
+            status: 'candidate',
+            code: 'agent_curation_required',
+            error:
+              'Learned recipes require Agent analysis and curation (curation: { by: "agent", summary }) before validation and activation.',
+            retry: false,
+            requestDispatched: false,
+          },
+          isError: true,
+        };
       }
       const readOnly = steps.every((step) => {
         const parsed = parseCommand(step);

@@ -153,7 +153,7 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 - `context learn status` — Show local learning consent, schedule, retention, and per-site activity counts.
 - `context learn run` — Analyze retained activity locally now without running or activating recipes.
 - `context learn suggest` — List parameterized suggestions found by the last local analysis.
-- `context learn promote SUGGESTION_ID --id NAME` — Save a reviewed suggestion as a new, inactive recipe candidate.
+- `context learn promote SUGGESTION_ID --id NAME` — Disabled: raw suggestions must be analyzed and curated by an Agent before saving as a learned recipe.
 - `context learn clear --yes` — Delete local learning activity and suggestions without changing saved recipes.
 
 ## core

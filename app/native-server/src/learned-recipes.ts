@@ -40,10 +40,18 @@ export interface RecipeInputSpec {
   enum?: unknown[];
 }
 
+export interface RecipeCuration {
+  by: 'agent';
+  summary: string;
+  suggestionIds?: string[];
+  analyzedAt?: string;
+}
+
 export interface SavedRecipe {
   id: string;
   status?: 'active' | 'candidate';
   origin?: 'learned' | 'custom';
+  curation?: RecipeCuration;
   name?: string;
   description?: string;
   domains?: string[];
@@ -99,6 +107,7 @@ const PLACEHOLDER_TOKEN = '__bp_placeholder__';
 const STANDALONE_PLACEHOLDER_PATTERN = /^\{\{[a-zA-Z0-9_-]+\}\}$/;
 const ANY_PLACEHOLDER_PATTERN = /\{\{[a-zA-Z0-9_-]+\}\}/;
 const MAX_INPUT_PATTERN_LENGTH = 256;
+const CURATION_SUGGESTION_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,64}$/;
 const INPUT_TYPES = new Set<RecipeInputType>([
   'string',
   'integer',
@@ -256,6 +265,24 @@ export function readRecipeDefinition(file: string): unknown {
   return JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
 }
 
+export function isAgentCuratedRecipe(
+  input: unknown,
+): input is SavedRecipe & { origin: 'learned'; curation: RecipeCuration } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const raw = input as Record<string, unknown>;
+  if (raw.origin !== 'learned') return false;
+  if (!raw.curation || typeof raw.curation !== 'object' || Array.isArray(raw.curation)) {
+    return false;
+  }
+  const curation = raw.curation as Record<string, unknown>;
+  return (
+    curation.by === 'agent' &&
+    typeof curation.summary === 'string' &&
+    curation.summary.trim().length > 0 &&
+    curation.summary.trim().length <= 500
+  );
+}
+
 export function saveRecipeCandidate(
   input: unknown,
   homeDir = browserPawHome(),
@@ -265,6 +292,12 @@ export function saveRecipeCandidate(
     throw new Error('Expected a recipe object with id and steps.');
   }
   const recipe = validateSavedRecipe({ ...input, status: 'candidate' });
+  if (recipe.origin === 'learned' && !isAgentCuratedRecipe(recipe)) {
+    throw new CommandError(
+      'Learned capabilities must be analyzed and curated by an Agent before saving. Include curation: { by: "agent", summary }.',
+      'agent_curation_required',
+    );
+  }
   const file = candidateRecipeFilePath(recipe.id, homeDir);
   const serialized = serializeSavedRecipe(recipe);
   return withRecipeLock(recipe.id, homeDir, () => {
@@ -957,6 +990,50 @@ export function validateSavedRecipe(input: unknown): SavedRecipe {
       throw new Error('Recipe origin must be learned or custom.');
     }
     recipe.origin = raw.origin;
+  }
+  if (raw.curation !== undefined) {
+    if (!raw.curation || typeof raw.curation !== 'object' || Array.isArray(raw.curation)) {
+      throw new Error('Recipe curation must be an object with by: "agent" and summary.');
+    }
+    const rawCuration = raw.curation as Record<string, unknown>;
+    if (rawCuration.by !== 'agent') {
+      throw new Error('Recipe curation.by must be "agent".');
+    }
+    if (
+      typeof rawCuration.summary !== 'string' ||
+      !rawCuration.summary.trim() ||
+      rawCuration.summary.trim().length > 500
+    ) {
+      throw new Error('Recipe curation.summary must be a non-empty string up to 500 characters.');
+    }
+    const curation: RecipeCuration = {
+      by: 'agent',
+      summary: rawCuration.summary.trim(),
+    };
+    if (rawCuration.suggestionIds !== undefined) {
+      if (
+        !Array.isArray(rawCuration.suggestionIds) ||
+        rawCuration.suggestionIds.length > 24 ||
+        rawCuration.suggestionIds.some(
+          (entry) => typeof entry !== 'string' || !CURATION_SUGGESTION_ID_PATTERN.test(entry),
+        )
+      ) {
+        throw new Error(
+          'Recipe curation.suggestionIds must be an array of up to 24 suggestion IDs.',
+        );
+      }
+      curation.suggestionIds = [...new Set(rawCuration.suggestionIds)];
+    }
+    if (rawCuration.analyzedAt !== undefined) {
+      if (
+        typeof rawCuration.analyzedAt !== 'string' ||
+        Number.isNaN(Date.parse(rawCuration.analyzedAt))
+      ) {
+        throw new Error('Recipe curation.analyzedAt must be a valid ISO timestamp.');
+      }
+      curation.analyzedAt = rawCuration.analyzedAt;
+    }
+    recipe.curation = curation;
   }
   if (raw.verifiedAt !== undefined) {
     if (typeof raw.verifiedAt !== 'string' || Number.isNaN(Date.parse(raw.verifiedAt))) {

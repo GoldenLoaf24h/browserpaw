@@ -77,6 +77,7 @@ import {
   browserPawHome,
   candidateRecipeFilePath,
   inferDomainsFromSteps,
+  isAgentCuratedRecipe,
   loadLearnedWorkflows,
   recipesDirectory,
   removeSavedRecipe,
@@ -925,9 +926,10 @@ function customPluginView(
   const resolvedDomains = state.sourceType === 'recipe' ? recipeDomains : domains;
   const sourceType = state.sourceType ?? 'agent';
   const isImportedThirdParty = Boolean(provenance || sourceUrl);
+  const isUncuratedLearnedRecipe =
+    isRecord(recipe) && recipe.origin === 'learned' && !isAgentCuratedRecipe(recipe);
   const isLearned =
-    !isImportedThirdParty &&
-    (sourceType === 'agent' || (isRecord(recipe) && recipe.origin === 'learned'));
+    !isImportedThirdParty && (sourceType === 'agent' || isAgentCuratedRecipe(recipe));
   const sourceLabel: MarketplaceSourceLabel = isImportedThirdParty
     ? 'imported-third-party'
     : isLearned
@@ -938,15 +940,19 @@ function customPluginView(
     : undefined;
   const category = inferCategoryFromDomains(resolvedDomains);
   const lifecycle = inspectCapabilityLifecycle(homeDir, id, sourceType);
-  const verificationState: MarketplacePluginView['verificationState'] = state.active
-    ? 'verified'
-    : lifecycle.hasCandidate
-      ? lifecycle.candidateVerified
-        ? 'verified'
-        : 'candidate'
-      : state.disabled
-        ? 'candidate'
-        : 'unverified';
+  const verificationState: MarketplacePluginView['verificationState'] = isUncuratedLearnedRecipe
+    ? lifecycle.hasCandidate
+      ? 'candidate'
+      : 'unverified'
+    : state.active
+      ? 'verified'
+      : lifecycle.hasCandidate
+        ? lifecycle.candidateVerified
+          ? 'verified'
+          : 'candidate'
+        : state.disabled
+          ? 'candidate'
+          : 'unverified';
   return {
     id,
     name,
@@ -1543,6 +1549,12 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
   const recipeRaw = readJsonRegular(recipeFile, MAX_RECIPE_BYTES);
   if (isRecord(recipeRaw) && Array.isArray(recipeRaw.steps)) {
     const recipe = validateSavedRecipe(recipeRaw);
+    if (enabled && recipe.origin === 'learned' && !isAgentCuratedRecipe(recipe)) {
+      throw new ManagementError(
+        `Learned capability ${id} requires Agent analysis and curation before activation.`,
+        'agent_curation_required',
+      );
+    }
     if (
       enabled &&
       recipe.status === 'candidate' &&
@@ -1573,7 +1585,7 @@ function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
     if (!state.installed) continue;
     const view = customPluginView(homeDir, id, state, new Set(), provenanceMap[id], {});
     const lifecycle = inspectCapabilityLifecycle(homeDir, id, state.sourceType ?? 'agent');
-    if (view.sourceLabel !== 'learned' && !lifecycle.hasCandidate && !lifecycle.canRollback) {
+    if (view.sourceLabel !== 'learned') {
       continue;
     }
     seen.add(id);
@@ -1607,9 +1619,15 @@ function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
     if (seen.has(id)) continue;
     const state = recipeState(homeDir, id);
     if (!state.installed) continue;
+    const recipeRaw =
+      readJsonRegular(savedRecipeFilePath(id, homeDir), MAX_RECIPE_BYTES) ??
+      readJsonRegular(candidateRecipeFilePath(id, homeDir), MAX_RECIPE_BYTES);
+    if (!isAgentCuratedRecipe(recipeRaw)) {
+      continue;
+    }
     const view = customPluginView(homeDir, id, state, new Set(), provenanceMap[id], {});
     const lifecycle = inspectCapabilityLifecycle(homeDir, id, 'recipe');
-    if (view.sourceLabel !== 'learned' && !lifecycle.hasCandidate && !lifecycle.canRollback) {
+    if (view.sourceLabel !== 'learned') {
       continue;
     }
     capabilities.push({
@@ -1706,6 +1724,12 @@ function activateLearnedCapability(
     throw new ManagementError(
       error instanceof Error ? error.message : String(error),
       'invalid_definition',
+    );
+  }
+  if (definition.origin === 'learned' && !isAgentCuratedRecipe(definition)) {
+    throw new ManagementError(
+      `Learned capability ${id} requires Agent analysis and curation before activation.`,
+      'agent_curation_required',
     );
   }
   if (!hasValidIsoTimestamp(definition.verifiedAt)) {
@@ -2276,7 +2300,8 @@ function restoreCustomRecipe(
     return false;
   }
   const status =
-    recipe.origin === 'learned' && !hasValidIsoTimestamp(recipe.verifiedAt)
+    recipe.origin === 'learned' &&
+    (!isAgentCuratedRecipe(recipe) || !hasValidIsoTimestamp(recipe.verifiedAt))
       ? 'candidate'
       : 'active';
   ensureDirectory(recipesDirectory(homeDir));
@@ -3305,6 +3330,63 @@ const managementHandlers: Record<string, ManagementHandler> = {
       },
     };
   },
+  'learning.delete': (params, homeDir, context) => {
+    const id = requireId(params);
+    const state = installedState(homeDir, id, 'custom');
+    if (!state.installed) {
+      throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
+    }
+    const provenanceMap = readImportProvenanceMap(homeDir);
+    const view = customPluginView(homeDir, id, state, new Set(), provenanceMap[id], {});
+    if (view.sourceLabel !== 'learned') {
+      throw new ManagementError(
+        `Capability ${id} is not a learned capability and cannot be deleted from Learned capabilities.`,
+        'not_learned',
+      );
+    }
+    const targetDomains = view.domains;
+    const { skillRemoved, recipeFilesRemoved } = uninstallPlugin(homeDir, id);
+    const provenanceRemoved = removeImportProvenance(homeDir, id);
+    const searchConfig = loadSearchCoreConfig(homeDir);
+    const researchCandidateRemoved = searchConfig.researchPluginIds.includes(id);
+    if (researchCandidateRemoved) {
+      toggleResearchPluginCandidate(id, false, homeDir);
+    }
+    syncLearnedRouting(homeDir);
+    const remainingState = marketplaceState(homeDir, context.catalogPath, context.host);
+    const remainingInstalledHosts = new Set(
+      remainingState.plugins
+        .filter((plugin) => plugin.installed)
+        .flatMap((plugin) =>
+          plugin.domains.map((domain) => domain.toLowerCase().replace(/^www\./, '')),
+        ),
+    );
+    const hostsToClear =
+      params.clearLearnedRecords === true
+        ? targetDomains.filter(
+            (domain) => !remainingInstalledHosts.has(domain.toLowerCase().replace(/^www\./, '')),
+          )
+        : [];
+    const clearedLearning = clearLearningForHosts(hostsToClear, homeDir);
+    const removed: RemovedCapabilitySummary = {
+      id,
+      skillRemoved,
+      recipeFilesRemoved,
+      provenanceRemoved,
+      researchCandidateRemoved,
+      clearedLearningSites: clearedLearning.clearedSites,
+      clearedLearningTraces: clearedLearning.clearedTraces,
+      clearedLearningSuggestions: clearedLearning.clearedSuggestions,
+    };
+    return {
+      ok: true,
+      data: {
+        removed,
+        status: buildLearningStatus(homeDir),
+        state: remainingState,
+      },
+    };
+  },
   get_insights: (_params, homeDir) => {
     const active = loadLearnedWorkflows(homeDir, {
       includeCandidates: false,
@@ -3453,6 +3535,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       const sanitized = { ...parsed };
       delete sanitized.verifiedAt;
       delete sanitized.origin;
+      delete sanitized.curation;
       const recipe = validateSavedRecipe(sanitized);
       assertNoStoredCredentials(parsed);
       ensureDirectory(recipesDirectory(homeDir));

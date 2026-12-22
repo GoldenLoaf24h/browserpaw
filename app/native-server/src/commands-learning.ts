@@ -11,8 +11,7 @@ import {
   runLearning,
 } from './activity-learning';
 import { argumentCount, CommandError } from './command-utils';
-import { browserPawHome, saveRecipeCandidate } from './learned-recipes';
-import { recipeCandidateReceipt, recordedRecipe } from './recipe-offline';
+import { browserPawHome } from './learned-recipes';
 
 export function runLearningCommand(command: ParsedCommand, homeDir = browserPawHome()) {
   argumentCount(command, command.name === 'context learn promote' ? 1 : 0);
@@ -61,26 +60,11 @@ export function runLearningCommand(command: ParsedCommand, homeDir = browserPawH
       return runLearning({ homeDir });
     case 'context learn suggest':
       return { suggestions: listLearningSuggestions(homeDir) };
-    case 'context learn promote': {
-      const id = command.options.id;
-      if (typeof id !== 'string') throw new CommandError('Choose a new recipe ID with --id NAME.');
-      const suggestion = listLearningSuggestions(homeDir).find(
-        (item) => item.id === command.operands[0],
+    case 'context learn promote':
+      throw new CommandError(
+        'Direct promotion without Agent analysis is disabled. Inspect suggestions with `browserpaw context learn suggest`, curate and optimize the workflow as an Agent with origin "learned" and curation { by: "agent", summary }, save via `browserpaw recipe save`, then verify with `browserpaw recipe validate ID`.',
+        'agent_curation_required',
       );
-      if (!suggestion) {
-        throw new CommandError('Learning suggestion not found. Run context learn run and suggest.');
-      }
-      const saved = saveRecipeCandidate(
-        {
-          ...recordedRecipe(id, suggestion.steps),
-          origin: 'learned',
-          domains: [suggestion.host],
-        },
-        homeDir,
-        { createOnly: true },
-      );
-      return recipeCandidateReceipt(saved.recipe, saved.file, homeDir);
-    }
     default:
       throw new CommandError(`Unsupported local learning command ${command.name}.`);
   }

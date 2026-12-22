@@ -363,7 +363,8 @@ export const COMMANDS = {
   },
   'context learn promote': {
     usage: 'context learn promote SUGGESTION_ID --id NAME',
-    summary: 'Save a reviewed suggestion as a new, inactive recipe candidate.',
+    summary:
+      'Disabled: raw suggestions must be analyzed and curated by an Agent before saving as a learned recipe.',
     ...metadata({}, { id: 'value' }),
   },
   'context learn clear': {

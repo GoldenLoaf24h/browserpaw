@@ -67,7 +67,7 @@ describe('local learning CLI and management', () => {
     expect(run('status')).toMatchObject({ eventCount: 0 });
   });
 
-  it('turns repeated CLI tasks into an explicitly saved, non-overwriting candidate', async () => {
+  it('blocks direct non-agent promotion from raw learning suggestions', async () => {
     run('start', '--domain', 'example.com');
     for (const index of [1, 2, 3]) {
       const task = `11111111-1111-4111-8111-11111111111${index}`;
@@ -82,21 +82,16 @@ describe('local learning CLI and management', () => {
     const { suggestions } = run('suggest') as { suggestions: Array<{ id: string }> };
     expect(suggestions).toHaveLength(1);
     const id = suggestions[0].id;
-    expect(run('promote', id, '--id', 'learned-example')).toMatchObject({ status: 'candidate' });
-    expect(() => run('promote', id, '--id', 'learned-example')).toThrow('already exists');
-    const candidate = showLearnedWorkflow('learned-example', homeDir);
-    expect(candidate?.summary.status).toBe('candidate');
-    expect(candidate?.definition).toMatchObject({
-      domains: ['example.com'],
-      steps: [['open', '--', '{{url_1}}'], ['fill', '--', '{{target_2}}', '{{input_2}}'], ['text']],
-    });
+    expect(() => run('promote', id, '--id', 'learned-example')).toThrow(
+      /Direct promotion without Agent analysis is disabled/,
+    );
+    expect(showLearnedWorkflow('learned-example', homeDir)).toBeUndefined();
     const serialized = fs.readFileSync(path.join(homeDir, 'activity-learning.json'), 'utf8');
     for (const value of ['secret-input', 'personal-account', '/private', 'key=raw', '11111111-']) {
       expect(serialized).not.toContain(value);
     }
     run('clear', '--yes');
     expect(run('suggest')).toEqual({ suggestions: [] });
-    expect(showLearnedWorkflow('learned-example', homeDir)?.summary.status).toBe('candidate');
   });
 
   it('keeps CLI controls out of nested dispatch and requires consent to clear', async () => {

@@ -1,21 +1,33 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import type { LearnedCapabilityView, LearningSettings, LearningStatus } from 'chrome-mcp-shared';
+import type {
+  LearnedCapabilityView,
+  LearningSettings,
+  LearningStatus,
+  MarketplaceStatePayload,
+} from 'chrome-mcp-shared';
 import { MAX_LEARNING_HOSTS, normalizeLearningHost } from 'chrome-mcp-shared';
 import { callManagement } from '@/common/management-client';
 import { useOptionsI18n } from '../i18n';
 import SettingsSelect from './SettingsSelect.vue';
 
+const emit = defineEmits<{
+  'marketplace-updated': [state: MarketplaceStatePayload];
+}>();
+
 const { t, language } = useOptionsI18n();
 
 const status = ref<LearningStatus | null>(null);
-const pending = ref<'load' | 'save' | 'run' | 'clear' | 'activate' | 'rollback' | null>(null);
+const pending = ref<'load' | 'save' | 'run' | 'clear' | 'activate' | 'rollback' | 'delete' | null>(
+  null,
+);
 const busy = computed(() => pending.value !== null);
 const loading = computed(() => pending.value === 'load');
 const clearArmed = ref(false);
+const deleteArmedId = ref('');
 const error = ref('');
 const notice = ref('');
-const resultArea = ref<'settings' | 'activity' | 'capabilities' | 'clear'>('activity');
+const resultArea = ref<'settings' | 'schedule' | 'activity' | 'capabilities' | 'clear'>('activity');
 const cliEnabled = ref(false);
 const clicksEnabled = ref(false);
 const hosts = ref<string[]>([]);
@@ -100,9 +112,9 @@ function isValidTime(value: string): boolean {
   return hours >= 0 && hours <= 23 && minutes >= 0 && minutes <= 59;
 }
 
-async function save() {
+async function save(area: 'settings' | 'schedule' = 'settings') {
   if (busy.value) return;
-  resultArea.value = 'settings';
+  resultArea.value = area;
   error.value = '';
   notice.value = '';
   if (schedule.value === 'custom' && !isValidTime(customTime.value)) {
@@ -182,12 +194,16 @@ async function activateCapability(item: LearnedCapabilityView) {
   notice.value = '';
   error.value = '';
   try {
-    const response = await callManagement<{ status?: LearningStatus }>('learning.activate', {
+    const response = await callManagement<{
+      status?: LearningStatus;
+      state?: MarketplaceStatePayload;
+    }>('learning.activate', {
       id: item.id,
       ...(item.candidateVersion !== undefined ? { version: item.candidateVersion } : {}),
     });
     if (response.ok && response.data?.status) {
       applyStatus(response.data.status, false);
+      if (response.data.state) emit('marketplace-updated', response.data.state);
       notice.value = t('learningActivatedNotice', { id: item.id });
     } else {
       error.value = responseError(response, t('managementFailed'));
@@ -204,17 +220,45 @@ async function rollbackCapability(item: LearnedCapabilityView) {
   notice.value = '';
   error.value = '';
   try {
-    const response = await callManagement<{ status?: LearningStatus }>('learning.rollback', {
+    const response = await callManagement<{
+      status?: LearningStatus;
+      state?: MarketplaceStatePayload;
+    }>('learning.rollback', {
       id: item.id,
       ...(item.previousVersion !== undefined ? { version: item.previousVersion } : {}),
     });
     if (response.ok && response.data?.status) {
       applyStatus(response.data.status, false);
+      if (response.data.state) emit('marketplace-updated', response.data.state);
       notice.value = t('learningRolledBackNotice', { id: item.id });
     } else {
       error.value = responseError(response, t('managementFailed'));
     }
   } finally {
+    pending.value = null;
+  }
+}
+
+async function deleteCapability(item: LearnedCapabilityView) {
+  if (busy.value) return;
+  resultArea.value = 'capabilities';
+  pending.value = 'delete';
+  notice.value = '';
+  error.value = '';
+  try {
+    const response = await callManagement<{
+      status?: LearningStatus;
+      state?: MarketplaceStatePayload;
+    }>('learning.delete', { id: item.id });
+    if (response.ok && response.data?.status) {
+      applyStatus(response.data.status, false);
+      if (response.data.state) emit('marketplace-updated', response.data.state);
+      notice.value = t('learningDeletedNotice', { id: item.id });
+    } else {
+      error.value = responseError(response, t('managementFailed'));
+    }
+  } finally {
+    deleteArmedId.value = '';
     pending.value = null;
   }
 }
@@ -404,9 +448,127 @@ onMounted(() => void load());
           </TransitionGroup>
           <small>{{ t('learningHostsHelp') }}</small>
         </div>
+        <template v-if="resultArea === 'settings'">
+          <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
+          <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+        </template>
       </section>
 
       <section class="surface-card">
+        <div class="card-heading">
+          <div>
+            <h2>{{ t('learningCapabilitiesTitle') }}</h2>
+            <p>{{ t('learningCapabilitiesDesc') }}</p>
+          </div>
+          <span v-if="status?.capabilities?.length" class="status-pill muted">
+            {{ status.capabilities.length }}
+          </span>
+        </div>
+        <ul v-if="status?.capabilities?.length" class="learning-sites">
+          <li
+            v-for="item in status.capabilities"
+            :key="`${item.kind}-${item.id}`"
+            class="learning-capability-row"
+          >
+            <div class="learning-capability-top">
+              <div class="learning-capability-head">
+                <strong class="learning-capability-name">{{ item.name }}</strong>
+                <small class="learning-capability-meta">
+                  <code>{{ item.id }}</code>
+                  <template v-if="item.domains.length"> · {{ item.domains.join(', ') }}</template>
+                </small>
+              </div>
+              <div class="learning-capability-badges">
+                <span
+                  class="plugin-status"
+                  :class="{
+                    active:
+                      (item.status === 'active' && item.verificationState === 'verified') ||
+                      (item.status !== 'active' && item.hasCandidate && item.candidateVerified),
+                    warning:
+                      item.status !== 'active' && item.hasCandidate && !item.candidateVerified,
+                  }"
+                >
+                  {{ primaryCapabilityBadge(item) }}
+                </span>
+                <span
+                  v-if="item.hasCandidate && item.status === 'active'"
+                  class="plugin-status"
+                  :class="item.candidateVerified ? 'active' : 'warning'"
+                >
+                  {{ candidateCapabilityBadge(item) }}
+                </span>
+              </div>
+            </div>
+            <div class="learning-capability-actions">
+              <div class="inline-actions">
+                <button
+                  v-if="item.hasCandidate"
+                  type="button"
+                  class="primary-button small"
+                  :disabled="busy || !item.candidateVerified"
+                  @click="activateCapability(item)"
+                >
+                  {{ t('learningActivateButton') }}
+                </button>
+                <button
+                  v-if="item.canRollback"
+                  type="button"
+                  class="secondary-button small"
+                  :disabled="busy"
+                  @click="rollbackCapability(item)"
+                >
+                  {{ t('learningRollbackButton') }}
+                </button>
+                <button
+                  type="button"
+                  class="secondary-button small"
+                  :disabled="busy || deleteArmedId === item.id"
+                  @click="deleteArmedId = item.id"
+                >
+                  <i-lucide-trash-2 aria-hidden="true" />
+                  {{ t('learningDeleteButton') }}
+                </button>
+              </div>
+              <div
+                v-if="deleteArmedId === item.id"
+                class="inline-actions learning-delete-confirm"
+                role="alert"
+              >
+                <span class="form-error">{{ t('learningDeleteConfirm') }}</span>
+                <button
+                  type="button"
+                  class="danger-button small"
+                  :disabled="busy"
+                  @click="deleteCapability(item)"
+                >
+                  {{ pending === 'delete' ? t('loading') : t('learningDeleteConfirmButton') }}
+                </button>
+                <button
+                  type="button"
+                  class="secondary-button small"
+                  :disabled="busy"
+                  @click="deleteArmedId = ''"
+                >
+                  {{ t('cancel') }}
+                </button>
+              </div>
+            </div>
+            <p v-if="item.verifyCommand" class="learning-capability-hint">
+              {{ t('learningVerificationRequiredHint') }}: <code>{{ item.verifyCommand }}</code>
+            </p>
+          </li>
+        </ul>
+        <p v-else class="muted-copy">{{ t('learningCapabilitiesEmpty') }}</p>
+        <template v-if="resultArea === 'capabilities'">
+          <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
+          <p v-if="error" class="form-error" role="alert">{{ error }}</p>
+        </template>
+      </section>
+    </div>
+
+    <aside class="workbench-aside">
+      <section class="surface-card learning-plan-card">
         <div class="card-heading">
           <div>
             <h2>{{ t('learningScheduleTitle') }}</h2>
@@ -426,7 +588,7 @@ onMounted(() => void load());
             @update:model-value="
               (value) => {
                 schedule = value;
-                save();
+                save('schedule');
               }
             "
           />
@@ -446,7 +608,7 @@ onMounted(() => void load());
                 v-model="customTime"
                 class="learning-time setting-control"
                 type="time"
-                @change="save"
+                @change="save('schedule')"
                 :disabled="busy || schedule !== 'custom'"
                 :aria-label="t('learningCustomTime')"
               />
@@ -467,19 +629,17 @@ onMounted(() => void load());
             @update:model-value="
               (value) => {
                 retention = value;
-                save();
+                save('schedule');
               }
             "
           />
         </div>
-        <template v-if="resultArea === 'settings'">
+        <template v-if="resultArea === 'schedule'">
           <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
           <p v-if="error" class="form-error" role="alert">{{ error }}</p>
         </template>
       </section>
-    </div>
 
-    <aside class="workbench-aside">
       <section class="surface-card">
         <div class="card-heading">
           <div>
@@ -542,78 +702,11 @@ onMounted(() => void load());
             <small>{{ t('learningRepeats', { count: item.count }) }}</small>
             <details class="learning-site-top">
               <summary>{{ item.commands.join(' → ') }}</summary>
-              <code>browserpaw context learn promote {{ item.id }} --id {{ item.id }}</code>
+              <p class="learning-capability-hint">{{ t('learningAgentSuggestHint') }}</p>
+              <code>browserpaw context learn suggest</code>
             </details>
           </li>
         </ul>
-      </section>
-
-      <section class="surface-card">
-        <h2>{{ t('learningCapabilitiesTitle') }}</h2>
-        <p class="muted-copy">{{ t('learningCapabilitiesDesc') }}</p>
-        <ul v-if="status?.capabilities?.length" class="learning-sites">
-          <li
-            v-for="item in status.capabilities"
-            :key="`${item.kind}-${item.id}`"
-            class="learning-capability-row"
-          >
-            <div class="learning-capability-head">
-              <strong class="learning-capability-name">{{ item.name }}</strong>
-              <small class="learning-capability-meta">
-                <code>{{ item.id }}</code>
-                <template v-if="item.domains.length"> · {{ item.domains.join(', ') }}</template>
-              </small>
-            </div>
-            <div class="learning-capability-badges">
-              <span
-                class="plugin-status"
-                :class="{
-                  active:
-                    (item.status === 'active' && item.verificationState === 'verified') ||
-                    (item.status !== 'active' && item.hasCandidate && item.candidateVerified),
-                  warning: item.status !== 'active' && item.hasCandidate && !item.candidateVerified,
-                }"
-              >
-                {{ primaryCapabilityBadge(item) }}
-              </span>
-              <span
-                v-if="item.hasCandidate && item.status === 'active'"
-                class="plugin-status"
-                :class="item.candidateVerified ? 'active' : 'warning'"
-              >
-                {{ candidateCapabilityBadge(item) }}
-              </span>
-            </div>
-            <div v-if="item.hasCandidate || item.canRollback" class="inline-actions">
-              <button
-                v-if="item.hasCandidate"
-                type="button"
-                class="primary-button small"
-                :disabled="busy || !item.candidateVerified"
-                @click="activateCapability(item)"
-              >
-                {{ t('learningActivateButton') }}
-              </button>
-              <button
-                v-if="item.canRollback"
-                type="button"
-                class="secondary-button small"
-                :disabled="busy"
-                @click="rollbackCapability(item)"
-              >
-                {{ t('learningRollbackButton') }}
-              </button>
-            </div>
-            <p v-if="item.verifyCommand" class="learning-capability-hint">
-              {{ t('learningVerificationRequiredHint') }}: <code>{{ item.verifyCommand }}</code>
-            </p>
-          </li>
-        </ul>
-        <p v-else class="muted-copy">{{ t('learningCapabilitiesEmpty') }}</p>
-        <template v-if="resultArea === 'capabilities'">
-          <p v-if="notice" class="form-success" role="status">{{ notice }}</p>
-          <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-        </template>
       </section>
 
       <section class="surface-card learning-danger">

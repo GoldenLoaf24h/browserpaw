@@ -460,6 +460,7 @@ export type ManagementAction =
   | 'learning.tick'
   | 'learning.activate'
   | 'learning.rollback'
+  | 'learning.delete'
   | 'search_config_get'
   | 'search_config_set'
   | 'search_provider_set'

@@ -233,10 +233,16 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(composableSource).toContain('pluginRemovedWithLearned');
     expect(learningPanelSource).toContain("'learning.activate'");
     expect(learningPanelSource).toContain("'learning.rollback'");
+    expect(learningPanelSource).toContain("'learning.delete'");
     expect(learningPanelSource).toContain('item.verifyCommand');
     expect(learningPanelSource).toContain('learning-capability-row');
     expect(learningPanelSource).toContain('!item.candidateVerified');
     expect(learningPanelSource).toContain('candidateCapabilityBadge');
+    expect(learningPanelSource).not.toContain('context learn promote');
+    const asideStart = learningPanelSource.indexOf('<aside class="workbench-aside">');
+    expect(asideStart).toBeGreaterThan(0);
+    expect(learningPanelSource.indexOf("t('learningCapabilitiesTitle')")).toBeLessThan(asideStart);
+    expect(learningPanelSource.indexOf("t('learningScheduleTitle')")).toBeGreaterThan(asideStart);
     expect(marketplaceSource).toContain('activateLearnedCapability');
     expect(marketplaceSource).toContain('rollbackLearnedCapability');
     expect(marketplaceSource).toContain('verificationBadgeLabel');

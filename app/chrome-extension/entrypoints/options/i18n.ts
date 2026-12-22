@@ -159,10 +159,16 @@ const en = {
   xhsHandoffOpenLocal: 'Open local handoff page',
   learningCapabilitiesTitle: 'Learned capabilities',
   learningCapabilitiesDesc:
-    'Candidate revisions stay separate until independently verified. Active capabilities can roll back to a previous verified revision.',
+    'Only Agent-analyzed and curated capabilities appear here. Candidate revisions stay separate until independently verified, and active ones can roll back or be deleted.',
   learningCapabilitiesEmpty: 'No learned capabilities saved yet.',
   learningActivateButton: 'Activate',
   learningRollbackButton: 'Roll back',
+  learningDeleteButton: 'Delete',
+  learningDeleteConfirm: 'Delete this learned capability?',
+  learningDeleteConfirmButton: 'Delete now',
+  learningDeletedNotice: ({ id = '{id}' }) => `Deleted learned capability: ${id}`,
+  learningAgentSuggestHint:
+    'Ask an Agent to review these patterns, optimize them, save a curated workflow, and validate it:',
   learningActivatedNotice: ({ id = '{id}' }) => `Activated verified capability: ${id}`,
   learningRolledBackNotice: ({ id = '{id}' }) =>
     `Rolled back capability to previous revision: ${id}`,
@@ -333,10 +339,16 @@ const zhCN: Record<OptionsKey, OptionsMessage> = {
   xhsHandoffOpenLocal: '打开本地交接页',
   learningCapabilitiesTitle: '已学习能力',
   learningCapabilitiesDesc:
-    '候选版本在完成独立验证前与当前生效版本隔离；已激活能力可随时回滚到上一个已验证版本。',
+    '仅展示由 Agent 分析整理生成的学习能力。候选版本需独立验证后才能激活，已激活版本可回滚或删除。',
   learningCapabilitiesEmpty: '暂无已保存的学习能力。',
   learningActivateButton: '激活',
   learningRollbackButton: '回滚',
+  learningDeleteButton: '删除',
+  learningDeleteConfirm: '确定删除这项已学习能力？',
+  learningDeleteConfirmButton: '确认删除',
+  learningDeletedNotice: ({ id = '{id}' }) => `已删除学习能力：${id}`,
+  learningAgentSuggestHint:
+    '请让 Agent 读取并分析这些重复操作，整理优化后保存为学习能力并完成验证：',
   learningActivatedNotice: ({ id = '{id}' }) => `已激活通过验证的能力：${id}`,
   learningRolledBackNotice: ({ id = '{id}' }) => `已回滚至上一已验证版本：${id}`,
   learningVerificationRequiredHint: '候选版本需先完成独立验证方可激活',

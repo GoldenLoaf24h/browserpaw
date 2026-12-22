@@ -442,7 +442,8 @@ const en = {
   learningStatsTitle: 'Learned activity',
   learningStatEvents: 'Recorded actions',
   learningStatSuggestions: 'Candidate suggestions',
-  learningReuse: 'Review before reuse. This command creates an inactive candidate.',
+  learningReuse:
+    'Stored patterns are analyzed and refined by an Agent before becoming valid learned capabilities.',
   learningRepeats: '{count} tasks',
   learningStatLastRun: 'Last learning run',
   learningStatsEmpty: 'No activity yet. Enable capture and browse an eligible site.',
@@ -890,7 +891,7 @@ const zhCN: Record<TranslationKey, string> = {
   learningStatsTitle: '已学习活动',
   learningStatEvents: '已记录操作',
   learningStatSuggestions: '候选建议',
-  learningReuse: '复用前请先审查。执行命令只创建候选，不会自动运行。',
+  learningReuse: '原始记录仅作素材，需交由 Agent 分析整理并验证后才能形成有效的学习成果。',
   learningRepeats: '{count} 个任务',
   learningStatLastRun: '上次学习',
   learningStatsEmpty: '暂无数据。开启采集后在未排除的站点正常浏览即可。',

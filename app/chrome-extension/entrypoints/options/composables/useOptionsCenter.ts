@@ -568,10 +568,7 @@ function createOptionsCenter() {
     } else {
       marketplaceError.value = responseError(response, t('managementFailed'));
       if (response.code === 'verification_required') {
-        marketplaceRecoveryCommand.value =
-          plugin.sourceType === 'recipe'
-            ? `browserpaw recipe validate ${plugin.id}`
-            : `browserpaw recipe show ${plugin.id}`;
+        marketplaceRecoveryCommand.value = `browserpaw recipe validate ${plugin.id}`;
       }
     }
     marketplaceBusy.value = '';
