@@ -334,7 +334,7 @@ function onDialogKey(event: KeyboardEvent) {
   if (event.key === 'Escape') {
     event.preventDefault();
     if (mediaNoticeSite.value) {
-      confirmMediaNotice();
+      cancelMediaNotice();
       return;
     }
     close();
@@ -748,7 +748,7 @@ onUnmounted(() => {
             role="alertdialog"
             aria-modal="true"
             :aria-label="t('welcomeMediaDepTitle')"
-            @click.self="confirmMediaNotice"
+            @click.self="cancelMediaNotice"
           >
             <div class="welcome-dep-dialog">
               <div class="welcome-dep-head">

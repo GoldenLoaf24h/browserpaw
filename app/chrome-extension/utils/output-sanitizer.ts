@@ -210,6 +210,7 @@ export function sanitizeText(text: string): { text: string; redacted: boolean } 
  */
 function looksLikeBase64Payload(text: string): boolean {
   if (!text || text.length < 20 || text.length % 4 !== 0) return false;
+  if (isStatusPath(text)) return false;
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(text)) return false;
   return text.includes('+') || text.includes('/') || text.endsWith('=');
 }
@@ -248,7 +249,14 @@ function hasCanonicalBase64Tail(text: string): boolean {
  * be distinguished from a payload, so it is redacted (fail closed). Base64
  * has no colon or backslash, so those characters also mark the token as a path.
  */
+function isStatusPath(value: string): boolean {
+  return /^\/(?:i|[a-zA-Z0-9_]{1,15})\/status\/\d{1,20}(?:\/(?:analytics|photo\/\d{1,3}|video\/\d{1,3}))?$/.test(
+    value,
+  );
+}
+
 function isPathLikeContext(text: string, offset: number, match: string): boolean {
+  if (isStatusPath(match)) return true;
   const delimiters = /[\s"'`<>()[\]{},;]/;
   // Bound the token scan so repeated matching on very long text stays O(1) per
   // match instead of degrading to O(n^2) across the whole string.

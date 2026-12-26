@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue';
+import AnimatedNumber from './AnimatedNumber.vue';
 import ViewStack from './ViewStack.vue';
 import { useOptionsCenterContext } from '../composables/useOptionsCenter';
 
 const {
   t,
+  language,
   doctorLoading,
   diagnosticsLoading,
   cleaningCache,
@@ -308,9 +310,9 @@ onUnmounted(() => {
             <div>
               <h2>{{ t('diagEventsSummaryTitle') }}</h2>
             </div>
-            <span class="panel-chip pop-in-text" :key="allEvents.length">{{
-              allEvents.length
-            }}</span>
+            <span class="panel-chip">
+              <AnimatedNumber :value="allEvents.length" :locale="language" />
+            </span>
           </div>
           <p class="muted-copy">{{ t('diagEventsSummaryDesc') }}</p>
 
@@ -373,9 +375,9 @@ onUnmounted(() => {
               {{ t('diagBackToDiagnostics') }}
             </button>
             <h2>{{ t('recentEvents') }}</h2>
-            <span class="panel-chip pop-in-text" :key="filteredEvents.length">{{
-              filteredEvents.length
-            }}</span>
+            <span class="panel-chip">
+              <AnimatedNumber :value="filteredEvents.length" :locale="language" />
+            </span>
           </div>
           <div class="inline-actions">
             <button
@@ -384,8 +386,10 @@ onUnmounted(() => {
               :disabled="!filteredEvents.length"
               @click="copyEventsJson"
             >
-              <i-lucide-check v-if="eventsCopied" aria-hidden="true" />
-              <i-lucide-copy v-else aria-hidden="true" />
+              <Transition name="icon-swap" mode="out-in">
+                <i-lucide-check v-if="eventsCopied" key="ok" aria-hidden="true" />
+                <i-lucide-copy v-else key="cp" aria-hidden="true" />
+              </Transition>
               {{ eventsCopied ? t('diagEventsCopied') : t('diagEventsCopyJson') }}
             </button>
             <button
@@ -405,15 +409,15 @@ onUnmounted(() => {
 
         <div class="diag-analyzer-stats">
           <div class="diag-mini-stat">
-            <strong class="pop-in-text" :key="allEvents.length">{{ allEvents.length }}</strong>
+            <strong><AnimatedNumber :value="allEvents.length" :locale="language" /></strong>
             <small>{{ t('diagEventsTotal') }}</small>
           </div>
           <div class="diag-mini-stat">
-            <strong class="pop-in-text" :key="passRatePercent">{{ passRatePercent }}%</strong>
+            <strong><AnimatedNumber :value="passRatePercent" suffix="%" /></strong>
             <small>{{ t('diagEventsPassRate') }}</small>
           </div>
           <div class="diag-mini-stat">
-            <strong class="pop-in-text" :key="failedEventCount">{{ failedEventCount }}</strong>
+            <strong><AnimatedNumber :value="failedEventCount" :locale="language" /></strong>
             <small>{{ t('diagEventsErrors') }}</small>
           </div>
         </div>

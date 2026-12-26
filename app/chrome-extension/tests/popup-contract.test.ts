@@ -106,5 +106,10 @@ describe('Extension popup v5.1 contract', () => {
     expect(appSource).toContain("t('starGithub')");
     expect(cssSource).toContain(":root[data-theme='dark']");
     expect(cssSource).toMatch(/\.segments\s*\{[^}]*border-radius:\s*8px/);
+    expect(cssSource).toContain("'SF Pro Text'");
+    expect(cssSource).toMatch(/\.switch\.active\s*\{\s*background:\s*var\(--accent\)/);
+    expect(cssSource).toMatch(
+      /\.star\s+:is\(path,\s*polygon\)\s*\{[\s\S]*?fill:\s*var\(--star-fill\)/,
+    );
   });
 });

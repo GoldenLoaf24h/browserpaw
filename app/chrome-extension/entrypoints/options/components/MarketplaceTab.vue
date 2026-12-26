@@ -98,7 +98,19 @@ const activeSiteKey = ref('');
 const isClosing = ref(false);
 const pendingReader = ref('');
 const showCustomMirror = ref(false);
+const recoveryCopied = ref(false);
+let recoveryCopyTimer: ReturnType<typeof setTimeout> | undefined;
 const stageBounds = ref({ top: 0, left: 0, width: 0, height: 0 });
+
+function copyRecoveryCommand(cmd: string) {
+  copyText(cmd, t('copied'));
+  recoveryCopied.value = true;
+  if (recoveryCopyTimer !== undefined) clearTimeout(recoveryCopyTimer);
+  recoveryCopyTimer = setTimeout(() => {
+    recoveryCopyTimer = undefined;
+    recoveryCopied.value = false;
+  }, 1600);
+}
 const pluginDevDocsUrl = `${GITHUB_REPO_URL}/blob/main/docs/development/SITE_PLUGINS.md`;
 
 const sourceFilters = computed<Array<{ value: MarketplaceSourceFilter; label: string }>>(() => [
@@ -362,6 +374,10 @@ onMounted(() => {
 onUnmounted(() => {
   modalRunId++;
   cancelAnimations();
+  if (recoveryCopyTimer !== undefined) {
+    clearTimeout(recoveryCopyTimer);
+    recoveryCopyTimer = undefined;
+  }
   window.removeEventListener('keydown', handleGlobalKey);
   window.removeEventListener('resize', updateStageBounds);
   window.removeEventListener('scroll', updateStageBounds);
@@ -751,9 +767,13 @@ function handleImportFile(event: Event) {
             <button
               type="button"
               class="secondary-button small"
-              @click="copyText(marketplaceRecoveryCommand, t('copied'))"
+              @click="copyRecoveryCommand(marketplaceRecoveryCommand)"
             >
-              {{ t('uninstallCommand') }} · {{ t('copy') }}
+              <Transition name="icon-swap" mode="out-in">
+                <i-lucide-check v-if="recoveryCopied" key="ok" aria-hidden="true" />
+                <i-lucide-copy v-else key="cp" aria-hidden="true" />
+              </Transition>
+              {{ recoveryCopied ? t('copied') : `${t('uninstallCommand')} · ${t('copy')}` }}
             </button>
           </div>
           <ViewStack motion="soft" :backward="marketplaceView === 'discover'">
@@ -947,9 +967,13 @@ function handleImportFile(event: Event) {
               <button
                 type="button"
                 class="secondary-button small"
-                @click="copyText(marketplaceRecoveryCommand, t('copied'))"
+                @click="copyRecoveryCommand(marketplaceRecoveryCommand)"
               >
-                {{ t('uninstallCommand') }} · {{ t('copy') }}
+                <Transition name="icon-swap" mode="out-in">
+                  <i-lucide-check v-if="recoveryCopied" key="ok" aria-hidden="true" />
+                  <i-lucide-copy v-else key="cp" aria-hidden="true" />
+                </Transition>
+                {{ recoveryCopied ? t('copied') : `${t('uninstallCommand')} · ${t('copy')}` }}
               </button>
             </div>
             <MediaDependency
@@ -1003,6 +1027,7 @@ function handleImportFile(event: Event) {
                 class="capability-research-toggle"
               >
                 <input
+                  class="paw-checkbox"
                   type="checkbox"
                   :checked="isPluginInResearch(plugin)"
                   @change="
@@ -1620,7 +1645,7 @@ function handleImportFile(event: Event) {
 }
 .trust-pill[data-tone='imported'] {
   background: var(--surface-sunken);
-  color: var(--ink-primary);
+  color: var(--ink);
   border: 1px solid var(--line-strong);
 }
 .installed-empty {
@@ -1710,7 +1735,6 @@ function handleImportFile(event: Event) {
 .market-scrim {
   position: absolute;
   inset: 0;
-  border-radius: var(--r-card);
   background: var(--surface-scrim);
   backdrop-filter: blur(5px);
 }

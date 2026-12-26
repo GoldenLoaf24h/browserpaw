@@ -203,7 +203,10 @@
 
 .compare-metric button[aria-pressed='true'] {
   color: var(--warning-text);
-  background: var(--surface-raised);
+}
+
+.compare-metric .mini-thumb {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .mini-segmented button:active {
@@ -506,6 +509,10 @@
 .chart-tooltip[data-state='out'] {
   opacity: 0;
   visibility: hidden;
+  transition:
+    opacity var(--duration-quick) var(--ease-out),
+    transform var(--duration-quick) var(--ease-out),
+    visibility 0s linear var(--duration-quick);
   transition-delay: var(--delay-none);
   transform: translate3d(var(--tip-offset, 0), var(--distance-micro), 0) scale(var(--scale-small));
 }

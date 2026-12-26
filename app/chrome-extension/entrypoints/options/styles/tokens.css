@@ -181,9 +181,28 @@
 }
 
 @supports (corner-shape: superellipse(1.3)) {
-  :where(.sidebar, .site-modal-panel, .welcome-sheet, .chart-focus-sheet, .welcome-choice),
-  :where(.sidebar, .welcome-sheet)
-    :where(.select-trigger, .icon-tile, .primary-button, .secondary-button) {
+  :where(
+    .sidebar,
+    .site-modal-panel,
+    .welcome-sheet,
+    .chart-focus-sheet,
+    .welcome-choice,
+    .surface-card,
+    .primary-button,
+    .secondary-button,
+    .danger-button,
+    .select-trigger,
+    .text-input,
+    .segmented,
+    .icon-tile,
+    .paw-checkbox,
+    input[type='url'],
+    input[type='text'],
+    input[type='search'],
+    input[type='time'],
+    input[type='password'],
+    textarea
+  ) {
     corner-shape: superellipse(1.3);
   }
 }

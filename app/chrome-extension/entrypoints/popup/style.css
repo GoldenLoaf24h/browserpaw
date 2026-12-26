@@ -2,12 +2,10 @@
 
 :root {
   color-scheme: light;
-  font:
-    12px/1.35 -apple-system,
-    BlinkMacSystemFont,
-    'Segoe UI',
-    system-ui,
-    sans-serif;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', system-ui,
+    'Microsoft YaHei UI', sans-serif;
+  font: 12px/1.35 var(--font-sans);
   color: #0d1321;
   background: #ffffff;
   -webkit-font-smoothing: antialiased;
@@ -16,13 +14,22 @@
   --surface: #ffffff;
   --track: #eef1f6;
   --stroke: rgba(15, 23, 42, 0.08);
+  --btn-stroke: rgba(15, 23, 42, 0.14);
   --muted: #4b5568;
   --ink: #0d1321;
+  --accent: #1d63ff;
+  --accent-hover: #1453e0;
   --soft-green: #ecfdf5;
   --deep-green: #047857;
   --warning: #fffbeb;
   --warning-text: #92400e;
   --warning-line: #fde68a;
+  --danger-text: #dc2626;
+  --info-bg: #e5e7eb;
+  --info-ink: #4b5563;
+  --indicator-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+  --star-fill: #f59e0b;
+  --star-stroke: #b45309;
 }
 
 :root[data-theme='dark'] {
@@ -32,13 +39,22 @@
   --surface: #13161f;
   --track: #1b1f2b;
   --stroke: rgba(255, 255, 255, 0.09);
+  --btn-stroke: rgba(255, 255, 255, 0.16);
   --muted: #94a3b8;
   --ink: #f1f5f9;
+  --accent: #2b70ff;
+  --accent-hover: #4280ff;
   --soft-green: #133a30;
   --deep-green: #79e0b8;
-  --warning: #352b20;
-  --warning-text: #f2be78;
-  --warning-line: #5d4832;
+  --warning: rgba(245, 158, 11, 0.14);
+  --warning-text: #fbbf24;
+  --warning-line: rgba(245, 158, 11, 0.28);
+  --danger-text: #f87171;
+  --info-bg: rgba(255, 255, 255, 0.1);
+  --info-ink: #cbd5e1;
+  --indicator-shadow: 0 1px 3px rgba(0, 0, 0, 0.42);
+  --star-fill: #f59e0b;
+  --star-stroke: #fbbf24;
 }
 
 * {
@@ -48,10 +64,13 @@
 body {
   width: 224px;
   margin: 0;
+  color: var(--ink);
+  background: var(--surface);
+  font: 12px/1.35 var(--font-sans);
 }
 
 :focus-visible {
-  outline: 2px solid #1d63ff;
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
@@ -163,10 +182,28 @@ h1 {
 }
 
 .help-actions button {
-  padding: 3px 4px;
-  border: 1px solid #d6d3d1;
+  padding: 3px 7px;
+  border: 1px solid var(--btn-stroke);
   border-radius: 6px;
   background: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 500;
+  transition:
+    color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    transform var(--motion-press) var(--ease-out);
+}
+
+.help-actions button.copied {
+  border-color: transparent;
+  color: var(--deep-green);
+  background: var(--soft-green);
+}
+
+.help-actions button:active {
+  transform: scale(0.96);
 }
 
 .help-actions a {
@@ -209,7 +246,7 @@ h1 {
 }
 
 .switch.active {
-  background: #10b981;
+  background: var(--accent);
 }
 
 .knob {
@@ -266,8 +303,8 @@ h1 {
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  color: #4b5563;
-  background: #e5e7eb;
+  color: var(--info-ink);
+  background: var(--info-bg);
   font-size: 10px;
   font-style: italic;
   font-weight: 700;
@@ -294,7 +331,7 @@ h1 {
   left: 2px;
   border-radius: 6px;
   background: var(--surface);
-  box-shadow: 0 1px 2px #00000014;
+  box-shadow: var(--indicator-shadow);
   transition: transform var(--motion-control) var(--motion-crisp);
 }
 
@@ -346,7 +383,7 @@ h1 {
 
 .error {
   margin: 0 0 8px;
-  color: #b91c1c;
+  color: var(--danger-text);
   font-size: 11px;
 }
 
@@ -393,8 +430,15 @@ h1 {
 }
 
 .star {
-  color: #d97706;
+  fill: var(--star-fill);
+  stroke: var(--star-stroke);
+  color: var(--star-stroke);
   transition: transform var(--motion-control) var(--motion-settle);
+}
+
+.star :is(path, polygon) {
+  fill: var(--star-fill);
+  stroke: var(--star-stroke);
 }
 
 .version.update::after {
@@ -403,7 +447,7 @@ h1 {
   right: 0;
   width: 6px;
   height: 6px;
-  border: 1px solid #fff;
+  border: 1px solid var(--surface);
   border-radius: 50%;
   background: #dc2626;
   content: '';
@@ -440,7 +484,7 @@ h1 {
 }
 
 .settings-btn:focus-visible {
-  color: #1d63ff;
+  color: var(--accent);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -450,7 +494,7 @@ h1 {
 
   .info:hover {
     color: #fff;
-    background: #3b82f6;
+    background: var(--accent);
   }
 
   .repo:hover,
@@ -459,11 +503,11 @@ h1 {
   }
 
   .repo:hover .star {
-    transform: rotate(72deg) scale(1.16);
+    transform: scale(1.16) rotate(-10deg);
   }
 
   .settings-btn:hover {
-    color: #1d63ff;
+    color: var(--accent);
   }
 
   .settings-btn:hover svg {
@@ -484,10 +528,6 @@ h1 {
 .pause-note a {
   text-decoration: underline;
   text-underline-offset: 2px;
-}
-
-.copy-status {
-  margin-top: 6px !important;
 }
 
 @keyframes enter {

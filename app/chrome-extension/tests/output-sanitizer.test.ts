@@ -124,6 +124,21 @@ describe('Output Sanitizer Regression & False-Positive Tests', () => {
       expect(res.redacted).toBe(true);
     });
 
+    it('preserves exact X status paths without exempting arbitrary slash-leading data', () => {
+      for (const path of [
+        '/HammyT26/status/2135684081094734244',
+        '/MiGawdai/status/2135679970215109058',
+        '/abcdefghijkl/status/2135684081094734244',
+        '/HammyT26/status/2135684081094734244/analytics',
+        '/HammyT26/status/2135684081094734244/photo/1',
+        '/i/status/2135684081094734244/video/1',
+      ]) {
+        expect(sanitizeText(path)).toMatchObject({ text: path, redacted: false });
+        expect(sanitizeText(`Link: ${path}`).text).toBe(`Link: ${path}`);
+      }
+      expect(sanitizeText('/HammyT26/status/213568408109473424X').redacted).toBe(true);
+    });
+
     it('blocks explicit whole-string Base64 data with trailing padding', () => {
       // 32-char valid base64 payload ending with '='
       const b64 = 'SGVsbG8gV29ybGQhISEhISEhISEhISE=';

@@ -1476,9 +1476,11 @@ export const initNativeHostListener = () => {
       const timeout =
         action === 'marketplace_install_media' || action === 'marketplace_uninstall_media'
           ? 300_000
-          : action === 'marketplace_install'
-            ? 30_000
-            : 15_000;
+          : action === 'search_execute' || action === 'webfetch_execute'
+            ? 65_000
+            : action === 'marketplace_install'
+              ? 30_000
+              : 15_000;
       dispatchManagementOperation(action, message.payload?.params, timeout, (response) => {
         if (response?.ok && typeof action === 'string' && action.startsWith('learning.')) {
           const updatedSettings = (response.data as { settings?: unknown } | undefined)?.settings;

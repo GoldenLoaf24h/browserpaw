@@ -388,6 +388,10 @@ async function installSelected() {
       <div class="media-recovery-command">
         <code>{{ manualCommand }}</code>
         <button type="button" class="secondary-button small" @click="copyManualCommand">
+          <Transition name="icon-swap" mode="out-in">
+            <i-lucide-check v-if="manualCopied" key="ok" aria-hidden="true" />
+            <i-lucide-copy v-else key="cp" aria-hidden="true" />
+          </Transition>
           {{ manualCopied ? t('copied') : t('copyCommand') }}
         </button>
       </div>

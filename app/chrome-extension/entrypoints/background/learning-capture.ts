@@ -46,7 +46,7 @@ let activeAgentCalls = 0;
  * Pure in-memory; a no-op while learning is disabled (the default).
  */
 export function beginAgentActivity(): void {
-  if (!learningActive()) return;
+  if (settings !== null && !learningActive()) return;
   activeAgentCalls += 1;
   agentActiveUntil = Number.POSITIVE_INFINITY;
 }
@@ -60,7 +60,8 @@ export function endAgentActivity(graceMs = AGENT_ACTIVE_GRACE_MS): void {
   if (activeAgentCalls === 0) return;
   activeAgentCalls -= 1;
   if (activeAgentCalls === 0) {
-    agentActiveUntil = learningActive() ? Date.now() + Math.max(0, graceMs) : 0;
+    agentActiveUntil =
+      settings === null || learningActive() ? Date.now() + Math.max(0, graceMs) : 0;
   }
 }
 
@@ -69,7 +70,7 @@ export function endAgentActivity(graceMs = AGENT_ACTIVE_GRACE_MS): void {
  * while a tracked call is in flight or while learning is disabled.
  */
 export function noteAgentActivity(graceMs = AGENT_ACTIVE_GRACE_MS): void {
-  if (!learningActive() || activeAgentCalls > 0) return;
+  if ((settings !== null && !learningActive()) || activeAgentCalls > 0) return;
   agentActiveUntil = Math.max(agentActiveUntil, Date.now() + Math.max(0, graceMs));
 }
 
@@ -278,6 +279,10 @@ export function applyLearningSettings(raw: unknown): LearningSettings | undefine
   const next = sanitizeLearningSettings(raw);
   if (!next) return undefined;
   settings = next;
+  if (!learningActive()) {
+    activeAgentCalls = 0;
+    agentActiveUntil = 0;
+  }
   void persistSettings(next);
   void reconcileAlarm();
   void reconcileContentScript();
@@ -329,6 +334,10 @@ async function restoreCachedSettings(): Promise<void> {
     }
   } catch {
     // A missing cache simply means no capture until the next explicit sync.
+  }
+  if (settings !== null && !learningActive()) {
+    activeAgentCalls = 0;
+    agentActiveUntil = 0;
   }
   void reconcileAlarm();
   void reconcileContentScript();

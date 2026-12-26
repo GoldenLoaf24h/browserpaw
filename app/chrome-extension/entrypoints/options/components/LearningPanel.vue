@@ -9,6 +9,7 @@ import type {
 import { MAX_LEARNING_HOSTS, normalizeLearningHost } from 'chrome-mcp-shared';
 import { callManagement } from '@/common/management-client';
 import { useOptionsI18n } from '../i18n';
+import AnimatedNumber from './AnimatedNumber.vue';
 import SettingsSelect from './SettingsSelect.vue';
 
 const emit = defineEmits<{
@@ -187,6 +188,10 @@ async function clearAll() {
   }
 }
 
+function capabilityKey(item: LearnedCapabilityView): string {
+  return `${item.kind}:${item.id}`;
+}
+
 async function activateCapability(item: LearnedCapabilityView) {
   if (busy.value) return;
   resultArea.value = 'capabilities';
@@ -199,6 +204,7 @@ async function activateCapability(item: LearnedCapabilityView) {
       state?: MarketplaceStatePayload;
     }>('learning.activate', {
       id: item.id,
+      kind: item.kind,
       ...(item.candidateVersion !== undefined ? { version: item.candidateVersion } : {}),
     });
     if (response.ok && response.data?.status) {
@@ -225,6 +231,7 @@ async function rollbackCapability(item: LearnedCapabilityView) {
       state?: MarketplaceStatePayload;
     }>('learning.rollback', {
       id: item.id,
+      kind: item.kind,
       ...(item.previousVersion !== undefined ? { version: item.previousVersion } : {}),
     });
     if (response.ok && response.data?.status) {
@@ -249,7 +256,7 @@ async function deleteCapability(item: LearnedCapabilityView) {
     const response = await callManagement<{
       status?: LearningStatus;
       state?: MarketplaceStatePayload;
-    }>('learning.delete', { id: item.id });
+    }>('learning.delete', { id: item.id, kind: item.kind });
     if (response.ok && response.data?.status) {
       applyStatus(response.data.status, false);
       if (response.data.state) emit('marketplace-updated', response.data.state);
@@ -523,15 +530,15 @@ onMounted(() => void load());
                 <button
                   type="button"
                   class="secondary-button small"
-                  :disabled="busy || deleteArmedId === item.id"
-                  @click="deleteArmedId = item.id"
+                  :disabled="busy || deleteArmedId === capabilityKey(item)"
+                  @click="deleteArmedId = capabilityKey(item)"
                 >
                   <i-lucide-trash-2 aria-hidden="true" />
                   {{ t('learningDeleteButton') }}
                 </button>
               </div>
               <div
-                v-if="deleteArmedId === item.id"
+                v-if="deleteArmedId === capabilityKey(item)"
                 class="inline-actions learning-delete-confirm"
                 role="alert"
               >
@@ -576,9 +583,6 @@ onMounted(() => void load());
           </div>
         </div>
         <div class="setting-row">
-          <div class="setting-copy">
-            <strong>{{ t('learningScheduleTitle') }}</strong>
-          </div>
           <SettingsSelect
             id="learning-schedule"
             :label="t('learningScheduleTitle')"
@@ -652,15 +656,15 @@ onMounted(() => void load());
         </div>
         <div class="learning-metrics" :aria-busy="loading || pending === 'run'">
           <div class="learning-metric">
-            <strong :key="status?.eventCount ?? 0" class="pop-in-text">{{
-              status?.eventCount ?? 0
-            }}</strong>
+            <strong>
+              <AnimatedNumber :value="status?.eventCount ?? 0" :locale="language" />
+            </strong>
             <small>{{ t('learningStatEvents') }}</small>
           </div>
           <div class="learning-metric">
-            <strong :key="status?.suggestionCount ?? 0" class="pop-in-text">{{
-              status?.suggestionCount ?? 0
-            }}</strong>
+            <strong>
+              <AnimatedNumber :value="status?.suggestionCount ?? 0" :locale="language" />
+            </strong>
             <small>{{ t('learningStatSuggestions') }}</small>
           </div>
           <div class="learning-metric">
@@ -700,8 +704,11 @@ onMounted(() => void load());
           <li v-for="item in status.suggestions" :key="item.id" class="learning-site-row">
             <strong class="learning-site-host">{{ item.host }}</strong>
             <small>{{ t('learningRepeats', { count: item.count }) }}</small>
-            <details class="learning-site-top">
-              <summary>{{ item.commands.join(' → ') }}</summary>
+            <details class="learning-site-top reveal-details">
+              <summary>
+                <i-lucide-chevron-right aria-hidden="true" />
+                <span>{{ item.commands.join(' → ') }}</span>
+              </summary>
               <p class="learning-capability-hint">{{ t('learningAgentSuggestHint') }}</p>
               <code>browserpaw context learn suggest</code>
             </details>

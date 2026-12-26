@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from 'vue';
 import { useOptionsCenterContext } from '../composables/useOptionsCenter';
 
 const {
@@ -18,6 +19,27 @@ const {
   backupNotice,
   backupResult,
 } = useOptionsCenterContext();
+
+const dragDepth = ref(0);
+
+function onDragEnter() {
+  dragDepth.value += 1;
+  dragActive.value = true;
+}
+
+function onDragOver() {
+  if (!dragActive.value) dragActive.value = true;
+}
+
+function onDragLeave() {
+  dragDepth.value = Math.max(0, dragDepth.value - 1);
+  if (dragDepth.value === 0) dragActive.value = false;
+}
+
+function onDrop(event: DragEvent) {
+  dragDepth.value = 0;
+  handleDrop(event);
+}
 </script>
 
 <template>
@@ -62,9 +84,10 @@ const {
       <div
         class="file-drop"
         :class="{ active: dragActive }"
-        @dragover.prevent="dragActive = true"
-        @dragleave.prevent="dragActive = false"
-        @drop.prevent="handleDrop"
+        @dragenter.prevent="onDragEnter"
+        @dragover.prevent="onDragOver"
+        @dragleave.prevent="onDragLeave"
+        @drop.prevent="onDrop"
         @click="backupInput?.click()"
       >
         <span class="drop-icon-circle" aria-hidden="true">

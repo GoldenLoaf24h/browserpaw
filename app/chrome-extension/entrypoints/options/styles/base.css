@@ -16,9 +16,12 @@ html {
 
 body {
   margin: 0;
+  color: var(--ink);
+  background: var(--surface-canvas);
+  font: var(--weight-regular) var(--text-base) / 1.5 var(--font-sans);
 }
 
-body:has(.welcome-screen, .chart-focus[open]) {
+body:has(.welcome-screen, .chart-focus[open], .market-overlay-portal) {
   overflow: hidden;
 }
 
@@ -687,6 +690,78 @@ textarea {
 
 .toggle.on:active:not(:disabled) span {
   transform: translateX(18px) scaleX(1.14);
+}
+
+/* ─── Custom rounded checkbox ───────────────────────────────────── */
+
+.paw-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--surface-raised);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-hover-in) var(--ease-smooth-out),
+    border-color var(--duration-hover-in) var(--ease-smooth-out),
+    transform var(--duration-press, 110ms) var(--ease-smooth-out),
+    box-shadow var(--duration-hover-in) var(--ease-smooth-out);
+}
+
+.paw-checkbox::after {
+  content: '';
+  position: absolute;
+  top: 1.5px;
+  left: 4.5px;
+  width: 4.5px;
+  height: 8.5px;
+  border: solid var(--ink-on-accent);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) scale(0.4);
+  opacity: 0;
+  transition:
+    transform var(--duration-quick) var(--ease-bounce),
+    opacity var(--duration-quick) var(--ease-smooth-out);
+}
+
+.paw-checkbox:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.paw-checkbox:checked::after {
+  transform: rotate(45deg) scale(1);
+  opacity: 1;
+}
+
+.paw-checkbox:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.paw-checkbox:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.paw-checkbox:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .paw-checkbox:hover:not(:checked):not(:disabled) {
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  }
+  .paw-checkbox:hover:checked:not(:disabled) {
+    border-color: var(--accent-hover);
+    background: var(--accent-hover);
+  }
 }
 
 /* ─── Segmented control (sliding thumb, symmetric 250ms) ────────── */

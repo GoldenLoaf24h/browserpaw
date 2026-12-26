@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { HeatmapCell, InsightsPayload } from 'chrome-mcp-shared';
+import AnimatedNumber from './AnimatedNumber.vue';
 import {
   comparisonScales,
   metricValue,
@@ -84,6 +85,9 @@ const shapeIndex = computed(() =>
 );
 const overlayIndex = computed(() =>
   overlayOptions.value.findIndex((o) => o.value === chartOverlay.value),
+);
+const compareIndex = computed(() =>
+  metricOptions.value.findIndex((m) => m.value === compareMetric.value),
 );
 
 /* ─── Data ───────────────────────────────────────────────────────── */
@@ -199,6 +203,30 @@ const hoveredDelta = computed(() => {
 });
 
 const tooltipAnchor = computed(() => ((hovered.value?.x ?? 0) / chartWidth.value) * 100);
+
+const lastHovered = ref<NonNullable<typeof hovered.value> | null>(null);
+const lastHoveredDelta = ref<NonNullable<typeof hoveredDelta.value> | null>(null);
+const lastTooltipAnchor = ref(50);
+watch(hovered, (val) => {
+  if (val) {
+    lastHovered.value = val;
+    lastHoveredDelta.value = hoveredDelta.value;
+    lastTooltipAnchor.value = tooltipAnchor.value;
+  }
+});
+const displayHovered = computed(() => hovered.value ?? lastHovered.value);
+const displayHoveredDelta = computed(() =>
+  hovered.value ? hoveredDelta.value : lastHoveredDelta.value,
+);
+const displayTooltipAnchor = computed(() =>
+  hovered.value ? tooltipAnchor.value : lastTooltipAnchor.value,
+);
+
+const lastHoverCell = ref<HeatmapCell | null>(null);
+watch(hoverCell, (val) => {
+  if (val) lastHoverCell.value = val;
+});
+const displayHoverCell = computed(() => hoverCell.value ?? lastHoverCell.value);
 
 const dateFormatter = computed(
   () =>
@@ -628,6 +656,11 @@ onBeforeUnmount(() => widthObserver?.disconnect());
                       role="group"
                       :aria-label="t('chartSeriesSecondary')"
                     >
+                      <span
+                        class="mini-thumb"
+                        :style="{ '--thumb-index': compareIndex }"
+                        aria-hidden="true"
+                      />
                       <button
                         v-for="option in metricOptions"
                         :key="option.value"
@@ -818,27 +851,31 @@ onBeforeUnmount(() => widthObserver?.disconnect());
               <div
                 class="chart-tooltip pulse-tooltip"
                 :data-state="hovered ? 'in' : 'out'"
-                :data-align="tooltipAnchor >= 50 ? 'end' : 'start'"
-                :style="{ '--tip-anchor': `${tooltipAnchor}%` }"
+                :data-align="displayTooltipAnchor >= 50 ? 'end' : 'start'"
+                :style="{ '--tip-anchor': `${displayTooltipAnchor}%` }"
                 role="status"
               >
-                <template v-if="hovered">
-                  <strong>{{ formatDate(hovered.point.date) }}</strong>
+                <template v-if="displayHovered">
+                  <strong>{{ formatDate(displayHovered.point.date) }}</strong>
                   <span class="tip-row">
-                    {{ t('commands') }} <b>{{ hovered.point.commands }}</b>
+                    {{ t('commands') }} <b>{{ displayHovered.point.commands }}</b>
                   </span>
                   <span class="tip-row">
-                    {{ t('successes') }} <b>{{ hovered.point.successes }}</b>
+                    {{ t('successes') }} <b>{{ displayHovered.point.successes }}</b>
                   </span>
                   <span class="tip-row">
-                    {{ t('secondsSaved') }} <b>{{ hovered.point.secondsSaved }}</b>
+                    {{ t('secondsSaved') }} <b>{{ displayHovered.point.secondsSaved }}</b>
                   </span>
-                  <span v-if="hoveredDelta" class="tip-delta" :class="hoveredDelta.dir">
+                  <span
+                    v-if="displayHoveredDelta"
+                    class="tip-delta"
+                    :class="displayHoveredDelta.dir"
+                  >
                     {{
-                      hoveredDelta.dir === 'flat'
+                      displayHoveredDelta.dir === 'flat'
                         ? t('chartDeltaFlat')
-                        : t(hoveredDelta.dir === 'up' ? 'chartDeltaUp' : 'chartDeltaDown', {
-                            value: hoveredDelta.value,
+                        : t(displayHoveredDelta.dir === 'up' ? 'chartDeltaUp' : 'chartDeltaDown', {
+                            value: displayHoveredDelta.value,
                           })
                     }}
                   </span>
@@ -946,10 +983,10 @@ onBeforeUnmount(() => widthObserver?.disconnect());
           :data-state="hoverCell ? 'in' : 'out'"
           role="status"
         >
-          <template v-if="hoverCell">
-            <strong>{{ formatDate(hoverCell.date) }}</strong>
+          <template v-if="displayHoverCell">
+            <strong>{{ formatDate(displayHoverCell.date) }}</strong>
             <span class="tip-row"
-              >{{ t('commands') }} <b>{{ hoverCell.count }}</b></span
+              >{{ t('commands') }} <b>{{ displayHoverCell.count }}</b></span
             >
           </template>
         </div>
@@ -966,10 +1003,17 @@ onBeforeUnmount(() => widthObserver?.disconnect());
     <section class="surface-card bento-donut chart-card" aria-labelledby="insight-donut-title">
       <header class="panel-heading compact">
         <h2 id="insight-donut-title">{{ t('capability') }}</h2>
-        <span class="panel-chip">{{ t('commands') }} · {{ donutTotal }}</span>
+        <span class="panel-chip">
+          {{ t('commands') }} · <AnimatedNumber :value="donutTotal" :locale="language" />
+        </span>
       </header>
       <div class="distribution-summary">
-        <strong>{{ activeCategory ? activeCategory.count : donutTotal }}</strong>
+        <strong>
+          <AnimatedNumber
+            :value="activeCategory ? activeCategory.count : donutTotal"
+            :locale="language"
+          />
+        </strong>
         <span>{{ activeCategory ? activeCategory.label : t('commands') }}</span>
       </div>
       <ul class="distribution-list">

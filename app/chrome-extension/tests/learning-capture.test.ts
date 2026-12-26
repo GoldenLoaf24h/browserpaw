@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LearningSettings } from 'chrome-mcp-shared';
 
 import {
+  applyLearningSettings,
   beginAgentActivity,
   decideCapture,
   endAgentActivity,
@@ -193,6 +194,7 @@ describe('handleClickCandidate', () => {
   let requester: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    LEARNING_INTERNALS.resetAgentActivity();
     requester = vi.fn().mockResolvedValue({ ok: true, data: {} });
     LEARNING_INTERNALS.setRequester(requester as unknown as never);
     LEARNING_INTERNALS.setSettings(settings());
@@ -291,6 +293,18 @@ describe('agent activity lifetime', () => {
     endAgentActivity();
     handleClickCandidate(sender(), { role: 'button', fingerprint: FP, observedAt: Date.now() });
     expect(requester).not.toHaveBeenCalled();
+  });
+
+  it('suppresses clicks when agent activity starts before cold-start settings hydrate', () => {
+    LEARNING_INTERNALS.setSettings(null);
+    beginAgentActivity();
+    applyLearningSettings(settings());
+    handleClickCandidate(sender(), { role: 'button', fingerprint: FP, observedAt: Date.now() });
+    expect(requester).not.toHaveBeenCalled();
+
+    endAgentActivity(0);
+    handleClickCandidate(sender(), { role: 'button', fingerprint: FP, observedAt: Date.now() });
+    expect(requester).toHaveBeenCalledTimes(1);
   });
 });
 

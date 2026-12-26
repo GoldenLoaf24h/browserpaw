@@ -3,6 +3,7 @@ import { computed, reactive, ref } from 'vue';
 import {
   isSearchCoreApiProvider,
   type SearchCoreProviderName,
+  type SearchCoreSourceAttempt,
   type SearchKeyHealthState,
 } from 'chrome-mcp-shared';
 import {
@@ -20,6 +21,8 @@ const {
   combinedSearchQuery,
   combinedSearchIntent,
   combinedSearchSite,
+  researchDomain,
+  crawlPages,
   combinedSearchRunning,
   combinedSearchCancelled,
   combinedSearchError,
@@ -36,6 +39,7 @@ const {
   setAutoAddResearchPlugins,
   toggleResearchPlugin,
   runCombinedSearch,
+  refreshCombinedSearch,
   cancelCombinedSearch,
 } = useOptionsCenterContext();
 
@@ -61,15 +65,63 @@ const apiProviders = computed(
   () => searchCoreConfig.value?.providers.filter((item) => item.kind === 'api') ?? [],
 );
 const enabledSourceCount = computed(
-  () => searchCoreConfig.value?.providers.filter((item) => item.enabled).length ?? 0,
+  () =>
+    searchCoreConfig.value?.providers.filter(
+      (item) =>
+        item.enabled &&
+        item.circuitState !== 'open' &&
+        (item.kind === 'keyless' ||
+          item.keys.some((key) => key.enabled && key.health === 'healthy') ||
+          (item.hasEnvFallback === true &&
+            !item.keys.some((key) => key.storage === 'env_fallback'))),
+    ).length ?? 0,
 );
-const enabledResearchCount = computed(() => searchCoreConfig.value?.researchPluginIds.length ?? 0);
+const enabledResearchCount = computed(
+  () =>
+    researchPlugins.value.filter(
+      (plugin) => plugin.active && !plugin.disabled && researchIdSet.value.has(plugin.id),
+    ).length,
+);
 const researchPlugins = computed(() =>
   (marketplace.value?.plugins ?? []).filter(
     (plugin) => plugin.installed && plugin.researchCapable !== false && plugin.domains.length > 0,
   ),
 );
 const researchIdSet = computed(() => new Set(searchCoreConfig.value?.researchPluginIds ?? []));
+const searchDetails = computed(
+  () => combinedSearchResult.value?.searchResult ?? combinedSearchResult.value,
+);
+const pluginUsed = computed(
+  () =>
+    combinedSearchResult.value?.pluginCapabilityUsed ?? combinedSearchResult.value?.pluginResult,
+);
+const providerLabels: Record<string, string> = {
+  bing: 'Bing',
+  duckduckgo: 'DuckDuckGo',
+  yahoo_jp: 'Yahoo! JAPAN',
+  seznam: 'Seznam',
+  brave: 'Brave',
+  exa: 'Exa',
+  tavily: 'Tavily',
+  serper: 'Serper',
+};
+function pluginLabel(id: string): string {
+  const found = (marketplace.value?.plugins ?? []).find((plugin) => plugin.id === id);
+  return found ? pluginDisplayName(found) : id;
+}
+
+function providerName(id: string): string {
+  return providerLabels[id] ?? pluginLabel(id);
+}
+
+function coverageLabel(coverage: string): string {
+  if (coverage === 'public_http') return t('searchHubCoveragePublicHttp');
+  if (coverage === 'visible_only') return t('searchHubCoverageVisibleOnly');
+  if (coverage === 'authenticated_page') return t('searchHubCoverageAuthenticated');
+  if (coverage === 'partial_due_to_loading') return t('searchHubCoveragePartialLoading');
+  if (coverage === 'plugin_structured') return t('searchHubCoveragePluginStructured');
+  return coverage;
+}
 
 const previewItems = computed(() => {
   const data = combinedSearchResult.value;
@@ -78,6 +130,28 @@ const previewItems = computed(() => {
   if (Array.isArray(data.searchResult?.results)) return data.searchResult.results;
   return [];
 });
+
+function failedSource(attempt: SearchCoreSourceAttempt) {
+  return !attempt.ok && attempt.code !== 'ENOUGH_RESULTS' && attempt.code !== 'NO_RESULTS';
+}
+
+function sourceOutcome(attempt: SearchCoreSourceAttempt) {
+  if (attempt.ok) return attempt.resultCount;
+  if (attempt.code === 'ENOUGH_RESULTS') return t('searchHubEarlyStop');
+  if (attempt.code === 'NO_RESULTS') return t('searchHubNoMatch');
+  return attempt.code;
+}
+
+const hasSourceFailures = computed(() => searchDetails.value?.attemptedSources?.some(failedSource));
+
+function crawlStopLabel(code: string): string {
+  if (code === 'PAGE_LIMIT') return t('searchHubPageLimit');
+  if (code === 'EXHAUSTED') return t('searchHubExhausted');
+  if (code === 'ROBOTS_DISALLOWED') return t('searchHubDisallowed');
+  if (code === 'ROBOTS_UNAVAILABLE') return t('searchHubRobotsUnavailable');
+  if (code === 'TIMEOUT') return t('searchHubTimeout');
+  return code;
+}
 
 const selectedPathLabel = computed(() => {
   const path = combinedSearchResult.value?.selectedPath;
@@ -144,6 +218,7 @@ function safeHttpUrl(raw?: string | null): string | undefined {
   if (!raw) return undefined;
   try {
     const parsed = new URL(raw);
+    if (parsed.username || parsed.password) return undefined;
     return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : undefined;
   } catch {
     return undefined;
@@ -200,6 +275,22 @@ function safeHttpUrl(raw?: string | null): string | undefined {
           {{ mode.label }}
         </button>
       </div>
+      <div v-if="combinedSearchIntent === 'url'" class="crawl-controls">
+        <div class="search-hub-mode-row" role="group" :aria-label="t('searchHubPageBudget')">
+          <button
+            v-for="count in [1, 3, 5, 8]"
+            :key="count"
+            class="mode-pill"
+            type="button"
+            :aria-pressed="crawlPages === count"
+            :disabled="combinedSearchRunning"
+            @click="crawlPages = count"
+          >
+            {{ count === 1 ? t('searchHubSinglePage') : t('searchHubPageCount', { count }) }}
+          </button>
+        </div>
+        <small v-if="crawlPages > 1" class="muted-copy">{{ t('searchHubCrawlHint') }}</small>
+      </div>
       <div class="search-hub-input-row">
         <div class="search-field search-hub-query" role="search">
           <i-lucide-search aria-hidden="true" />
@@ -207,8 +298,10 @@ function safeHttpUrl(raw?: string | null): string | undefined {
             ref="queryInputRef"
             v-model="combinedSearchQuery"
             type="search"
-            :placeholder="t('searchHubPlaceholder')"
-            :aria-label="t('searchHubPlaceholder')"
+            :placeholder="combinedSearchIntent === 'url' ? 'https://…' : t('searchHubPlaceholder')"
+            :aria-label="
+              combinedSearchIntent === 'url' ? t('searchHubModeUrl') : t('searchHubPlaceholder')
+            "
             @keydown.escape.prevent="clearQuery"
           />
           <span class="search-clear-slot">
@@ -226,12 +319,20 @@ function safeHttpUrl(raw?: string | null): string | undefined {
           </span>
         </div>
         <input
-          v-if="combinedSearchIntent === 'site' || combinedSearchSite"
+          v-if="combinedSearchIntent === 'site'"
           v-model="combinedSearchSite"
           class="search-hub-site-input"
           type="text"
           :placeholder="t('searchHubSitePlaceholder')"
           :aria-label="t('searchHubSitePlaceholder')"
+        />
+        <input
+          v-if="combinedSearchIntent === 'research'"
+          v-model="researchDomain"
+          class="search-hub-site-input"
+          type="text"
+          :placeholder="t('searchHubResearchDomain')"
+          :aria-label="t('searchHubResearchDomain')"
         />
         <button
           v-if="!combinedSearchRunning"
@@ -239,7 +340,7 @@ function safeHttpUrl(raw?: string | null): string | undefined {
           class="primary-button"
           :disabled="!combinedSearchQuery.trim()"
         >
-          {{ t('searchHubRun') }}
+          {{ combinedSearchIntent === 'url' ? t('searchHubRead') : t('searchHubRun') }}
         </button>
         <button v-else type="button" class="secondary-button" @click="cancelCombinedSearch">
           {{ t('searchHubCancel') }}
@@ -254,7 +355,9 @@ function safeHttpUrl(raw?: string | null): string | undefined {
       aria-live="polite"
     >
       <div v-if="combinedSearchRunning" class="search-skeleton" role="status">
-        <span class="search-skeleton-label">{{ t('searchHubRunning') }}</span>
+        <span class="search-skeleton-label">{{
+          combinedSearchIntent === 'url' ? t('searchHubReading') : t('searchHubRunning')
+        }}</span>
         <div class="skeleton-bar"></div>
         <div class="skeleton-bar short"></div>
       </div>
@@ -267,26 +370,85 @@ function safeHttpUrl(raw?: string | null): string | undefined {
       <template v-else-if="combinedSearchResult">
         <div class="search-meta-pills">
           <span v-if="selectedPathLabel" class="search-badge accent">{{ selectedPathLabel }}</span>
+          <span v-if="previewItems.length" class="search-badge ok">{{
+            t('searchHubFound', { count: previewItems.length })
+          }}</span>
           <span v-if="typeof combinedSearchResult.durationMs === 'number'" class="search-badge">
             {{ combinedSearchResult.durationMs }} ms
           </span>
-          <span v-if="combinedSearchResult.partial" class="search-badge warn">
+          <span
+            v-if="combinedSearchResult.pages"
+            class="search-badge"
+            :class="
+              combinedSearchResult.partial || !combinedSearchResult.pages.length ? 'warn' : 'ok'
+            "
+          >
+            {{ t('searchHubPagesRead', { count: combinedSearchResult.pages.length }) }}
+          </span>
+          <span v-else-if="searchDetails?.staleAgeMs" class="search-badge warn">
+            {{ t('searchHubStale', { seconds: Math.ceil(searchDetails.staleAgeMs / 1000) }) }}
+          </span>
+          <span v-else-if="searchDetails?.partial && hasSourceFailures" class="search-badge warn">
             {{ t('searchHubPartial') }}
           </span>
-          <span v-if="combinedSearchResult.cached" class="search-badge ok">
+          <span v-if="searchDetails?.cached && !searchDetails.staleAgeMs" class="search-badge ok">
             {{ t('searchHubCached') }}
           </span>
           <span
-            v-for="provider in combinedSearchResult.providersUsed ?? []"
+            v-for="provider in searchDetails?.providersUsed ?? []"
             :key="provider"
             class="search-badge"
           >
-            {{ provider }}
+            {{ providerName(provider) }}
           </span>
-          <span v-if="combinedSearchResult.pluginCapabilityUsed" class="search-badge accent">
-            {{ combinedSearchResult.pluginCapabilityUsed.pluginId }}
+          <span v-if="pluginUsed" class="search-badge accent">
+            {{ pluginLabel(pluginUsed.pluginId) }}
           </span>
+          <button
+            v-if="searchDetails?.attemptedSources"
+            type="button"
+            class="icon-button search-refresh"
+            :disabled="!combinedSearchQuery.trim()"
+            :title="t('searchHubRefresh')"
+            :aria-label="t('searchHubRefresh')"
+            @click="refreshCombinedSearch"
+          >
+            <i-lucide-refresh-cw aria-hidden="true" />
+          </button>
         </div>
+
+        <details
+          v-if="searchDetails?.attemptedSources?.length"
+          class="search-source-details reveal-details"
+          :open="searchDetails.ok === false"
+        >
+          <summary>
+            <i-lucide-chevron-right aria-hidden="true" />
+            <span>{{
+              searchDetails.ok === false ? t('searchHubUnavailable') : t('searchHubAttempts')
+            }}</span>
+          </summary>
+          <div
+            v-for="attempt in searchDetails.attemptedSources"
+            :key="attempt.provider"
+            class="search-attempt"
+          >
+            <strong>{{ providerName(attempt.provider) }}</strong>
+            <span class="search-badge" :class="{ ok: attempt.ok, warn: failedSource(attempt) }">{{
+              sourceOutcome(attempt)
+            }}</span>
+            <span v-if="attempt.retries">{{
+              t('searchHubRetries', { count: attempt.retries })
+            }}</span>
+            <span>{{ attempt.durationMs }} ms</span>
+            <small v-if="attempt.code === 'ENOUGH_RESULTS'">{{
+              t('searchHubEnoughResults')
+            }}</small>
+            <small v-else-if="attempt.reason || attempt.note">{{
+              [attempt.reason, attempt.note].filter(Boolean).join(' ')
+            }}</small>
+          </div>
+        </details>
 
         <div
           v-if="
@@ -350,7 +512,33 @@ function safeHttpUrl(raw?: string | null): string | undefined {
           </button>
         </div>
 
-        <ul v-if="previewItems.length" class="search-result-list">
+        <ul v-if="combinedSearchResult.pages?.length" class="search-result-list crawl-pages">
+          <li v-for="page in combinedSearchResult.pages" :key="page.finalUrl">
+            <div class="search-result-head">
+              <a
+                v-if="safeHttpUrl(page.finalUrl)"
+                :href="safeHttpUrl(page.finalUrl)"
+                target="_blank"
+                rel="noopener noreferrer"
+                >{{ page.title || page.finalUrl }}</a
+              >
+              <span class="search-badge">{{
+                page.depth === 0 ? t('searchHubSeed') : t('searchHubLinked')
+              }}</span>
+            </div>
+            <details class="reveal-details">
+              <summary>
+                <i-lucide-chevron-right aria-hidden="true" />
+                <span
+                  >{{ t('searchHubBody', { count: page.chars })
+                  }}{{ page.truncated ? t('searchHubTruncated') : '' }}</span
+                >
+              </summary>
+              <p>{{ page.content }}</p>
+            </details>
+          </li>
+        </ul>
+        <ul v-else-if="previewItems.length" class="search-result-list">
           <li v-for="item in previewItems" :key="item.canonicalUrl || item.url">
             <div class="search-result-head">
               <a
@@ -366,31 +554,60 @@ function safeHttpUrl(raw?: string | null): string | undefined {
             </div>
             <p v-if="item.snippet" class="muted-copy search-result-snippet">{{ item.snippet }}</p>
             <div class="search-meta-pills">
-              <span v-if="item.coverage" class="search-badge">{{ item.coverage }}</span>
+              <span v-if="item.coverage" class="search-badge">{{
+                coverageLabel(item.coverage)
+              }}</span>
               <span
                 v-for="source in item.sources ?? []"
                 :key="`${item.url}:${source.id}`"
                 class="search-badge accent"
               >
-                {{ source.label || source.id }}
+                {{ providerName(source.id) }}
               </span>
             </div>
           </li>
         </ul>
         <article
-          v-else-if="combinedSearchResult.content || combinedSearchResult.title"
+          v-else-if="
+            combinedSearchResult.ok !== false &&
+            (combinedSearchResult.content || combinedSearchResult.title)
+          "
           class="search-single-extract"
         >
           <strong>{{ combinedSearchResult.title || combinedSearchResult.url }}</strong>
           <p class="muted-copy">{{ String(combinedSearchResult.content ?? '').slice(0, 420) }}</p>
+          <template v-for="citation in combinedSearchResult.citations" :key="citation.url">
+            <a
+              v-if="safeHttpUrl(citation.url)"
+              :href="safeHttpUrl(citation.url)"
+              target="_blank"
+              rel="noopener noreferrer"
+              >{{ citation.title || citation.url }}</a
+            >
+          </template>
         </article>
         <p
           v-else-if="!combinedSearchResult.escalation?.recommended"
           class="muted-copy"
           role="status"
         >
-          {{ combinedSearchResult.error || t('searchHubNoResults') }}
+          {{
+            combinedSearchResult.stopReason
+              ? crawlStopLabel(combinedSearchResult.stopReason)
+              : combinedSearchResult.error || t('searchHubNoResults')
+          }}
         </p>
+        <small
+          v-if="combinedSearchResult.stopReason && combinedSearchResult.pages?.length"
+          class="muted-copy"
+        >
+          {{
+            t('searchHubStopped', {
+              reason: crawlStopLabel(combinedSearchResult.stopReason),
+              count: combinedSearchResult.failures?.length ?? 0,
+            })
+          }}
+        </small>
       </template>
     </div>
 
@@ -414,12 +631,14 @@ function safeHttpUrl(raw?: string | null): string | undefined {
                   class="search-source-tile"
                 >
                   <div>
-                    <strong>{{ provider.provider }}</strong>
+                    <strong>{{ providerName(provider.provider) }}</strong>
                     <small class="muted-copy">
                       {{
-                        provider.circuitState === 'open'
-                          ? t('searchHubCircuitOpen')
-                          : t('searchHubCircuitClosed')
+                        !provider.enabled
+                          ? t('searchHubSourceDisabled')
+                          : provider.circuitState === 'open'
+                            ? t('searchHubCircuitOpen')
+                            : t('searchHubCircuitClosed')
                       }}
                     </small>
                   </div>
@@ -428,7 +647,7 @@ function safeHttpUrl(raw?: string | null): string | undefined {
                     class="toggle compact-toggle"
                     :class="{ on: provider.enabled }"
                     role="switch"
-                    :aria-label="provider.provider"
+                    :aria-label="providerName(provider.provider)"
                     :aria-checked="provider.enabled"
                     @click="toggleSearchProvider(provider.provider, !provider.enabled)"
                   >
@@ -458,7 +677,7 @@ function safeHttpUrl(raw?: string | null): string | undefined {
                       @click="toggleProviderDrawer(provider.provider)"
                     >
                       <i-lucide-key-round aria-hidden="true" />
-                      <strong>{{ provider.provider.toUpperCase() }}</strong>
+                      <strong>{{ providerName(provider.provider) }}</strong>
                       <span class="search-badge">
                         {{ t('searchHubKeyCount', { count: provider.keys.length }) }}
                       </span>
@@ -479,7 +698,7 @@ function safeHttpUrl(raw?: string | null): string | undefined {
                       class="toggle compact-toggle"
                       :class="{ on: provider.enabled }"
                       role="switch"
-                      :aria-label="provider.provider"
+                      :aria-label="providerName(provider.provider)"
                       :aria-checked="provider.enabled"
                       @click="toggleSearchProvider(provider.provider, !provider.enabled)"
                     >
@@ -604,6 +823,7 @@ function safeHttpUrl(raw?: string | null): string | undefined {
                       <label class="research-optin-row" for="auto-add-research-plugins">
                         <input
                           id="auto-add-research-plugins"
+                          class="paw-checkbox"
                           type="checkbox"
                           :checked="searchCoreConfig.autoAddResearchPlugins === true"
                           @change="
@@ -623,6 +843,7 @@ function safeHttpUrl(raw?: string | null): string | undefined {
                           class="research-plugin-chip"
                         >
                           <input
+                            class="paw-checkbox"
                             type="checkbox"
                             :checked="researchIdSet.has(plugin.id)"
                             @change="
@@ -738,6 +959,7 @@ function safeHttpUrl(raw?: string | null): string | undefined {
   font-weight: var(--weight-semibold);
   box-shadow: var(--shadow-lift);
 }
+.crawl-controls,
 .search-hub-input-row {
   display: flex;
   flex-wrap: wrap;
@@ -771,17 +993,61 @@ function safeHttpUrl(raw?: string | null): string | undefined {
 .skeleton-bar {
   height: 12px;
   border-radius: 6px;
-  background: var(--line);
+  background: linear-gradient(
+    90deg,
+    var(--line) 0%,
+    color-mix(in srgb, var(--ink-tertiary) 24%, var(--line)) 50%,
+    var(--line) 100%
+  );
+  background-size: 200% 100%;
   width: 82%;
+  animation: skeleton-shimmer var(--duration-skeleton) var(--ease-in-out) infinite;
 }
 .skeleton-bar.short {
   width: 54%;
+}
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
 }
 .search-meta-pills {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+}
+.search-refresh {
+  margin-inline-start: auto;
+}
+.search-source-details {
+  min-width: 0;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+}
+.search-source-details summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.search-attempt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-block: 5px;
+  overflow-wrap: anywhere;
+}
+.search-attempt small {
+  font-size: inherit;
+}
+.search-single-extract a {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--accent-text);
+  margin-block-start: 6px;
 }
 .search-badge {
   display: inline-flex;
@@ -840,6 +1106,8 @@ function safeHttpUrl(raw?: string | null): string | undefined {
 }
 .search-result-list li,
 .search-single-extract {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: grid;
   gap: 5px;
   padding: var(--space-3);
@@ -862,27 +1130,22 @@ function safeHttpUrl(raw?: string | null): string | undefined {
 .search-result-head a:hover {
   text-decoration: underline;
 }
+.crawl-pages summary {
+  cursor: pointer;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+}
+.crawl-pages details p {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  margin: var(--space-2) 0 0;
+}
 .search-result-snippet {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-}
-.card-resize-disclosure {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transition:
-    grid-template-rows var(--duration-medium) var(--ease-smooth-out),
-    opacity var(--duration-fast) var(--ease-smooth-out);
-}
-.card-resize-disclosure[data-open='true'] {
-  grid-template-rows: 1fr;
-  opacity: 1;
-}
-.card-resize-inner {
-  overflow: hidden;
-  min-height: 0;
 }
 .search-settings-body {
   display: grid;
@@ -1023,7 +1286,9 @@ function safeHttpUrl(raw?: string | null): string | undefined {
   color: var(--success-text);
 }
 @media (prefers-reduced-motion: reduce) {
-  .card-resize-disclosure,
+  .skeleton-bar {
+    animation: none;
+  }
   .disclosure-chevron,
   .mode-pill {
     transition: none;

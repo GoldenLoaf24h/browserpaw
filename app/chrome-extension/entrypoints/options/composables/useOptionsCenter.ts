@@ -65,6 +65,20 @@ export interface CombinedSearchOutput {
   durationMs?: number;
   partial?: boolean;
   cached?: boolean;
+  staleAgeMs?: number;
+  pages?: Array<{
+    title?: string;
+    finalUrl: string;
+    content: string;
+    depth: number;
+    chars: number;
+    truncated: boolean;
+  }>;
+  failures?: Array<{ code: string }>;
+  stopReason?: string;
+  attemptedSources?: SearchCoreResponse['attemptedSources'];
+  pluginResult?: { pluginId: string; capability: string; domain: string; coverage: string };
+  citations?: SearchCoreResponse['citations'];
   providersUsed?: string[];
   pluginCapabilityUsed?: { pluginId: string; capability: string; domain: string; coverage: string };
   results?: SearchCoreResponse['results'];
@@ -193,11 +207,24 @@ function createOptionsCenter() {
   const combinedSearchQuery = ref('');
   const combinedSearchIntent = ref<CombinedSearchIntent>('auto');
   const combinedSearchSite = ref('');
+  const researchDomain = ref('');
+  const crawlPages = ref(1);
   const combinedSearchRunning = ref(false);
   const combinedSearchCancelled = ref(false);
   const combinedSearchError = ref('');
   const combinedSearchResult = ref<CombinedSearchOutput | null>(null);
   let combinedSearchSeq = 0;
+  let activeSearchId: string | undefined;
+  watch(
+    [combinedSearchQuery, combinedSearchIntent, combinedSearchSite, researchDomain, crawlPages],
+    () => {
+      if (combinedSearchRunning.value) cancelCombinedSearch();
+      combinedSearchCancelled.value = false;
+      combinedSearchError.value = '';
+      combinedSearchResult.value = null;
+    },
+    { flush: 'sync' },
+  );
   const chromeProfiles = ref<ChromeProfileEntry[]>([]);
   const selectedProfiles = ref<Record<string, SelectedChromeProfileView>>({});
   const profilesLoading = ref(false);
@@ -557,9 +584,10 @@ function createOptionsCenter() {
     marketplaceBusy.value = plugin.id;
     marketplaceError.value = '';
     marketplaceRecoveryCommand.value = '';
+    const kind = plugin.sourceType === 'recipe' ? 'recipe' : 'skill';
     const response = await callManagement<{ state?: MarketplaceStatePayload }>(
       'learning.activate',
-      { id: plugin.id },
+      { id: plugin.id, kind },
     );
     if (response.ok && response.data?.state) {
       applyMarketplaceState(response.data.state);
@@ -568,7 +596,10 @@ function createOptionsCenter() {
     } else {
       marketplaceError.value = responseError(response, t('managementFailed'));
       if (response.code === 'verification_required') {
-        marketplaceRecoveryCommand.value = `browserpaw recipe validate ${plugin.id}`;
+        marketplaceRecoveryCommand.value =
+          kind === 'recipe'
+            ? `browserpaw recipe validate ${plugin.id}`
+            : `browserpaw skill test ${plugin.id}`;
       }
     }
     marketplaceBusy.value = '';
@@ -578,9 +609,10 @@ function createOptionsCenter() {
     marketplaceBusy.value = plugin.id;
     marketplaceError.value = '';
     marketplaceRecoveryCommand.value = '';
+    const kind = plugin.sourceType === 'recipe' ? 'recipe' : 'skill';
     const response = await callManagement<{ state?: MarketplaceStatePayload }>(
       'learning.rollback',
-      { id: plugin.id },
+      { id: plugin.id, kind },
     );
     if (response.ok && response.data?.state) {
       applyMarketplaceState(response.data.state);
@@ -898,17 +930,25 @@ function createOptionsCenter() {
   async function loadSearchCoreConfig() {
     searchCoreLoading.value = true;
     searchCoreError.value = '';
-    const [configRes, statusRes] = await Promise.all([
-      callManagement<SearchCoreConfigView>('search_config_get'),
-      callManagement<LocalManagementStatusView>('local_management_status'),
-    ]);
+    const configRes = await callManagement<SearchCoreConfigView>('search_config_get');
     if (configRes.ok && configRes.data) {
       searchCoreConfig.value = configRes.data;
+      if (configRes.data.localManagement) {
+        localManagementStatus.value = {
+          listenHost: configRes.data.localManagement.listenHost,
+          port: localManagementStatus.value?.port ?? null,
+          manageUrl: localManagementStatus.value?.manageUrl ?? null,
+          remoteTransportEnabled: configRes.data.localManagement.remoteTransportEnabled,
+          remoteTransportInterface: configRes.data.localManagement.remoteTransportInterface,
+          tokenRequired: true,
+        };
+      }
     } else {
       searchCoreError.value = responseError(configRes, t('settingSaveFailed'));
-    }
-    if (statusRes.ok && statusRes.data) {
-      localManagementStatus.value = statusRes.data;
+      const statusRes = await callManagement<LocalManagementStatusView>('local_management_status');
+      if (statusRes.ok && statusRes.data) {
+        localManagementStatus.value = statusRes.data;
+      }
     }
     searchCoreLoading.value = false;
   }
@@ -1024,37 +1064,69 @@ function createOptionsCenter() {
   }
 
   async function runCombinedSearch() {
+    return executeCombinedSearch(false);
+  }
+
+  async function refreshCombinedSearch() {
+    return executeCombinedSearch(true);
+  }
+
+  async function executeCombinedSearch(noCache: boolean) {
     const query = combinedSearchQuery.value.trim();
-    if (!query) return;
+    if (!query || combinedSearchRunning.value) return;
+    const searchId = crypto.randomUUID();
+    activeSearchId = searchId;
     const seq = ++combinedSearchSeq;
     combinedSearchRunning.value = true;
     combinedSearchCancelled.value = false;
     combinedSearchError.value = '';
 
     const intent = combinedSearchIntent.value;
-    const site = combinedSearchSite.value.trim() || undefined;
+    const site =
+      intent === 'site'
+        ? combinedSearchSite.value.trim()
+        : intent === 'research'
+          ? researchDomain.value.trim()
+          : undefined;
+    const crawl = intent === 'url' && crawlPages.value > 1 ? crawlPages.value : undefined;
     const isUrlLike = /^https?:\/\//i.test(query);
-    const useWebfetch = intent === 'url' || intent === 'site' || isUrlLike;
+    const useWebfetch = intent !== 'research';
 
     const response = useWebfetch
       ? await callManagement<CombinedSearchOutput>('webfetch_execute', {
           ...(isUrlLike ? { url: query } : { input: query }),
+          searchId,
+          noCache,
           intent,
           ...(site ? { site } : {}),
-          allowSearch: true,
-          limit: 6,
+          allowSearch: intent !== 'url',
+          allowPlugin: intent !== 'url',
+          ...(crawl ? { crawl, depth: crawl <= 3 ? 1 : crawl <= 5 ? 2 : 3 } : { limit: 6 }),
         })
       : await callManagement<CombinedSearchOutput>('search_execute', {
           query,
+          searchId,
+          noCache,
           intent,
           ...(site ? { site } : {}),
           limit: 6,
         });
 
     if (seq !== combinedSearchSeq) return;
+    activeSearchId = undefined;
     combinedSearchRunning.value = false;
     if (response.ok && response.data) {
       combinedSearchResult.value = response.data;
+      const configAtStart = searchCoreConfig.value;
+      void callManagement<SearchCoreConfigView>('search_config_get').then((config) => {
+        if (
+          seq === combinedSearchSeq &&
+          config.ok &&
+          config.data &&
+          configAtStart === searchCoreConfig.value
+        )
+          searchCoreConfig.value = config.data;
+      });
     } else {
       combinedSearchResult.value = null;
       combinedSearchError.value = responseError(response, t('searchHubNoResults'));
@@ -1064,6 +1136,8 @@ function createOptionsCenter() {
   function cancelCombinedSearch() {
     if (!combinedSearchRunning.value) return;
     combinedSearchSeq += 1;
+    if (activeSearchId) void callManagement('search_cancel', { searchId: activeSearchId });
+    activeSearchId = undefined;
     combinedSearchRunning.value = false;
     combinedSearchCancelled.value = true;
   }
@@ -1231,7 +1305,13 @@ function createOptionsCenter() {
     if (Object.keys(payload).length) {
       await chrome.storage.local.set(payload);
     }
-    await Promise.all([readSettings(), loadMarketplace(), loadInsights()]);
+    await Promise.all([
+      readSettings(),
+      loadMarketplace(),
+      loadInsights(),
+      loadSearchCoreConfig(),
+      loadChromeProfiles(),
+    ]);
     backupNotice.value = response.data.warnings.length
       ? t('importWarnings')
       : t('backupImportSuccess');
@@ -1342,7 +1422,7 @@ function createOptionsCenter() {
   }
 
   function handleWelcomeComplete() {
-    void Promise.all([loadInsights(), loadMarketplace()]);
+    void Promise.all([loadInsights(), loadMarketplace(), loadSearchCoreConfig()]);
   }
 
   const outgoingScroll = ref(0);
@@ -1439,6 +1519,7 @@ function createOptionsCenter() {
   });
 
   onUnmounted(() => {
+    cancelCombinedSearch();
     chrome.storage.onChanged.removeListener(handleStorageChange);
     window.removeEventListener('hashchange', syncTabFromHash);
     clearTimeout(toastTimer);
@@ -1481,6 +1562,8 @@ function createOptionsCenter() {
     combinedSearchQuery,
     combinedSearchIntent,
     combinedSearchSite,
+    researchDomain,
+    crawlPages,
     combinedSearchRunning,
     combinedSearchCancelled,
     combinedSearchError,
@@ -1578,6 +1661,7 @@ function createOptionsCenter() {
     setAutoAddResearchPlugins,
     toggleResearchPlugin,
     runCombinedSearch,
+    refreshCombinedSearch,
     cancelCombinedSearch,
     loadChromeProfiles,
     savePluginProfile,

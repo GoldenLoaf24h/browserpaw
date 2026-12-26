@@ -153,6 +153,18 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(searchPanelSource).toContain('autocomplete="new-password"');
     expect(searchPanelSource).toContain("keyDraftSecret[provider] = ''");
     expect(searchPanelSource).toContain('cancelCombinedSearch');
+    expect(searchPanelSource).toContain('refreshCombinedSearch');
+    expect(searchPanelSource).toContain('v-model="researchDomain"');
+    expect(searchPanelSource).toContain('crawlPages === count');
+    expect(searchPanelSource).toContain('combinedSearchResult.pages');
+    expect(searchPanelSource).toContain('safeHttpUrl(page.finalUrl)');
+    expect(searchPanelSource).toContain('searchHubFound');
+    expect(searchPanelSource).toContain('ENOUGH_RESULTS');
+    expect(searchPanelSource).toContain('crawlStopLabel(combinedSearchResult.stopReason)');
+    expect(searchPanelSource).toContain('searchDetails?.attemptedSources');
+    expect(searchPanelSource).toContain('searchDetails?.staleAgeMs');
+    expect(searchPanelSource).toContain("key.health === 'healthy'");
+    expect(searchPanelSource).toContain('parsed.username || parsed.password');
     expect(searchPanelSource).toContain('search-escalation-box');
     expect(searchPanelSource).toContain('safeHttpUrl(');
     expect(searchPanelSource).not.toContain('local-manage-bar');
@@ -202,6 +214,7 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
       'search_key_remove',
       'search_provider_reset',
       'search_execute',
+      'search_cancel',
       'webfetch_execute',
       'local_management_status',
       'profiles_list',
@@ -266,5 +279,23 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(marketplaceSource).toMatch(
       /plugin\.installed\s*&&\s*\(plugin\.active\s*\|\|\s*!plugin\.hasCandidate\)/,
     );
+
+    // Design system & motion polish contracts (typography protection, custom checkbox, chart tooltip retention)
+    expect(baseCssSource).toMatch(/body\s*\{[\s\S]*?font:[\s\S]*?var\(--font-sans\)/);
+    expect(baseCssSource).toContain('.paw-checkbox');
+    expect(baseCssSource).toContain('.market-overlay-portal');
+    expect(searchPanelSource).toContain('coverageLabel(item.coverage)');
+    expect(searchPanelSource).toContain('pluginLabel(pluginUsed.pluginId)');
+    expect(searchPanelSource).toContain('skeleton-shimmer');
+    expect(marketplaceSource).not.toContain('var(--ink-primary)');
+    expect(marketplaceSource).not.toMatch(/\.market-scrim\s*\{[^}]*border-radius:/);
+
+    const chartsSource = fs.readFileSync(
+      path.join(optionsRoot, 'components/InsightCharts.vue'),
+      'utf8',
+    );
+    expect(chartsSource).toMatch(/class="mini-segmented compare-metric"[\s\S]*?class="mini-thumb"/);
+    expect(chartsSource).toContain('displayHovered');
+    expect(chartsSource).toContain('displayHoverCell');
   });
 });

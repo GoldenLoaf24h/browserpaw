@@ -59,6 +59,7 @@ const hasUpdate = ref(false);
 const settled = ref(false);
 let preferencesRead = 0;
 let settleTimer: ReturnType<typeof setTimeout> | undefined;
+let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
 
 async function copyRepairCommand() {
   try {
@@ -67,6 +68,11 @@ async function copyRepairCommand() {
   } catch {
     copyMessage.value = t('selectCommand');
   }
+  if (copyResetTimer !== undefined) clearTimeout(copyResetTimer);
+  copyResetTimer = setTimeout(() => {
+    copyResetTimer = undefined;
+    copyMessage.value = '';
+  }, 1800);
 }
 
 async function readPreferences() {
@@ -161,6 +167,10 @@ onUnmounted(() => {
     clearTimeout(settleTimer);
     settleTimer = undefined;
   }
+  if (copyResetTimer !== undefined) {
+    clearTimeout(copyResetTimer);
+    copyResetTimer = undefined;
+  }
 });
 </script>
 
@@ -175,10 +185,17 @@ onUnmounted(() => {
       <p role="status">{{ reason }}</p>
       <code>{{ repairCommand }}</code>
       <div class="help-actions">
-        <button type="button" @click="copyRepairCommand">{{ t('copyCommand') }}</button>
+        <button
+          type="button"
+          class="copy-btn"
+          :class="{ copied: Boolean(copyMessage) }"
+          aria-live="polite"
+          @click="copyRepairCommand"
+        >
+          {{ copyMessage || t('copyCommand') }}
+        </button>
         <a href="/options.html" target="_blank" rel="noopener noreferrer">{{ t('setupGuide') }}</a>
       </div>
-      <p v-if="copyMessage" class="copy-status" role="status">{{ copyMessage }}</p>
     </section>
 
     <fieldset
