@@ -44,6 +44,7 @@ export class WebfetchError extends Error {
   constructor(
     message: string,
     readonly code: WebfetchErrorCode,
+    readonly cause?: unknown,
   ) {
     super(message);
     this.name = 'WebfetchError';
@@ -55,9 +56,34 @@ export interface LookupAddress {
   family: number;
 }
 
+const TRANSIENT_CODES = new Set([
+  'ECONNRESET',
+  'EAI_AGAIN',
+  'ETIMEDOUT',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+export function transportFailure(error: unknown): { code?: string; transient: boolean } {
+  let cause = error;
+  for (let depth = 0; depth < 4 && cause && typeof cause === 'object'; depth++) {
+    const detail = cause as { code?: unknown; cause?: unknown };
+    if (
+      typeof detail.code === 'string' &&
+      /^(?:E[A-Z_]+|UND_ERR_[A-Z_]+|CERT_[A-Z_]+)$/.test(detail.code)
+    ) {
+      return { code: detail.code, transient: TRANSIENT_CODES.has(detail.code) };
+    }
+    cause = detail.cause;
+  }
+  return { transient: false };
+}
+
 export interface FetchDeps {
   fetchImpl?: typeof fetch;
   lookupImpl?: (hostname: string, options: { all: true }) => Promise<LookupAddress[]>;
+  validateUrl?: (url: URL, signal: AbortSignal) => void | Promise<void>;
 }
 
 export interface FetchWebPageOptions {
@@ -66,6 +92,7 @@ export interface FetchWebPageOptions {
   maxBytes?: number;
   signal?: AbortSignal;
   allowPrivateNetwork?: boolean;
+  perKeyRateLimit?: boolean;
 }
 
 export interface FetchWebPageResult {
@@ -112,6 +139,9 @@ function responseHeaders(response: Response): Record<string, string> {
 }
 
 export function assertStaticSafeUrl(url: URL, allowPrivateNetwork = false): string {
+  if (url.username || url.password) {
+    throw new WebfetchError('URLs containing credentials are not allowed.', 'INVALID_URL');
+  }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new WebfetchError(
       `Unsupported URL scheme "${url.protocol}". Only http: and https: are allowed.`,
@@ -145,18 +175,28 @@ async function assertSafeUrl(
   url: URL,
   lookupImpl: NonNullable<FetchDeps['lookupImpl']>,
   allowPrivateNetwork: boolean,
+  signal: AbortSignal,
 ): Promise<LookupAddress[]> {
   const hostname = assertStaticSafeUrl(url, allowPrivateNetwork);
   if (allowPrivateNetwork || isIP(hostname) !== 0) return [];
 
   let addresses: LookupAddress[];
+  let onAbort: () => void;
+  const interrupted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(createAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
   try {
-    addresses = await lookupImpl(hostname, { all: true });
+    addresses = await Promise.race([lookupImpl(hostname, { all: true }), interrupted]);
   } catch (error) {
+    if (signal.aborted) throw new WebfetchError('DNS lookup interrupted.', 'FETCH_FAILED');
     throw new WebfetchError(
       `DNS resolution failed for ${hostname}: ${error instanceof Error ? error.message : String(error)}`,
       'DNS_RESOLUTION',
+      error,
     );
+  } finally {
+    signal.removeEventListener('abort', onAbort!);
   }
   if (addresses.length === 0) {
     throw new WebfetchError(
@@ -521,7 +561,7 @@ export async function fetchWebPage(
   try {
     currentUrl = new URL(initialUrl);
   } catch {
-    throw new WebfetchError(`Invalid URL: ${initialUrl}`, 'INVALID_URL');
+    throw new WebfetchError('Invalid URL.', 'INVALID_URL');
   }
 
   let requestHeaders: Record<string, string> = { ...(options.headers ?? {}) };
@@ -536,7 +576,14 @@ export async function fetchWebPage(
         }
         throw new WebfetchError('Fetch failed: Operation aborted', 'FETCH_FAILED');
       }
-      const validatedAddresses = await assertSafeUrl(currentUrl, lookupImpl, allowPrivateNetwork);
+      await deps.validateUrl?.(currentUrl, timeout.signal);
+      if (timeout.signal.aborted) throw new WebfetchError('Request cancelled.', 'FETCH_FAILED');
+      const validatedAddresses = await assertSafeUrl(
+        currentUrl,
+        lookupImpl,
+        allowPrivateNetwork,
+        timeout.signal,
+      );
       let status: number;
       let headers: Record<string, string>;
       let body: Uint8Array;
@@ -558,6 +605,7 @@ export async function fetchWebPage(
           throw new WebfetchError(
             `Fetch failed: ${error instanceof Error ? error.message : String(error)}`,
             'FETCH_FAILED',
+            error,
           );
         }
 
@@ -576,7 +624,7 @@ export async function fetchWebPage(
           try {
             nextUrl = new URL(location, currentUrl);
           } catch {
-            throw new WebfetchError(`Invalid redirect target: ${location}`, 'INVALID_URL');
+            throw new WebfetchError('Invalid redirect target.', 'INVALID_URL');
           }
           if (nextUrl.origin !== currentUrl.origin) {
             requestHeaders = crossOriginSafeHeaders(requestHeaders);
@@ -616,6 +664,7 @@ export async function fetchWebPage(
           throw new WebfetchError(
             `Fetch failed: ${error instanceof Error ? error.message : String(error)}`,
             'FETCH_FAILED',
+            error,
           );
         }
 
@@ -633,7 +682,7 @@ export async function fetchWebPage(
           try {
             nextUrl = new URL(location, currentUrl);
           } catch {
-            throw new WebfetchError(`Invalid redirect target: ${location}`, 'INVALID_URL');
+            throw new WebfetchError('Invalid redirect target.', 'INVALID_URL');
           }
           if (nextUrl.origin !== currentUrl.origin) {
             requestHeaders = crossOriginSafeHeaders(requestHeaders);
@@ -645,7 +694,7 @@ export async function fetchWebPage(
         body = nativeResponse.body;
       }
 
-      if (status === 429 || status === 503) {
+      if ((status === 429 && !options.perKeyRateLimit) || status === 503) {
         const parsed = parseRetryAfterMs(
           headerValue(headers, 'retry-after'),
           Date.now(),
@@ -668,6 +717,11 @@ export async function fetchWebPage(
         durationMs: Date.now() - startedAt,
       };
     }
+  } catch (error) {
+    if (timeout.timedOut() && !options.signal?.aborted) {
+      throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
+    }
+    throw error;
   } finally {
     timeout.cleanup();
   }

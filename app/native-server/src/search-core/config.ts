@@ -82,7 +82,7 @@ export function defaultProviderSettings(provider: SearchCoreProviderName): Store
   return {
     enabled: true,
     weight: isApi ? 1.15 : 1.0,
-    timeoutMs: DEFAULT_SEARCH_TIMEOUT_MS,
+    timeoutMs: provider === 'seznam' || provider === 'yahoo_jp' ? 8_000 : DEFAULT_SEARCH_TIMEOUT_MS,
   };
 }
 
@@ -352,6 +352,7 @@ export function buildSearchCoreConfigView(options: {
   env?: NodeJS.ProcessEnv;
   nowMs?: number;
   getCircuitStatus?: (provider: SearchCoreProviderName) => { open: boolean; openUntil?: number };
+  getEnvHealth?: (provider: SearchCoreApiProvider) => Partial<SearchKeyProfileView> | undefined;
 }): SearchCoreConfigView {
   const env = options.env ?? process.env;
   const nowMs = options.nowMs ?? Date.now();
@@ -367,7 +368,7 @@ export function buildSearchCoreConfigView(options: {
             const cooldownActive = item.cooldownUntil && Date.parse(item.cooldownUntil) > nowMs;
             const effectiveHealth: SearchKeyHealthState = !item.enabled
               ? 'disabled'
-              : item.health === 'auth_failed'
+              : cooldownActive && item.health === 'auth_failed'
                 ? 'auth_failed'
                 : cooldownActive
                   ? 'cooldown'
@@ -402,6 +403,7 @@ export function buildSearchCoreConfigView(options: {
         health: 'healthy',
         consecutiveFailures: 0,
         createdAt: new Date(0).toISOString(),
+        ...options.getEnvHealth?.(provider),
       });
     }
 

@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { chmodSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -26,7 +26,32 @@ const DPAPI_ENTROPY_B64 = Buffer.from('BrowserPaw.SearchCore.Credentials.v1', 'u
 const BASE_RATE_LIMIT_COOLDOWN_MS = 30_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 300_000;
 const AUTH_FAILURE_COOLDOWN_MS = 600_000;
-const TRANSIENT_COOLDOWN_MS = 20_000;
+const envCooldowns = new Map<
+  string,
+  Pick<SearchKeyProfileView, 'cooldownUntil' | 'health' | 'lastErrorCode' | 'consecutiveFailures'>
+>();
+
+export function envProfileIdentity(
+  provider: SearchCoreApiProvider,
+  env: NodeJS.ProcessEnv,
+  homeDir?: string,
+): string | undefined {
+  const key = env[PROVIDER_ENV_VARS[provider]]?.trim();
+  return key
+    ? `${resolveSearchCoreHome(homeDir)}:${provider}:${createHash('sha256').update(key).digest('hex')}`
+    : undefined;
+}
+
+export function envProfileHealth(identity: string | undefined, nowMs: number) {
+  if (!identity) return;
+  const current = envCooldowns.get(identity);
+  if (current?.cooldownUntil && Date.parse(current.cooldownUntil) > nowMs) return current;
+  envCooldowns.delete(identity);
+}
+
+export function clearEnvCooldownsForTests(): void {
+  envCooldowns.clear();
+}
 
 interface DpapiVaultDiskShape {
   version: 1;
@@ -308,6 +333,7 @@ export function selectOrderedApiKeyCandidates(options: {
   vault?: OsCredentialVault;
   nowMs?: number;
   excludeIds?: ReadonlySet<string>;
+  firstOnly?: boolean;
 }): {
   candidates: ResolvedApiKeyCandidate[];
   allSecrets: string[];
@@ -325,13 +351,11 @@ export function selectOrderedApiKeyCandidates(options: {
     (item) => item.provider === options.provider && item.enabled,
   );
   const eligibleMeta: StoredKeyProfileMetadata[] = [];
-  const allSecrets: string[] = [];
+  const secrets = new Set<string>();
   let hasCoolingDownKeys = false;
   let hasAuthFailedKeys = false;
 
   for (const item of storedForProvider) {
-    const secret = vault.getSecret(home, item.id);
-    if (secret) allSecrets.push(secret);
     if (exclude.has(item.id)) continue;
     const cooldownTs = item.cooldownUntil ? Date.parse(item.cooldownUntil) : 0;
     if (cooldownTs > nowMs) {
@@ -339,7 +363,6 @@ export function selectOrderedApiKeyCandidates(options: {
       else hasCoolingDownKeys = true;
       continue;
     }
-    if (!secret) continue;
     eligibleMeta.push(item);
   }
 
@@ -361,7 +384,8 @@ export function selectOrderedApiKeyCandidates(options: {
   const candidates: ResolvedApiKeyCandidate[] = [];
   for (const item of eligibleMeta) {
     const secret = vault.getSecret(home, item.id);
-    if (!secret) continue;
+    if (!secret || secrets.has(secret)) continue;
+    secrets.add(secret);
     candidates.push({
       id: item.id,
       provider: options.provider,
@@ -369,14 +393,18 @@ export function selectOrderedApiKeyCandidates(options: {
       storage: 'os_credential_store',
       secret,
     });
+    if (options.firstOnly) break;
   }
 
   const envVar = PROVIDER_ENV_VARS[options.provider];
   const envSecret = typeof env[envVar] === 'string' ? env[envVar]!.trim() : '';
-  if (envSecret) {
-    allSecrets.push(envSecret);
+  if (envSecret && !secrets.has(envSecret) && (!options.firstOnly || !candidates.length)) {
     const envId = `env:${options.provider}`;
-    if (!exclude.has(envId)) {
+    const health = envProfileHealth(envProfileIdentity(options.provider, env, home), nowMs);
+    if (health?.health === 'auth_failed') hasAuthFailedKeys = true;
+    else if (health) hasCoolingDownKeys = true;
+    else if (!exclude.has(envId)) {
+      secrets.add(envSecret);
       candidates.push({
         id: envId,
         provider: options.provider,
@@ -387,7 +415,7 @@ export function selectOrderedApiKeyCandidates(options: {
     }
   }
 
-  return { candidates, allSecrets, hasCoolingDownKeys, hasAuthFailedKeys };
+  return { candidates, allSecrets: [...secrets], hasCoolingDownKeys, hasAuthFailedKeys };
 }
 
 export function recordApiKeySuccess(options: {
@@ -400,7 +428,7 @@ export function recordApiKeySuccess(options: {
   const config = loadSearchCoreConfig(home);
   const item = config.keys.find((entry) => entry.id === options.keyId);
   if (!item) return;
-  item.consecutiveFailures = Math.max(0, item.consecutiveFailures - 1);
+  item.consecutiveFailures = 0;
   item.health = item.enabled ? 'healthy' : 'disabled';
   delete item.cooldownUntil;
   if (item.consecutiveFailures === 0) delete item.lastErrorCode;
@@ -412,15 +440,31 @@ export function recordApiKeyFailure(options: {
   keyId: string;
   code: SearchCoreErrorCode;
   retryAfterMs?: number;
+  envIdentity?: string;
   homeDir?: string;
   nowMs?: number;
 }): void {
-  if (options.keyId.startsWith('env:')) return;
+  if (options.code !== 'AUTH_FAILED' && options.code !== 'RATE_LIMITED') return;
+  const nowMs = options.nowMs ?? Date.now();
+  if (options.keyId.startsWith('env:')) {
+    if (!options.envIdentity) return;
+    const auth = options.code === 'AUTH_FAILED';
+    const delay = auth
+      ? AUTH_FAILURE_COOLDOWN_MS
+      : Math.max(BASE_RATE_LIMIT_COOLDOWN_MS, options.retryAfterMs ?? 0);
+    envCooldowns.set(options.envIdentity, {
+      health: auth ? 'auth_failed' : 'cooldown',
+      lastErrorCode: options.code,
+      consecutiveFailures: 1,
+      cooldownUntil: new Date(nowMs + delay).toISOString(),
+    });
+    if (envCooldowns.size > 64) envCooldowns.delete(envCooldowns.keys().next().value!);
+    return;
+  }
   const home = resolveSearchCoreHome(options.homeDir);
   const config = loadSearchCoreConfig(home);
   const item = config.keys.find((entry) => entry.id === options.keyId);
   if (!item) return;
-  const nowMs = options.nowMs ?? Date.now();
   item.consecutiveFailures += 1;
   item.lastUsedAt = new Date(nowMs).toISOString();
   item.lastErrorCode = options.code;
@@ -438,9 +482,6 @@ export function recordApiKeyFailure(options: {
     item.cooldownUntil = new Date(
       nowMs + Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, cooldownMs),
     ).toISOString();
-  } else if (item.consecutiveFailures >= 2) {
-    item.health = 'cooldown';
-    item.cooldownUntil = new Date(nowMs + TRANSIENT_COOLDOWN_MS).toISOString();
   }
   saveSearchCoreConfig(config, home);
 }

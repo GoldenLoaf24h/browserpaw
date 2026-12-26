@@ -469,6 +469,7 @@ export type ManagementAction =
   | 'search_key_remove'
   | 'search_provider_reset'
   | 'search_execute'
+  | 'search_cancel'
   | 'webfetch_execute'
   | 'profiles_list'
   | 'plugin_profile_set'

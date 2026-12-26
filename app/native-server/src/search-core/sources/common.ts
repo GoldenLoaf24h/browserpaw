@@ -1,7 +1,7 @@
 import { isSearchCoreApiProvider } from 'chrome-mcp-shared';
 import { parseRetryAfterMs } from 'chrome-mcp-shared';
 import { decodeResponseBody } from '../../webfetch/decode';
-import { fetchWebPage, WebfetchError } from '../../webfetch/fetch';
+import { fetchWebPage, transportFailure, WebfetchError } from '../../webfetch/fetch';
 import {
   notifyHostBackoff,
   normalizeThrottleHost,
@@ -19,16 +19,80 @@ export const DEFAULT_SEARCH_USER_AGENT =
 export const SEARCH_MAX_BYTES = 1024 * 1024;
 export const MAX_BACKOFF_MS = 60_000;
 
+function transportError(
+  provider: SearchCoreProviderName,
+  error: unknown,
+  context: ProviderSearchContext,
+) {
+  const { code, transient } = transportFailure(error);
+  const message = redactSearchSecrets(
+    error instanceof Error ? error.message : String(error),
+    context.secretsToRedact,
+  );
+  return new SearchCoreProviderError(
+    code ? `${message} (${code})` : message,
+    'NETWORK_ERROR',
+    provider,
+    undefined,
+    context.keyProfileId,
+    transient ? 'transport' : undefined,
+  );
+}
+
+export function parseApiEntries(
+  provider: SearchCoreProviderName,
+  text: string,
+  context: ProviderSearchContext,
+): Record<string, unknown>[] {
+  const invalid = () =>
+    new SearchCoreProviderError(
+      `Provider ${provider} returned an invalid search response.`,
+      'PARSE_ERROR',
+      provider,
+      undefined,
+      context.keyProfileId,
+    );
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw invalid();
+  }
+  const entries: unknown =
+    provider === 'brave'
+      ? payload?.web?.results
+      : provider === 'serper'
+        ? payload?.organic
+        : payload?.results;
+  if (!Array.isArray(entries)) throw invalid();
+  const valid = entries.filter((entry) => {
+    const url = provider === 'serper' ? entry?.link : entry?.url;
+    return (
+      typeof url === 'string' &&
+      url.trim() &&
+      typeof entry.title === 'string' &&
+      entry.title.trim() &&
+      Object.values(entry).every(
+        (value) =>
+          typeof value !== 'string' ||
+          redactSearchSecrets(value, context.secretsToRedact) === value,
+      )
+    );
+  });
+  if (entries.length && !valid.length) throw invalid();
+  return valid;
+}
+
 export function decodeHtmlEntities(raw: string): string {
   return raw
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/&#x([0-9a-fA-F]+);/g, (_whole, hex: string) => {
       const codePoint = Number.parseInt(hex, 16);
-      return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : '';
+      return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : '';
     })
     .replace(/&#(\d+);/g, (_whole, decimal: string) => {
       const codePoint = Number.parseInt(decimal, 10);
-      return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : '';
+      return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : '';
     })
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
@@ -67,7 +131,13 @@ export async function fetchSourceGet(
   url: string,
   headers: Record<string, string>,
   context: ProviderSearchContext,
-): Promise<{ status: number; text: string; contentType: string; headers: Record<string, string> }> {
+): Promise<{
+  status: number;
+  finalUrl: string;
+  text: string;
+  contentType: string;
+  headers: Record<string, string>;
+}> {
   const parsed = new URL(url);
   try {
     const response = await runSourceThrottle(
@@ -83,12 +153,22 @@ export async function fetchSourceGet(
             maxBytes: SEARCH_MAX_BYTES,
             signal: context.signal,
             allowPrivateNetwork: false,
+            perKeyRateLimit: isSearchCoreApiProvider(provider),
           },
-          context.deps,
+          {
+            ...context.deps,
+            validateUrl(target, signal) {
+              if (isSearchCoreApiProvider(provider) && parsed.origin !== target.origin) {
+                throw new WebfetchError('API redirect outside provider origin.', 'RESTRICTED_URL');
+              }
+              return context.deps.validateUrl?.(target, signal);
+            },
+          },
         ),
     );
     return {
       status: response.status,
+      finalUrl: response.finalUrl,
       text: decodeResponseBody(response.body, response.contentType).text,
       contentType: response.contentType,
       headers: response.headers,
@@ -114,13 +194,7 @@ export async function fetchSourceGet(
         context.keyProfileId,
       );
     }
-    throw new SearchCoreProviderError(
-      safeMessage,
-      'NETWORK_ERROR',
-      provider,
-      undefined,
-      context.keyProfileId,
-    );
+    throw transportError(provider, error, context);
   }
 }
 
@@ -195,6 +269,7 @@ export async function fetchSourcePostJson(
     try {
       const response = await fetchImpl(url, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
@@ -209,6 +284,7 @@ export async function fetchSourcePostJson(
       });
       const declaredLength = Number.parseInt(responseHeaders['content-length'] ?? '', 10);
       if (Number.isFinite(declaredLength) && declaredLength > SEARCH_MAX_BYTES) {
+        await response.body?.cancel().catch(() => undefined);
         throw new SearchCoreProviderError(
           `Provider ${provider} response exceeded ${SEARCH_MAX_BYTES} bytes.`,
           'PARSE_ERROR',
@@ -218,7 +294,7 @@ export async function fetchSourcePostJson(
         );
       }
       const text = await readBoundedText(response, provider, context.keyProfileId);
-      if (response.status === 429 || response.status === 503) {
+      if (response.status === 503) {
         const retryAfterMs = parseRetryAfterMs(
           responseHeaders['retry-after'] ?? '',
           context.now(),
@@ -250,17 +326,7 @@ export async function fetchSourcePostJson(
           context.keyProfileId,
         );
       }
-      const safeMessage = redactSearchSecrets(
-        error instanceof Error ? error.message : String(error),
-        context.secretsToRedact,
-      );
-      throw new SearchCoreProviderError(
-        safeMessage,
-        'NETWORK_ERROR',
-        provider,
-        undefined,
-        context.keyProfileId,
-      );
+      throw transportError(provider, error, context);
     } finally {
       clearTimeout(timer);
       context.signal.removeEventListener('abort', onAbort);
@@ -292,32 +358,30 @@ export function assertSourceHttpSuccess(
       provider,
       retryAfterMs || undefined,
       context.keyProfileId,
+      status === 429 ? 'key' : 'service',
+      status,
     );
   }
   if ((status === 401 || status === 403) && isSearchCoreApiProvider(provider)) {
-    const preview = redactSearchSecrets(
-      body.slice(0, 120).replace(/\s+/g, ' '),
-      context.secretsToRedact,
-    );
     throw new SearchCoreProviderError(
-      `Provider ${provider} authentication failed (HTTP ${status})${preview ? `: ${preview}` : ''}`,
+      `Provider ${provider} authentication failed (HTTP ${status}): <redacted>`,
       'AUTH_FAILED',
       provider,
       undefined,
       context.keyProfileId,
+      'key',
+      status,
     );
   }
   if (status < 200 || status >= 300) {
-    const preview = redactSearchSecrets(
-      body.slice(0, 160).replace(/\s+/g, ' '),
-      context.secretsToRedact,
-    );
     throw new SearchCoreProviderError(
-      `Provider ${provider} returned HTTP ${status}${preview ? `: ${preview}` : ''}`,
+      `Provider ${provider} returned HTTP ${status}.`,
       'HTTP_ERROR',
       provider,
       undefined,
       context.keyProfileId,
+      undefined,
+      status,
     );
   }
 }

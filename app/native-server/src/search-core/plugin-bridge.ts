@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  SEARCH_CORE_MAX_QUERY_LENGTH,
   pluginMediaToolsFor,
   type CallToolResult,
   type CapabilityPreflightHint,
@@ -15,14 +16,16 @@ import {
   type SearchCoreSourcePolicy,
 } from 'chrome-mcp-shared';
 import { handleBrowserCall } from '../browser-dispatch';
+import { commandFailed } from '../command-result';
+import { prepareSkillRun } from '../prepare-skill-run';
 import { tryParseCallResult } from '../browser-tasks';
-import { BUNDLED_RECIPE_ROUTES } from '../bundled-recipe-routes';
 import { getSelectedChromeProfile } from '../chrome-profiles';
 import {
   assertNoStoredCredentials,
   browserPawHome,
   candidateRecipeFilePath,
   domainMatchesHost,
+  matchSkillUrl,
   resolveBundledRecipesDirectory,
   savedRecipeFilePath,
   skillsDirectory,
@@ -44,6 +47,7 @@ import {
   type WebfetchRunOptions,
 } from '../webfetch';
 import { WebfetchError, assertStaticSafeUrl } from '../webfetch/fetch';
+import { runWebCrawl, type CrawlReport } from '../webfetch/crawl';
 import { runSearchCore } from './aggregator';
 import { PROVIDER_ENV_VARS, loadSearchCoreConfig } from './config';
 import { redactSearchSecrets } from './credentials';
@@ -107,15 +111,77 @@ const SITE_QUERY_ALIASES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(?:x\.com|twitter\.com|twitter)\b|推特|推文/i, 'x.com'],
   [/\b(?:xiaohongshu\.com|xiaohongshu|rednote)\b|小红书/i, 'www.xiaohongshu.com'],
   [/\b(?:github\.com|github)\b/i, 'github.com'],
-  [/\b(?:bilibili\.com|bilibili)\b|b站|哔哩哔哩/i, 'www.bilibili.com'],
+  [/\b(?:bilibili\.com|bilibili)\b|(?:^|[^a-z0-9])b站|哔哩哔哩/i, 'www.bilibili.com'],
   [/\b(?:youtube\.com|youtube|youtu\.be)\b|油管/i, 'www.youtube.com'],
   [/\b(?:zhihu\.com|zhihu)\b|知乎/i, 'www.zhihu.com'],
   [/\b(?:reddit\.com|reddit)\b|红迪/i, 'www.reddit.com'],
-  [/\b(?:v2ex\.com|v2ex)\b|v站/i, 'www.v2ex.com'],
+  [/\b(?:v2ex\.com|v2ex)\b|(?:^|[^a-z0-9])v站/i, 'www.v2ex.com'],
   [/\b(?:douban\.com|douban)\b|豆瓣/i, 'www.douban.com'],
   [/\b(?:developer\.mozilla\.org|mdn)\b/i, 'developer.mozilla.org'],
   [/\b(?:arxiv\.org|arxiv)\b/i, 'arxiv.org'],
 ];
+
+const DOMAIN_ROUTING_STRIP_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  [
+    'x.com',
+    /^(?:(?:在|去|到|用)\s*)?(?:x\.com|twitter\.com|twitter|推特)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|[\s,，-]+(?:在\s*)?(?:x\.com|twitter\.com|twitter|推特)(?:上|里)?$/gi,
+  ],
+  [
+    'xiaohongshu.com',
+    /^(?:(?:在|去|到|用)\s*)?(?:(?:www\.)?xiaohongshu\.com|xiaohongshu|rednote|小红书)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|^(?:在|去|到)\s*小红书(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)\s*|[\s,，-]+(?:在\s*)?(?:xiaohongshu\.com|xiaohongshu|rednote|小红书)(?:上|里)?$/gi,
+  ],
+  [
+    'bilibili.com',
+    /^(?:(?:在|去|到|用)\s*)?(?:(?:www\.)?bilibili\.com|bilibili|哔哩哔哩|b站)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|^(?:在|去|到)\s*(?:哔哩哔哩|b站)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)\s*|[\s,，-]+(?:bilibili\.com|bilibili|哔哩哔哩|b站)$/gi,
+  ],
+  [
+    'youtube.com',
+    /^(?:(?:在|去|到|用)\s*)?(?:(?:www\.)?youtube\.com|youtu\.be|youtube|油管)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|[\s,，-]+(?:youtube\.com|youtube|油管)$/gi,
+  ],
+  [
+    'zhihu.com',
+    /^(?:(?:在|去|到|用)\s*)?(?:(?:www\.)?zhihu\.com|zhihu|知乎)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|^(?:在|去|到)\s*知乎(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)\s*|[\s,，-]+(?:zhihu\.com|zhihu|知乎)$/gi,
+  ],
+  [
+    'reddit.com',
+    /^(?:(?:在|去|到|用)\s*)?(?:(?:www\.)?reddit\.com|reddit|红迪)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|[\s,，-]+(?:reddit\.com|reddit|红迪)$/gi,
+  ],
+  [
+    'v2ex.com',
+    /^(?:(?:在|去|到|用)\s*)?(?:(?:www\.)?v2ex\.com|v2ex|v站)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|[\s,，-]+(?:v2ex\.com|v2ex|v站)$/gi,
+  ],
+  [
+    'douban.com',
+    /^(?:(?:在|去|到|用)\s*)?(?:(?:www\.)?douban\.com|douban|豆瓣)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|[\s,，-]+(?:douban\.com|douban|豆瓣)$/gi,
+  ],
+  [
+    'github.com',
+    /^(?:(?:在|去|到|用)\s*)?github\.com(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|[\s,，-]+github\.com$/gi,
+  ],
+  [
+    'developer.mozilla.org',
+    /^(?:(?:在|去|到|用)\s*)?(?:developer\.mozilla\.org|mdn)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|[\s,，-]+(?:developer\.mozilla\.org|mdn)$/gi,
+  ],
+  [
+    'arxiv.org',
+    /^(?:(?:在|去|到|用)\s*)?(?:arxiv\.org|arxiv)(?:上|里|中)?(?:搜索|搜一下|搜|查看|看看|看)?[\s:：,，-]+|[\s,，-]+(?:arxiv\.org|arxiv)$/gi,
+  ],
+];
+
+function stripSiteRoutingPrefix(query: string, domains: readonly string[]): string {
+  let stripped = query;
+  for (const [rootDomain, pattern] of DOMAIN_ROUTING_STRIP_PATTERNS) {
+    if (
+      domains.some(
+        (domain) => domainMatchesHost(domain, rootDomain) || domainMatchesHost(rootDomain, domain),
+      )
+    ) {
+      const next = stripped.replace(pattern, ' ').replace(/\s+/g, ' ').trim();
+      if (next.length > 0) stripped = next;
+    }
+  }
+  return stripped || query;
+}
 
 export interface BridgeSkillDefinition {
   id: string;
@@ -148,6 +214,9 @@ interface StoredSkillRecord {
 }
 
 export interface WebfetchCapabilityRequest extends WebfetchOptions {
+  crawl?: number;
+  depth?: number;
+  noCache?: boolean;
   url?: string;
   input?: string;
   intent?: SearchCoreIntent;
@@ -170,7 +239,7 @@ export interface WebfetchPluginBridgeResult {
   data: Record<string, unknown>;
 }
 
-export interface WebfetchCapabilityResponse extends WebfetchResult {
+export interface WebfetchCapabilityResponse extends WebfetchResult, Partial<CrawlReport> {
   selectedPath: SearchCoreSelectedPath;
   intent: SearchCoreIntent;
   coverage: SearchCoreCoverage;
@@ -525,6 +594,53 @@ function readBundledSkillDefinition(
   return validated.ok ? validated.definition : undefined;
 }
 
+const installedRecordFileCache = new Map<
+  string,
+  { mtimeMs: number; size: number; record: StoredSkillRecord | null }
+>();
+const bundledDefinitionsCache = new Map<
+  string,
+  { fingerprint: string; definitions: BridgeSkillDefinition[] }
+>();
+const validatedDefinitionWeakCache = new WeakMap<
+  object,
+  { ok: true; definition: BridgeSkillDefinition } | { ok: false; reason: string }
+>();
+
+function validateBridgeSkillDefinitionCached(
+  raw: unknown,
+): { ok: true; definition: BridgeSkillDefinition } | { ok: false; reason: string } {
+  if (isPlainObject(raw)) {
+    const cached = validatedDefinitionWeakCache.get(raw);
+    if (cached) return cached;
+    const computed = validateBridgeSkillDefinition(raw);
+    validatedDefinitionWeakCache.set(raw, computed);
+    return computed;
+  }
+  return validateBridgeSkillDefinition(raw);
+}
+
+function readCachedSkillRecordFile(filePath: string): StoredSkillRecord | undefined {
+  try {
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_SKILL_RECORD_BYTES) {
+      installedRecordFileCache.delete(filePath);
+      return undefined;
+    }
+    const cached = installedRecordFileCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.record ?? undefined;
+    }
+    const parsed = readRegularJson(filePath, MAX_SKILL_RECORD_BYTES);
+    const record = isPlainObject(parsed) ? (parsed as StoredSkillRecord) : null;
+    installedRecordFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, record });
+    return record ?? undefined;
+  } catch {
+    installedRecordFileCache.delete(filePath);
+    return undefined;
+  }
+}
+
 function listInstalledSkillRecords(
   homeDir: string,
 ): Array<{ id: string; record: StoredSkillRecord }> {
@@ -539,9 +655,9 @@ function listInstalledSkillRecords(
   for (const fileName of fs.readdirSync(dir).sort()) {
     if (!/^[a-z][a-z0-9-]{0,63}\.json$/.test(fileName)) continue;
     const id = fileName.slice(0, -5);
-    const parsed = readRegularJson(path.join(dir, fileName), MAX_SKILL_RECORD_BYTES);
-    if (isPlainObject(parsed)) {
-      items.push({ id, record: parsed as StoredSkillRecord });
+    const record = readCachedSkillRecordFile(path.join(dir, fileName));
+    if (record) {
+      items.push({ id, record });
     }
   }
   return items;
@@ -553,69 +669,46 @@ function listBundledSkillDefinitions(
 ): BridgeSkillDefinition[] {
   const dir = bundledDir ?? resolveBundledRecipesDirectory(homeDir);
   if (!dir) return [];
+  let dirStat: fs.Stats | undefined;
   try {
-    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return [];
+    dirStat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
   } catch {
     return [];
   }
+  const fileNames = fs
+    .readdirSync(dir)
+    .filter((fileName) => /^[a-z][a-z0-9-]{0,63}\.json$/.test(fileName))
+    .sort();
+  const fingerprintParts = [`${dirStat.mtimeMs}`];
+  for (const fileName of fileNames) {
+    try {
+      const st = fs.lstatSync(path.join(dir, fileName), { throwIfNoEntry: false });
+      fingerprintParts.push(`${fileName}:${st?.mtimeMs ?? 0}:${st?.size ?? 0}`);
+    } catch {
+      fingerprintParts.push(`${fileName}:0:0`);
+    }
+  }
+  const fingerprint = fingerprintParts.join('|');
+  const cached = bundledDefinitionsCache.get(dir);
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached.definitions;
+  }
   const out: BridgeSkillDefinition[] = [];
-  for (const fileName of fs.readdirSync(dir).sort()) {
-    if (!/^[a-z][a-z0-9-]{0,63}\.json$/.test(fileName)) continue;
+  for (const fileName of fileNames) {
     const raw = readRegularJson(path.join(dir, fileName), MAX_RECIPE_FILE_BYTES);
-    const validated = validateBridgeSkillDefinition(raw);
+    const validated = validateBridgeSkillDefinitionCached(raw);
     if (validated.ok) out.push(validated.definition);
   }
+  bundledDefinitionsCache.set(dir, { fingerprint, definitions: out });
   return out;
 }
 
-export function inspectBridgePlugin(
+function inspectLoadedSkillRecord(
   pluginId: string,
-  homeDir = browserPawHome(),
+  record: StoredSkillRecord,
   targetHost?: string,
-  bundledDir?: string,
 ): BridgePluginInspection {
-  if (!PLUGIN_ID_PATTERN.test(pluginId)) {
-    return {
-      ok: false,
-      pluginId,
-      installed: false,
-      active: false,
-      verified: false,
-      code: 'INVALID_PLUGIN_ID',
-      reason: `Invalid plugin identifier "${pluginId}".`,
-    };
-  }
-
-  const skillFile = path.join(skillsDirectory(homeDir), `${pluginId}.json`);
-  const recordRaw = readRegularJson(skillFile, MAX_SKILL_RECORD_BYTES);
-  if (!isPlainObject(recordRaw)) {
-    if (hasSavedCliRecipe(pluginId, homeDir)) {
-      return {
-        ok: false,
-        pluginId,
-        installed: true,
-        active: false,
-        verified: false,
-        code: 'ARBITRARY_RECIPE_REJECTED',
-        reason: `Arbitrary CLI recipe "${pluginId}" cannot be executed through webfetch.`,
-        recoveryCommand: `browserpaw recipe run ${pluginId}`,
-      };
-    }
-    const bundled = readBundledSkillDefinition(pluginId, homeDir, bundledDir);
-    return {
-      ok: false,
-      pluginId,
-      installed: false,
-      active: false,
-      verified: false,
-      code: 'PLUGIN_UNAVAILABLE',
-      reason: `Plugin "${pluginId}" is not installed.`,
-      recoveryCommand: bundled ? `browserpaw plugin install ${pluginId} --yes` : undefined,
-    };
-  }
-
-  const record = recordRaw as StoredSkillRecord;
   const versions = Array.isArray(record.versions)
     ? record.versions.filter((item): item is StoredSkillVersion => isPlainObject(item))
     : [];
@@ -639,7 +732,7 @@ export function inspectBridgePlugin(
       verified: Boolean(selected?.verifiedAt),
       code: 'PLUGIN_UNAVAILABLE',
       reason: `Plugin "${pluginId}" is currently disabled.`,
-      recoveryCommand: `browserpaw plugin install ${pluginId} --yes`,
+      recoveryCommand: `browserpaw recipe show ${pluginId}`,
     };
   }
 
@@ -656,7 +749,7 @@ export function inspectBridgePlugin(
     };
   }
 
-  const validated = validateBridgeSkillDefinition(activeVersion.definition);
+  const validated = validateBridgeSkillDefinitionCached(activeVersion.definition);
   if (!validated.ok) {
     return {
       ok: false,
@@ -696,144 +789,71 @@ export function inspectBridgePlugin(
   };
 }
 
-function normalizeRoutePath(pathname: string): string {
-  const cleaned = pathname.replace(/\/+$/, '');
-  return cleaned || '/';
+export function inspectBridgePlugin(
+  pluginId: string,
+  homeDir = browserPawHome(),
+  targetHost?: string,
+  bundledDir?: string,
+): BridgePluginInspection {
+  if (!PLUGIN_ID_PATTERN.test(pluginId)) {
+    return {
+      ok: false,
+      pluginId,
+      installed: false,
+      active: false,
+      verified: false,
+      code: 'INVALID_PLUGIN_ID',
+      reason: `Invalid plugin identifier "${pluginId}".`,
+    };
+  }
+
+  const skillFile = path.join(skillsDirectory(homeDir), `${pluginId}.json`);
+  const record = readCachedSkillRecordFile(skillFile);
+  if (!record) {
+    if (hasSavedCliRecipe(pluginId, homeDir)) {
+      return {
+        ok: false,
+        pluginId,
+        installed: true,
+        active: false,
+        verified: false,
+        code: 'ARBITRARY_RECIPE_REJECTED',
+        reason: `Arbitrary CLI recipe "${pluginId}" cannot be executed through webfetch.`,
+        recoveryCommand: `browserpaw recipe run ${pluginId}`,
+      };
+    }
+    const bundled = readBundledSkillDefinition(pluginId, homeDir, bundledDir);
+    return {
+      ok: false,
+      pluginId,
+      installed: false,
+      active: false,
+      verified: false,
+      code: 'PLUGIN_UNAVAILABLE',
+      reason: `Plugin "${pluginId}" is not installed.`,
+      recoveryCommand: bundled ? `browserpaw plugin install ${pluginId} --yes` : undefined,
+    };
+  }
+  return inspectLoadedSkillRecord(pluginId, record, targetHost);
 }
 
-function captureInputsFromUrl(
-  definition: BridgeSkillDefinition,
-  url: URL,
-): Record<string, unknown> | undefined {
+function captureInputsFromUrl(definition: BridgeSkillDefinition, url: URL, limit?: number) {
   const targetHost = url.hostname.toLowerCase();
   if (!definition.domains.some((domain) => domainMatchesHost(targetHost, domain))) {
     return undefined;
   }
-
-  const properties = isPlainObject(definition.inputSchema.properties)
-    ? (definition.inputSchema.properties as Record<string, unknown>)
-    : {};
-  const routeTemplates: Array<{
-    hosts: readonly string[];
-    paths: readonly string[];
-    excludedFirstSegments?: readonly string[];
-  }> = [...(BUNDLED_RECIPE_ROUTES[definition.id] ?? [])];
-
-  const startSubstituted = definition.startUrl.replace(/\{\{([a-zA-Z0-9_-]+)\}\}/g, '__TPL_$1__');
-  try {
-    const startParsed = new URL(startSubstituted);
-    const startPath = `${startParsed.pathname}${startParsed.search}`.replace(
-      /__TPL_([a-zA-Z0-9_-]+)__/g,
-      '{{$1}}',
-    );
-    routeTemplates.push({
-      hosts: definition.domains,
-      paths: [startPath],
-    });
-  } catch {
-    // startUrl already validated above.
-  }
-
-  const actualSegments = normalizeRoutePath(url.pathname).split('/');
-  for (const route of routeTemplates) {
-    if (!route.hosts.some((host) => domainMatchesHost(targetHost, host))) continue;
-    for (const rawTemplate of route.paths) {
-      const [templatePathRaw, templateQueryRaw] = rawTemplate.split('?');
-      const templateSegments = normalizeRoutePath(templatePathRaw).split('/');
-      const hasWildcard = templateSegments[templateSegments.length - 1] === '**';
-      if (hasWildcard) {
-        if (actualSegments.length < templateSegments.length - 1) continue;
-      } else if (actualSegments.length !== templateSegments.length) {
-        continue;
-      }
-
-      if (
-        route.excludedFirstSegments?.length &&
-        actualSegments[1] &&
-        route.excludedFirstSegments.includes(actualSegments[1].toLowerCase())
-      ) {
-        continue;
-      }
-
-      const captured: Record<string, unknown> = {};
-      let matched = true;
-      const compareLen = hasWildcard ? templateSegments.length - 1 : templateSegments.length;
-      for (let index = 0; index < compareLen; index += 1) {
-        const tplSeg = templateSegments[index];
-        const actualSeg = actualSegments[index];
-        if (!tplSeg.includes('{{')) {
-          if (tplSeg.toLowerCase() !== actualSeg.toLowerCase()) {
-            matched = false;
-            break;
-          }
-          continue;
-        }
-        const match = /^(.*?)\{\{([a-zA-Z0-9_-]+)\}\}(.*?)$/.exec(tplSeg);
-        if (!match) {
-          matched = false;
-          break;
-        }
-        const [, prefix, key, suffix] = match;
-        let decoded: string;
-        try {
-          decoded = decodeURIComponent(actualSeg);
-        } catch {
-          matched = false;
-          break;
-        }
-        if (
-          !decoded.startsWith(prefix) ||
-          !decoded.endsWith(suffix) ||
-          !Object.prototype.hasOwnProperty.call(properties, key)
-        ) {
-          matched = false;
-          break;
-        }
-        const extracted = decoded.slice(prefix.length, decoded.length - suffix.length);
-        if (!extracted) {
-          matched = false;
-          break;
-        }
-        captured[key] = extracted;
-      }
-      if (!matched) continue;
-
-      if (templateQueryRaw) {
-        const queryPairs = templateQueryRaw.split('&').filter(Boolean);
-        for (const pair of queryPairs) {
-          const eqIdx = pair.indexOf('=');
-          const qKey = eqIdx >= 0 ? pair.slice(0, eqIdx) : pair;
-          const qTpl = eqIdx >= 0 ? pair.slice(eqIdx + 1) : '';
-          const actualVal = url.searchParams.get(qKey);
-          if (actualVal === null || !actualVal.trim()) {
-            matched = false;
-            break;
-          }
-          const qMatch = /^(.*?)\{\{([a-zA-Z0-9_-]+)\}\}(.*?)$/.exec(qTpl);
-          if (qMatch) {
-            const [, prefix, key, suffix] = qMatch;
-            if (
-              !actualVal.startsWith(prefix) ||
-              !actualVal.endsWith(suffix) ||
-              !Object.prototype.hasOwnProperty.call(properties, key)
-            ) {
-              matched = false;
-              break;
-            }
-            captured[key] = actualVal.slice(prefix.length, actualVal.length - suffix.length);
-          } else if (qTpl && actualVal !== qTpl) {
-            matched = false;
-            break;
-          }
-        }
-      }
-      if (!matched) continue;
-
-      const validated = validateBridgePluginInputs(definition.inputSchema, captured);
-      if (validated.ok) return validated.inputs;
-    }
-  }
-  return undefined;
+  const match = matchSkillUrl(definition, url);
+  if (!match) return undefined;
+  const properties = definition.inputSchema.properties;
+  const includeLimit =
+    limit !== undefined &&
+    isPlainObject(properties) &&
+    Object.prototype.hasOwnProperty.call(properties, 'limit');
+  const validated = validateBridgePluginInputs(definition.inputSchema, {
+    ...match.inputs,
+    ...(includeLimit ? { limit } : {}),
+  });
+  return validated.ok ? { inputs: validated.inputs, score: match.score } : undefined;
 }
 
 function deriveInputsFromQuery(
@@ -852,7 +872,8 @@ function deriveInputsFromQuery(
     required[0] === 'query' &&
     Object.prototype.hasOwnProperty.call(properties, 'query')
   ) {
-    const cleaned = query.replace(/\bsite:[^\s]+/gi, '').trim();
+    const withoutSite = query.replace(/\bsite:[^\s]+/gi, '').trim();
+    const cleaned = stripSiteRoutingPrefix(withoutSite, definition.domains);
     if (!cleaned) return undefined;
     const candidate: Record<string, unknown> = { query: cleaned };
     if (
@@ -891,7 +912,7 @@ export function classifyWebfetchIntent(options: {
   targetHost?: string;
 } {
   const trimmed = options.target.trim();
-  const hasScheme = SCHEME_PATTERN.test(trimmed);
+  const hasScheme = SCHEME_PATTERN.test(trimmed) && !/^(?:site|from|since|until):/i.test(trimmed);
   let parsedUrl: URL | undefined;
   if (hasScheme) {
     try {
@@ -939,6 +960,7 @@ export function classifyWebfetchIntent(options: {
 
 function buildPreflightHint(options: {
   site: string;
+  skippedReason?: CapabilityPreflightHint['skippedReason'];
   capabilityId: string;
   installed: boolean;
   active: boolean;
@@ -959,6 +981,7 @@ function buildPreflightHint(options: {
     active: options.active,
     verified: options.verified,
     loginRequired: LOGIN_REQUIRED_PLUGIN_IDS.has(options.capabilityId),
+    ...(options.skippedReason ? { skippedReason: options.skippedReason } : {}),
     ...(profileConfigured === undefined ? {} : { profileConfigured }),
     ...(mediaTools.length > 0 ? { mediaToolsRequired: [...mediaTools] } : {}),
     ...(options.recoveryCommand ? { recoveryCommand: options.recoveryCommand } : {}),
@@ -973,6 +996,36 @@ function buildPreflightHint(options: {
     }
   }
   return hint;
+}
+
+function scoreQueryPluginCandidate(
+  definition: BridgeSkillDefinition,
+  query: string | undefined,
+  researchPluginIds: readonly string[],
+): number {
+  let score = 1;
+  const optedIndex = researchPluginIds.indexOf(definition.id);
+  if (optedIndex >= 0) {
+    score += Math.max(2, 20 - optedIndex);
+  }
+  if (query) {
+    const lowerQuery = query.toLowerCase();
+    const bareDomains = new Set(
+      definition.domains.flatMap((domain) => {
+        const clean = domain.toLowerCase().replace(/^www\./, '');
+        return [clean, clean.split('.')[0]];
+      }),
+    );
+    for (const kw of definition.keywords) {
+      const normalizedKw = kw.trim().toLowerCase();
+      if (normalizedKw.length < 2) continue;
+      if (lowerQuery.includes(normalizedKw)) {
+        // Specific capability keywords (e.g. "dots", "点点", "小红书笔记") outweigh generic site names.
+        score += bareDomains.has(normalizedKw) ? 2 : 25;
+      }
+    }
+  }
+  return score;
 }
 
 export function preflightSiteCapability(options: {
@@ -991,6 +1044,7 @@ export function preflightSiteCapability(options: {
   if (options.url) {
     try {
       parsedUrl = new URL(options.url);
+      if (parsedUrl.username || parsedUrl.password) return {};
     } catch {
       parsedUrl = undefined;
     }
@@ -1050,7 +1104,7 @@ export function preflightSiteCapability(options: {
       }
       derivedInputs = validated.inputs;
     } else if (parsedUrl) {
-      derivedInputs = captureInputsFromUrl(inspected.definition, parsedUrl);
+      derivedInputs = captureInputsFromUrl(inspected.definition, parsedUrl, options.limit)?.inputs;
     } else if (options.query) {
       derivedInputs = deriveInputsFromQuery(inspected.definition, options.query, options.limit);
     }
@@ -1079,18 +1133,41 @@ export function preflightSiteCapability(options: {
   const config = loadSearchCoreConfig(homeDir);
   const optedInSet = new Set(config.researchPluginIds);
   const installedRecords = listInstalledSkillRecords(homeDir);
+  let best: SiteCapabilityPreflightResult | undefined;
+  let excludedHint: CapabilityPreflightHint | undefined;
+  let bestScore = -1;
 
-  for (const { id } of installedRecords) {
-    if (options.requireOptedInResearch && !optedInSet.has(id)) continue;
-    const inspected = inspectBridgePlugin(id, homeDir, targetHost, options.bundledDir);
+  for (const { id, record } of installedRecords) {
+    const inspected = inspectLoadedSkillRecord(id, record, targetHost);
     if (!inspected.ok || !inspected.definition) continue;
+    const match = parsedUrl
+      ? captureInputsFromUrl(inspected.definition, parsedUrl, options.limit)
+      : undefined;
     const derivedInputs = parsedUrl
-      ? captureInputsFromUrl(inspected.definition, parsedUrl)
+      ? match?.inputs
       : options.query
         ? deriveInputsFromQuery(inspected.definition, options.query, options.limit)
         : undefined;
     if (!derivedInputs) continue;
-    return {
+    if (options.requireOptedInResearch && !optedInSet.has(id)) {
+      excludedHint ??= buildPreflightHint({
+        site: targetHost,
+        capabilityId: id,
+        installed: true,
+        active: true,
+        verified: true,
+        skippedReason: 'research_not_enabled',
+        suggestedCommand: `browserpaw webfetch QUERY --site ${targetHost} --json`,
+        homeDir,
+      });
+      continue;
+    }
+    const candidateScore = parsedUrl
+      ? (match?.score ?? 0)
+      : scoreQueryPluginCandidate(inspected.definition, options.query, config.researchPluginIds);
+    if (candidateScore <= bestScore) continue;
+    bestScore = candidateScore;
+    best = {
       targetHost,
       matchedPlugin: inspected.definition,
       derivedInputs,
@@ -1108,25 +1185,45 @@ export function preflightSiteCapability(options: {
     };
   }
 
+  if (best) return best;
+  if (excludedHint) return { targetHost, hint: excludedHint };
+
   const bundledDefs = listBundledSkillDefinitions(homeDir, options.bundledDir);
+  let bestBundledDef: BridgeSkillDefinition | undefined;
+  let bestBundledScore = -1;
   for (const def of bundledDefs) {
     if (!def.domains.some((domain) => domainMatchesHost(targetHost, domain))) continue;
+    const urlMatch = parsedUrl ? captureInputsFromUrl(def, parsedUrl) : undefined;
     const canHandle = parsedUrl
-      ? Boolean(captureInputsFromUrl(def, parsedUrl))
+      ? Boolean(urlMatch)
       : options.query
         ? Boolean(deriveInputsFromQuery(def, options.query, options.limit))
         : true;
     if (!canHandle) continue;
-    const inspected = inspectBridgePlugin(def.id, homeDir, targetHost, options.bundledDir);
+    const score = parsedUrl
+      ? (urlMatch?.score ?? 0)
+      : scoreQueryPluginCandidate(def, options.query, config.researchPluginIds);
+    if (score > bestBundledScore) {
+      bestBundledScore = score;
+      bestBundledDef = def;
+    }
+  }
+  if (bestBundledDef) {
+    const inspected = inspectBridgePlugin(
+      bestBundledDef.id,
+      homeDir,
+      targetHost,
+      options.bundledDir,
+    );
     return {
       targetHost,
       hint: buildPreflightHint({
         site: targetHost,
-        capabilityId: def.id,
+        capabilityId: bestBundledDef.id,
         installed: inspected.installed,
         active: inspected.active,
         verified: inspected.verified,
-        recoveryCommand: inspected.recoveryCommand ?? `browserpaw plugin install ${def.id} --yes`,
+        recoveryCommand: inspected.recoveryCommand,
         homeDir,
       }),
     };
@@ -1420,13 +1517,42 @@ export async function invokePluginThroughBridge(options: {
 
   const runner: PluginBridgeSkillInvoker =
     options.invokeSkill ??
-    ((pluginId, inputs, signal) =>
-      handleBrowserCall(
+    (async (pluginId, inputs, signal) => {
+      const prepared = await prepareSkillRun(
+        (backend, args = {}) => handleBrowserCall(backend, args, undefined, signal),
+        pluginId,
+        options.homeDir ?? browserPawHome(),
+        signal,
+      );
+      if (commandFailed(prepared)) return prepared;
+      const meta = tryParseCallResult(prepared);
+      const current = validateBridgeSkillDefinition(meta?.definition);
+      const host = new URL(pageUrl).hostname;
+      if (
+        !current.ok ||
+        current.definition.id !== pluginId ||
+        meta?.status !== 'active' ||
+        !current.definition.domains.some((domain) => domainMatchesHost(host, domain))
+      ) {
+        throw new Error(
+          'The selected plugin is no longer active or does not match the requested site.',
+        );
+      }
+      const checked = validateBridgePluginInputs(current.definition.inputSchema, inputs);
+      if (!checked.ok) throw new Error(checked.error);
+      return handleBrowserCall(
         'chrome_skill',
-        { action: 'run', id: pluginId, inputs },
+        {
+          action: 'run',
+          id: pluginId,
+          inputs: checked.inputs,
+          version: meta.version,
+          definitionHash: meta.hash,
+        },
         undefined,
         signal,
-      ));
+      );
+    });
 
   let rawResult: CallToolResult;
   try {
@@ -1593,7 +1719,7 @@ export async function runWebfetchCapability(
 
   if (classified.isUrl) {
     if (!classified.parsedUrl) {
-      throw new WebfetchError(`Invalid URL: ${target}`, 'INVALID_URL');
+      throw new WebfetchError('Invalid URL.', 'INVALID_URL');
     }
     if (classified.parsedUrl.protocol !== 'http:' && classified.parsedUrl.protocol !== 'https:') {
       throw new WebfetchError(
@@ -1602,10 +1728,48 @@ export async function runWebfetchCapability(
       );
     }
     assertStaticSafeUrl(classified.parsedUrl);
+  } else if (target.length > SEARCH_CORE_MAX_QUERY_LENGTH) {
+    throw new WebfetchError(
+      `Search query cannot exceed ${SEARCH_CORE_MAX_QUERY_LENGTH} characters.`,
+      'INVALID_URL',
+    );
   }
 
+  if (request.crawl !== undefined || request.depth !== undefined) {
+    if (
+      !classified.parsedUrl ||
+      request.pluginId ||
+      request.pluginInputs ||
+      request.headers ||
+      request.raw ||
+      request.noThrottle ||
+      request.site ||
+      request.allowSearch ||
+      request.limit !== undefined ||
+      request.providers ||
+      request.sourcePolicy ||
+      (request.intent && !['auto', 'url'].includes(request.intent)) ||
+      format === 'html'
+    ) {
+      throw new WebfetchError(
+        'Crawling requires a public HTTP(S) URL, text or markdown, and default throttling without headers, plugins, or search options.',
+        'INVALID_URL',
+      );
+    }
+    return runWebCrawl(classified.parsedUrl, request, signal, deps);
+  }
   const homeDir = deps.homeDir ?? browserPawHome();
   const allowPlugin = request.allowPlugin !== false && request.raw !== true;
+  const searchOnly =
+    Boolean(request.providers?.length) ||
+    request.sourcePolicy === 'api_only' ||
+    request.sourcePolicy === 'keyless_only';
+  if (searchOnly && (request.pluginId || request.sourcePolicy === 'plugin_only')) {
+    throw new WebfetchError(
+      'Selected search sources conflict with a plugin request.',
+      'INVALID_URL',
+    );
+  }
 
   if (request.pluginId) {
     const preflight = preflightSiteCapability({
@@ -1676,7 +1840,7 @@ export async function runWebfetchCapability(
       bundledDir: deps.bundledDir,
       requireOptedInResearch: !classified.isUrl && !request.site,
     });
-    if (preflightResult.matchedPlugin && preflightResult.derivedInputs) {
+    if (!searchOnly && preflightResult.matchedPlugin && preflightResult.derivedInputs) {
       return invokePluginThroughBridge({
         definition: preflightResult.matchedPlugin,
         inputs: preflightResult.derivedInputs,
@@ -1694,6 +1858,12 @@ export async function runWebfetchCapability(
     }
   }
 
+  if (request.sourcePolicy === 'plugin_only') {
+    throw new WebfetchError(
+      'No eligible site plugin matched. External search is disabled.',
+      'INVALID_URL',
+    );
+  }
   if (classified.isUrl && classified.parsedUrl) {
     if (request.browserEscalationPolicy === 'prefer_browser') {
       const suggestedCommand = `browserpaw open ${JSON.stringify(classified.parsedUrl.href)} --foreground`;
@@ -1745,7 +1915,7 @@ export async function runWebfetchCapability(
     const hasEscalation = Boolean(fetchResult.escalation);
     const canonical = canonicalizeSearchUrl(fetchResult.finalUrl || fetchResult.url);
     const citations: SearchCoreCitation[] =
-      fetchResult.ok && canonical
+      fetchResult.ok && !hasEscalation && canonical
         ? [
             {
               index: 1,
@@ -1762,6 +1932,7 @@ export async function runWebfetchCapability(
 
     return {
       ...fetchResult,
+      ok: fetchResult.ok && !hasEscalation,
       selectedPath: hasEscalation ? 'browser_escalation' : 'native_http',
       intent: classified.intent,
       coverage: 'public_http',
@@ -1774,7 +1945,7 @@ export async function runWebfetchCapability(
   }
 
   if (request.allowSearch === false) {
-    throw new WebfetchError(`Invalid URL: ${target}`, 'INVALID_URL');
+    throw new WebfetchError('Invalid URL.', 'INVALID_URL');
   }
 
   const searchRunner = deps.runSearchCore ?? runSearchCore;
@@ -1782,12 +1953,13 @@ export async function runWebfetchCapability(
     {
       query: target,
       intent: classified.intent === 'url' ? 'research' : classified.intent,
-      ...(request.site ? { site: request.site } : {}),
+      ...(request.site || classified.intent === 'site' ? { site: classified.targetHost } : {}),
       ...(request.limit ? { limit: request.limit } : {}),
       ...(request.providers ? { providers: request.providers } : {}),
       ...(request.sourcePolicy ? { sourcePolicy: request.sourcePolicy } : {}),
       ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}),
       format: format === 'text' ? 'text' : 'markdown',
+      ...(request.noCache === true ? { noCache: true } : {}),
       noThrottle: request.noThrottle === true,
       noMemory: request.noMemory === true,
     },

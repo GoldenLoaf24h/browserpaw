@@ -2,10 +2,9 @@ import {
   SearchCoreProviderError,
   type ProviderSearchContext,
   type RawSourceHit,
-  type SearchCoreTimeRange,
   type SearchProviderAdapter,
 } from '../types';
-import { assertSourceHttpSuccess, fetchSourcePostJson } from './common';
+import { assertSourceHttpSuccess, fetchSourcePostJson, parseApiEntries } from './common';
 
 export const tavilyAdapter: SearchProviderAdapter = {
   capability: {
@@ -26,38 +25,25 @@ export const tavilyAdapter: SearchProviderAdapter = {
         'tavily',
       );
     }
-    const daysMap: Record<SearchCoreTimeRange, number> = { day: 1, week: 7, month: 30, year: 365 };
     const payload: Record<string, unknown> = {
-      api_key: apiKey,
       query: context.effectiveQuery,
+      ...(context.site ? { include_domains: [context.site] } : {}),
       max_results: Math.min(20, Math.max(1, context.limit)),
       search_depth: 'basic',
     };
-    if (context.time) payload.days = daysMap[context.time];
+    if (context.time) payload.time_range = context.time;
 
     const response = await fetchSourcePostJson(
       'tavily',
       'https://api.tavily.com/search',
-      {},
+      { Authorization: `Bearer ${apiKey}` },
       payload,
       context,
     );
     assertSourceHttpSuccess('tavily', response.status, response.headers, response.text, context);
 
-    let parsed: { results?: Array<Record<string, unknown>> };
-    try {
-      parsed = JSON.parse(response.text) as { results?: Array<Record<string, unknown>> };
-    } catch {
-      throw new SearchCoreProviderError(
-        'Tavily API returned invalid JSON.',
-        'PARSE_ERROR',
-        'tavily',
-        undefined,
-        context.keyProfileId,
-      );
-    }
     const hits: RawSourceHit[] = [];
-    for (const entry of parsed.results ?? []) {
+    for (const entry of parseApiEntries('tavily', response.text, context)) {
       const title = typeof entry.title === 'string' ? entry.title : '';
       const url = typeof entry.url === 'string' ? entry.url : '';
       const snippet = typeof entry.content === 'string' ? entry.content : '';

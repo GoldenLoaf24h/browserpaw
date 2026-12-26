@@ -117,6 +117,19 @@ try {
   assert.equal(execute('--version').trim(), manifest.version);
   assert.match(execute('help'), /task start.*observe/);
   assert.match(execute('help', 'network', 'show'), /recorded ID/);
+  const fetchHelp = execute('help', 'webfetch');
+  for (const flag of [
+    '--site',
+    '--limit',
+    '--allow-search',
+    '--no-plugin',
+    '--no-cache',
+    '--crawl',
+    '--depth',
+  ]) {
+    assert.ok(fetchHelp.includes(flag), `Packaged webfetch lacks ${flag}`);
+  }
+  assert.match(execute('help', 'websearch'), /--no-cache/);
   assert.match(execute('search', 'network', 'response', 'body'), /browserpaw network show/);
   assert.equal(
     JSON.parse(execute('search', 'network', 'throttling', '--limit', '1', '--json')).data.items[0]

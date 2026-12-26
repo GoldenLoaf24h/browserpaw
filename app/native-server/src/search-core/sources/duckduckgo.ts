@@ -28,10 +28,26 @@ export function unwrapDuckDuckGoUrl(rawHref: string): string {
   }
 }
 
+function isDuckDuckGoSponsoredAnchor(html: string, anchorIndex: number, rawHref: string): boolean {
+  const decodedHref = decodeHtmlEntities(rawHref);
+  if (/\/y\.js(?:[?#]|$)|[?&](?:ad_domain|ad_provider|ad_type)=/i.test(decodedHref)) {
+    return true;
+  }
+  const lookbehind = html.slice(Math.max(0, anchorIndex - 600), anchorIndex);
+  const resultDivs = lookbehind.match(/<div\b[^>]*class=(?:"[^"]*"|'[^']*')[^>]*>/gi);
+  const nearestResultDiv = resultDivs
+    ?.reverse()
+    .find((tag) => /\bresults?_links\b|\bresult\b/i.test(tag));
+  if (nearestResultDiv && /\bresult--ad\b/i.test(nearestResultDiv)) {
+    return true;
+  }
+  return false;
+}
+
 export function parseDuckDuckGoHtml(html: string): RawSourceHit[] {
   const hits: RawSourceHit[] = [];
   const anchorPattern = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-  const anchorMatches: Array<{ href: string; title: string; index: number }> = [];
+  const anchorMatches: Array<{ href: string; title: string; index: number; isAd: boolean }> = [];
   let match: RegExpExecArray | null;
   while ((match = anchorPattern.exec(html)) !== null) {
     const attrs = match[1];
@@ -43,11 +59,13 @@ export function parseDuckDuckGoHtml(html: string): RawSourceHit[] {
       href,
       title: stripHtmlTags(match[2]),
       index: match.index,
+      isAd: isDuckDuckGoSponsoredAnchor(html, match.index, href),
     });
   }
 
   for (let cursor = 0; cursor < anchorMatches.length; cursor += 1) {
     const current = anchorMatches[cursor];
+    if (current.isAd) continue;
     const nextIndex =
       anchorMatches[cursor + 1]?.index ?? Math.min(html.length, current.index + 2400);
     const slice = html.slice(current.index, nextIndex);
@@ -57,12 +75,16 @@ export function parseDuckDuckGoHtml(html: string): RawSourceHit[] {
       );
     const url = unwrapDuckDuckGoUrl(current.href);
     const snippet = snippetMatch ? stripHtmlTags(snippetMatch[1]) : '';
+    const publishedAt = /<span\b[^>]*class=["']result__timestamp["'][^>]*>([^<]+)<\/span>/i
+      .exec(slice)?.[1]
+      ?.trim();
     if (!current.title || !url) continue;
     hits.push({
       title: current.title,
       url,
       snippet,
       provider: 'duckduckgo',
+      ...(publishedAt ? { publishedAt } : {}),
       rankInSource: hits.length + 1,
     });
   }

@@ -948,4 +948,12 @@ describe('FX-14 Xiaohongshu official capability fixtures (2+ per capability)', (
     );
     expect(captchaFail).toMatchObject({ success: false, status: 'captcha_required' });
   });
+
+  it('rejects crafted PNGs whose compressed IDAT stream inflates past the declared IHDR byte budget', () => {
+    const large = Buffer.from(encodePng(64, 64, 6, Buffer.alloc(64 * 64 * 4)));
+    // Overwrite IHDR width and height (offsets 16..23) to declare 2x2 while keeping 64x64 IDAT data.
+    large.writeUInt32BE(2, 16);
+    large.writeUInt32BE(2, 20);
+    expect(() => decodePng(large)).toThrow();
+  });
 });

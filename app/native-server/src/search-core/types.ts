@@ -69,6 +69,8 @@ export class SearchCoreProviderError extends Error {
     readonly provider: SearchCoreProviderName,
     readonly retryAfterMs?: number,
     readonly keyProfileId?: string,
+    readonly retryScope?: 'transport' | 'key' | 'service',
+    readonly httpStatus?: number,
   ) {
     super(message);
     this.name = 'SearchCoreProviderError';
@@ -103,6 +105,7 @@ export interface SearchFetchedPage {
 
 export interface ProviderSearchContext {
   effectiveQuery: string;
+  site?: string;
   limit: number;
   time?: SearchCoreTimeRange;
   lang?: string;

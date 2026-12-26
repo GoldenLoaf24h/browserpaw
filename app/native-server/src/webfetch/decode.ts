@@ -1,4 +1,4 @@
-const SNIFF_BYTES = 2048;
+const SNIFF_BYTES = 8192;
 
 function attributeValue(tag: string, name: string): string | undefined {
   const pattern = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'/>]+))`, 'i');

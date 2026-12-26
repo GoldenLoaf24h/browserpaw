@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify, stripVTControlCharacters } from 'node:util';
@@ -96,6 +96,7 @@ import {
   writeNativePreferences,
 } from './preferences';
 import { buildUnifiedCapabilitySummary } from './host-presentation';
+import { parseSourceOptions } from './search-core/request-options';
 import {
   LOCAL_MANAGEMENT_BOUNDARY,
   addApiKeyProfile,
@@ -496,33 +497,44 @@ async function refreshCatalog(homeDir: string, file: CatalogFile, force: boolean
   return refresh;
 }
 
-function readLocalCatalog(homeDir: string, override?: string): MarketplaceCatalog {
+function readLocalCatalogSource(
+  homeDir: string,
+  override?: string,
+): { catalog: MarketplaceCatalog; bundled: boolean } {
+  const bundledPath = path.join(__dirname, 'marketplace', 'catalog.json');
   for (const candidate of catalogCandidates(homeDir, override)) {
     const raw = readJsonRegular(candidate, MAX_CATALOG_BYTES);
     if (!isRecord(raw) || !Array.isArray(raw.plugins)) continue;
     const entries = raw.plugins.filter(isCatalogEntry);
     if (!entries.length) continue;
     return {
-      ...(typeof raw.version === 'number' ? { version: raw.version } : {}),
-      ...(typeof raw.appVersion === 'string' ? { appVersion: raw.appVersion } : {}),
-      entries,
+      bundled: candidate === bundledPath,
+      catalog: {
+        ...(typeof raw.version === 'number' ? { version: raw.version } : {}),
+        ...(typeof raw.appVersion === 'string' ? { appVersion: raw.appVersion } : {}),
+        entries,
+      },
     };
   }
   return {
-    version: bundledCatalog.version,
-    appVersion: bundledCatalog.appVersion,
-    entries: bundledCatalog.plugins.filter(isCatalogEntry),
+    bundled: true,
+    catalog: {
+      version: bundledCatalog.version,
+      appVersion: bundledCatalog.appVersion,
+      entries: bundledCatalog.plugins.filter(isCatalogEntry),
+    },
   };
 }
 
 function readCatalog(homeDir: string, override?: string, localOnly = false): MarketplaceCatalog {
-  const local = readLocalCatalog(homeDir, override);
+  const { catalog: local, bundled } = readLocalCatalogSource(homeDir, override);
   const cached = !override && !localOnly && cachedCatalog(homeDir, 'catalog.json');
   if (!cached) return local;
   const localIds = new Set(local.entries.map((entry) => entry.id));
   const staleSubsetOfLocal =
+    bundled &&
     !isNewerAppVersion(cached.appVersion, local.appVersion) &&
-    cached.entries.length < local.entries.length &&
+    cached.entries.length <= local.entries.length &&
     cached.entries.every((entry) => localIds.has(entry.id));
   return staleSubsetOfLocal ? local : cached;
 }
@@ -608,6 +620,64 @@ function hasValidIsoTimestamp(value: unknown): boolean {
 
 function isAgentSkillDefinition(definition: unknown): boolean {
   return isRecord(definition) && isRecord(definition.source) && definition.source.type === 'agent';
+}
+
+function isQueryResearchDefinition(definition: unknown, domains: readonly string[]): boolean {
+  if (domains.length === 0) return false;
+  if (!isRecord(definition)) return true;
+  if (isRecord(definition.inputSchema)) {
+    const properties = isRecord(definition.inputSchema.properties)
+      ? definition.inputSchema.properties
+      : {};
+    const required = Array.isArray(definition.inputSchema.required)
+      ? definition.inputSchema.required.filter((item): item is string => typeof item === 'string')
+      : [];
+    return (
+      Object.prototype.hasOwnProperty.call(properties, 'query') &&
+      required.length === 1 &&
+      required[0] === 'query'
+    );
+  }
+  if (isRecord(definition.inputs)) {
+    if (!Object.prototype.hasOwnProperty.call(definition.inputs, 'query')) return false;
+    const requiredKeys = Object.entries(definition.inputs)
+      .filter(([, spec]) => !isRecord(spec) || spec.required !== false)
+      .map(([key]) => key);
+    return requiredKeys.length === 1 && requiredKeys[0] === 'query';
+  }
+  if (Array.isArray(definition.steps)) {
+    const placeholders = new Set<string>();
+    for (const step of definition.steps) {
+      if (!Array.isArray(step)) continue;
+      for (const token of step) {
+        if (typeof token !== 'string') continue;
+        for (const match of token.matchAll(/\{\{([a-zA-Z0-9_-]+)\}\}/g)) {
+          placeholders.add(match[1]);
+        }
+      }
+    }
+    return placeholders.size === 1 && placeholders.has('query');
+  }
+  return false;
+}
+
+function readInstalledOrBundledDefinition(
+  homeDir: string,
+  id: string,
+  bundledDir?: string,
+): unknown {
+  const record = readSkillRecord(homeDir, id);
+  if (record) {
+    const chosen =
+      skillVersions(record).find((item) => item.version === record.activeVersion) ??
+      latestSkillVersion(record);
+    if (isRecord(chosen?.definition)) return chosen.definition;
+  }
+  const recipe =
+    readJsonRegular(path.join(recipesDirectory(homeDir), `${id}.json`), MAX_RECIPE_BYTES) ??
+    readJsonRegular(path.join(recipesDirectory(homeDir), `${id}.candidate.json`), MAX_RECIPE_BYTES);
+  if (isRecord(recipe)) return recipe;
+  return readBundledDefinition(homeDir, id, bundledDir);
 }
 
 function inspectCapabilityLifecycle(
@@ -781,6 +851,7 @@ function pluginView(
   defaultTrustTier: MarketplaceTrustTier = 'official',
   researchPluginIds: ReadonlySet<string> = new Set(),
   profileSelections: Readonly<Record<string, SelectedChromeProfileRecord>> = {},
+  definition?: unknown,
 ): MarketplacePluginView {
   const trustTier = entry.trustTier ?? defaultTrustTier;
   const mediaTools = pluginMediaToolsFor(entry.id, entry.category);
@@ -790,7 +861,7 @@ function pluginView(
     trustTier,
     category: entry.category,
   });
-  const researchCapable = entry.domains.length > 0;
+  const researchCapable = isQueryResearchDefinition(definition, entry.domains);
   const profileRequired = pluginRequiresProfile(entry.id);
   const selectedProfileDirectory = profileRequired
     ? profileSelections[normalizeProfileSiteKey(entry.id)]?.profileDirectory
@@ -979,7 +1050,10 @@ function customPluginView(
     ...(author ? { author } : {}),
     ...(sourceUrl ? { sourceUrl } : {}),
     ...(mediaTools.length ? { mediaTools } : {}),
-    researchCapable: resolvedDomains.length > 0,
+    researchCapable: isQueryResearchDefinition(
+      state.sourceType === 'recipe' ? recipe : def,
+      resolvedDomains,
+    ),
     researchEnabled: researchPluginIds.has(id),
     loginRequired: pluginRequiresLogin(id),
     profileRequired: pluginRequiresProfile(id),
@@ -1009,6 +1083,7 @@ function marketplaceState(
   homeDir: string,
   catalogPath?: string,
   host?: NativeMessagingHost | null,
+  bundledDir?: string,
 ): MarketplaceStatePayload {
   const catalog = readCatalog(homeDir, catalogPath);
   const community = readCommunityCatalog(homeDir, catalogPath);
@@ -1023,6 +1098,7 @@ function marketplaceState(
       'official',
       researchPluginIds,
       profileSelections,
+      readInstalledOrBundledDefinition(homeDir, entry.id, bundledDir),
     ),
   );
   const catalogIds = new Set(catalog.entries.map((entry) => entry.id));
@@ -1036,6 +1112,7 @@ function marketplaceState(
         'reviewed-third-party',
         researchPluginIds,
         profileSelections,
+        readInstalledOrBundledDefinition(homeDir, entry.id, bundledDir),
       ),
     );
   }
@@ -1578,7 +1655,6 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
 function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
   const provenanceMap = readImportProvenanceMap(homeDir);
   const capabilities: LearnedCapabilityView[] = [];
-  const seen = new Set<string>();
 
   for (const id of jsonDirectoryIds(skillsDirectory(homeDir))) {
     const state = skillState(homeDir, id);
@@ -1588,7 +1664,6 @@ function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
     if (view.sourceLabel !== 'learned') {
       continue;
     }
-    seen.add(id);
     capabilities.push({
       id,
       kind: 'skill',
@@ -1616,7 +1691,6 @@ function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
   }
 
   for (const id of recipeDirectoryIds(recipesDirectory(homeDir))) {
-    if (seen.has(id)) continue;
     const state = recipeState(homeDir, id);
     if (!state.installed) continue;
     const recipeRaw =
@@ -1661,10 +1735,11 @@ function activateLearnedCapability(
   homeDir: string,
   id: string,
   requestedVersion?: number,
+  requestedKind?: 'skill' | 'recipe',
 ): { id: string; kind: 'skill' | 'recipe'; version?: number } {
   const skillFile = path.join(skillsDirectory(homeDir), `${id}.json`);
   const skillRaw = readJsonRegular(skillFile, 4 * 1024 * 1024);
-  if (isRecord(skillRaw) && Array.isArray(skillRaw.versions)) {
+  if (requestedKind !== 'recipe' && isRecord(skillRaw) && Array.isArray(skillRaw.versions)) {
     const record = skillRaw as Record<string, unknown> & SkillRecordLike;
     const versions = skillVersions(record);
     const activeVersionNumber =
@@ -1703,6 +1778,9 @@ function activateLearnedCapability(
     delete record.userDisabled;
     atomicWrite(skillFile, `${JSON.stringify(record, null, 2)}\n`);
     return { id, kind: 'skill', version: target.version };
+  }
+  if (requestedKind === 'skill') {
+    throw new ManagementError(`No candidate version found for ${id}.`, 'candidate_not_found');
   }
 
   const candidateFile = candidateRecipeFilePath(id, homeDir);
@@ -1756,10 +1834,11 @@ function rollbackLearnedCapability(
   homeDir: string,
   id: string,
   requestedVersion?: number,
+  requestedKind?: 'skill' | 'recipe',
 ): { id: string; kind: 'skill' | 'recipe'; version?: number } {
   const skillFile = path.join(skillsDirectory(homeDir), `${id}.json`);
   const skillRaw = readJsonRegular(skillFile, 4 * 1024 * 1024);
-  if (isRecord(skillRaw) && Array.isArray(skillRaw.versions)) {
+  if (requestedKind !== 'recipe' && isRecord(skillRaw) && Array.isArray(skillRaw.versions)) {
     const record = skillRaw as Record<string, unknown> & SkillRecordLike;
     const versions = skillVersions(record);
     const activeVersionNumber =
@@ -1792,6 +1871,12 @@ function rollbackLearnedCapability(
     atomicWrite(skillFile, `${JSON.stringify(record, null, 2)}\n`);
     return { id, kind: 'skill', version: target.version };
   }
+  if (requestedKind === 'skill') {
+    throw new ManagementError(
+      `Capability ${id} has no previous independently verified revision.`,
+      'revision_not_found',
+    );
+  }
 
   const activeFile = savedRecipeFilePath(id, homeDir);
   if (readJsonRegular(activeFile, MAX_RECIPE_BYTES) !== undefined) {
@@ -1814,28 +1899,34 @@ function rollbackLearnedCapability(
 function uninstallPlugin(
   homeDir: string,
   id: string,
+  targetKind?: 'skill' | 'recipe',
 ): {
   skillRemoved: boolean;
   recipeFilesRemoved: Array<'active' | 'candidate' | 'previous'>;
 } {
   let skillRemoved = false;
   const recipeFilesRemoved: Array<'active' | 'candidate' | 'previous'> = [];
-  const skillFile = path.join(skillsDirectory(homeDir), `${id}.json`);
-  const fileStat = fs.lstatSync(skillFile, { throwIfNoEntry: false });
-  if (fileStat) {
-    if (fileStat.isSymbolicLink() || !fileStat.isFile())
-      throw new ManagementError(`Skill ${id} record is not a regular file.`, 'unsafe_path');
-    fs.rmSync(skillFile, { force: true });
-    skillRemoved = true;
+  if (targetKind !== 'recipe') {
+    const skillFile = path.join(skillsDirectory(homeDir), `${id}.json`);
+    const fileStat = fs.lstatSync(skillFile, { throwIfNoEntry: false });
+    if (fileStat) {
+      if (fileStat.isSymbolicLink() || !fileStat.isFile())
+        throw new ManagementError(`Skill ${id} record is not a regular file.`, 'unsafe_path');
+      fs.rmSync(skillFile, { force: true });
+      skillRemoved = true;
+    }
   }
-  const activeFile = savedRecipeFilePath(id, homeDir);
-  const candidateFile = candidateRecipeFilePath(id, homeDir);
-  const previousFile = previousRecipePath(homeDir, id);
-  if (fs.lstatSync(activeFile, { throwIfNoEntry: false })) recipeFilesRemoved.push('active');
-  if (fs.lstatSync(candidateFile, { throwIfNoEntry: false })) recipeFilesRemoved.push('candidate');
-  if (fs.lstatSync(previousFile, { throwIfNoEntry: false })) recipeFilesRemoved.push('previous');
-  if (recipeFilesRemoved.length > 0) {
-    removeSavedRecipe(id, homeDir);
+  if (targetKind !== 'skill') {
+    const activeFile = savedRecipeFilePath(id, homeDir);
+    const candidateFile = candidateRecipeFilePath(id, homeDir);
+    const previousFile = previousRecipePath(homeDir, id);
+    if (fs.lstatSync(activeFile, { throwIfNoEntry: false })) recipeFilesRemoved.push('active');
+    if (fs.lstatSync(candidateFile, { throwIfNoEntry: false }))
+      recipeFilesRemoved.push('candidate');
+    if (fs.lstatSync(previousFile, { throwIfNoEntry: false })) recipeFilesRemoved.push('previous');
+    if (recipeFilesRemoved.length > 0) {
+      removeSavedRecipe(id, homeDir);
+    }
   }
   if (!skillRemoved && recipeFilesRemoved.length === 0) {
     throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
@@ -2350,10 +2441,37 @@ type ManagementHandler = (
 const runPython = promisify(execFile);
 const mediaInstallations = new Map<MediaDependencyTool, Promise<MediaToolStatusItem>>();
 const mediaUninstallations = new Map<MediaDependencyTool, Promise<MediaToolStatusItem>>();
+const activeSearches = new Map<string, AbortController>();
+
+function managementSearchKey(homeDir: string, id: unknown): string {
+  if (typeof id !== 'string' || !/^[a-z0-9_-]{1,80}$/i.test(id)) {
+    throw new ManagementError('Invalid search identifier.', 'invalid_params');
+  }
+  return JSON.stringify([path.resolve(homeDir), id]);
+}
+
+async function runManagedSearch(
+  homeDir: string,
+  id: unknown,
+  run: (signal: AbortSignal) => Promise<unknown>,
+): Promise<ManagementResponseEnvelope> {
+  const key = managementSearchKey(homeDir, id ?? randomUUID());
+  if (activeSearches.has(key))
+    throw new ManagementError('Search is already running.', 'invalid_params');
+  const controller = new AbortController();
+  activeSearches.set(key, controller);
+  try {
+    return { ok: true, data: await run(controller.signal) };
+  } finally {
+    activeSearches.delete(key);
+  }
+}
 const ALL_MEDIA_TOOLS: readonly MediaDependencyTool[] = ['yt-dlp', 'ffmpeg', 'gallery-dl'];
 
 export function getActiveManagementOperationCount(): number {
-  return mediaInstallations.size + mediaUninstallations.size + catalogRequests.size;
+  return (
+    mediaInstallations.size + mediaUninstallations.size + catalogRequests.size + activeSearches.size
+  );
 }
 
 function resolveMediaTool(
@@ -3302,14 +3420,15 @@ const managementHandlers: Record<string, ManagementHandler> = {
       typeof params.version === 'number' && Number.isInteger(params.version)
         ? params.version
         : undefined;
-    const activated = activateLearnedCapability(homeDir, id, version);
+    const kind = params.kind === 'skill' || params.kind === 'recipe' ? params.kind : undefined;
+    const activated = activateLearnedCapability(homeDir, id, version, kind);
     syncLearnedRouting(homeDir);
     return {
       ok: true,
       data: {
         ...activated,
         status: buildLearningStatus(homeDir),
-        state: marketplaceState(homeDir, context.catalogPath, context.host),
+        state: marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir),
       },
     };
   },
@@ -3319,20 +3438,28 @@ const managementHandlers: Record<string, ManagementHandler> = {
       typeof params.version === 'number' && Number.isInteger(params.version)
         ? params.version
         : undefined;
-    const rolledBack = rollbackLearnedCapability(homeDir, id, version);
+    const kind = params.kind === 'skill' || params.kind === 'recipe' ? params.kind : undefined;
+    const rolledBack = rollbackLearnedCapability(homeDir, id, version, kind);
     syncLearnedRouting(homeDir);
     return {
       ok: true,
       data: {
         ...rolledBack,
         status: buildLearningStatus(homeDir),
-        state: marketplaceState(homeDir, context.catalogPath, context.host),
+        state: marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir),
       },
     };
   },
   'learning.delete': (params, homeDir, context) => {
     const id = requireId(params);
-    const state = installedState(homeDir, id, 'custom');
+    const requestedKind =
+      params.kind === 'skill' || params.kind === 'recipe' ? params.kind : undefined;
+    const state =
+      requestedKind === 'skill'
+        ? skillState(homeDir, id)
+        : requestedKind === 'recipe'
+          ? recipeState(homeDir, id)
+          : installedState(homeDir, id, 'custom');
     if (!state.installed) {
       throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
     }
@@ -3345,15 +3472,21 @@ const managementHandlers: Record<string, ManagementHandler> = {
       );
     }
     const targetDomains = view.domains;
-    const { skillRemoved, recipeFilesRemoved } = uninstallPlugin(homeDir, id);
-    const provenanceRemoved = removeImportProvenance(homeDir, id);
+    const { skillRemoved, recipeFilesRemoved } = uninstallPlugin(homeDir, id, requestedKind);
+    const stillInstalled = installedState(homeDir, id, 'custom').installed;
+    const provenanceRemoved = stillInstalled ? false : removeImportProvenance(homeDir, id);
     const searchConfig = loadSearchCoreConfig(homeDir);
-    const researchCandidateRemoved = searchConfig.researchPluginIds.includes(id);
+    const researchCandidateRemoved = !stillInstalled && searchConfig.researchPluginIds.includes(id);
     if (researchCandidateRemoved) {
       toggleResearchPluginCandidate(id, false, homeDir);
     }
     syncLearnedRouting(homeDir);
-    const remainingState = marketplaceState(homeDir, context.catalogPath, context.host);
+    const remainingState = marketplaceState(
+      homeDir,
+      context.catalogPath,
+      context.host,
+      context.bundledDir,
+    );
     const remainingInstalledHosts = new Set(
       remainingState.plugins
         .filter((plugin) => plugin.installed)
@@ -3396,7 +3529,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
   },
   marketplace_list: (_params, homeDir, context) => ({
     ok: true,
-    data: marketplaceState(homeDir, context.catalogPath, context.host),
+    data: marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir),
   }),
   marketplace_refresh: async (params, homeDir, context) => {
     const results = await Promise.allSettled([
@@ -3409,7 +3542,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
     return {
       ok: true,
       data: {
-        state: marketplaceState(homeDir, context.catalogPath, context.host),
+        state: marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir),
         stale: staleFeeds.length > 0,
         staleFeeds,
       },
@@ -3428,11 +3561,15 @@ const managementHandlers: Record<string, ManagementHandler> = {
       bundledDir: context.bundledDir,
     });
     const searchConfig = loadSearchCoreConfig(homeDir);
-    if (searchConfig.autoAddResearchPlugins === true && entry.domains.length > 0) {
+    const installedDef = readInstalledOrBundledDefinition(homeDir, id, context.bundledDir);
+    if (
+      searchConfig.autoAddResearchPlugins === true &&
+      isQueryResearchDefinition(installedDef, entry.domains)
+    ) {
       toggleResearchPluginCandidate(id, true, homeDir);
     }
     syncLearnedRouting(homeDir);
-    const state = marketplaceState(homeDir, context.catalogPath, context.host);
+    const state = marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir);
     const plugin = state.plugins.find((item) => item.id === id);
     const payload: MarketplaceMutationPayload = {
       ...(plugin ? { plugin } : {}),
@@ -3448,7 +3585,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       throw new ManagementError('enabled must be a boolean.', 'invalid_params');
     togglePlugin(homeDir, id, params.enabled);
     syncLearnedRouting(homeDir);
-    const state = marketplaceState(homeDir, context.catalogPath, context.host);
+    const state = marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir);
     const plugin = state.plugins.find((item) => item.id === id);
     return {
       ok: true,
@@ -3460,7 +3597,12 @@ const managementHandlers: Record<string, ManagementHandler> = {
   },
   marketplace_uninstall: (params, homeDir, context) => {
     const id = requireId(params);
-    const beforeState = marketplaceState(homeDir, context.catalogPath, context.host);
+    const beforeState = marketplaceState(
+      homeDir,
+      context.catalogPath,
+      context.host,
+      context.bundledDir,
+    );
     const targetPlugin = beforeState.plugins.find((plugin) => plugin.id === id);
     const targetDomains = targetPlugin?.domains ?? [];
     const { skillRemoved, recipeFilesRemoved } = uninstallPlugin(homeDir, id);
@@ -3471,7 +3613,12 @@ const managementHandlers: Record<string, ManagementHandler> = {
       toggleResearchPluginCandidate(id, false, homeDir);
     }
     syncLearnedRouting(homeDir);
-    const remainingState = marketplaceState(homeDir, context.catalogPath, context.host);
+    const remainingState = marketplaceState(
+      homeDir,
+      context.catalogPath,
+      context.host,
+      context.bundledDir,
+    );
     const remainingInstalledHosts = new Set(
       remainingState.plugins
         .filter((plugin) => plugin.installed)
@@ -3560,8 +3707,18 @@ const managementHandlers: Record<string, ManagementHandler> = {
         : {}),
     });
     syncLearnedRouting(homeDir);
-    const state = marketplaceState(homeDir, context.catalogPath, context.host);
-    const plugin = state.plugins.find((item) => item.id === importedId);
+    let state = marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir);
+    let plugin = state.plugins.find((item) => item.id === importedId);
+    const searchConfig = loadSearchCoreConfig(homeDir);
+    if (
+      searchConfig.autoAddResearchPlugins === true &&
+      plugin?.active &&
+      plugin.researchCapable === true
+    ) {
+      toggleResearchPluginCandidate(importedId, true, homeDir);
+      state = marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir);
+      plugin = state.plugins.find((item) => item.id === importedId);
+    }
     return {
       ok: true,
       data: {
@@ -3839,11 +3996,32 @@ const managementHandlers: Record<string, ManagementHandler> = {
       },
     };
   },
+  search_cancel: (params, homeDir) => {
+    const controller = activeSearches.get(managementSearchKey(homeDir, params.searchId));
+    controller?.abort();
+    return { ok: true, data: { cancelled: Boolean(controller) } };
+  },
   search_execute: async (params, homeDir, context) => {
     const query = typeof params.query === 'string' ? params.query.trim() : '';
     if (!query) throw new ManagementError('Search query is required.', 'invalid_params');
+    if (
+      params.time !== undefined &&
+      (typeof params.time !== 'string' || !['day', 'week', 'month', 'year'].includes(params.time))
+    )
+      throw new ManagementError('Unsupported search time range.', 'invalid_params');
     const request: SearchCoreRequest = {
       query,
+      ...parseSourceOptions(params, (message) => new ManagementError(message, 'invalid_params')),
+      ...(params.noCache === true ? { noCache: true } : {}),
+      ...(params.time === 'day' ||
+      params.time === 'week' ||
+      params.time === 'month' ||
+      params.time === 'year'
+        ? { time: params.time }
+        : {}),
+      ...(typeof params.lang === 'string' && params.lang.trim()
+        ? { lang: params.lang.trim() }
+        : {}),
       ...(typeof params.site === 'string' && params.site.trim()
         ? { site: params.site.trim() }
         : {}),
@@ -3857,23 +4035,16 @@ const managementHandlers: Record<string, ManagementHandler> = {
       ...(typeof params.limit === 'number' && Number.isFinite(params.limit)
         ? { limit: params.limit }
         : {}),
-      ...(params.provider === 'auto' || isSearchCoreProviderName(params.provider)
-        ? { provider: params.provider }
-        : {}),
-      ...(params.sourcePolicy === 'auto' ||
-      params.sourcePolicy === 'keyless_only' ||
-      params.sourcePolicy === 'api_only' ||
-      params.sourcePolicy === 'all_enabled' ||
-      params.sourcePolicy === 'plugin_only'
-        ? { sourcePolicy: params.sourcePolicy }
-        : {}),
+      ...(typeof params.timeoutMs === 'number' ? { timeoutMs: params.timeoutMs } : {}),
+      ...(typeof params.fetchCount === 'number' ? { fetchCount: params.fetchCount } : {}),
+      ...(typeof params.fetchChars === 'number' ? { fetchChars: params.fetchChars } : {}),
     };
-    const controller = new AbortController();
-    const result = await runSearchCore(request, controller.signal, {
-      homeDir,
-      credentialVault: context.vault,
-    });
-    return { ok: true, data: result };
+    return runManagedSearch(homeDir, params.searchId, (signal) =>
+      runSearchCore(request, signal, {
+        homeDir,
+        credentialVault: context.vault,
+      }),
+    );
   },
   webfetch_execute: async (params, homeDir, context) => {
     const url = typeof params.url === 'string' ? params.url.trim() : '';
@@ -3882,7 +4053,27 @@ const managementHandlers: Record<string, ManagementHandler> = {
     if (!url && !input && !pluginId) {
       throw new ManagementError('Webfetch url, input, or pluginId is required.', 'invalid_params');
     }
+    if (
+      (params.crawl !== undefined || params.depth !== undefined) &&
+      (!Number.isInteger(params.crawl) ||
+        (params.depth !== undefined && !Number.isInteger(params.depth)) ||
+        params.headers ||
+        params.raw ||
+        params.noThrottle ||
+        params.format === 'html')
+    ) {
+      throw new ManagementError(
+        'Crawling requires integer bounds and default public access.',
+        'invalid_params',
+      );
+    }
     const request: WebfetchCapabilityRequest = {
+      ...parseSourceOptions(params, (message) => new ManagementError(message, 'invalid_params')),
+      ...(typeof params.crawl === 'number' ? { crawl: params.crawl } : {}),
+      ...(typeof params.depth === 'number' ? { depth: params.depth } : {}),
+      ...(typeof params.timeoutMs === 'number' ? { timeoutMs: params.timeoutMs } : {}),
+      ...(typeof params.maxChars === 'number' ? { maxChars: params.maxChars } : {}),
+      ...(params.noCache === true ? { noCache: true } : {}),
       ...(url ? { url } : {}),
       ...(input ? { input } : {}),
       ...(pluginId ? { pluginId } : {}),
@@ -3902,13 +4093,13 @@ const managementHandlers: Record<string, ManagementHandler> = {
         ? { limit: params.limit }
         : {}),
     };
-    const controller = new AbortController();
-    const result = await runWebfetchCapability(request, controller.signal, {
-      homeDir,
-      bundledDir: context.bundledDir,
-      searchDeps: { homeDir, credentialVault: context.vault },
-    });
-    return { ok: true, data: result };
+    return runManagedSearch(homeDir, params.searchId, (signal) =>
+      runWebfetchCapability(request, signal, {
+        homeDir,
+        bundledDir: context.bundledDir,
+        searchDeps: { homeDir, credentialVault: context.vault },
+      }),
+    );
   },
   local_management_status: (_params, homeDir, context) => {
     let port = context.server?.port ?? 0;
@@ -3959,7 +4150,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
           site: result.site,
           selection: result.selection,
           selectedProfiles: readPluginProfileSelections(homeDir),
-          state: marketplaceState(homeDir, context.catalogPath, context.host),
+          state: marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir),
         },
       };
     } catch (error) {

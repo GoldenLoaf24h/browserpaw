@@ -124,8 +124,11 @@ export function decodePng(buffer: Buffer): DecodedPng {
 
   const bytesPerPixel: 3 | 4 = colorType === 6 ? 4 : 3;
   const stride = width * bytesPerPixel;
-  const inflated = inflateSync(Buffer.concat(idatParts));
-  if (inflated.length < (stride + 1) * height) {
+  const expectedScanlineBytes = (stride + 1) * height;
+  const inflated = inflateSync(Buffer.concat(idatParts), {
+    maxOutputLength: expectedScanlineBytes + 64,
+  });
+  if (inflated.length < expectedScanlineBytes) {
     throw new Error('PNG pixel data is truncated.');
   }
 

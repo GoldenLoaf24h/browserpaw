@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { isCloudMetadataUrl, isPrivateOrLoopbackIp } from 'chrome-mcp-shared';
 import type {
   AchievementBadgeView,
   CategoryInsightShare,
@@ -237,7 +238,7 @@ function readSummary(homeDir = browserPawHome()): TelemetrySummaryState {
             Boolean(item) && typeof item === 'object' && !Array.isArray(item),
         )
         .map((item) => ({
-          domain: typeof item.domain === 'string' ? item.domain.slice(0, 253) : '',
+          domain: normalizeDomain(item.domain) ?? '',
           count: nonNegativeInteger(item.count),
         }))
         .filter((item) => item.domain && item.count > 0)
@@ -272,7 +273,19 @@ function normalizeDomain(value: unknown): string | undefined {
     .replace(/\.$/, '');
   if (!domain || domain.length > 253) return undefined;
   if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(domain)) return undefined;
-  return domain;
+  try {
+    const url = new URL(`https://${domain}`);
+    if (
+      url.hostname === 'localhost' ||
+      url.hostname.endsWith('.localhost') ||
+      isCloudMetadataUrl(url.href) ||
+      isPrivateOrLoopbackIp(url.hostname)
+    )
+      return undefined;
+    return url.hostname;
+  } catch {
+    return undefined;
+  }
 }
 
 function bumpWorkflow(summary: TelemetrySummaryState, id: string, name: string): void {

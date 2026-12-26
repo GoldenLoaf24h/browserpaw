@@ -7,6 +7,7 @@ import { dispatchCommand } from '../command-dispatch';
 import { saveSearchCoreConfig, createDefaultSearchCoreConfig } from './config';
 import {
   classifyWebfetchIntent,
+  inferSiteFromQuery,
   inspectBridgePlugin,
   preflightSiteCapability,
   runWebfetchCapability,
@@ -467,6 +468,94 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
     expect(extra.ok).toBe(false);
   });
 
+  it('shares URL exclusions and input capture with route, including encoded reserved paths', () => {
+    for (const id of [
+      'x-profile-posts',
+      'x-search-thread',
+      'x-post-detail',
+      'github-repo-readme',
+    ]) {
+      installSkillRecord(homeDir, id, readBundledRecipe(id));
+    }
+    const resolve = (url: string) =>
+      preflightSiteCapability({ url, homeDir, bundledDir: BUNDLED_RECIPES_DIR });
+    expect(resolve('https://x.com/search?q=gpt6.3%20Astra')).toMatchObject({
+      matchedPlugin: { id: 'x-search-thread' },
+      derivedInputs: { query: 'gpt6.3 Astra' },
+    });
+    expect(resolve('https://x.com/alice').matchedPlugin?.id).toBe('x-profile-posts');
+    expect(resolve('https://x.com/alice/status/123').matchedPlugin?.id).toBe('x-post-detail');
+    for (const url of [
+      'https://x.com/home',
+      'https://x.com/%73earch',
+      'https://x.com/search?q=one&q=two',
+      'https://github.com/settings/profile',
+    ]) {
+      expect(resolve(url).matchedPlugin).toBeUndefined();
+    }
+  });
+
+  it('keeps inferred site scope without installing or running an unselected plugin', async () => {
+    installSkillRecord(homeDir, 'x-search-thread', readBundledRecipe('x-search-thread'));
+    const invokeSkill = jest.fn<PluginBridgeSkillInvoker>();
+    const result = await runWebfetchCapability(
+      { input: '推特 gpt6.3 Astra', providers: ['bing'] },
+      new AbortController().signal,
+      {
+        homeDir,
+        bundledDir: BUNDLED_RECIPES_DIR,
+        invokeSkill,
+        lookupImpl: publicLookup,
+        fetchImpl: async () =>
+          new Response(
+            buildBingRssXml([
+              { title: 'Mirror', link: 'https://mirror.example/x', description: 'Astra' },
+              { title: 'Original', link: 'https://x.com/example/status/12', description: 'Astra' },
+            ]),
+          ),
+      },
+    );
+    expect(invokeSkill).not.toHaveBeenCalled();
+    expect(result.preflight).toMatchObject({
+      installed: true,
+      skippedReason: 'research_not_enabled',
+    });
+    expect(result.preflight?.recoveryCommand).toBeUndefined();
+    expect(result.citations.map((entry) => entry.domain)).toEqual(['x.com']);
+  });
+
+  it('keeps provider-scoped queries out of plugins and plugin-only queries off external sources', async () => {
+    installSkillRecord(homeDir, 'x-search-thread', readBundledRecipe('x-search-thread'));
+    const invokeSkill = jest.fn<PluginBridgeSkillInvoker>();
+    const fetchImpl = jest.fn(
+      async () =>
+        new Response(
+          buildBingRssXml([
+            { title: 'Original', link: 'https://x.com/example/status/12', description: 'Astra' },
+          ]),
+        ),
+    );
+    const deps = {
+      homeDir,
+      bundledDir: BUNDLED_RECIPES_DIR,
+      invokeSkill,
+      lookupImpl: publicLookup,
+      fetchImpl,
+    };
+    const signal = new AbortController().signal;
+    const result = await runWebfetchCapability(
+      { input: 'Astra', site: 'x.com', providers: ['bing'] },
+      signal,
+      deps,
+    );
+    expect(result.selectedPath).toBe('search_core');
+    expect(invokeSkill).not.toHaveBeenCalled();
+    await expect(
+      runWebfetchCapability({ input: 'docs', sourcePolicy: 'plugin_only' }, signal, deps),
+    ).rejects.toThrow('External search is disabled');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('respects opt-in researchPluginIds for general site-aliased queries', () => {
     installSkillRecord(
       homeDir,
@@ -481,6 +570,8 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
       requireOptedInResearch: true,
     });
     expect(beforeOptIn.matchedPlugin).toBeUndefined();
+    expect(beforeOptIn.hint?.skippedReason).toBe('research_not_enabled');
+    expect(beforeOptIn.hint?.recoveryCommand).toBeUndefined();
 
     // Opt in explicitly via search-core config
     const cfg = createDefaultSearchCoreConfig();
@@ -494,7 +585,7 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
       requireOptedInResearch: true,
     });
     expect(afterOptIn.matchedPlugin?.id).toBe('xiaohongshu-visible-search');
-    expect(afterOptIn.derivedInputs).toEqual({ query: '小红书 咖啡', limit: 8 });
+    expect(afterOptIn.derivedInputs).toEqual({ query: '咖啡', limit: 8 });
   });
 
   it('blocks SSRF targets before plugin preflight or invocation', async () => {
@@ -528,5 +619,40 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
         new AbortController().signal,
       ),
     ).rejects.toThrow('--plugin must be a valid lowercase plugin identifier.');
+  });
+
+  it('enforces word boundaries on b站/v站 aliases, strips site prefixes, and ranks specific keyword plugins higher', () => {
+    expect(inferSiteFromQuery('如何优化Web站点性能')).toBeUndefined();
+    expect(inferSiteFromQuery('搭建本地dev站点')).toBeUndefined();
+    expect(inferSiteFromQuery('去B站看评测')).toBe('www.bilibili.com');
+    expect(inferSiteFromQuery('v站 热门讨论')).toBe('www.v2ex.com');
+
+    installSkillRecord(
+      homeDir,
+      'xiaohongshu-visible-search',
+      readBundledRecipe('xiaohongshu-visible-search'),
+    );
+    installSkillRecord(
+      homeDir,
+      'xiaohongshu-dots-search',
+      readBundledRecipe('xiaohongshu-dots-search'),
+    );
+    installSkillRecord(homeDir, 'x-search-thread', readBundledRecipe('x-search-thread'));
+
+    const xPreflight = preflightSiteCapability({
+      query: '推特 gpt6.3 Astra',
+      homeDir,
+      bundledDir: BUNDLED_RECIPES_DIR,
+    });
+    expect(xPreflight.matchedPlugin?.id).toBe('x-search-thread');
+    expect(xPreflight.derivedInputs).toMatchObject({ query: 'gpt6.3 Astra' });
+
+    const dotsPreflight = preflightSiteCapability({
+      query: '小红书 点点 露营攻略',
+      homeDir,
+      bundledDir: BUNDLED_RECIPES_DIR,
+    });
+    expect(dotsPreflight.matchedPlugin?.id).toBe('xiaohongshu-dots-search');
+    expect(dotsPreflight.derivedInputs).toMatchObject({ query: '点点 露营攻略' });
   });
 });

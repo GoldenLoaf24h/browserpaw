@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseRetryAfterMs } from 'chrome-mcp-shared';
 import { browserPawHome } from '../learned-recipes';
 import { buildSiteMemoryEscalation, lookupSiteMemory, recordSiteOutcome } from '../site-memory';
@@ -10,6 +11,7 @@ import {
   WebfetchError,
   assertStaticSafeUrl,
   fetchWebPage,
+  transportFailure,
   type FetchDeps,
 } from './fetch';
 import { extractWebContent, type WebfetchFormat, type WebfetchTier } from './extract';
@@ -65,6 +67,7 @@ export interface WebfetchResult {
   chars?: number;
   truncated: boolean;
   redirects: number;
+  retries?: number;
   durationMs: number;
   byline?: string;
   excerpt?: string;
@@ -76,6 +79,7 @@ export interface WebfetchDeps extends FetchDeps {
   homeDir?: string;
   now?: () => number;
   siteMemory?: false;
+  onHtml?: (html: string, finalUrl: string, headers: Record<string, string>) => void;
 }
 
 export function resolveSiteMemoryHome(deps: WebfetchDeps): string | undefined {
@@ -128,7 +132,7 @@ export async function runWebfetch(
   try {
     url = new URL(options.url);
   } catch {
-    throw new WebfetchError(`Invalid URL: ${options.url}`, 'INVALID_URL');
+    throw new WebfetchError('Invalid URL.', 'INVALID_URL');
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new WebfetchError(
@@ -165,21 +169,45 @@ export async function runWebfetch(
     }
   }
 
-  const fetched = await runThrottledForHost(
-    url.hostname,
-    () =>
-      fetchWebPage(
-        url.href,
-        {
-          headers: options.headers,
-          timeoutMs,
-          maxBytes: WEBFETCH_MAX_BYTES,
-          signal,
-        },
-        deps,
-      ),
-    { signal, disabled: options.noThrottle === true },
-  );
+  const startedAt = Date.now();
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const requestSignal = AbortSignal.any([signal, deadline]);
+  const read = () =>
+    runThrottledForHost(
+      url.hostname,
+      () =>
+        fetchWebPage(
+          url.href,
+          {
+            headers: options.headers,
+            timeoutMs: Math.max(1, timeoutMs - (Date.now() - startedAt)),
+            maxBytes: WEBFETCH_MAX_BYTES,
+            signal: requestSignal,
+          },
+          deps,
+        ),
+      { signal: requestSignal, disabled: options.noThrottle === true },
+    );
+  let retries = 0;
+  const fetched = await read()
+    .catch(async (error) => {
+      if (
+        options.headers ||
+        requestSignal.aborted ||
+        !transportFailure(error).transient ||
+        Date.now() - startedAt + 600 >= timeoutMs
+      )
+        throw error;
+      retries++;
+      await delay(150, undefined, { signal: requestSignal });
+      return read();
+    })
+    .catch((error) => {
+      if (deadline.aborted && !signal.aborted)
+        throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
+      throw error;
+    });
+  fetched.durationMs = Date.now() - startedAt;
 
   const { text: html } = decodeResponseBody(fetched.body, fetched.contentType);
   const antiBot = detectAntiBotChallenge({
@@ -263,7 +291,7 @@ export async function runWebfetch(
   });
 
   const base: WebfetchResult = {
-    ok: extraction.tier !== 'unsupported',
+    ok: extraction.tier !== 'unsupported' && Boolean(extraction.content.trim()),
     url: url.href,
     finalUrl: fetched.finalUrl,
     status: fetched.status,
@@ -273,6 +301,7 @@ export async function runWebfetch(
     tier: extraction.tier,
     content: extraction.content,
     bytes: extraction.outputBytes,
+    ...(retries ? { retries } : {}),
     chars: extraction.outputChars,
     truncated: extraction.truncated,
     redirects: fetched.redirects,
@@ -317,6 +346,7 @@ export async function runWebfetch(
       }
       return {
         ...base,
+        ok: false,
         escalation: {
           recommended: true,
           code: 'BROWSER_FALLBACK',
@@ -341,5 +371,8 @@ export async function runWebfetch(
     }
   }
 
+  if (base.ok && /^(?:text\/html|application\/xhtml\+xml)\b/i.test(fetched.contentType)) {
+    deps.onHtml?.(html, fetched.finalUrl, fetched.headers);
+  }
   return base;
 }

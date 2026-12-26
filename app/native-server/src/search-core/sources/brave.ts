@@ -4,7 +4,7 @@ import {
   type RawSourceHit,
   type SearchProviderAdapter,
 } from '../types';
-import { assertSourceHttpSuccess, fetchSourceGet } from './common';
+import { assertSourceHttpSuccess, fetchSourceGet, parseApiEntries } from './common';
 
 export const braveAdapter: SearchProviderAdapter = {
   capability: {
@@ -46,20 +46,8 @@ export const braveAdapter: SearchProviderAdapter = {
     );
     assertSourceHttpSuccess('brave', response.status, response.headers, response.text, context);
 
-    let parsed: { web?: { results?: Array<Record<string, unknown>> } };
-    try {
-      parsed = JSON.parse(response.text) as { web?: { results?: Array<Record<string, unknown>> } };
-    } catch {
-      throw new SearchCoreProviderError(
-        'Brave API returned invalid JSON.',
-        'PARSE_ERROR',
-        'brave',
-        undefined,
-        context.keyProfileId,
-      );
-    }
     const hits: RawSourceHit[] = [];
-    for (const entry of parsed.web?.results ?? []) {
+    for (const entry of parseApiEntries('brave', response.text, context)) {
       const title = typeof entry.title === 'string' ? entry.title : '';
       const url = typeof entry.url === 'string' ? entry.url : '';
       const snippet = typeof entry.description === 'string' ? entry.description : '';

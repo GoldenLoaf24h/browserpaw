@@ -14,6 +14,7 @@ import { bingAdapter } from './sources/bing';
 import { braveAdapter } from './sources/brave';
 import { duckduckgoAdapter } from './sources/duckduckgo';
 import { exaAdapter } from './sources/exa';
+import { seznamAdapter, yahooJpAdapter } from './sources/web-results';
 import { serperAdapter } from './sources/serper';
 import { tavilyAdapter } from './sources/tavily';
 import type { SearchProviderAdapter, SearchProviderCapability } from './types';
@@ -21,6 +22,8 @@ import type { SearchProviderAdapter, SearchProviderCapability } from './types';
 const ADAPTER_REGISTRY: Readonly<Record<SearchCoreProviderName, SearchProviderAdapter>> = {
   bing: bingAdapter,
   duckduckgo: duckduckgoAdapter,
+  yahoo_jp: yahooJpAdapter,
+  seznam: seznamAdapter,
   brave: braveAdapter,
   exa: exaAdapter,
   tavily: tavilyAdapter,
@@ -33,8 +36,13 @@ export const SEARCH_CORE_API_ORDER: readonly SearchCoreProviderName[] = [
   'exa',
   'serper',
 ];
-export const SEARCH_CORE_KEYLESS_ORDER: readonly SearchCoreProviderName[] = ['bing', 'duckduckgo'];
-const YEAR_KEYLESS_ORDER: readonly SearchCoreProviderName[] = ['duckduckgo', 'bing'];
+export const SEARCH_CORE_KEYLESS_ORDER = SEARCH_CORE_KEYLESS_PROVIDERS;
+export const SECONDARY_PROVIDERS = new Set<SearchCoreProviderName>(['yahoo_jp', 'seznam']);
+const YEAR_KEYLESS_ORDER: readonly SearchCoreProviderName[] = [
+  'duckduckgo',
+  'bing',
+  ...SECONDARY_PROVIDERS,
+];
 
 export function getProviderAdapter(provider: SearchCoreProviderName): SearchProviderAdapter {
   return ADAPTER_REGISTRY[provider];
@@ -53,7 +61,7 @@ export function providerTimeSupportNote(
   if (capability.nativeTimeRanges.includes(time)) return undefined;
   return (
     capability.notes?.[time] ??
-    `Provider ${provider} does not natively support time=${time}; results are not time-filtered.`
+    `Provider ${provider} does not natively support time=${time}; publication dates are filtered locally.`
   );
 }
 
@@ -75,6 +83,7 @@ export function resolveEligibleProviders(options: {
   config: StoredSearchCoreConfig;
   env: NodeJS.ProcessEnv;
   time?: SearchCoreTimeRange;
+  missingKeys?: SearchCoreProviderName[];
 }): SearchCoreProviderName[] {
   if (options.providers && options.providers.length > 0) {
     const seen = new Set<SearchCoreProviderName>();
@@ -98,7 +107,9 @@ export function resolveEligibleProviders(options: {
     if (policy === 'keyless_only') return false;
     const settings = options.config.providers[provider];
     if (settings && !settings.enabled) return false;
-    return hasConfiguredKey(provider, options.config, options.env);
+    if (hasConfiguredKey(provider, options.config, options.env)) return true;
+    options.missingKeys?.push(provider);
+    return false;
   });
 
   const keylessBase = options.time === 'year' ? YEAR_KEYLESS_ORDER : SEARCH_CORE_KEYLESS_ORDER;

@@ -8,7 +8,11 @@ import path from 'node:path';
 import { parseCommand } from 'chrome-mcp-shared';
 import type { SkillDefinition } from './browser-skills';
 import { appendEventLog, computeInsights, readRecentEvents } from './event-log';
-import { handleManagementOperation, parseInstallerProgress } from './management-service';
+import {
+  getActiveManagementOperationCount,
+  handleManagementOperation,
+  parseInstallerProgress,
+} from './management-service';
 import { NativeMessagingHost } from './native-messaging-host';
 import { BrowserType, getBrowserConfig } from './scripts/browser-config';
 import { manageInstallation } from './cli-setup';
@@ -250,6 +254,28 @@ describe('Native management backend', () => {
         { id: 'first-link', unlocked: true, progress: 1, target: 1 },
         { id: 'centurion', unlocked: false, progress: 3, target: 100 },
         { id: 'curator', unlocked: false, progress: 1, target: 3 },
+      ]);
+    });
+
+    it('excludes local and metadata hosts from new and historical domain insights', () => {
+      for (const domain of [
+        '127.0.0.1',
+        'localhost',
+        '2130706433',
+        '169.254.169.254',
+        'metadata.google.internal',
+        'docs.example.com',
+      ]) {
+        appendEventLog({ type: 'command_completed', command: 'webfetch', ok: true, domain });
+      }
+      const file = path.join(homeDir, 'logs', 'telemetry-summary.json');
+      const summary = JSON.parse(fs.readFileSync(file, 'utf8'));
+      expect(summary.domainCounts).toEqual([{ domain: 'docs.example.com', count: 1 }]);
+      summary.domainCounts.push({ domain: '127.0.0.1', count: 11 });
+      fs.writeFileSync(file, JSON.stringify(summary));
+      appendEventLog({ type: 'command_completed', command: 'context', ok: true });
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).domainCounts).toEqual([
+        { domain: 'docs.example.com', count: 1 },
       ]);
     });
 
@@ -579,6 +605,28 @@ describe('Native management backend', () => {
       expect(ids).toContain('xiaohongshu-note-detail');
       expect(ids).toContain('xiaohongshu-author-summary');
       expect(ids).toContain('xiaohongshu-media-discovery');
+
+      fs.writeFileSync(
+        path.join(cacheDir, 'catalog.json'),
+        JSON.stringify({
+          ...fullCatalog,
+          updatedAt: Date.now(),
+          plugins: fullCatalog.plugins.map((entry) =>
+            entry.id === 'x-search-thread' ? { ...entry, sha256: '1'.repeat(64) } : entry,
+          ),
+        }),
+      );
+      const equalSize = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir },
+      );
+      const searchEntry = (
+        equalSize.data as { plugins: Array<{ id: string; sha256: string }> }
+      ).plugins.find((entry) => entry.id === 'x-search-thread');
+      expect(searchEntry?.sha256).toBe(
+        (fullCatalog.plugins.find((entry) => entry.id === 'x-search-thread') as { sha256?: string })
+          ?.sha256,
+      );
 
       fs.writeFileSync(
         path.join(cacheDir, 'catalog.json'),
@@ -1391,6 +1439,94 @@ describe('Native management backend', () => {
       expect(result.ok).toBe(true);
       const tools = (result.data as { tools: Array<{ tool: string; installed: boolean }> }).tools;
       expect(tools.map((item) => item.tool)).toEqual(['yt-dlp', 'ffmpeg', 'gallery-dl']);
+    });
+
+    it('rejects invalid source selections before any managed search dispatch', async () => {
+      const transport = jest
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValue(new Error('unexpected dispatch'));
+      try {
+        for (const action of ['search_execute', 'webfetch_execute'] as const) {
+          for (const bad of [
+            { providers: ['bing', 'bad'] },
+            { provider: 'bad' },
+            { sourcePolicy: 'bad' },
+            { limit: 0.5 },
+          ]) {
+            expect(
+              await handleManagementOperation(
+                { action, params: { query: 'docs', input: 'docs', ...bad } },
+                { homeDir },
+              ),
+            ).toMatchObject({ ok: false, code: 'invalid_params' });
+          }
+        }
+        expect(transport).not.toHaveBeenCalled();
+      } finally {
+        transport.mockRestore();
+      }
+    });
+
+    it('rejects invalid crawl bounds at the management boundary', async () => {
+      for (const options of [
+        { crawl: '3' },
+        { depth: 1 },
+        { crawl: 3, raw: true },
+        { crawl: 2, depth: 0.5 },
+      ]) {
+        const result = await handleManagementOperation(
+          { action: 'webfetch_execute', params: { url: 'https://example.org', ...options } },
+          { homeDir },
+        );
+        expect(result).toMatchObject({ ok: false, code: 'invalid_params' });
+      }
+    });
+
+    it('cancels only the matching pending search and releases the Host idle guard', async () => {
+      const searchId = 'test-overview-search';
+      const vault = new InMemoryCredentialVault();
+      await handleManagementOperation(
+        {
+          action: 'search_key_add',
+          params: { provider: 'exa', label: 'Test', secret: 'test-value' },
+        },
+        { homeDir, vault },
+      );
+      const before = getActiveManagementOperationCount();
+      const transport = jest.spyOn(globalThis, 'fetch').mockImplementation(
+        async (_url, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            const abort = () => reject(new Error('Aborted'));
+            if (init?.signal?.aborted) abort();
+            else init?.signal?.addEventListener('abort', abort, { once: true });
+          }),
+      );
+      try {
+        const pending = handleManagementOperation(
+          {
+            action: 'search_execute',
+            params: { searchId, query: 'test', provider: 'exa', noCache: true },
+          },
+          { homeDir, vault },
+        );
+        expect(getActiveManagementOperationCount()).toBe(before + 1);
+        const cancel = (home: string) =>
+          handleManagementOperation(
+            { action: 'search_cancel', params: { searchId } },
+            { homeDir: home },
+          );
+        expect(await cancel(path.join(homeDir, 'other'))).toMatchObject({
+          data: { cancelled: false },
+        });
+        expect(await cancel(homeDir)).toMatchObject({ data: { cancelled: true } });
+        expect(await pending).toMatchObject({
+          data: { ok: false, aborted: true, code: 'ABORTED' },
+        });
+        expect(await cancel(homeDir)).toMatchObject({ data: { cancelled: false } });
+        expect(getActiveManagementOperationCount()).toBe(before);
+      } finally {
+        transport.mockRestore();
+      }
     });
 
     it('manages Search Core settings, OS key profiles without leaking secrets, and opt-in auto-add', async () => {
@@ -2353,6 +2489,111 @@ describe('Native management backend', () => {
       } finally {
         fs.rmSync(restoreHome, { recursive: true, force: true });
       }
+    });
+
+    it('marks only query-driven plugins as researchCapable, auto-adds imported query plugins, and disambiguates same-ID learned skill/recipe', async () => {
+      await handleManagementOperation(
+        {
+          action: 'search_config_set',
+          params: { autoAddResearchPlugins: true, researchPluginIds: [] },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+
+      const detailImport = await handleManagementOperation(
+        {
+          action: 'marketplace_import',
+          params: {
+            jsonText: JSON.stringify({
+              id: 'detail-only-reader',
+              name: 'Detail Reader',
+              domains: ['detail.example'],
+              inputs: { postId: { type: 'string', required: true } },
+              steps: [
+                ['open', 'https://detail.example/{{postId}}'],
+                ['text', 'css:main'],
+              ],
+            }),
+          },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(detailImport.ok).toBe(true);
+      expect(
+        (detailImport.data as { plugin?: { researchCapable?: boolean } }).plugin?.researchCapable,
+      ).toBe(false);
+
+      const queryImport = await handleManagementOperation(
+        {
+          action: 'marketplace_import',
+          params: {
+            jsonText: JSON.stringify(definitionFor('query-search-reader', 'Query Search Reader')),
+          },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(queryImport.ok).toBe(true);
+      expect(
+        (queryImport.data as { plugin?: { researchCapable?: boolean } }).plugin?.researchCapable,
+      ).toBe(true);
+
+      const searchCfg = await handleManagementOperation(
+        { action: 'search_config_get' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect((searchCfg.data as { researchPluginIds: string[] }).researchPluginIds).toEqual([
+        'query-search-reader',
+      ]);
+
+      fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+      const sharedId = 'dual-kind-learned';
+      const learnedSkillDef = definitionFor(sharedId, 'Dual Learned Skill');
+      learnedSkillDef.source = { type: 'agent', urls: ['https://dual.example/'] };
+      fs.writeFileSync(
+        path.join(homeDir, 'skills', `${sharedId}.json`),
+        JSON.stringify({
+          id: sharedId,
+          versions: [
+            {
+              version: 1,
+              status: 'active',
+              verifiedAt: '2026-12-23T01:00:00.000Z',
+              hash: createHash('sha256').update(JSON.stringify(learnedSkillDef)).digest('hex'),
+              definition: learnedSkillDef,
+            },
+          ],
+        }),
+      );
+      saveRecipeCandidate(
+        {
+          id: sharedId,
+          name: 'Dual Learned Recipe',
+          origin: 'learned',
+          curation: { by: 'agent', summary: 'Curated recipe sharing ID with learned skill.' },
+          domains: ['dual.example'],
+          steps: [['open', 'https://dual.example/flow']],
+        },
+        homeDir,
+      );
+
+      const statusBefore = await handleManagementOperation(
+        { action: 'learning.status' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      const capsBefore = (
+        statusBefore.data as { capabilities: Array<{ id: string; kind: string }> }
+      ).capabilities.filter((item) => item.id === sharedId);
+      expect(capsBefore.map((item) => item.kind).sort()).toEqual(['recipe', 'skill']);
+
+      const delRecipe = await handleManagementOperation(
+        { action: 'learning.delete', params: { id: sharedId, kind: 'recipe' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(delRecipe.ok).toBe(true);
+      const capsAfter = (
+        delRecipe.data as { status: { capabilities: Array<{ id: string; kind: string }> } }
+      ).status.capabilities.filter((item) => item.id === sharedId);
+      expect(capsAfter.map((item) => item.kind)).toEqual(['skill']);
     });
   });
 });

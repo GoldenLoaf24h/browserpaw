@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { describe, expect, it, jest } from '@jest/globals';
 import { validator } from './schema-validation';
 import { BrowserSkillStore, type SkillBrowser, type SkillDefinition } from './browser-skills';
@@ -987,6 +988,70 @@ describe('bundled recipe production contracts', () => {
     });
   });
 
+  it('reads current X DOM and Relay replies while excluding nested, external and unlinked posts', async () => {
+    const { JSDOM } = createRequire(path.resolve(__dirname, '../../chrome-extension/package.json'))(
+      'jsdom',
+    );
+    const row = (id: string, text: string) =>
+      `<article role="none"><div id="row-${id}-author">Alice</div><a href="/alice/status/${id}" id="row-${id}-time">7分钟</a><span id="row-${id}-text">${text}</span></article>`;
+    const fixture = new JSDOM(
+      `<main><section>
+      <article><div dir="auto" lang="zh">Focal post</div><a href="/alice/status/100">19:26 · 2026年12月23日</a><a href="/alice/status/100/analytics">15</a>${row('111', 'Quote')}</article>
+      ${row('101', 'Continuation')}${row('102', 'Recommendation')}
+      <article><a id="fake-time" href="https://other.example/alice/status/444">1h</a><span id="fake-text">External</span></article>
+    </section></main>`,
+      { url: 'https://x.com/alice/status/100' },
+    );
+    const document = fixture.window.document;
+    fixture.window.HTMLElement.prototype.getBoundingClientRect = () => ({
+      width: 400,
+      height: 120,
+    });
+    document.querySelector('#row-101-text').closest('article').__reactFiberFixture = {
+      memoizedProps: {
+        timelineTweet: {
+          tweet_results: {
+            rest_id: '101',
+            result: { rest_id: '101', reply_to_results: { rest_id: '100' } },
+          },
+        },
+      },
+    };
+    const run = async (id: string, input: JsonObject, url: string) => {
+      const definition = recipe(id);
+      const page = { ...xPage([], url), document };
+      const output = await runPageCode(
+        `const input = ${JSON.stringify(input)};\n${definition.steps[0].args.code}`,
+        page,
+      );
+      expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+      return output;
+    };
+    const focal = { author: 'alice', postId: '100' };
+    const url = 'https://x.com/alice/status/100';
+    expect(await run('x-post-detail', focal, url)).toMatchObject({
+      text: 'Focal post',
+      publishedAt: '19:26 · 2026年12月23日',
+    });
+    const thread = await run('x-visible-thread', focal, url);
+    expect(thread.posts.map((post: JsonObject) => post.postId)).toEqual(['100', '101']);
+    expect(thread.posts[1].parentId).toBe('100');
+    const search = await run('x-search-thread', { query: 'browserpaw' }, xSearchUrl);
+    expect(search.posts.map((post: JsonObject) => post.text)).toEqual([
+      'Continuation',
+      'Recommendation',
+    ]);
+    expect(search.posts[0].publishedAt).toBe('7分钟');
+    const profile = await run('x-profile-posts', { username: 'alice' }, 'https://x.com/alice');
+    expect(profile.posts).toHaveLength(2);
+    document.querySelector('main').textContent = '没有找到 “browserpaw” 的结果';
+    expect(await run('x-search-thread', { query: 'browserpaw' }, xSearchUrl)).toMatchObject({
+      status: 'empty',
+      posts: [],
+    });
+    fixture.window.close();
+  });
+
   it('waits for X search articles instead of treating SPA login text as authentication failure', async () => {
     const definition = recipe('x-search-thread');
     let polls = 0;
@@ -1238,7 +1303,10 @@ describe('bundled recipe production contracts', () => {
       return article;
     };
     const page = xPage([], 'https://x.com/example/status/123');
-    page.document = { querySelectorAll: () => [post('999'), post('123')] };
+    page.document = {
+      querySelectorAll: (selector: string) =>
+        selector === 'article' ? [post('999'), post('123')] : [],
+    };
     const code = `const input = ${JSON.stringify(input)};\n${definition.steps[0].args.code}`;
     const output = await runPageCode(code, page);
     expect(output).toMatchObject({
@@ -1336,6 +1404,72 @@ describe('bundled recipe production contracts', () => {
     );
     expect(output.posts.map((post: JsonObject) => post.postId)).toEqual(['2115063899267478012']);
     expect(output.coverage).toBe('visible_only');
+  });
+
+  it('waits for progressively rendered X replies with date-only timestamps', async () => {
+    const definition = recipe('x-visible-thread');
+    const section: JsonObject = {};
+    const modernArticle = (postId: string, text: string, parentId?: string): JsonObject => {
+      const timeLink = {
+        id: `_R_${postId}-time`,
+        href: `/Ytautomation6/status/${postId}`,
+        innerText: '10月27日',
+        textContent: '10月27日',
+        getAttribute: (name: string) =>
+          name === 'href' ? `/Ytautomation6/status/${postId}` : null,
+        closest: () => null,
+      };
+      return {
+        __reactFiberFixture: {
+          memoizedProps: { tweet: { id_str: postId, in_reply_to_status_id_str: parentId } },
+        },
+        getBoundingClientRect: () => ({ width: 600, height: 200 }),
+        querySelector: (selector: string) =>
+          selector === '[id$="-text"]' ? { innerText: text } : null,
+        querySelectorAll: (selector: string) =>
+          selector === 'a[id$="-time"][href]' || selector === 'a[href*="/status/"]'
+            ? [timeLink]
+            : [],
+        closest: (selector: string) => (selector === 'section' ? section : null),
+      };
+    };
+    const focal = modernArticle('2115063891591921877', '6/8 — Team Management');
+    const replyOne = modernArticle(
+      '2115063895245156744',
+      '7/8 — Mobile Options',
+      '2115063891591921877',
+    );
+    const replyTwo = modernArticle(
+      '2115063899267478012',
+      '8/8 — Try Octo Browser',
+      '2115063895245156744',
+    );
+    section.querySelectorAll = (selector: string) =>
+      selector === 'article' ? [focal, replyOne, replyTwo] : [];
+    const page = xPage([], 'https://x.com/Ytautomation6/status/2115063891591921877');
+    let polls = 0;
+    page.document = {
+      querySelectorAll: (selector: string) => {
+        if (selector === 'form') return [];
+        if (selector !== 'article') return [];
+        polls += 1;
+        return polls < 4 ? [focal] : [focal, replyOne, replyTwo];
+      },
+    };
+    const output = await runPageCode(
+      `const input = ${JSON.stringify({
+        author: 'Ytautomation6',
+        postId: '2115063891591921877',
+        limit: 3,
+      })};\n${definition.steps[0].args.code}`,
+      page,
+    );
+    expect(output.posts.map((post: JsonObject) => post.postId)).toEqual([
+      '2115063891591921877',
+      '2115063895245156744',
+      '2115063899267478012',
+    ]);
+    expect(output.posts[1].parentId).toBe('2115063891591921877');
   });
 
   it('does not accept an arbitrary X article when the exact focal post is absent', async () => {

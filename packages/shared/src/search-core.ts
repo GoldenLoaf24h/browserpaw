@@ -1,6 +1,7 @@
 import type { MediaDependencyTool } from './management';
 
-export const SEARCH_CORE_KEYLESS_PROVIDERS = ['bing', 'duckduckgo'] as const;
+export const SEARCH_CORE_KEYLESS_PROVIDERS = ['bing', 'duckduckgo', 'yahoo_jp', 'seznam'] as const;
+export const SEARCH_CORE_MAX_QUERY_LENGTH = 512;
 export const SEARCH_CORE_API_PROVIDERS = ['brave', 'exa', 'tavily', 'serper'] as const;
 export const SEARCH_CORE_PROVIDERS = [
   ...SEARCH_CORE_KEYLESS_PROVIDERS,
@@ -35,6 +36,7 @@ export type SearchCoreErrorCode =
   | 'AUTH_FAILED'
   | 'ANTI_BOT'
   | 'RATE_LIMITED'
+  | 'ENOUGH_RESULTS'
   | 'TIMEOUT'
   | 'NETWORK_ERROR'
   | 'HTTP_ERROR'
@@ -113,6 +115,7 @@ export interface SearchCoreRequest {
   timeoutMs?: number;
   browserEscalationPolicy?: SearchCoreEscalationPolicy;
   pluginCandidatePolicy?: SearchCorePluginCandidatePolicy;
+  noCache?: boolean;
   noThrottle?: boolean;
   noMemory?: boolean;
 }
@@ -138,8 +141,10 @@ export interface SearchCoreSourceAttempt {
   ok: boolean;
   resultCount?: number;
   code?: SearchCoreErrorCode;
+  httpStatus?: number;
   reason?: string;
   retryAfterMs?: number;
+  retries?: number;
   note?: string;
   keyProfileId?: string;
   durationMs: number;
@@ -191,6 +196,7 @@ export interface SearchCoreResponse {
   selectedPath: SearchCoreSelectedPath;
   provider?: string;
   providersUsed: string[];
+  skippedSources?: Array<{ provider: SearchCoreProviderName; code: 'MISSING_API_KEY' }>;
   pluginCapabilityUsed?: SearchCorePluginCapabilityRef;
   attemptedSources: SearchCoreSourceAttempt[];
   attemptedProviders: SearchCoreSourceAttempt[];
@@ -203,6 +209,7 @@ export interface SearchCoreResponse {
   aborted: boolean;
   timedOut: boolean;
   cached: boolean;
+  staleAgeMs?: number;
   dedupedCount: number;
   fetchFailures?: number;
   error?: string;
@@ -217,6 +224,7 @@ export interface SearchCoreResponse {
 
 export interface CapabilityPreflightHint {
   site: string;
+  skippedReason?: 'research_not_enabled';
   capabilityId: string;
   installed: boolean;
   active: boolean;

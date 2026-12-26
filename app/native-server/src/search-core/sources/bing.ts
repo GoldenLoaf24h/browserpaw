@@ -1,4 +1,5 @@
 import { detectAntiBotChallenge } from '../../webfetch/anti-bot';
+import { parseHTML } from '../../webfetch/extract';
 import {
   SearchCoreProviderError,
   type ProviderSearchContext,
@@ -12,6 +13,64 @@ import {
   fetchSourceGet,
   stripHtmlTags,
 } from './common';
+
+export function unwrapBingRedirectUrl(rawHref: string): string {
+  const trimmed = decodeHtmlEntities(rawHref).trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed, 'https://www.bing.com');
+    if (
+      (parsed.hostname === 'www.bing.com' || parsed.hostname === 'bing.com') &&
+      parsed.pathname.startsWith('/ck/a')
+    ) {
+      const encoded = parsed.searchParams.get('u');
+      if (encoded && encoded.startsWith('a1')) {
+        const payload = encoded.slice(2).replace(/-/g, '+').replace(/_/g, '/');
+        const padded = payload.padEnd(Math.ceil(payload.length / 4) * 4, '=');
+        const decoded = Buffer.from(padded, 'base64').toString('utf8').trim();
+        if (/^https?:\/\//i.test(decoded)) return decoded;
+      }
+    }
+    return parsed.href;
+  } catch {
+    return trimmed;
+  }
+}
+
+export function parseBingHtml(html: string): RawSourceHit[] {
+  const { document } = parseHTML(html);
+  const hits: RawSourceHit[] = [];
+  for (const card of Array.from(document.querySelectorAll('li.b_algo'))) {
+    if (card.closest('.b_ad, .sb_add, [data-ad]')) continue;
+    const link = card.querySelector('h2 a[href]');
+    if (!link) continue;
+    const title = (link.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const rawHref = link.getAttribute('href') ?? '';
+    const url = unwrapBingRedirectUrl(rawHref);
+    if (!title || !url || !/^https?:\/\//i.test(url)) continue;
+    const dateNode = card.querySelector('.news_dt');
+    const publishedAt = (dateNode?.textContent ?? '').replace(/\s+/g, ' ').trim() || undefined;
+    const captionNode = card.querySelector(
+      '.b_caption p, .b_lineclamp2, .b_lineclamp3, .b_lineclamp4, .b_algoSlug',
+    );
+    let snippet = (captionNode?.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (publishedAt && snippet.startsWith(publishedAt)) {
+      snippet = snippet
+        .slice(publishedAt.length)
+        .replace(/^\s*[·\-—]\s*/, '')
+        .trim();
+    }
+    hits.push({
+      title,
+      url,
+      snippet,
+      ...(publishedAt ? { publishedAt } : {}),
+      provider: 'bing',
+      rankInSource: hits.length + 1,
+    });
+  }
+  return hits;
+}
 
 export function parseBingRssXml(xml: string): RawSourceHit[] {
   const hits: RawSourceHit[] = [];
@@ -51,7 +110,7 @@ export const bingAdapter: SearchProviderAdapter = {
     defaultTimeoutMs: 12_000,
     nativeTimeRanges: ['day', 'week', 'month'],
     notes: {
-      year: 'Bing native RSS filters support day/week/month only; time=year is not applied.',
+      year: 'Bing RSS supports day/week/month only; year is filtered locally by publication date.',
     },
   },
   async search(context: ProviderSearchContext): Promise<RawSourceHit[]> {
@@ -92,11 +151,42 @@ export const bingAdapter: SearchProviderAdapter = {
           'bing',
         );
       }
+      if (/<li\b[^>]*\bb_algo\b/i.test(response.text)) {
+        const htmlHits = parseBingHtml(response.text);
+        if (htmlHits.length > 0) return htmlHits;
+      }
       throw new SearchCoreProviderError('Bing did not return an RSS feed.', 'PARSE_ERROR', 'bing');
     }
 
     const hits = parseBingRssXml(response.text);
     if (hits.length === 0) {
+      const htmlParams = new URLSearchParams(params);
+      htmlParams.delete('format');
+      try {
+        const htmlResponse = await fetchSourceGet(
+          'bing',
+          `https://www.bing.com/search?${htmlParams.toString()}`,
+          {
+            'User-Agent': DEFAULT_SEARCH_USER_AGENT,
+            Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': acceptLang,
+          },
+          context,
+        );
+        if (htmlResponse.status >= 200 && htmlResponse.status < 300) {
+          const antiBot = detectAntiBotChallenge({
+            status: htmlResponse.status,
+            headers: htmlResponse.headers,
+            html: htmlResponse.text,
+          });
+          if (!antiBot.blocked) {
+            const fallbackHits = parseBingHtml(htmlResponse.text);
+            if (fallbackHits.length > 0) return fallbackHits;
+          }
+        }
+      } catch (error) {
+        if (context.signal.aborted) throw error;
+      }
       throw new SearchCoreProviderError(
         'Bing RSS returned 0 search results.',
         'NO_RESULTS',

@@ -1,5 +1,8 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { isSearchCoreApiProvider } from 'chrome-mcp-shared';
+import { PROVIDER_ENV_VARS } from './config';
 import {
+  envProfileIdentity,
   recordApiKeyFailure,
   recordApiKeySuccess,
   redactSearchSecrets,
@@ -15,8 +18,7 @@ import {
 } from './types';
 import type { FetchDeps } from '../webfetch/fetch';
 
-const ROTATABLE_KEY_ERROR_CODES = new Set(['RATE_LIMITED', 'AUTH_FAILED', 'HTTP_ERROR']);
-const MAX_KEY_ROTATIONS = 4;
+const MAX_KEY_ATTEMPTS = 4;
 
 export interface AdapterExecutionOutcome {
   hits: RawSourceHit[];
@@ -27,6 +29,7 @@ export interface AdapterExecutionOutcome {
 export async function executeAdapterWithKeyRotation(options: {
   adapter: SearchProviderAdapter;
   effectiveQuery: string;
+  site?: string;
   limit: number;
   time?: ProviderSearchContext['time'];
   lang?: string;
@@ -40,208 +43,172 @@ export async function executeAdapterWithKeyRotation(options: {
   now: () => number;
   note?: string;
 }): Promise<AdapterExecutionOutcome> {
-  const { adapter, now } = options;
-  const provider = adapter.capability.provider;
-  const sourceKind = adapter.capability.kind;
+  const { adapter, now, homeDir, env } = options;
+  const { provider, kind: sourceKind, envVar } = adapter.capability;
   const startedAt = now();
-
-  if (!isSearchCoreApiProvider(provider)) {
-    try {
-      const hits = await adapter.search({
-        effectiveQuery: options.effectiveQuery,
-        limit: options.limit,
-        time: options.time,
-        lang: options.lang,
-        timeoutMs: options.timeoutMs,
-        noThrottle: options.noThrottle,
-        signal: options.signal,
-        secretsToRedact: [],
-        deps: options.deps,
-        now,
-      });
-      return {
-        hits: hits.map((hit, idx) => ({ ...hit, rankInSource: hit.rankInSource ?? idx + 1 })),
-        attempt: {
-          sourceKind,
-          provider,
-          ok: true,
-          resultCount: hits.length,
-          ...(options.note ? { note: options.note } : {}),
-          durationMs: Math.max(0, now() - startedAt),
-        },
-      };
-    } catch (error) {
-      const providerError =
-        error instanceof SearchCoreProviderError
-          ? error
-          : new SearchCoreProviderError(
-              error instanceof Error ? error.message : String(error),
-              options.signal.aborted ? 'ABORTED' : 'NETWORK_ERROR',
-              provider,
-            );
-      return {
-        hits: [],
-        error: providerError,
-        attempt: {
-          sourceKind,
-          provider,
-          ok: false,
-          code: providerError.code,
-          reason: redactSearchSecrets(providerError.message, []),
-          ...(providerError.retryAfterMs ? { retryAfterMs: providerError.retryAfterMs } : {}),
-          ...(options.note ? { note: options.note } : {}),
-          durationMs: Math.max(0, now() - startedAt),
-        },
-      };
-    }
-  }
-
-  const triedKeyIds = new Set<string>();
+  const elapsed = () => Math.max(0, now() - startedAt);
+  const deadline = AbortSignal.timeout(Math.max(1, Math.ceil(options.timeoutMs)));
+  const signal = AbortSignal.any([options.signal, deadline]);
+  let attempts = 0;
+  let keyProfileId: string | undefined;
+  const metadata = () => ({
+    sourceKind,
+    provider,
+    ...(keyProfileId ? { keyProfileId } : {}),
+    ...(attempts > 1 ? { retries: attempts - 1 } : {}),
+    ...(options.note ? { note: options.note } : {}),
+    durationMs: elapsed(),
+  });
+  const failure = (error: SearchCoreProviderError): AdapterExecutionOutcome => ({
+    hits: [],
+    error,
+    attempt: {
+      ...metadata(),
+      ok: false,
+      code: error.code,
+      reason: error.message,
+      ...(error.httpStatus ? { httpStatus: error.httpStatus } : {}),
+      ...(error.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}),
+    },
+  });
+  const interrupted = () =>
+    failure(
+      options.signal.aborted
+        ? new SearchCoreProviderError(`Search provider ${provider} aborted.`, 'ABORTED', provider)
+        : new SearchCoreProviderError(
+            `Search provider ${provider} timed out.`,
+            'TIMEOUT',
+            provider,
+          ),
+    );
+  if (signal.aborted || options.timeoutMs <= 0) return interrupted();
+  const secrets: string[] = [];
+  const excludeIds = new Set<string>();
+  let transportRetried = false;
   let lastError: SearchCoreProviderError | undefined;
-  let lastKeyId: string | undefined;
-  let allSecrets: string[] = [];
-
-  for (let attemptIndex = 0; attemptIndex < MAX_KEY_ROTATIONS; attemptIndex += 1) {
-    if (options.signal.aborted) {
-      lastError = new SearchCoreProviderError(
-        `Search provider ${provider} aborted.`,
-        'ABORTED',
-        provider,
-      );
-      break;
-    }
-    const elapsed = Math.max(0, now() - startedAt);
-    const remainingTimeout = options.timeoutMs - elapsed;
-    if (attemptIndex > 0 && remainingTimeout < 250) {
-      lastError =
-        lastError ??
-        new SearchCoreProviderError(
-          `Search provider ${provider} timed out before next key attempt.`,
-          'TIMEOUT',
+  for (let index = 0; index < MAX_KEY_ATTEMPTS; index++) {
+    if (signal.aborted || elapsed() >= options.timeoutMs) return interrupted();
+    const selection = isSearchCoreApiProvider(provider)
+      ? selectOrderedApiKeyCandidates({
           provider,
-        );
-      break;
-    }
-
-    const selection = selectOrderedApiKeyCandidates({
-      provider,
-      homeDir: options.homeDir,
-      env: options.env,
-      vault: options.vault,
-      nowMs: now(),
-      excludeIds: triedKeyIds,
-    });
-    allSecrets = selection.allSecrets;
-    const candidate = selection.candidates[0];
-    if (!candidate) {
-      if (!lastError) {
-        if (selection.hasAuthFailedKeys) {
-          lastError = new SearchCoreProviderError(
-            `All configured API keys for ${provider} failed authentication and are cooling down.`,
+          homeDir,
+          env,
+          vault: options.vault,
+          nowMs: now(),
+          excludeIds,
+          firstOnly: true,
+        })
+      : undefined;
+    if (selection && !selection.candidates.length) {
+      if (lastError) return failure(lastError);
+      if (selection.hasAuthFailedKeys) {
+        return failure(
+          new SearchCoreProviderError(
+            `API keys for ${provider} failed authentication and are cooling down.`,
             'AUTH_FAILED',
             provider,
-          );
-        } else if (selection.hasCoolingDownKeys) {
-          lastError = new SearchCoreProviderError(
-            `All configured API keys for ${provider} are currently in cooldown.`,
+          ),
+        );
+      }
+      if (selection.hasCoolingDownKeys) {
+        return failure(
+          new SearchCoreProviderError(
+            `API keys for ${provider} are in cooldown.`,
             'KEY_COOLDOWN',
             provider,
-          );
-        } else {
-          const envVar = adapter.capability.envVar ?? `${provider.toUpperCase()}_API_KEY`;
-          lastError = new SearchCoreProviderError(
-            `Provider ${provider} requires an API key in BrowserPaw settings or ${envVar}.`,
-            'MISSING_API_KEY',
-            provider,
-          );
-        }
+          ),
+        );
       }
-      break;
-    }
-
-    triedKeyIds.add(candidate.id);
-    lastKeyId = candidate.id;
-
-    try {
-      const hits = await adapter.search({
-        effectiveQuery: options.effectiveQuery,
-        limit: options.limit,
-        time: options.time,
-        lang: options.lang,
-        timeoutMs: Math.max(250, remainingTimeout),
-        noThrottle: options.noThrottle,
-        signal: options.signal,
-        apiKey: candidate.secret,
-        keyProfileId: candidate.id,
-        secretsToRedact: selection.allSecrets,
-        deps: options.deps,
-        now,
-      });
-      recordApiKeySuccess({ keyId: candidate.id, homeDir: options.homeDir, nowMs: now() });
-      return {
-        hits: hits.map((hit, idx) => ({
-          ...hit,
-          rankInSource: hit.rankInSource ?? idx + 1,
-          keyProfileId: candidate.id,
-        })),
-        attempt: {
-          sourceKind,
+      return failure(
+        new SearchCoreProviderError(
+          `Provider ${provider} requires an API key in BrowserPaw settings or ${envVar}.`,
+          'MISSING_API_KEY',
           provider,
-          ok: true,
-          resultCount: hits.length,
-          keyProfileId: candidate.id,
-          ...(options.note ? { note: options.note } : {}),
-          durationMs: Math.max(0, now() - startedAt),
-        },
-      };
-    } catch (error) {
-      const rawError =
-        error instanceof SearchCoreProviderError
-          ? error
-          : new SearchCoreProviderError(
-              error instanceof Error ? error.message : String(error),
-              options.signal.aborted ? 'ABORTED' : 'NETWORK_ERROR',
-              provider,
-              undefined,
-              candidate.id,
-            );
-      const safeError = new SearchCoreProviderError(
-        redactSearchSecrets(rawError.message, selection.allSecrets),
-        rawError.code,
-        provider,
-        rawError.retryAfterMs,
-        candidate.id,
+        ),
       );
-      lastError = safeError;
-      recordApiKeyFailure({
-        keyId: candidate.id,
-        code: safeError.code,
-        retryAfterMs: safeError.retryAfterMs,
-        homeDir: options.homeDir,
-        nowMs: now(),
-      });
-      if (!ROTATABLE_KEY_ERROR_CODES.has(safeError.code)) {
+    }
+    const candidate = selection?.candidates[0];
+    if (candidate) {
+      excludeIds.add(candidate.id);
+      if (secrets.includes(candidate.secret)) continue;
+      secrets.push(candidate.secret);
+    }
+    for (;;) {
+      const remaining = options.timeoutMs - elapsed();
+      if (signal.aborted || remaining <= 0) return interrupted();
+      if (lastError && remaining < 250) return failure(lastError);
+      keyProfileId = candidate?.id;
+      attempts++;
+      try {
+        const hits = await adapter.search({
+          effectiveQuery: options.effectiveQuery,
+          site: options.site,
+          limit: options.limit,
+          time: options.time,
+          lang: options.lang,
+          timeoutMs: remaining,
+          noThrottle: options.noThrottle,
+          signal,
+          apiKey: candidate?.secret,
+          keyProfileId,
+          secretsToRedact: secrets,
+          deps: options.deps,
+          now,
+        });
+        if (signal.aborted) return interrupted();
+        if (candidate) recordApiKeySuccess({ keyId: candidate.id, homeDir, nowMs: now() });
+        if (!hits.length)
+          return failure(
+            new SearchCoreProviderError(`${provider} returned no results.`, 'NO_RESULTS', provider),
+          );
+        return {
+          hits: hits.map((hit, index) => ({
+            ...hit,
+            rankInSource: hit.rankInSource ?? index + 1,
+            ...(keyProfileId ? { keyProfileId } : {}),
+          })),
+          attempt: { ...metadata(), ok: true, resultCount: hits.length },
+        };
+      } catch (error) {
+        if (signal.aborted) return interrupted();
+        const detail = error instanceof SearchCoreProviderError ? error : undefined;
+        lastError = new SearchCoreProviderError(
+          redactSearchSecrets(error instanceof Error ? error.message : String(error), secrets),
+          detail?.code ?? 'NETWORK_ERROR',
+          provider,
+          detail?.retryAfterMs,
+          keyProfileId,
+          detail?.retryScope,
+          detail?.httpStatus,
+        );
+        if (
+          detail?.retryScope === 'transport' &&
+          !transportRetried &&
+          options.timeoutMs - elapsed() >= 600
+        ) {
+          transportRetried = true;
+          await delay(150, undefined, { signal }).catch(() => undefined);
+          continue;
+        }
+        if (!candidate || detail?.retryScope !== 'key') return failure(lastError);
+        const failed = {
+          code: lastError.code,
+          retryAfterMs: lastError.retryAfterMs,
+          homeDir,
+          nowMs: now(),
+        };
+        if (candidate.storage === 'os_credential_store')
+          recordApiKeyFailure({ ...failed, keyId: candidate.id });
+        if (candidate.secret === env[PROVIDER_ENV_VARS[candidate.provider]]?.trim()) {
+          recordApiKeyFailure({
+            ...failed,
+            keyId: `env:${candidate.provider}`,
+            envIdentity: envProfileIdentity(candidate.provider, env, homeDir),
+          });
+        }
         break;
       }
     }
   }
-
-  const finalError =
-    lastError ??
-    new SearchCoreProviderError(`Provider ${provider} failed.`, 'NETWORK_ERROR', provider);
-  return {
-    hits: [],
-    error: finalError,
-    attempt: {
-      sourceKind,
-      provider,
-      ok: false,
-      code: finalError.code,
-      reason: redactSearchSecrets(finalError.message, allSecrets),
-      ...(finalError.retryAfterMs ? { retryAfterMs: finalError.retryAfterMs } : {}),
-      ...(lastKeyId ? { keyProfileId: lastKeyId } : {}),
-      ...(options.note ? { note: options.note } : {}),
-      durationMs: Math.max(0, now() - startedAt),
-    },
-  };
+  return lastError ? failure(lastError) : interrupted();
 }

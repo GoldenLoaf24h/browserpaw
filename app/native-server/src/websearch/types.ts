@@ -71,6 +71,7 @@ export interface WebsearchResult {
   selectedPath?: SearchCoreResponse['selectedPath'];
   provider?: WebsearchProviderName | string;
   providersUsed?: string[];
+  skippedSources?: SearchCoreResponse['skippedSources'];
   pluginCapabilityUsed?: SearchCoreResponse['pluginCapabilityUsed'];
   attemptedSources?: SearchCoreSourceAttempt[];
   attemptedProviders: WebsearchProviderAttempt[];
@@ -87,6 +88,7 @@ export interface WebsearchResult {
   aborted?: boolean;
   timedOut?: boolean;
   cached?: boolean;
+  staleAgeMs?: number;
   dedupedCount?: number;
 }
 

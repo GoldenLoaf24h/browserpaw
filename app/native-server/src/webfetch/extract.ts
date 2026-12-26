@@ -57,7 +57,7 @@ const REMOVED_SELECTORS = [
 type ParseHTML = typeof import('linkedom').parseHTML;
 let parseHTMLImpl: ParseHTML | undefined;
 
-function parseHTML(html: string): ReturnType<ParseHTML> {
+export function parseHTML(html: string): ReturnType<ParseHTML> {
   parseHTMLImpl ??= (require('linkedom') as typeof import('linkedom')).parseHTML;
   return parseHTMLImpl(html);
 }
@@ -100,6 +100,18 @@ function cleanDocument(document: Document): void {
   }
 }
 
+export function resolveDocumentBase(document: Document, url: string): string {
+  const href = document.querySelector('base[href]')?.getAttribute('href');
+  if (!href) return url;
+  const resolved = URL.parse(href, url);
+  return resolved &&
+    ['http:', 'https:'].includes(resolved.protocol) &&
+    !resolved.username &&
+    !resolved.password
+    ? resolved.href
+    : url;
+}
+
 function parseDocument(html: string, url: string): Document {
   const parsed = parseHTML(html);
   const document = parsed.document as Document & {
@@ -111,6 +123,26 @@ function parseDocument(html: string, url: string): Document {
     document.URL = url;
   } catch {
     // linkedom documents are best-effort; Readability also handles a missing base URI.
+  }
+  const base = resolveDocumentBase(document, url);
+  for (const element of Array.from(document.querySelectorAll('a[href], img[src], img[data-src]'))) {
+    const attribute = element.localName === 'a' ? 'href' : 'src';
+    const source = element.getAttribute(attribute)?.trim();
+    const raw =
+      attribute === 'src' && (!source || source.startsWith('data:'))
+        ? element.getAttribute('data-src')?.trim()
+        : source;
+    element.removeAttribute('data-src');
+    element.removeAttribute(attribute);
+    if (!raw) continue;
+    try {
+      const target = new URL(raw, base);
+      if (['https:', 'http:'].includes(target.protocol) && !target.username && !target.password) {
+        element.setAttribute(attribute, target.href);
+      }
+    } catch {
+      continue;
+    }
   }
   return document;
 }

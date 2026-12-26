@@ -106,11 +106,22 @@ export async function dispatchWebfetch(
   const target = command.operands.join(' ').trim();
   const allowPlugin = command.options['no-plugin'] === true ? false : undefined;
   const allowSearch = command.options['allow-search'] === true ? true : undefined;
+  const crawl =
+    command.options.crawl === undefined
+      ? undefined
+      : integer(command.options.crawl, 'Crawl pages', 1, 8);
+  const depth =
+    command.options.depth === undefined
+      ? undefined
+      : integer(command.options.depth, 'Crawl depth', 0, 3);
+  if (depth !== undefined && crawl === undefined)
+    throw new CommandError('--depth requires --crawl N.');
   let result;
   try {
     result = await runWebfetchCapability(
       {
         ...(target ? { url: target } : {}),
+        ...(crawl !== undefined ? { crawl, depth } : {}),
         format,
         ...(intent === undefined ? {} : { intent }),
         ...(site === undefined ? {} : { site }),
@@ -121,6 +132,7 @@ export async function dispatchWebfetch(
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
         ...(headers === undefined ? {} : { headers }),
         raw: command.options.raw === true,
+        ...(command.options['no-cache'] === true ? { noCache: true } : {}),
         noThrottle: command.options['no-throttle'] === true,
         noMemory: command.options['no-memory'] === true,
         ...(allowPlugin === undefined ? {} : { allowPlugin }),

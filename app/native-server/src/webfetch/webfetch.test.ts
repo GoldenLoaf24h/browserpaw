@@ -153,6 +153,36 @@ describe('webfetch security and transport', () => {
     }
   });
 
+  it('rejects credential-bearing URLs and redirect hops before dispatch without echoing userinfo', async () => {
+    const target = 'https://example:synthetic-password@public.example/path';
+    const fetchImpl = fetchMock(
+      async () => new Response(null, { status: 302, headers: { location: target } }),
+    );
+    const deps = { fetchImpl, lookupImpl: publicLookup };
+    await expect(fetchWebPage(target, {}, deps)).rejects.toMatchObject({
+      code: 'INVALID_URL',
+      message: 'URLs containing credentials are not allowed.',
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await expect(fetchWebPage('https://public.example/start', {}, deps)).rejects.toMatchObject({
+      code: 'INVALID_URL',
+      message: 'URLs containing credentials are not allowed.',
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves Markdown destinations against the response URL without retaining unsafe targets', () => {
+    const result = extractWebContent({
+      url: 'https://docs.example/guide/page',
+      contentType: 'text/html',
+      format: 'markdown',
+      html: `<html><body><article><p>${'Text for the article. '.repeat(25)}<a href="../audio">audio</a><img src="./pic.png" alt="pic"/><a href="javascript:void(0)">unsafe</a><a href="https://name:synthetic-password@docs.example/">ignored</a></p></article></body></html>`,
+    });
+    expect(result.content).toContain('https://docs.example/audio');
+    expect(result.content).toContain('https://docs.example/guide/pic.png');
+    expect(result.content).not.toMatch(/javascript:|synthetic-password/);
+  });
+
   it('rejects every redirect hop that targets a private address', async () => {
     const fetchImpl = fetchMock(
       async () =>
@@ -567,7 +597,7 @@ describe('webfetch security and transport', () => {
     });
   });
 
-  it('adds browser escalation for a client-rendered shell but keeps partial result data', async () => {
+  it('keeps metadata but never reports an empty client-rendered shell as a successful fetch', async () => {
     const html = [
       '<html><head><title>Client app</title></head><body>',
       '<div id="root"></div>',
@@ -590,7 +620,7 @@ describe('webfetch security and transport', () => {
       new AbortController().signal,
       deps,
     );
-    expect(result.ok).toBe(true);
+    expect(result.ok).toBe(false);
     expect(result.title === 'Client app' || result.title === undefined).toBe(true);
     expect(result.escalation).toMatchObject({
       code: 'BROWSER_FALLBACK',
@@ -645,6 +675,18 @@ describe('Tier-3 anti-bot detection', () => {
         contentType: 'text/html; charset=utf-8',
       }),
     ).toMatchObject({ isJsShell: true });
+  });
+
+  it('flags sparse hydrated output even when it exceeds the generic shell threshold', () => {
+    const html = `<html><body><main>Overview</main><script>self.__next_f.push("${'x'.repeat(110000)}")</script></body></html>`;
+    expect(
+      detectJsShellEscalation({ html, extractedTextLength: 804, contentType: 'text/html' })
+        .isJsShell,
+    ).toBe(true);
+    expect(
+      detectJsShellEscalation({ html, extractedTextLength: 5400, contentType: 'text/html' })
+        .isJsShell,
+    ).toBe(false);
   });
 
   it('does not flag legitimate short static HTML', () => {
@@ -938,6 +980,42 @@ describe('webfetch dispatch integration', () => {
         new AbortController().signal,
       ),
     ).rejects.toThrow('Timeout must be an integer from 1 to 60000.');
+  });
+
+  it('recovers an interrupted public read once but never replays custom headers', async () => {
+    const reset = Object.assign(new Error('reset before response'), { code: 'ECONNRESET' });
+    const fetchImpl = jest
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(reset)
+      .mockResolvedValueOnce(new Response('recovered'))
+      .mockRejectedValueOnce(reset);
+    const url = 'https://public.example/read';
+    const deps = { fetchImpl, lookupImpl: publicLookup };
+    const signal = new AbortController().signal;
+    expect(await webfetchModule.runWebfetch({ url }, signal, deps)).toMatchObject({
+      ok: true,
+      retries: 1,
+      content: 'recovered',
+    });
+    await expect(
+      webfetchModule.runWebfetch({ url, headers: { 'X-Test': 'yes' } }, signal, deps),
+    ).rejects.toMatchObject({ code: 'FETCH_FAILED' });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it('bounds DNS resolution by the same deadline as the transport', async () => {
+    const fetchImpl = jest.fn<typeof fetch>();
+    await expect(
+      fetchWebPage(
+        'https://public.example/page',
+        { timeoutMs: 40 },
+        {
+          fetchImpl,
+          lookupImpl: () => new Promise(() => undefined),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('reports TIMEOUT when a streaming body hangs past timeoutMs', async () => {

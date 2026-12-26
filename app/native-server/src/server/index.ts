@@ -14,12 +14,12 @@ import {
   summarizeNegotiation,
   CURRENT_VERSION,
   TOOL_NAMES,
-  isSearchCoreProviderName,
   type ParsedCommand,
   type ManagementRequestPayload,
   type SearchCoreRequest,
 } from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
+import { parseSourceOptions } from '../search-core/request-options';
 import {
   batchCommands,
   CommandError,
@@ -98,7 +98,10 @@ function isAllowedApiOrigin(origin: string, port: number): boolean {
 function parseSearchRequestBody(body: Record<string, unknown>): SearchCoreRequest {
   const query = typeof body.query === 'string' ? body.query.trim() : '';
   if (!query) throw new CommandError('Search query is required.');
-  const request: SearchCoreRequest = { query };
+  const request: SearchCoreRequest = {
+    query,
+    ...parseSourceOptions(body, (message) => new CommandError(message)),
+  };
   if (
     body.intent === 'auto' ||
     body.intent === 'research' ||
@@ -117,7 +120,7 @@ function parseSearchRequestBody(body: Record<string, unknown>): SearchCoreReques
     body.time === 'year'
   ) {
     request.time = body.time;
-  }
+  } else if (body.time !== undefined) throw new CommandError('Unsupported search time range.');
   if (typeof body.limit === 'number' && Number.isFinite(body.limit)) request.limit = body.limit;
   if (typeof body.fetchCount === 'number' && Number.isFinite(body.fetchCount)) {
     request.fetchCount = body.fetchCount;
@@ -126,22 +129,7 @@ function parseSearchRequestBody(body: Record<string, unknown>): SearchCoreReques
     request.fetchChars = body.fetchChars;
   }
   if (body.format === 'markdown' || body.format === 'text') request.format = body.format;
-  if (
-    body.sourcePolicy === 'auto' ||
-    body.sourcePolicy === 'keyless_only' ||
-    body.sourcePolicy === 'api_only' ||
-    body.sourcePolicy === 'all_enabled' ||
-    body.sourcePolicy === 'plugin_only'
-  ) {
-    request.sourcePolicy = body.sourcePolicy;
-  }
-  if (body.provider === 'auto' || isSearchCoreProviderName(body.provider)) {
-    request.provider = body.provider;
-  }
-  if (Array.isArray(body.providers)) {
-    const providers = body.providers.filter(isSearchCoreProviderName);
-    if (providers.length) request.providers = providers;
-  }
+  if (body.noCache === true) request.noCache = true;
   if (typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)) {
     request.timeoutMs = body.timeoutMs;
   }
@@ -172,6 +160,7 @@ function parseWebfetchRequestBody(body: Record<string, unknown>): WebfetchCapabi
     throw new CommandError('Webfetch url, input, or pluginId is required.');
   }
   const request: WebfetchCapabilityRequest = {
+    ...parseSourceOptions(body, (message) => new CommandError(message)),
     ...(url ? { url } : {}),
     ...(input ? { input } : {}),
     ...(pluginId ? { pluginId } : {}),
@@ -194,6 +183,21 @@ function parseWebfetchRequestBody(body: Record<string, unknown>): WebfetchCapabi
     request.timeoutMs = body.timeoutMs;
   }
   if (typeof body.limit === 'number' && Number.isFinite(body.limit)) request.limit = body.limit;
+  if (body.crawl !== undefined || body.depth !== undefined) {
+    if (
+      typeof body.crawl !== 'number' ||
+      (body.depth !== undefined && typeof body.depth !== 'number') ||
+      body.headers ||
+      body.format === 'html'
+    ) {
+      throw new CommandError(
+        'Crawl requires numeric page/depth limits and no headers or HTML mode.',
+      );
+    }
+    request.crawl = body.crawl;
+    if (typeof body.depth === 'number') request.depth = body.depth;
+  }
+  if (body.noCache === true) request.noCache = true;
   if (typeof body.raw === 'boolean') request.raw = body.raw;
   if (typeof body.noThrottle === 'boolean') request.noThrottle = body.noThrottle;
   if (typeof body.noMemory === 'boolean') request.noMemory = body.noMemory;
@@ -205,19 +209,6 @@ function parseWebfetchRequestBody(body: Record<string, unknown>): WebfetchCapabi
     !Array.isArray(body.pluginInputs)
   ) {
     request.pluginInputs = body.pluginInputs as Record<string, unknown>;
-  }
-  if (Array.isArray(body.providers)) {
-    const providers = body.providers.filter(isSearchCoreProviderName);
-    if (providers.length) request.providers = providers;
-  }
-  if (
-    body.sourcePolicy === 'auto' ||
-    body.sourcePolicy === 'keyless_only' ||
-    body.sourcePolicy === 'api_only' ||
-    body.sourcePolicy === 'all_enabled' ||
-    body.sourcePolicy === 'plugin_only'
-  ) {
-    request.sourcePolicy = body.sourcePolicy;
   }
   if (
     body.browserEscalationPolicy === 'auto' ||

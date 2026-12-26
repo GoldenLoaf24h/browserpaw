@@ -87,7 +87,7 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
     });
 
     const result = await runSearchCore(
-      { query: 'rotation test', provider: 'exa', noThrottle: true },
+      { query: 'rotation test', provider: 'exa', timeoutMs: 1_500 },
       new AbortController().signal,
       {
         fetchImpl,
@@ -101,12 +101,72 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
 
     expect(result.ok).toBe(true);
     expect(usedKeys).toEqual(['exa-key-primary-aaaa', 'exa-key-backup-bbbb']);
+    expect(result.attemptedSources[0].retries).toBe(1);
     expect(result.results[0].sources[0].keyProfileId).toBe(key2.id);
 
     const view = getSearchCoreConfigView({ homeDir: tempHome, env: {}, nowMs: nowMs + 200 });
     const exaView = view.providers.find((p) => p.provider === 'exa')!;
     expect(exaView.keys.find((k) => k.id === key1.id)?.health).toBe('cooldown');
     expect(exaView.keys.find((k) => k.id === key2.id)?.health).toBe('healthy');
+  });
+
+  it('retries a transient connection reset once without rotating keys or following API redirects', async () => {
+    const env = { EXA_API_KEY: 'first-env-profile' };
+    const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual');
+      if (fetchImpl.mock.calls.length === 1)
+        throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNRESET' } });
+      return new Response(
+        JSON.stringify({ results: [{ title: 'Recovered', url: 'https://docs.example.org/ok' }] }),
+      );
+    });
+    const deps = { homeDir: tempHome, env, fetchImpl: fetchMock(fetchImpl) };
+    const run = () =>
+      runSearchCore(
+        { query: 'transport', provider: 'exa', noThrottle: true },
+        new AbortController().signal,
+        deps,
+      );
+    const result = await run();
+    expect(result.attemptedSources[0]).toMatchObject({ ok: true, retries: 1 });
+    fetchImpl.mockRejectedValueOnce(
+      Object.assign(new Error('TLS failed'), { cause: { code: 'CERT_HAS_EXPIRED' } }),
+    );
+    const cert = await run();
+    expect(cert.error).toContain('CERT_HAS_EXPIRED');
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    fetchImpl.mockResolvedValueOnce(
+      new Response(null, { status: 307, headers: { location: 'https://other.example.org/' } }),
+    );
+    expect((await run()).code).toBe('HTTP_ERROR');
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+  });
+
+  it('cools the environment key only for that credential and restores health after expiry', async () => {
+    const env = { EXA_API_KEY: 'test-limited-key' };
+    let clock = Date.now();
+    const fetchImpl = jest.fn(
+      async () => new Response(null, { status: 429, headers: { 'retry-after': '55' } }),
+    );
+    const run = () =>
+      runSearchCore(
+        { query: 'rate', provider: 'exa', noThrottle: true },
+        new AbortController().signal,
+        { homeDir: tempHome, env, fetchImpl, now: () => clock },
+      );
+    const health = () =>
+      getSearchCoreConfigView({ homeDir: tempHome, env, nowMs: clock }).providers.find(
+        (item) => item.provider === 'exa',
+      )!.keys[0].health;
+    expect((await run()).code).toBe('RATE_LIMITED');
+    expect((await run()).code).toBe('KEY_COOLDOWN');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(health()).toBe('cooldown');
+    clock += 55_001;
+    expect(health()).toBe('healthy');
+    expect((await run()).code).toBe('RATE_LIMITED');
+    env.EXA_API_KEY = 'test-new-key';
+    expect(health()).toBe('healthy');
   });
 
   it('FX-07: never leaks secrets into config JSON, config views, errors, or backups', async () => {

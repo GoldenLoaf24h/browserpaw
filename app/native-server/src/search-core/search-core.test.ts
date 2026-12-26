@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FetchDeps } from '../webfetch/fetch';
+import { resetThrottleRegistry } from '../webfetch/throttle-registry';
 import {
   InMemoryCredentialVault,
   addApiKeyProfile,
@@ -12,7 +13,20 @@ import {
   runSearchCore,
   updateSearchCoreSettings,
 } from './index';
+import { canonicalizeSearchUrl } from './dedupe';
+import { normalizePublicationDate } from './constraints';
+import { tokenizeSearchQuery } from './rank-fusion';
+import { parseBingHtml } from './sources/bing';
+import { parseDuckDuckGoHtml } from './sources/duckduckgo';
 import type { RawSourceHit } from './types';
+
+jest.mock('linkedom', () => {
+  const { createRequire } = require('node:module');
+  const { JSDOM } = createRequire(
+    require('node:path').resolve(__dirname, '../../../chrome-extension/package.json'),
+  )('jsdom');
+  return { parseHTML: (html: string) => ({ document: new JSDOM(html).window.document }) };
+});
 
 const publicLookup: NonNullable<FetchDeps['lookupImpl']> = async () => [
   { address: '93.184.216.34', family: 4 },
@@ -59,11 +73,394 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
 
   beforeEach(() => {
     resetSearchCoreStateForTests();
+    resetThrottleRegistry();
     tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-search-core-'));
   });
 
   afterEach(() => {
     fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  it('enforces domain and publication windows before fusion and forwards structured site constraints', async () => {
+    const payloads: Record<string, unknown>[] = [];
+    const now = Date.parse('2026-12-23T12:00:00Z');
+    const fetchImpl = fetchMock(async (url, init) => {
+      if (url.includes('bing.com')) {
+        return makeResponse(
+          bingRss([
+            {
+              title: 'Other',
+              url: 'https://x.com.example.org/post',
+              snippet: 'Astra',
+              pubDate: '2 hours ago',
+            },
+            { title: 'Old', url: 'https://x.com/old', snippet: 'Astra', pubDate: '2 days ago' },
+            { title: 'Missing date', url: 'https://x.com/none', snippet: 'Astra' },
+            {
+              title: 'Unknown date',
+              url: 'https://x.com/bad',
+              snippet: 'Astra',
+              pubDate: 'yesterday-ish',
+            },
+          ]),
+        );
+      }
+      payloads.push(JSON.parse(String(init?.body)));
+      if (url.includes('tavily.com')) {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer test-key-only');
+        expect(String(init?.body)).not.toContain('test-key-only');
+      }
+      return Response.json({
+        results: [
+          {
+            title: 'GPT-6.3 Astra',
+            url: 'https://mobile.x.com/valid',
+            text: 'Astra',
+            content: 'Astra',
+            publishedDate: '2026-12-23T08:00:00Z',
+            published_date: '2026-12-23T08:00:00Z',
+          },
+        ],
+      });
+    });
+    const result = await runSearchCore(
+      {
+        query: 'gpt6.3 Astra',
+        site: 'X.COM',
+        limit: 5,
+        time: 'day',
+        providers: ['bing', 'exa', 'tavily'],
+        noThrottle: true,
+      },
+      new AbortController().signal,
+      {
+        homeDir: tempHome,
+        fetchImpl,
+        lookupImpl: publicLookup,
+        now: () => now,
+        env: { EXA_API_KEY: 'test-key-only', TAVILY_API_KEY: 'test-key-only' },
+      },
+    );
+    expect(payloads).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          includeDomains: ['x.com'],
+          numResults: 10,
+          query: 'gpt6.3 Astra',
+        }),
+        expect.objectContaining({ include_domains: ['x.com'], max_results: 10, time_range: 'day' }),
+      ]),
+    );
+    expect(result.provider).toBe('multi');
+    expect(result.providersUsed).toEqual(['exa', 'tavily']);
+    expect(result.results).toHaveLength(1);
+    expect(result.results[0]).toMatchObject({
+      relevanceScore: 1,
+      domain: 'mobile.x.com',
+      publishedAt: '2026-12-23T08:00:00.000Z',
+    });
+    expect(result.citations[0].sources).toHaveLength(2);
+    expect(result.attemptedSources[0]).toMatchObject({ code: 'NO_RESULTS', resultCount: 0 });
+  });
+
+  it('reuses partial searches briefly while preserving source diagnostics, then tries again', async () => {
+    let clock = Date.now();
+    let calls = 0;
+    const deps = {
+      homeDir: tempHome,
+      env: {},
+      lookupImpl: publicLookup,
+      enableRuntimeCache: true,
+      now: () => clock,
+      fetchImpl: fetchMock(async (url) => {
+        calls++;
+        return url.includes('bing.com')
+          ? makeResponse(
+              bingRss([{ title: 'Astra', url: 'https://example.org/doc', snippet: 'Astra' }]),
+            )
+          : makeResponse('challenge', 202);
+      }),
+    };
+    const run = () =>
+      runSearchCore(
+        { query: 'gpt6.3 Astra', noThrottle: true },
+        new AbortController().signal,
+        deps,
+      );
+    const first = await run();
+    expect(first).toMatchObject({ ok: true, partial: true, cached: false });
+    expect(first.skippedSources).toContainEqual({ provider: 'exa', code: 'MISSING_API_KEY' });
+    expect(await run()).toMatchObject({ partial: true, cached: true });
+    expect(calls).toBe(4);
+    clock += 15_001;
+    expect((await run()).cached).toBe(false);
+    expect(calls).toBe(8);
+  });
+
+  it('recovers a scoped query when RSS ignores site and the other primary is challenged', async () => {
+    const seen: string[] = [];
+    const fetchImpl = fetchMock(async (url) => {
+      const address = new URL(url);
+      seen.push(address.hostname);
+      if (url.includes('bing.com'))
+        return makeResponse(
+          bingRss([{ title: 'Unrelated', url: 'https://other.example/', snippet: '' }]),
+        );
+      if (url.includes('duckduckgo.com')) return makeResponse('challenge', 202);
+      if (url.includes('yahoo.co.jp')) {
+        expect(address.searchParams.get('p')).toContain('site:example.org');
+        return makeResponse(`<div class="Algo"><a class="sw-Card__titleInner" href="https://example.org/guide?utm_source=a"><h3>Introducing SDK‑3.2</h3></a><div class="sw-Card__summary">2026/12/19 Guide</div></div>
+          <div class="Algo"><a href="https://example.org/guide"><h3>Same URL</h3></a></div>
+          <div class="Algo sponsored"><a href="https://example.org/ad"><h3>Ad</h3></a></div>`);
+      }
+      return makeResponse(`<div class="Layout--left"><section><h3><a href="https://example.org/guide">Introducing SDK 3.2</a></h3><div>Guide and samples</div></section>
+        <section><h3><a href="https://example.org/older">SDK 3.20</a></h3><div>Other version</div></section></div>`);
+    });
+    const deps = {
+      homeDir: tempHome,
+      env: { EXA_API_KEY: 'unused' },
+      lookupImpl: publicLookup,
+      fetchImpl,
+    };
+    const query = 'SDK3.2 site:example.org';
+    const run = (site?: string) =>
+      runSearchCore(
+        { query, site, sourcePolicy: 'keyless_only' },
+        new AbortController().signal,
+        deps,
+      );
+    const result = await run();
+    expect(result.providersUsed).toEqual(['yahoo_jp', 'seznam']);
+    expect(result.results.map((hit) => hit.url)).toEqual([
+      'https://example.org/guide',
+      'https://example.org/older',
+    ]);
+    expect(result.results[0].sources).toHaveLength(2);
+    expect(result.results[1].relevanceScore).toBe(0);
+    expect((await run('other.example')).code).toBe('INVALID_INPUT');
+    expect(seen).toHaveLength(4);
+    expect(
+      (
+        await runSearchCore(
+          { query, sourcePolicy: 'api_only', provider: 'bing' },
+          new AbortController().signal,
+          deps,
+        )
+      ).code,
+    ).toBe('INVALID_INPUT');
+    expect(seen).toHaveLength(4);
+  });
+
+  it('bounds slow adaptive sources after two usable providers without cancelling the whole search', async () => {
+    const transport = fetchMock(async (url, init) => {
+      if (url.includes('bing.com'))
+        return makeResponse(
+          bingRss([{ title: 'Docs', url: 'https://example.org/guide', snippet: 'docs' }]),
+        );
+      if (url.includes('duckduckgo.com'))
+        return makeResponse(
+          ddgHtml([{ title: 'Guide', url: 'https://example.org/guide', snippet: 'guide' }]),
+        );
+      return new Promise<Response>((_resolve, reject) => {
+        const stop = () => reject(new Error('aborted'));
+        if (init?.signal?.aborted) stop();
+        else init?.signal?.addEventListener('abort', stop, { once: true });
+      });
+    });
+    const result = await runSearchCore(
+      {
+        query: 'guide',
+        site: 'example.org',
+        sourcePolicy: 'keyless_only',
+        limit: 1,
+        noThrottle: true,
+      },
+      new AbortController().signal,
+      { homeDir: tempHome, env: {}, lookupImpl: publicLookup, fetchImpl: transport },
+    );
+    expect(result).toMatchObject({ ok: true, partial: true, timedOut: false, aborted: false });
+    expect(result.providersUsed).toEqual(['bing', 'duckduckgo']);
+    expect(result.attemptedSources.filter((entry) => entry.code === 'ENOUGH_RESULTS')).toHaveLength(
+      2,
+    );
+  });
+
+  it('does not escalate an entirely unconfigured provider list to a browser', async () => {
+    const result = await runSearchCore(
+      { query: 'docs', providers: ['brave', 'tavily', 'serper'] },
+      new AbortController().signal,
+      { homeDir: tempHome, env: {} },
+    );
+    expect(result.code).toBe('MISSING_API_KEY');
+    expect(result.escalation).toBeUndefined();
+  });
+
+  it('distinguishes malformed API data from empty results and discards echoed credentials', async () => {
+    const secret = 'fixture-echo-value';
+    const run = (body: unknown) =>
+      runSearchCore(
+        { query: 'docs', provider: 'exa', noThrottle: true },
+        new AbortController().signal,
+        {
+          homeDir: tempHome,
+          env: { EXA_API_KEY: secret },
+          lookupImpl: publicLookup,
+          fetchImpl: fetchMock(async () => makeResponse(JSON.stringify(body))),
+        },
+      );
+    expect((await run({ unexpected: [] })).code).toBe('PARSE_ERROR');
+    expect((await run({ results: [] })).code).toBe('NO_RESULTS');
+    const result = await run({
+      results: [
+        null,
+        { title: 'echo', url: `https://example.org/?key=${secret}` },
+        { title: 'Docs', url: 'https://docs.example.org/' },
+      ],
+    });
+    expect(result.ok).toBe(true);
+    expect(result.results).toHaveLength(1);
+    expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
+  it('labels stale successes only on transient failures and honors noCache and scope', async () => {
+    let clock = Date.now();
+    let calls = 0;
+    const deps = {
+      homeDir: tempHome,
+      env: {},
+      lookupImpl: publicLookup,
+      enableRuntimeCache: true,
+      now: () => clock,
+      fetchImpl: fetchMock(async () =>
+        ++calls === 1
+          ? makeResponse(
+              bingRss([{ title: 'Docs', url: 'https://docs.example.org/', snippet: 'docs' }]),
+            )
+          : makeResponse('', calls === 4 ? 400 : 502),
+      ),
+    };
+    const run = (noCache = false, site?: string) =>
+      runSearchCore(
+        { query: 'docs', provider: 'bing', noCache, site },
+        new AbortController().signal,
+        deps,
+      );
+    expect((await run()).ok).toBe(true);
+    expect((await run(true)).ok).toBe(false);
+    expect((await run()).cached).toBe(true);
+    clock += 120_001;
+    expect(await run()).toMatchObject({
+      cached: true,
+      partial: true,
+      staleAgeMs: 120_001,
+      attemptedSources: [{ code: 'HTTP_ERROR', httpStatus: 502 }],
+    });
+    expect(await run()).toMatchObject({
+      ok: false,
+      cached: false,
+      attemptedSources: [{ httpStatus: 400 }],
+    });
+    expect((await run(false, 'example.org')).ok).toBe(false);
+    clock += 180_000;
+    expect((await run()).ok).toBe(false);
+  });
+
+  it('recovers scoped results only if a previously contributing source is down, not newly empty', async () => {
+    let clock = Date.now();
+    let mode = 'ok';
+    const deps = {
+      homeDir: tempHome,
+      env: {},
+      lookupImpl: publicLookup,
+      enableRuntimeCache: true,
+      now: () => clock,
+      fetchImpl: fetchMock(async (url) => {
+        if (url.includes('bing.com'))
+          return makeResponse(
+            bingRss([{ title: 'Other', url: 'https://other.example/', snippet: 'offsite' }]),
+          );
+        if (mode === 'offline') return makeResponse('', 503);
+        if (mode === 'empty') return makeResponse('No results found');
+        return makeResponse(
+          '<div class="Algo"><a href="https://example.org/guide"><h3>Docs</h3></a></div>',
+        );
+      }),
+    };
+    const run = () =>
+      runSearchCore(
+        { query: 'docs', site: 'example.org', providers: ['bing', 'yahoo_jp'], noThrottle: true },
+        new AbortController().signal,
+        deps,
+      );
+    expect(await run()).toMatchObject({ ok: true, providersUsed: ['yahoo_jp'] });
+    clock += 16_000;
+    mode = 'offline';
+    expect(await run()).toMatchObject({
+      ok: true,
+      cached: true,
+      partial: true,
+      staleAgeMs: 16_000,
+    });
+    mode = 'empty';
+    expect(await run()).toMatchObject({ ok: false, cached: false });
+  });
+
+  it('backfills empty content and rejects redirects outside a scoped search before transport', async () => {
+    const visits: string[] = [];
+    const fetchImpl = fetchMock(async (url) => {
+      if (url.includes('bing.com'))
+        return makeResponse(
+          bingRss(
+            ['one', 'two', 'three', 'four'].map((item) => ({
+              title: item,
+              url: `https://${item}.example.org/page`,
+              snippet: item,
+            })),
+          ),
+        );
+      visits.push(url);
+      if (url.includes('one.'))
+        return makeResponse('', 302, { location: 'https://other.example/doc' });
+      if (url.includes('two.')) return makeResponse('  ', 200, { 'content-type': 'text/plain' });
+      return makeResponse('Read the docs', 200, { 'content-type': 'text/plain' });
+    });
+    const result = await runSearchCore(
+      { query: 'docs', provider: 'bing', site: 'example.org', fetchCount: 2 },
+      new AbortController().signal,
+      { fetchImpl, lookupImpl: publicLookup, env: {}, homeDir: tempHome, siteMemory: false },
+    );
+    expect(result).toMatchObject({ ok: true, partial: true, fetchFailures: 2, fetchedCount: 2 });
+    expect(result.citations.filter((item) => item.fetched)).toHaveLength(2);
+    expect(result.results[0].extractionStatus).toBe('blocked');
+    expect(visits).not.toContain('https://other.example/doc');
+  });
+
+  it('rejects invalid input before dispatch and sends browser fallbacks to the intended site or engine', async () => {
+    const fetchImpl = jest.fn(async () => new Response('challenge', { status: 202 }));
+    const deps = { homeDir: tempHome, env: {}, lookupImpl: publicLookup, fetchImpl };
+    const signal = new AbortController().signal;
+    expect((await runSearchCore({ query: 'q'.repeat(513) }, signal, deps)).code).toBe(
+      'INVALID_QUERY',
+    );
+    expect((await runSearchCore({ query: 'query', site: 'x.com/other' }, signal, deps)).code).toBe(
+      'INVALID_INPUT',
+    );
+    expect((await runSearchCore({ query: 'query', fetchCount: 0.5 }, signal, deps)).code).toBe(
+      'INVALID_INPUT',
+    );
+    expect(
+      (await runSearchCore({ query: 'query', provider: 'bing', providers: ['exa'] }, signal, deps))
+        .code,
+    ).toBe('INVALID_INPUT');
+    expect(fetchImpl).not.toHaveBeenCalled();
+    const request = { query: 'Astra', provider: 'duckduckgo' as const, noThrottle: true };
+    expect((await runSearchCore(request, signal, deps)).escalation?.suggestedCommand).toContain(
+      'https://duckduckgo.com/?q=Astra',
+    );
+    expect(
+      (await runSearchCore({ ...request, site: 'x.com' }, signal, deps)).escalation
+        ?.suggestedCommand,
+    ).toContain('https://x.com/search?q=Astra');
   });
 
   it('FX-01: aggregates two keyless sources concurrently, merges duplicates, and ranks deterministically', async () => {
@@ -273,6 +670,70 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
     expect(rankedA[0].canonicalUrl).toBe('https://kubernetes.io/docs/concepts/scheduling-eviction');
   });
 
+  it('prefers an exact project path and delays translated siblings until other pages are exhausted', () => {
+    const base = 'https://example.org';
+    const { candidates } = deduplicateAndMergeHits([
+      {
+        provider: 'bing',
+        rankInSource: 1,
+        title: 'Paw Docs Discussions',
+        url: base + '/paw/docs/forum',
+        snippet: 'Talk',
+      },
+      {
+        provider: 'seznam',
+        rankInSource: 1,
+        title: 'Paw Docs Discussions',
+        url: base + '/paw/docs/forum',
+        snippet: 'Talk',
+      },
+      {
+        provider: 'yahoo_jp',
+        rankInSource: 1,
+        title: 'Paw Docs ガイド',
+        url: base + '/ja-JP/paw/docs',
+        snippet: 'Guide',
+      },
+      {
+        provider: 'yahoo_jp',
+        rankInSource: 2,
+        title: 'Paw Docs 中文版',
+        url: base + '/zh-Hans-CN/paw/docs',
+        snippet: 'Guide',
+      },
+      {
+        provider: 'duckduckgo',
+        rankInSource: 4,
+        title: 'Paw Docs',
+        url: base + '/paw/docs',
+        snippet: 'Guide',
+      },
+      {
+        provider: 'bing',
+        rankInSource: 5,
+        title: 'Paw samples',
+        url: base + '/samples',
+        snippet: 'Example',
+      },
+    ]);
+    const rank = (lang?: string) =>
+      fuseAndRankCandidates(candidates, {
+        query: 'Docs Paw',
+        lang,
+        limit: 3,
+        explicitSite: 'example.org',
+        domainDiversityCap: 2,
+        nowMs: Date.now(),
+        providerWeight: () => 1,
+        providerHealthFactor: () => 1,
+      }).map((item) => item.url);
+    expect(rank()).toEqual([base + '/paw/docs', base + '/paw/docs/forum', base + '/samples']);
+    expect(rank('ja-JP')).toContain(base + '/ja-JP/paw/docs');
+    expect(rank('ja-JP')).not.toContain(base + '/paw/docs');
+    expect(rank('zh-CN')).toContain(base + '/zh-Hans-CN/paw/docs');
+    expect(rank('zh-Hans')).not.toContain(base + '/paw/docs');
+  });
+
   it('FX-05: returns truthful partial=true when one source returns malformed JSON/HTML and another succeeds', async () => {
     const fetchImpl = fetchMock(async (url) => {
       if (url.includes('bing.com')) {
@@ -365,5 +826,135 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
       { fetchImpl, lookupImpl: publicLookup, env: {}, homeDir: tempHome },
     );
     expect(siteScoped.results.map((r) => r.domain)).toEqual(['same.example', 'same.example']);
+  });
+
+  it('tokenizes multilingual scripts, enforces short ASCII boundaries, and strips Chinese query fillers', () => {
+    expect(tokenizeSearchQuery('prohlížeč ブラウザ 브라우저')).toEqual(
+      expect.arrayContaining(['prohlížeč', 'ブラウザ', '브라우저']),
+    );
+    const zhTokens = tokenizeSearchQuery('请问浏览器的代理怎么配置呢');
+    expect(zhTokens).toEqual(expect.arrayContaining(['浏览器', '代理', '配置']));
+    expect(zhTokens).not.toContain('请问');
+
+    const { candidates } = deduplicateAndMergeHits([
+      {
+        provider: 'bing',
+        rankInSource: 1,
+        title: 'Google Cloud Build Guide',
+        url: 'https://cloud.example/build-guide',
+        snippet: 'Build cloud services quickly.',
+      },
+      {
+        provider: 'bing',
+        rankInSource: 2,
+        title: 'Go UI Toolkit Documentation',
+        url: 'https://goui.example/docs',
+        snippet: 'Official Go UI framework.',
+      },
+    ]);
+    const ranked = fuseAndRankCandidates(candidates, {
+      query: 'go ui',
+      limit: 2,
+      domainDiversityCap: 2,
+      nowMs: Date.now(),
+      providerWeight: () => 1,
+      providerHealthFactor: () => 1,
+    });
+    expect(ranked[0].url).toBe('https://goui.example/docs');
+    expect(
+      ranked.find((item) => item.url === 'https://cloud.example/build-guide')?.relevanceScore,
+    ).toBe(0);
+  });
+
+  it('produces arrival-order-identical near-duplicate merges and preserves functional ref params while stripping tracking', () => {
+    expect(
+      canonicalizeSearchUrl(
+        'https://github.com/org/repo/tree/docs?ref=main&vd_source=abc&spm_id_from=333&srsltid=xyz',
+      )?.url,
+    ).toBe('https://github.com/org/repo/tree/docs?ref=main');
+
+    const pair: RawSourceHit[] = [
+      {
+        provider: 'seznam',
+        rankInSource: 3,
+        title: 'BrowserPaw Native Search Architecture Overview',
+        url: 'http://docs.example.org/search/architecture?print=1',
+        snippet: 'Short summary.',
+        publishedAt: '2026-12-22T00:00:00.000Z',
+      },
+      {
+        provider: 'exa',
+        rankInSource: 1,
+        title: 'BrowserPaw Native Search Architecture Overview Guide',
+        url: 'https://docs.example.org/search/architecture',
+        snippet: 'Detailed architecture guide for multi-source search fusion and deduplication.',
+        publishedAt: '2026-12-21T00:00:00.000Z',
+      },
+    ];
+    const forward = deduplicateAndMergeHits(pair);
+    const reverse = deduplicateAndMergeHits([...pair].reverse());
+    expect(forward.candidates[0]).toMatchObject({
+      url: reverse.candidates[0].url,
+      canonicalUrl: reverse.candidates[0].canonicalUrl,
+      title: reverse.candidates[0].title,
+      snippet: reverse.candidates[0].snippet,
+      publishedAt: reverse.candidates[0].publishedAt,
+    });
+    expect(forward.candidates[0].canonicalUrl).toBe('https://docs.example.org/search/architecture');
+  });
+
+  it('filters DuckDuckGo sponsored ads, falls back from empty Bing RSS to Bing HTML, and normalizes CJK/skewed dates', async () => {
+    const ddgParsed = parseDuckDuckGoHtml(`
+      <div class="result results_links result--ad">
+        <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=ad.example&uddg=https%3A%2F%2Fad.example%2F">Sponsored Ad</a>
+        <a class="result__snippet">Buy now</a>
+      </div>
+      <div class="result results_links">
+        <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Forganic.example%2Fguide">Organic Guide</a>
+        <a class="result__snippet">Real organic documentation</a>
+      </div>
+    `);
+    expect(ddgParsed.map((hit) => hit.url)).toEqual(['https://organic.example/guide']);
+
+    const targetB64 = Buffer.from('https://openai.com/index/astra/', 'utf8').toString('base64url');
+    const bingHtml = `
+      <ol id="b_results">
+        <li class="b_algo">
+          <h2><a href="https://www.bing.com/ck/a?!&&p=1&u=a1${targetB64}">OpenAI Astra Release</a></h2>
+          <div class="b_caption"><p><span class="news_dt">2026年12月23日</span> · Official release notes.</p></div>
+        </li>
+      </ol>
+    `;
+    expect(parseBingHtml(bingHtml)[0]).toMatchObject({
+      title: 'OpenAI Astra Release',
+      url: 'https://openai.com/index/astra/',
+      snippet: 'Official release notes.',
+    });
+
+    const fallbackRes = await runSearchCore(
+      { query: 'astra', provider: 'bing', site: 'openai.com', noThrottle: true },
+      new AbortController().signal,
+      {
+        homeDir: tempHome,
+        env: {},
+        lookupImpl: publicLookup,
+        fetchImpl: fetchMock(async (url) =>
+          url.includes('format=rss')
+            ? makeResponse(bingRss([]), 200, { 'content-type': 'application/rss+xml' })
+            : makeResponse(bingHtml, 200, { 'content-type': 'text/html' }),
+        ),
+      },
+    );
+    expect(fallbackRes.ok).toBe(true);
+    expect(fallbackRes.results[0]?.url).toBe('https://openai.com/index/astra');
+
+    const now = Date.parse('2026-12-24T08:00:00.000Z');
+    expect(normalizePublicationDate('2026年12月23日', now)).toBe('2026-12-23T00:00:00.000Z');
+    expect(normalizePublicationDate('昨天 14:30', now)).toBe('2026-12-23T08:00:00.000Z');
+    expect(normalizePublicationDate('an hour ago', now)).toBe('2026-12-24T07:00:00.000Z');
+    expect(normalizePublicationDate(new Date(now + 120_000).toISOString(), now)).toBe(
+      new Date(now).toISOString(),
+    );
+    expect(normalizePublicationDate(new Date(now + 600_000).toISOString(), now)).toBeUndefined();
   });
 });

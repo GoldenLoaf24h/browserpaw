@@ -1415,7 +1415,14 @@ function routePathSpecificity(route: WorkflowRoute, pathname: string): number | 
   if (target.length < template.length || (!hasTail && target.length !== template.length)) {
     return undefined;
   }
-  if (route.excludedFirstSegments?.includes(target[0].toLowerCase())) return undefined;
+  if (route.excludedFirstSegments) {
+    try {
+      if (route.excludedFirstSegments.includes(decodeURIComponent(target[0]).toLowerCase()))
+        return undefined;
+    } catch {
+      return undefined;
+    }
+  }
   let literalSegments = 0;
   for (const [index, segment] of template.entries()) {
     const parts = segment.split(/\{\{[a-zA-Z0-9_-]+\}\}/);
@@ -1438,7 +1445,7 @@ function routePathSpecificity(route: WorkflowRoute, pathname: string): number | 
 
 type RankedRoute = Pick<MatchedWorkflow, 'score' | 'urlMatch' | 'confidence'>;
 
-function bestUrlRoute(entry: LearnedWorkflowSummary, actual: URL) {
+function bestUrlRoute(entry: Pick<LearnedWorkflowSummary, 'routes'>, actual: URL) {
   let best: { rank: RankedRoute; route: WorkflowRoute } | undefined;
   const targetHost = actual.hostname.toLowerCase().replace(/\.$/, '');
   for (const route of entry.routes) {
@@ -1763,7 +1770,11 @@ function findUnavailableCapabilityForUrl(
   return undefined;
 }
 
-function captureRouteInputs(route: WorkflowRoute, actual: URL, entry: LearnedWorkflowSummary) {
+function captureRouteInputs(
+  route: WorkflowRoute,
+  actual: URL,
+  entry: Pick<LearnedWorkflowSummary, 'id' | 'inputs'>,
+) {
   const inputs: Record<string, string> = Object.create(null);
   const capture = (template: string, value: string) => {
     const match = /^(.*?)\{\{([a-zA-Z0-9_-]+)\}\}(.*?)$/.exec(template);
@@ -1798,6 +1809,32 @@ function captureRouteInputs(route: WorkflowRoute, actual: URL, entry: LearnedWor
     inputs.node = route.pathname.endsWith('latest.json') ? 'latest' : 'hot';
   }
   return inputs;
+}
+
+export function matchSkillUrl(
+  definition: {
+    id: string;
+    startUrl: string;
+    inputSchema: Record<string, unknown>;
+  },
+  actual: URL,
+) {
+  if (!/^https?:$/.test(actual.protocol) || actual.username || actual.password) return undefined;
+  const routes = isTrustedBundledReadOnlySkill(definition, true)
+    ? skillRoutes(definition, true)
+    : uniqueRoutes([routeFromUrlTemplate(definition.startUrl, true)]);
+  const best = bestUrlRoute({ routes }, actual);
+  if (!best) return undefined;
+  try {
+    const inputs = captureRouteInputs(best.route, actual, {
+      id: definition.id,
+      inputs: schemaToInputSpecs(definition.inputSchema),
+    });
+    if (inputs) return { inputs: { ...inputs }, score: best.rank.score };
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 export function resolvePluginRoute(

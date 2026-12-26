@@ -15,7 +15,7 @@ import {
 } from '../dist/index.mjs';
 
 test('search core provider registry excludes external searxng and classifies providers', () => {
-  assert.deepEqual(SEARCH_CORE_KEYLESS_PROVIDERS, ['bing', 'duckduckgo']);
+  assert.deepEqual(SEARCH_CORE_KEYLESS_PROVIDERS, ['bing', 'duckduckgo', 'yahoo_jp', 'seznam']);
   assert.deepEqual(SEARCH_CORE_API_PROVIDERS, ['brave', 'exa', 'tavily', 'serper']);
   assert.equal(SEARCH_CORE_PROVIDERS.includes('searxng'), false);
   assert.equal(isSearchCoreProviderName('searxng'), false);

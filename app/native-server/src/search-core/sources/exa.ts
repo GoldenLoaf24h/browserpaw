@@ -5,7 +5,7 @@ import {
   type SearchCoreTimeRange,
   type SearchProviderAdapter,
 } from '../types';
-import { assertSourceHttpSuccess, fetchSourcePostJson } from './common';
+import { assertSourceHttpSuccess, fetchSourcePostJson, parseApiEntries } from './common';
 
 export const exaAdapter: SearchProviderAdapter = {
   capability: {
@@ -28,6 +28,7 @@ export const exaAdapter: SearchProviderAdapter = {
     }
     const payload: Record<string, unknown> = {
       query: context.effectiveQuery,
+      ...(context.site ? { includeDomains: [context.site] } : {}),
       numResults: Math.min(20, Math.max(1, context.limit)),
       contents: { text: { maxCharacters: 400 } },
     };
@@ -53,20 +54,8 @@ export const exaAdapter: SearchProviderAdapter = {
     );
     assertSourceHttpSuccess('exa', response.status, response.headers, response.text, context);
 
-    let parsed: { results?: Array<Record<string, unknown>> };
-    try {
-      parsed = JSON.parse(response.text) as { results?: Array<Record<string, unknown>> };
-    } catch {
-      throw new SearchCoreProviderError(
-        'Exa API returned invalid JSON.',
-        'PARSE_ERROR',
-        'exa',
-        undefined,
-        context.keyProfileId,
-      );
-    }
     const hits: RawSourceHit[] = [];
-    for (const entry of parsed.results ?? []) {
+    for (const entry of parseApiEntries('exa', response.text, context)) {
       const title = typeof entry.title === 'string' ? entry.title : '';
       const url = typeof entry.url === 'string' ? entry.url : '';
       const snippet = typeof entry.text === 'string' ? entry.text : '';

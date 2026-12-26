@@ -1,10 +1,12 @@
-import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
+import {
+  SEARCH_CORE_MAX_QUERY_LENGTH,
+  type CallToolResult,
+  type ParsedCommand,
+} from 'chrome-mcp-shared';
 import { CommandError, integer } from './command-utils';
 import {
   runWebsearch,
   WEBSEARCH_DEFAULT_FETCH_CHARS,
-  WEBSEARCH_DEFAULT_LIMIT,
-  WEBSEARCH_DEFAULT_TIMEOUT_MS,
   WEBSEARCH_MAX_FETCH,
   WEBSEARCH_MAX_FETCH_CHARS,
   WEBSEARCH_MAX_LIMIT,
@@ -119,10 +121,15 @@ export async function dispatchWebsearch(
   if (!query) {
     throw new CommandError('websearch requires a non-empty search query.');
   }
+  if (query.length > SEARCH_CORE_MAX_QUERY_LENGTH) {
+    throw new CommandError(
+      `Search query cannot exceed ${SEARCH_CORE_MAX_QUERY_LENGTH} characters.`,
+    );
+  }
 
   const limit =
     command.options.limit === undefined
-      ? WEBSEARCH_DEFAULT_LIMIT
+      ? undefined
       : integer(command.options.limit, 'Result limit', 1, WEBSEARCH_MAX_LIMIT);
   const provider = parseProvider(command.options.provider);
   const providers = parseProvidersList(command.options.providers);
@@ -147,7 +154,7 @@ export async function dispatchWebsearch(
   const format = parseFormat(command.options.format);
   const timeoutMs =
     command.options.timeout === undefined
-      ? WEBSEARCH_DEFAULT_TIMEOUT_MS
+      ? undefined
       : integer(command.options.timeout, 'Timeout', 1_000, 60_000);
   const noThrottle = command.options['no-throttle'] === true;
   const noMemory = command.options['no-memory'] === true;
@@ -167,6 +174,7 @@ export async function dispatchWebsearch(
       fetchChars,
       format,
       timeoutMs,
+      ...(command.options['no-cache'] === true ? { noCache: true } : {}),
       noThrottle,
       noMemory,
     },

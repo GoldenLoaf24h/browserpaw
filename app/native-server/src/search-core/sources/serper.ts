@@ -5,7 +5,7 @@ import {
   type SearchCoreTimeRange,
   type SearchProviderAdapter,
 } from '../types';
-import { assertSourceHttpSuccess, fetchSourcePostJson } from './common';
+import { assertSourceHttpSuccess, fetchSourcePostJson, parseApiEntries } from './common';
 
 export const serperAdapter: SearchProviderAdapter = {
   capability: {
@@ -48,20 +48,8 @@ export const serperAdapter: SearchProviderAdapter = {
     );
     assertSourceHttpSuccess('serper', response.status, response.headers, response.text, context);
 
-    let parsed: { organic?: Array<Record<string, unknown>> };
-    try {
-      parsed = JSON.parse(response.text) as { organic?: Array<Record<string, unknown>> };
-    } catch {
-      throw new SearchCoreProviderError(
-        'Serper API returned invalid JSON.',
-        'PARSE_ERROR',
-        'serper',
-        undefined,
-        context.keyProfileId,
-      );
-    }
     const hits: RawSourceHit[] = [];
-    for (const entry of parsed.organic ?? []) {
+    for (const entry of parseApiEntries('serper', response.text, context)) {
       const title = typeof entry.title === 'string' ? entry.title : '';
       const url = typeof entry.link === 'string' ? entry.link : '';
       const snippet = typeof entry.snippet === 'string' ? entry.snippet : '';

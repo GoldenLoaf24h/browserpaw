@@ -1,23 +1,37 @@
-import { isSearchCoreProviderName } from 'chrome-mcp-shared';
-import { resolveSiteMemoryHome, runWebfetch, type WebfetchEscalation } from '../webfetch';
+import {
+  SEARCH_CORE_MAX_QUERY_LENGTH,
+  SEARCH_CORE_PROVIDERS,
+  isSearchCoreApiProvider,
+  isSearchCoreProviderName,
+} from 'chrome-mcp-shared';
+import { resolveSiteMemoryHome, runWebfetch } from '../webfetch';
 import { WebfetchError, type WebfetchErrorCode } from '../webfetch/fetch';
 import { buildSiteMemoryEscalation, normalizeSiteHost, readSiteMemory } from '../site-memory';
-import { NEGATIVE_CACHE_TTL_MS, POSITIVE_CACHE_TTL_MS, SearchCoreCache } from './cache';
+import {
+  NEGATIVE_CACHE_TTL_MS,
+  PARTIAL_CACHE_TTL_MS,
+  POSITIVE_CACHE_TTL_MS,
+  SearchCoreCache,
+} from './cache';
+import { constrainHits } from './constraints';
 import { SearchCircuitBreaker } from './circuit-breaker';
+import { clearEnvCooldownsForTests, envProfileHealth, envProfileIdentity } from './credentials';
 import {
   DEFAULT_SEARCH_LIMIT,
   DEFAULT_SEARCH_TIMEOUT_MS,
   buildSearchCoreConfigView,
   loadSearchCoreConfig,
+  resolveSearchCoreHome,
 } from './config';
 import { deduplicateAndMergeHits } from './dedupe';
 import {
   getProviderAdapter,
+  SECONDARY_PROVIDERS,
   providerTimeSupportNote,
   resolveEligibleProviders,
 } from './provider-registry';
 import { fuseAndRankCandidates, selectItemsForContentFetch } from './rank-fusion';
-import { executeAdapterWithKeyRotation } from './retry-policy';
+import { executeAdapterWithKeyRotation, type AdapterExecutionOutcome } from './retry-policy';
 import {
   type RawSourceHit,
   type SearchCoreCitation,
@@ -39,7 +53,15 @@ export const SEARCH_CORE_MAX_FETCH = 8;
 export const SEARCH_CORE_DEFAULT_FETCH_CHARS = 4000;
 export const SEARCH_CORE_MAX_FETCH_CHARS = 32_768;
 const FETCH_CONCURRENCY = 4;
-const BLOCKED_FETCH_CODES = new Set<WebfetchErrorCode>(['RESTRICTED_URL', 'PRIVATE_NETWORK']);
+const SINGLE_SOURCE_GRACE_MS = 2400;
+const MULTI_SOURCE_GRACE_MS = 650;
+const API_IN_FLIGHT_GRACE_MS = 1800;
+const BLOCKED_FETCH_CODES = new Set<WebfetchErrorCode>([
+  'RESTRICTED_URL',
+  'PRIVATE_NETWORK',
+  'INVALID_URL',
+  'UNSUPPORTED_SCHEME',
+]);
 
 const runtimeCache = new SearchCoreCache();
 const runtimeCircuitBreaker = new SearchCircuitBreaker();
@@ -47,6 +69,7 @@ const runtimeCircuitBreaker = new SearchCircuitBreaker();
 export function resetSearchCoreStateForTests(): void {
   runtimeCache.clear();
   runtimeCircuitBreaker.clear();
+  clearEnvCooldownsForTests();
 }
 
 export function getSearchCoreConfigView(options?: {
@@ -61,6 +84,11 @@ export function getSearchCoreConfigView(options?: {
     env: options?.env,
     nowMs,
     getCircuitStatus: (provider) => runtimeCircuitBreaker.status(provider, nowMs),
+    getEnvHealth: (provider) =>
+      envProfileHealth(
+        envProfileIdentity(provider, options?.env ?? process.env, options?.homeDir),
+        nowMs,
+      ),
   });
 }
 
@@ -77,7 +105,7 @@ function buildEffectiveQuery(query: string, site?: string): string {
     .replace(/\/.*$/, '')
     .toLowerCase();
   if (!normalizedSite) return trimmedQuery;
-  if (/\bsite:/i.test(trimmedQuery)) return trimmedQuery;
+  if (/(?:^|\s)site:/i.test(trimmedQuery)) return trimmedQuery;
   return `${trimmedQuery} site:${normalizedSite}`;
 }
 
@@ -97,6 +125,9 @@ function buildCacheKey(
 ): string {
   return JSON.stringify({
     query: effectiveQuery,
+    site: request.site ?? null,
+    escalation: request.browserEscalationPolicy ?? 'auto',
+    intent: request.intent ?? 'auto',
     limit,
     providers,
     sourcePolicy: request.sourcePolicy ?? 'auto',
@@ -146,8 +177,26 @@ function buildFetchFailureHint(
 function buildSearchEscalation(
   query: string,
   attempts: readonly SearchCoreSourceAttempt[],
+  site?: string,
 ): { recommended: true; reason: string; code: string; suggestedCommand: string } {
-  const searchUrl = `https://www.bing.com/search?q=${encodeURIComponent(query)}`;
+  const provider =
+    attempts.find((entry) => entry.code === 'ANTI_BOT')?.provider ?? attempts[0]?.provider;
+  const engines: Record<string, string> = {
+    duckduckgo: 'https://duckduckgo.com/',
+    brave: 'https://search.brave.com/search',
+    bing: 'https://www.bing.com/search',
+    yahoo_jp: 'https://search.yahoo.co.jp/search',
+    seznam: 'https://search.seznam.cz/',
+  };
+  const engine = engines[provider ?? ''] ?? 'https://www.google.com/search';
+  const siteEngine =
+    site === 'x.com' || site === 'twitter.com'
+      ? 'https://x.com/search'
+      : site === 'github.com'
+        ? 'https://github.com/search'
+        : undefined;
+  const parameter = !siteEngine && provider === 'yahoo_jp' ? 'p' : 'q';
+  const searchUrl = `${siteEngine ?? engine}?${parameter}=${encodeURIComponent(siteEngine ? query.replace(/\bsite:\S+/gi, '').trim() : query)}`;
   const antiBot = attempts.some((entry) => entry.code === 'ANTI_BOT');
   return {
     recommended: true,
@@ -165,6 +214,12 @@ function summarizeAllFailedError(
   timedOut: boolean,
 ): { code: SearchCoreErrorCode; error: string } {
   if (aborted) return { code: 'ABORTED', error: 'Search aborted before completion.' };
+  if (attempts.length > 1 && attempts.every((entry) => entry.code === 'MISSING_API_KEY')) {
+    return {
+      code: 'MISSING_API_KEY',
+      error: 'None of the selected search providers has a configured key.',
+    };
+  }
   if (attempts.length === 1 && attempts[0].code) {
     return {
       code: attempts[0].code,
@@ -189,13 +244,22 @@ export async function runSearchCore(
   const now = deps.now ?? Date.now;
   const startedAt = now();
   const normalizedQuery = normalizeSearchQuery(request.query ?? '');
-  const intent = classifyDefaultIntent(request);
   const config = loadSearchCoreConfig(deps.homeDir);
-
-  if (!normalizedQuery) {
+  const inlineSites = Array.from(normalizedQuery.matchAll(/(?:^|\s)site:(\S*)/gi), (match) =>
+    match[1].toLowerCase().replace(/\.$/, ''),
+  );
+  const site = request.site?.trim().toLowerCase().replace(/\.$/, '') ?? inlineSites[0];
+  const intent = classifyDefaultIntent({ ...request, site });
+  const invalidSite =
+    site !== undefined &&
+    (!site ||
+      inlineSites.some((entry) => entry !== site) ||
+      !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(site));
+  const tooLong = request.query?.length > SEARCH_CORE_MAX_QUERY_LENGTH;
+  if (!normalizedQuery || tooLong || invalidSite) {
     return {
       ok: false,
-      query: request.query ?? '',
+      query: tooLong ? '' : (request.query ?? ''),
       normalizedQuery: '',
       effectiveQuery: '',
       intent,
@@ -213,15 +277,38 @@ export async function runSearchCore(
       timedOut: false,
       cached: false,
       dedupedCount: 0,
-      code: 'INVALID_QUERY',
-      error: 'Search query must be non-empty.',
+      code: invalidSite ? 'INVALID_INPUT' : 'INVALID_QUERY',
+      error: invalidSite
+        ? 'Specify a single consistent site using a bare domain name.'
+        : tooLong
+          ? `Search query cannot exceed ${SEARCH_CORE_MAX_QUERY_LENGTH} characters.`
+          : 'Search query must be non-empty.',
     };
   }
 
+  const explicitProviders =
+    request.provider && request.provider !== 'auto'
+      ? [request.provider, ...(request.providers ?? [])]
+      : (request.providers ?? []);
+  const invalidProvider = explicitProviders.find((provider) => !isSearchCoreProviderName(provider));
+  const invalidLimits = [
+    request.fetchCount,
+    request.limit,
+    request.fetchChars,
+    request.timeoutMs,
+  ].some((value) => value !== undefined && !Number.isSafeInteger(value));
+  const conflictingProviders = request.provider && request.provider !== 'auto' && request.providers;
   if (
-    request.provider &&
-    request.provider !== 'auto' &&
-    !isSearchCoreProviderName(request.provider)
+    invalidLimits ||
+    conflictingProviders ||
+    request.providers?.length === 0 ||
+    invalidProvider !== undefined ||
+    explicitProviders.some(
+      (provider) =>
+        (request.sourcePolicy === 'api_only' && !isSearchCoreApiProvider(provider)) ||
+        (request.sourcePolicy === 'keyless_only' && isSearchCoreApiProvider(provider)) ||
+        request.sourcePolicy === 'plugin_only',
+    )
   ) {
     return {
       ok: false,
@@ -244,7 +331,13 @@ export async function runSearchCore(
       cached: false,
       dedupedCount: 0,
       code: 'INVALID_INPUT',
-      error: `Unsupported search provider "${String(request.provider)}". Supported providers: bing, duckduckgo, brave, exa, tavily, serper.`,
+      error: invalidLimits
+        ? 'Search and extraction limits and timeout must be integers.'
+        : conflictingProviders || request.providers?.length === 0
+          ? 'Specify a single provider or a non-empty list of providers, not both.'
+          : invalidProvider !== undefined
+            ? `Unsupported search provider "${String(invalidProvider)}". Supported providers: ${SEARCH_CORE_PROVIDERS.join(', ')}.`
+            : 'Provider conflicts with the selected source policy.',
     };
   }
 
@@ -259,13 +352,15 @@ export async function runSearchCore(
     Math.max(200, request.fetchChars ?? SEARCH_CORE_DEFAULT_FETCH_CHARS),
   );
   const format = request.format ?? 'markdown';
-  const timeoutMs = Math.max(
-    1_000,
-    request.timeoutMs ?? config.defaultTimeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS,
+  const timeoutMs = Math.min(
+    60_000,
+    Math.max(1_000, request.timeoutMs ?? config.defaultTimeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS),
   );
-  const effectiveQuery = buildEffectiveQuery(normalizedQuery, request.site);
+  const effectiveQuery = buildEffectiveQuery(normalizedQuery, site);
+  const missingKeys: SearchCoreProviderName[] = [];
 
   const eligibleProviders = resolveEligibleProviders({
+    missingKeys,
     provider: request.provider,
     providers: request.providers,
     sourcePolicy: request.sourcePolicy,
@@ -274,9 +369,14 @@ export async function runSearchCore(
     time: request.time,
   });
 
+  const skippedSources = missingKeys.map((provider) => ({
+    provider,
+    code: 'MISSING_API_KEY' as const,
+  }));
+
   const customFetchInjected = deps.fetchImpl !== undefined || deps.runWebfetch !== undefined;
   const useCache =
-    deps.disableCache === true
+    deps.disableCache === true || request.noCache === true
       ? false
       : deps.enableRuntimeCache === true
         ? true
@@ -288,11 +388,23 @@ export async function runSearchCore(
         ? true
         : !customFetchInjected;
 
-  const cacheKey = buildCacheKey(request, effectiveQuery, limit, timeoutMs, eligibleProviders);
+  const cacheKey = JSON.stringify([
+    resolveSearchCoreHome(deps.homeDir),
+    config.domainDiversityCap,
+    config.maxConcurrentSources,
+    config.providers,
+    config.keys.filter((key) => key.enabled).map((key) => key.id),
+    eligibleProviders
+      .filter(isSearchCoreApiProvider)
+      .map((provider) => envProfileIdentity(provider, env, deps.homeDir)),
+    explicitProviders,
+    missingKeys,
+    buildCacheKey(request, effectiveQuery, limit, timeoutMs, eligibleProviders),
+  ]);
   let baseResponse: SearchCoreResponse | undefined;
   let fromCache = false;
 
-  if (useCache) {
+  if (useCache && !signal.aborted) {
     const cached = runtimeCache.get(cacheKey, now());
     if (cached) {
       baseResponse = cached;
@@ -326,53 +438,166 @@ export async function runSearchCore(
       providersToRun.push(provider);
     }
 
-    const outcomes = await mapWithConcurrency(
-      providersToRun,
-      config.maxConcurrentSources,
-      async (provider) => {
-        const adapter = getProviderAdapter(provider);
-        const providerTimeout = Math.min(
-          timeoutMs,
-          config.providers[provider]?.timeoutMs ?? adapter.capability.defaultTimeoutMs,
+    const adaptive = !explicitProviders.length && request.sourcePolicy !== 'all_enabled';
+    const reserves = adaptive
+      ? providersToRun.filter((provider) => SECONDARY_PROVIDERS.has(provider))
+      : [];
+    const primary = providersToRun.filter((provider) => !reserves.includes(provider));
+    const searchDeadline = startedAt + timeoutMs;
+    const runBatch = async (providers: SearchCoreProviderName[], deadline: number) => {
+      const enoughResults = new AbortController();
+      const batchSignal = AbortSignal.any([signal, enoughResults.signal]);
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      let graceDeadline = deadline;
+      const available = [...rawHits];
+      const contributing = new Set(available.map((hit) => hit.provider));
+      const completedProviders = new Set<SearchCoreProviderName>();
+      const scheduleAdaptiveAbort = () => {
+        if (!adaptive || providers.length < 2) return;
+        if (deduplicateAndMergeHits(available).candidates.length < limit) return;
+        const hasInFlightApi = providers.some(
+          (candidate) => isSearchCoreApiProvider(candidate) && !completedProviders.has(candidate),
         );
-        const outcome = await executeAdapterWithKeyRotation({
-          adapter,
-          effectiveQuery,
-          limit,
-          time: request.time,
-          lang: request.lang,
-          timeoutMs: providerTimeout,
-          noThrottle: request.noThrottle === true,
-          signal,
-          env,
-          homeDir: deps.homeDir,
-          vault: deps.credentialVault,
-          deps,
-          now,
-          note: providerTimeSupportNote(provider, request.time),
-        });
-        if (useCircuitBreaker) {
-          if (outcome.attempt.ok) {
-            runtimeCircuitBreaker.recordSuccess(provider);
-          } else if (outcome.error) {
-            runtimeCircuitBreaker.recordFailure(
-              provider,
-              outcome.error.code,
-              now(),
-              outcome.error.retryAfterMs,
-            );
-          }
+        const grace =
+          contributing.size > 1
+            ? hasInFlightApi
+              ? API_IN_FLIGHT_GRACE_MS
+              : MULTI_SOURCE_GRACE_MS
+            : SINGLE_SOURCE_GRACE_MS;
+        if (now() + grace >= graceDeadline) return;
+        graceDeadline = now() + grace;
+        clearTimeout(graceTimer);
+        graceTimer = setTimeout(() => enoughResults.abort(), grace);
+      };
+      const collect = (outcome: AdapterExecutionOutcome) => {
+        const filtered = constrainHits(outcome.hits, site, request.time, now());
+        outcome.hits = filtered.hits;
+        outcome.attempt.resultCount = filtered.hits.length;
+        if (filtered.note)
+          outcome.attempt.note = [outcome.attempt.note, filtered.note].filter(Boolean).join(' ');
+        if (!filtered.hits.length) {
+          outcome.attempt.ok = false;
+          outcome.attempt.code = 'NO_RESULTS';
+          outcome.attempt.reason = 'No safe results matched the requested constraints.';
+          return;
         }
-        return outcome;
-      },
-    );
+        if (!adaptive || providers.length < 2) return;
+        available.push(...filtered.hits);
+        contributing.add(filtered.hits[0].provider);
+        scheduleAdaptiveAbort();
+      };
+      const outcomes = await mapWithConcurrency(
+        providers,
+        config.maxConcurrentSources,
+        async (provider): Promise<AdapterExecutionOutcome> => {
+          const adapter = getProviderAdapter(provider);
+          const providerTimeout = Math.min(
+            deadline - now(),
+            config.providers[provider]?.timeoutMs ?? adapter.capability.defaultTimeoutMs,
+          );
+          if (batchSignal.aborted || providerTimeout <= 0) {
+            completedProviders.add(provider);
+            return {
+              hits: [],
+              attempt: {
+                provider,
+                sourceKind: adapter.capability.kind,
+                ok: false,
+                durationMs: 0,
+                code: signal.aborted
+                  ? 'ABORTED'
+                  : enoughResults.signal.aborted
+                    ? 'ENOUGH_RESULTS'
+                    : 'TIMEOUT',
+                reason: signal.aborted
+                  ? 'Cancelled before dispatch.'
+                  : enoughResults.signal.aborted
+                    ? 'Enough matches arrived before dispatch.'
+                    : 'Search budget exhausted before dispatch.',
+              },
+            };
+          }
+          const outcome = await executeAdapterWithKeyRotation({
+            adapter,
+            effectiveQuery:
+              site && (provider === 'exa' || provider === 'tavily')
+                ? normalizedQuery.replace(/\bsite:\S+/gi, '').trim() || site
+                : effectiveQuery,
+            site,
+            limit: Math.min(SEARCH_CORE_MAX_LIMIT, Math.max(10, limit * 2)),
+            time: request.time,
+            lang: request.lang,
+            timeoutMs: providerTimeout,
+            noThrottle: request.noThrottle === true,
+            signal: batchSignal,
+            env,
+            homeDir: deps.homeDir,
+            vault: deps.credentialVault,
+            deps,
+            now,
+            note: providerTimeSupportNote(provider, request.time),
+          });
+          completedProviders.add(provider);
+          if (
+            enoughResults.signal.aborted &&
+            !signal.aborted &&
+            outcome.attempt.code === 'ABORTED'
+          ) {
+            outcome.attempt.code = 'ENOUGH_RESULTS';
+            outcome.attempt.reason = 'Adaptive wait ended after enough matching results arrived.';
+            return outcome;
+          }
+          if (useCircuitBreaker) {
+            if (outcome.attempt.ok) {
+              runtimeCircuitBreaker.recordSuccess(provider);
+            } else if (outcome.error) {
+              runtimeCircuitBreaker.recordFailure(
+                provider,
+                outcome.error.code,
+                now(),
+                outcome.error.retryAfterMs,
+              );
+            }
+          }
+          if (outcome.attempt.ok) collect(outcome);
+          else scheduleAdaptiveAbort();
+          return outcome;
+        },
+      ).finally(() => clearTimeout(graceTimer));
 
-    for (const outcome of outcomes) {
-      attemptedSources.push(outcome.attempt);
-      if (outcome.attempt.ok && outcome.hits.length > 0) {
-        rawHits.push(...outcome.hits);
+      for (const outcome of outcomes) {
+        attemptedSources.push(outcome.attempt);
+        if (outcome.attempt.ok) rawHits.push(...outcome.hits);
+      }
+    };
+
+    if (site && reserves.length) {
+      const first: SearchCoreProviderName[] = primary.filter(isSearchCoreApiProvider).slice(0, 1);
+      await runBatch(
+        [...first, ...reserves, ...primary.filter((provider) => !first.includes(provider))],
+        searchDeadline,
+      );
+    } else {
+      const primaryDeadline = reserves.length
+        ? startedAt + Math.floor(timeoutMs * 0.6)
+        : searchDeadline;
+      await runBatch(primary, primaryDeadline);
+      const usable = attemptedSources.filter((attempt) => attempt.ok).length;
+      if (
+        reserves.length &&
+        !signal.aborted &&
+        (usable < 2 ||
+          (attemptedSources.some((attempt) => !attempt.ok) &&
+            deduplicateAndMergeHits(rawHits).candidates.length < limit))
+      ) {
+        await runBatch(reserves, searchDeadline);
       }
     }
+    attemptedSources.sort(
+      (left, right) =>
+        eligibleProviders.indexOf(left.provider as SearchCoreProviderName) -
+        eligibleProviders.indexOf(right.provider as SearchCoreProviderName),
+    );
 
     const providersUsed = attemptedSources
       .filter((entry) => entry.ok && (entry.resultCount ?? 0) > 0)
@@ -387,9 +612,10 @@ export async function runSearchCore(
     const { candidates, dedupedCount } = deduplicateAndMergeHits(rawHits);
     const rankedResults = fuseAndRankCandidates(candidates, {
       query: normalizedQuery,
+      lang: request.lang,
       limit,
       domainDiversityCap: config.domainDiversityCap,
-      explicitSite: request.site,
+      explicitSite: site,
       nowMs: now(),
       providerWeight: (providerId) =>
         isSearchCoreProviderName(providerId)
@@ -402,8 +628,49 @@ export async function runSearchCore(
           : 1.0,
     });
 
-    if (rankedResults.length === 0) {
-      const { code, error } = summarizeAllFailedError(attemptedSources, aborted, timedOut);
+    const stale =
+      useCache &&
+      !aborted &&
+      !request.time &&
+      !rankedResults.length &&
+      attemptedSources.some((entry) => entry.code !== 'NO_RESULTS') &&
+      attemptedSources.every(
+        (entry) =>
+          entry.code === 'NO_RESULTS' ||
+          (entry.code === 'HTTP_ERROR' && (entry.httpStatus ?? 0) >= 500) ||
+          [
+            'NETWORK_ERROR',
+            'TIMEOUT',
+            'CIRCUIT_OPEN',
+            'RATE_LIMITED',
+            'ANTI_BOT',
+            'PARSE_ERROR',
+          ].includes(entry.code ?? ''),
+      )
+        ? runtimeCache.get(cacheKey, now(), true)
+        : undefined;
+    if (
+      stale?.ok &&
+      !attemptedSources.some(
+        (entry) => entry.code === 'NO_RESULTS' && stale.providersUsed.includes(entry.provider),
+      )
+    ) {
+      fromCache = true;
+      baseResponse = {
+        ...stale,
+        partial: true,
+        timedOut,
+        attemptedSources,
+        attemptedProviders: attemptedSources,
+      };
+    } else if (rankedResults.length === 0) {
+      const { code, error } =
+        !aborted && !attemptedSources.length && missingKeys.length
+          ? {
+              code: 'MISSING_API_KEY' as const,
+              error: 'No enabled API provider has a configured key.',
+            }
+          : summarizeAllFailedError(attemptedSources, aborted, timedOut);
       const suppressEscalation =
         request.browserEscalationPolicy === 'never' ||
         code === 'MISSING_API_KEY' ||
@@ -419,6 +686,7 @@ export async function runSearchCore(
         intent,
         selectedPath: suppressEscalation ? 'search_core' : 'browser_escalation',
         providersUsed: [],
+        skippedSources,
         attemptedSources,
         attemptedProviders: attemptedSources,
         results: [],
@@ -435,53 +703,65 @@ export async function runSearchCore(
         error,
         ...(suppressEscalation
           ? {}
-          : { escalation: buildSearchEscalation(effectiveQuery, attemptedSources) }),
+          : { escalation: buildSearchEscalation(effectiveQuery, attemptedSources, site) }),
       };
-      if (useCache && !aborted) {
+      if (
+        useCache &&
+        !aborted &&
+        attemptedSources.length &&
+        attemptedSources.every((attempt) => attempt.code === 'NO_RESULTS')
+      ) {
         runtimeCache.set(cacheKey, failResponse, NEGATIVE_CACHE_TTL_MS, now());
       }
       return failResponse;
-    }
-
-    const partial = failedSourcesCount > 0 || aborted;
-    baseResponse = {
-      ok: true,
-      query: request.query,
-      normalizedQuery,
-      effectiveQuery,
-      intent,
-      selectedPath: 'search_core',
-      provider: rankedResults[0]?.provider ?? providersUsed[0],
-      providersUsed,
-      attemptedSources,
-      attemptedProviders: attemptedSources,
-      results: rankedResults,
-      citations: rankedResults.map((item) => ({
-        index: item.rank,
-        title: item.title,
-        url: item.url,
-        canonicalUrl: item.canonicalUrl,
-        domain: item.domain,
-        sources: item.sources.map((src) => src.id),
-        fetched: false,
-        coverage: item.coverage,
-      })),
-      fetchedCount: 0,
-      fallbackUrls: [],
-      durationMs: Math.max(0, now() - startedAt),
-      partial,
-      aborted,
-      timedOut: false,
-      cached: false,
-      dedupedCount,
-    };
-    if (useCache && !partial && !aborted) {
-      runtimeCache.set(cacheKey, baseResponse, POSITIVE_CACHE_TTL_MS, now());
+    } else {
+      const partial = failedSourcesCount > 0 || aborted;
+      baseResponse = {
+        ok: true,
+        query: request.query,
+        normalizedQuery,
+        effectiveQuery,
+        intent,
+        selectedPath: 'search_core',
+        provider: providersUsed.length > 1 ? 'multi' : providersUsed[0],
+        providersUsed,
+        skippedSources,
+        attemptedSources,
+        attemptedProviders: attemptedSources,
+        results: rankedResults,
+        citations: rankedResults.map((item) => ({
+          index: item.rank,
+          title: item.title,
+          url: item.url,
+          canonicalUrl: item.canonicalUrl,
+          domain: item.domain,
+          sources: item.sources.map((src) => src.id),
+          fetched: false,
+          coverage: item.coverage,
+        })),
+        fetchedCount: 0,
+        fallbackUrls: [],
+        durationMs: Math.max(0, now() - startedAt),
+        partial,
+        aborted,
+        timedOut: false,
+        cached: false,
+        dedupedCount,
+      };
+      if (useCache && !aborted) {
+        runtimeCache.set(
+          cacheKey,
+          baseResponse,
+          partial ? PARTIAL_CACHE_TTL_MS : POSITIVE_CACHE_TTL_MS,
+          now(),
+        );
+      }
     }
   }
 
   const response: SearchCoreResponse = {
     ...baseResponse,
+    query: request.query,
     cached: fromCache,
     results: baseResponse.results.map((item) => ({
       ...item,
@@ -492,7 +772,10 @@ export async function runSearchCore(
 
   if (fetchCount > 0 && response.results.length > 0 && !signal.aborted) {
     const runFetch = deps.runWebfetch ?? runWebfetch;
-    const selectedForFetch = selectItemsForContentFetch(response.results, fetchCount);
+    const selectedForFetch = selectItemsForContentFetch(
+      response.results,
+      fetchCount + Math.min(3, fetchCount),
+    );
     const memoryHome =
       deps.siteMemory === false || request.noMemory === true
         ? undefined
@@ -514,14 +797,23 @@ export async function runSearchCore(
     const fallbackUrls: SearchCoreFallbackHint[] = [];
 
     try {
-      await mapWithConcurrency(
-        selectedForFetch,
-        FETCH_CONCURRENCY,
-        async (item: SearchCoreResultItem) => {
+      let cursor = 0;
+      while (cursor < selectedForFetch.length && fetchedCount < fetchCount && !signal.aborted) {
+        const batch = selectedForFetch.slice(cursor, cursor + fetchCount - fetchedCount);
+        if (!batch.length) break;
+        cursor += batch.length;
+        await mapWithConcurrency(batch, FETCH_CONCURRENCY, async (item: SearchCoreResultItem) => {
           if (signal.aborted) return;
           const remaining = totalBudgetMs - Math.max(0, now() - fetchStart);
           if (budgetExpired || remaining <= 0) {
             fetchFailures += 1;
+            fallbackUrls.push(
+              buildFetchFailureHint(
+                item.url,
+                'fetch_deadline',
+                'Search content extraction budget exhausted.',
+              ),
+            );
             item.extractionStatus = 'error';
             item.fetched = {
               status: 'error',
@@ -534,6 +826,7 @@ export async function runSearchCore(
           const host = normalizeSiteHost(item.domain);
           const remembered = host ? memory?.sites[host] : undefined;
           if (remembered?.verdict === 'browser_required') {
+            fetchFailures += 1;
             const escalation = buildSiteMemoryEscalation(item.url, remembered);
             item.extractionStatus = 'escalated';
             item.fetched = {
@@ -567,13 +860,23 @@ export async function runSearchCore(
               {
                 fetchImpl: deps.fetchImpl,
                 lookupImpl: deps.lookupImpl,
+                validateUrl(target, signal) {
+                  const host = target.hostname.replace(/\.$/, '');
+                  if (site && host !== site && !host.endsWith(`.${site}`)) {
+                    throw new WebfetchError(
+                      'Redirect outside the requested search site.',
+                      'RESTRICTED_URL',
+                    );
+                  }
+                  return deps.validateUrl?.(target, signal);
+                },
                 homeDir: deps.homeDir,
                 siteMemory: deps.siteMemory,
                 now,
               },
             );
 
-            if (page.ok) {
+            if (page.ok && !page.escalation && page.content.trim()) {
               fetchedCount += 1;
               item.extractionStatus = 'ok';
               const fetched: SearchFetchedPage = {
@@ -590,6 +893,7 @@ export async function runSearchCore(
               };
               item.fetched = fetched as unknown as Record<string, unknown>;
             } else if (page.escalation) {
+              fetchFailures += 1;
               item.extractionStatus = 'escalated';
               item.fetched = {
                 status: 'escalated',
@@ -609,6 +913,13 @@ export async function runSearchCore(
               );
             } else {
               fetchFailures += 1;
+              fallbackUrls.push(
+                buildFetchFailureHint(
+                  item.url,
+                  'fetch_failed',
+                  `HTTP ${page.status} extraction failed`,
+                ),
+              );
               item.extractionStatus = 'error';
               item.fetched = {
                 status: 'error',
@@ -628,6 +939,8 @@ export async function runSearchCore(
                   ? error.code.toLowerCase()
                   : 'fetch_failed';
             const message = error instanceof Error ? error.message : String(error);
+            if (!isBlocked && !signal.aborted)
+              fallbackUrls.push(buildFetchFailureHint(item.url, code, message));
             item.extractionStatus = isBlocked ? 'blocked' : 'error';
             item.fetched = {
               status: isBlocked ? 'blocked' : 'error',
@@ -635,8 +948,9 @@ export async function runSearchCore(
               error: message,
             };
           }
-        },
-      );
+        });
+        if (budgetExpired || now() - fetchStart >= totalBudgetMs) break;
+      }
     } finally {
       clearTimeout(budgetTimer);
       signal.removeEventListener('abort', onCallerAbort);
@@ -644,6 +958,8 @@ export async function runSearchCore(
 
     response.fetchedCount = fetchedCount;
     response.fallbackUrls = fallbackUrls;
+    if (signal.aborted) response.aborted = response.partial = true;
+    if (budgetExpired) response.timedOut = response.partial = true;
     if (fetchFailures > 0) {
       response.fetchFailures = fetchFailures;
       response.partial = true;

@@ -792,6 +792,7 @@ function extractHostname(value: unknown): string | undefined {
 
 function telemetryMetadata(command: ParsedCommand, data: Fields | undefined): Fields {
   if (command.name === 'webfetch') {
+    if (data?.ok === false || data?.searchResult || data?.selectedPath === 'search_core') return {};
     const domain =
       extractHostname(data?.finalUrl) ??
       extractHostname(data?.url) ??
@@ -1031,7 +1032,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     requestId,
     command: command.name,
     ok: !failedReceipt,
-    ...telemetryMetadata(command, data),
+    ...(!failedReceipt ? telemetryMetadata(command, data) : {}),
     ...(typeof data?.status === 'string' ? { status: data.status } : {}),
     ...(typeof data?.code === 'string' ? { code: data.code } : {}),
     ...(resultPath ? { resultPath } : {}),
@@ -2178,6 +2179,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
           cli: {
             version: CURRENT_VERSION,
             ...(cliFingerprint ? { buildFingerprint: cliFingerprint } : {}),
+            ...(bundledHostFingerprint ? { bundledHostFingerprint } : {}),
             protocolRange: { ...CLI_HOST_PROTOCOL_RANGE },
           },
           diskHost: {
@@ -2208,6 +2210,12 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         },
         updater: updaterDiagnostics,
         degradedReasons,
+        ...(degradedReasons.includes('cli_host_build_skew')
+          ? {
+              buildSkewHint:
+                'The CLI package and running Host differ. Check browserpaw host status; use the CLI package matching the active slot or explicitly stage the intended Host build.',
+            }
+          : {}),
       };
       if (!cliHostNegotiation.ok)
         return failure(

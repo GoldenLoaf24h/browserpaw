@@ -1664,5 +1664,24 @@ describe('CLI host transport', () => {
       body: JSON.stringify({}),
     });
     expect(emptyWebfetch.status).toBe(400);
+    for (const [route, body] of [
+      ['search', { query: 'private query', providers: ['unknown'] }],
+      ['search', { query: 'private query', provider: 'unknown' }],
+      ['search', { query: 'private query', fetchCount: 0.5 }],
+      ['search', { query: 'private query', time: 'invalid' }],
+      ['search', { query: 'private query', sourcePolicy: 'invalid' }],
+      ['search', { query: 'private query', provider: 'exa', providers: ['bing'] }],
+      ['webfetch', { input: 'private query', providers: ['bing', 'unknown'] }],
+      ['webfetch', { input: 'private query', sourcePolicy: 'invalid' }],
+      ['webfetch', { url: 'https://example.org/', crawl: '3' }],
+      ['webfetch', { url: 'https://example.org/', crawl: 3, headers: { 'X-Test': 'no' } }],
+    ] as const) {
+      const rejected = await fetch(`${base}/v1/${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-browserpaw-token': token },
+        body: JSON.stringify(body),
+      });
+      expect(rejected.status).toBe(400);
+    }
   });
 });

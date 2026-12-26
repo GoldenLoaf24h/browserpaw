@@ -225,14 +225,16 @@ export const COMMANDS = {
   },
   webfetch: {
     usage:
-      'webfetch TARGET... [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-throttle] [--no-memory]',
+      'webfetch TARGET... [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--crawl N] [--depth N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-cache] [--no-throttle] [--no-memory]',
     summary:
-      'Fetch content or run intent-routed web research across native HTTP, Search Core, validated site plugins, and browser escalation with SSRF and domain guards.',
+      'Fetch content, crawl up to 8 public same-origin pages (--crawl N, --depth 0..3), or route research through Search Core and validated site plugins.',
     keywords: [
       'fetch webpage',
       'readability',
       'markdown',
       'extract article',
+      'crawl website',
+      '多页爬取',
       '抓取网页',
       '正文抽取',
     ],
@@ -244,6 +246,8 @@ export const COMMANDS = {
         plugin: 'value',
         input: 'value',
         limit: 'value',
+        crawl: 'value',
+        depth: 'value',
         format: 'value',
         'max-chars': 'value',
         timeout: 'value',
@@ -251,6 +255,7 @@ export const COMMANDS = {
         header: 'repeat',
         'allow-search': 'flag',
         'no-plugin': 'flag',
+        'no-cache': 'flag',
         'no-throttle': 'flag',
         'no-memory': 'flag',
       },
@@ -258,7 +263,7 @@ export const COMMANDS = {
   },
   websearch: {
     usage:
-      'websearch QUERY... [--limit N] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-throttle] [--no-memory]',
+      'websearch QUERY... [--limit N] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-cache] [--no-throttle] [--no-memory]',
     summary:
       'Aggregate multi-source web search locally with deduplication, rank fusion, API key rotation, and optional parallel webfetch extraction.',
     keywords: [
@@ -285,6 +290,7 @@ export const COMMANDS = {
         'fetch-chars': 'value',
         format: 'value',
         timeout: 'value',
+        'no-cache': 'flag',
         'no-throttle': 'flag',
         'no-memory': 'flag',
       },
@@ -1087,6 +1093,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
   webfetch: [
     'webfetch https://example.com/article',
     'webfetch https://example.com/article --format text --max-chars 8000',
+    'webfetch https://docs.python.org/3/tutorial/ --crawl 3 --depth 1',
   ],
   websearch: [
     'websearch typescript handbook --limit 5',

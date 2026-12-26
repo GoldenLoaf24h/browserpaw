@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { xReaderProgram } from './templates/x-reader.mjs';
 
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const canonicalDir = 'skills/browserpaw';
@@ -192,10 +193,34 @@ function assertPackageIdentity(root) {
   return { version };
 }
 
+function syncXReaders(root, check) {
+  const problems = [];
+  for (const id of ['x-search-thread', 'x-profile-posts', 'x-post-detail', 'x-visible-thread']) {
+    const file = path.join(root, canonicalDir, 'assets/recipes', `${id}.json`);
+    if (!fs.existsSync(file)) continue;
+    assertNoLinks(root, file);
+    const raw = fs.readFileSync(file, 'utf8');
+    const recipe = JSON.parse(raw);
+    const previous = JSON.stringify(recipe.steps[0].args.code);
+    const next = JSON.stringify(xReaderProgram(id));
+    if (previous === next) continue;
+    if (check) problems.push(`X reader program drift: ${id}`);
+    else {
+      if (!raw.includes(previous)) throw new Error(`Cannot locate the X reader in ${id}`);
+      fs.writeFileSync(
+        file,
+        raw.replace(previous, () => next),
+      );
+    }
+  }
+  return problems;
+}
+
 export function syncSkills(root = repoRoot, { check = false } = {}) {
   const absoluteRoot = path.resolve(root);
   assertCanonical(absoluteRoot);
   const identity = assertPackageIdentity(absoluteRoot);
+  const readerProblems = syncXReaders(absoluteRoot, check);
   const canonicalTree = readTree(absoluteRoot, canonicalDir);
   const expected = {
     portable: canonicalTree,
@@ -240,7 +265,11 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
   const initialMirrorProblems = mirrorProblems();
   if (check) {
     return {
-      problems: [...initialProblems, ...describeMirrorProblems(initialMirrorProblems)],
+      problems: [
+        ...readerProblems,
+        ...initialProblems,
+        ...describeMirrorProblems(initialMirrorProblems),
+      ],
       identity,
     };
   }

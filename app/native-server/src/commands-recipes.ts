@@ -7,6 +7,7 @@ import { commandFailed } from './command-result';
 import { argumentCount, CommandError } from './command-utils';
 import { recipeSteps, type BatchDispatch } from './commands-batch';
 import { executeSavedRecipe } from './commands-recipe-runner';
+import { prepareSkillRun } from './prepare-skill-run';
 import { recipeCandidateReceipt } from './recipe-offline';
 import {
   activateRecipeCandidate,
@@ -90,39 +91,8 @@ export async function dispatchRecipe(
             'Verified skills open their own page. Omit --tab to run this skill.',
           );
         }
-        let skillResult = await run('chrome_skill', { action: 'get', id: first });
-        let skillMeta = tryParseCallResult(skillResult);
-        const pending = skillMeta?.pendingBundledCandidate as
-          { version?: number; hash?: string } | undefined;
-        if (!commandFailed(skillResult) && typeof pending?.version === 'number') {
-          const validated = await run('chrome_skill', {
-            action: 'validate',
-            id: first,
-            version: pending.version,
-          });
-          if (!commandFailed(validated)) {
-            syncLearnedRouting(homeDir);
-            skillResult = await run('chrome_skill', { action: 'get', id: first });
-            skillMeta = tryParseCallResult(skillResult);
-          } else {
-            const validatedMeta = tryParseCallResult(validated);
-            const validatedStatus = validatedMeta?.status;
-            const validatedOutcome = validatedMeta?.outcome;
-            const mustStop =
-              signal.aborted ||
-              validatedStatus === 'cancelled' ||
-              validatedStatus === 'unknown' ||
-              validatedOutcome === 'unknown' ||
-              validatedMeta?.code === 'extension_disconnected';
-            const canFallbackToActive =
-              !mustStop &&
-              skillMeta?.status === 'active' &&
-              skillMeta?.executionSupported !== false;
-            if (!canFallbackToActive) {
-              return validated;
-            }
-          }
-        }
+        const skillResult = await prepareSkillRun(run, first, homeDir, signal);
+        const skillMeta = tryParseCallResult(skillResult);
         const effectiveStatus = skillMeta?.status ?? inspected.summary.status;
         if (effectiveStatus === 'candidate' || effectiveStatus === 'bundled') {
           return {

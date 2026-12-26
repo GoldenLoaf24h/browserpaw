@@ -296,6 +296,7 @@ describe('websearch URL ranking, canonicalization, and diversity', () => {
 describe('websearch parsers and provider orchestration', () => {
   beforeEach(() => {
     resetThrottleRegistry();
+    websearchModule.resetWebsearchStateForTests();
   });
 
   afterEach(() => {
@@ -340,15 +341,25 @@ describe('websearch parsers and provider orchestration', () => {
   });
 
   it('orders configured API providers before keyless fallbacks in auto mode', () => {
-    expect(resolveProviderOrder('auto', {})).toEqual(['bing', 'duckduckgo']);
-    expect(resolveProviderOrder('auto', {}, 'year')).toEqual(['duckduckgo', 'bing']);
-    expect(resolveProviderOrder('auto', {}, 'month')).toEqual(['bing', 'duckduckgo']);
+    expect(resolveProviderOrder('auto', {})).toEqual(['bing', 'duckduckgo', 'yahoo_jp', 'seznam']);
+    expect(resolveProviderOrder('auto', {}, 'year')).toEqual([
+      'duckduckgo',
+      'bing',
+      'yahoo_jp',
+      'seznam',
+    ]);
+    expect(resolveProviderOrder('auto', {}, 'month')).toEqual([
+      'bing',
+      'duckduckgo',
+      'yahoo_jp',
+      'seznam',
+    ]);
     expect(
       resolveProviderOrder('auto', {
         EXA_API_KEY: 'exa-key',
         BRAVE_SEARCH_API_KEY: 'brave-key',
       }),
-    ).toEqual(['brave', 'exa', 'bing', 'duckduckgo']);
+    ).toEqual(['brave', 'exa', 'bing', 'duckduckgo', 'yahoo_jp', 'seznam']);
     expect(resolveProviderOrder('duckduckgo', { BRAVE_SEARCH_API_KEY: 'brave-key' })).toEqual([
       'duckduckgo',
     ]);
@@ -377,7 +388,7 @@ describe('websearch parsers and provider orchestration', () => {
         noThrottle: true,
       },
       new AbortController().signal,
-      { fetchImpl, lookupImpl: publicLookup, env: {} },
+      { fetchImpl, lookupImpl: publicLookup, env: {}, now: () => Date.parse('2026-12-04T12:00Z') },
     );
 
     expect(result.ok).toBe(true);
@@ -386,12 +397,12 @@ describe('websearch parsers and provider orchestration', () => {
     expect(requestedUrl).toContain('format=rss');
     expect(requestedUrl).toContain('setlang=zh-CN');
     expect(requestedUrl).toContain('ex1%3A%22ez2%22');
-    expect(result.results).toHaveLength(2);
+    expect(result.results).toHaveLength(1);
     expect(result.results[0].url).toBe(
       'https://www.typescriptlang.org/docs/handbook/intro.html?ref=1',
     );
-    expect(result.results[1].url).toBe('https://ts.example.org/zh/guide');
-    expect(result.citations).toHaveLength(2);
+    expect(result.results[0].publishedAt).toBe('2026-12-01T00:00:00.000Z');
+    expect(result.citations).toHaveLength(1);
   });
 
   it('fails over from Bing anti-bot challenge to DuckDuckGo automatically', async () => {
@@ -414,7 +425,12 @@ describe('websearch parsers and provider orchestration', () => {
 
     expect(result.ok).toBe(true);
     expect(result.provider).toBe('duckduckgo');
-    expect(result.attemptedProviders).toHaveLength(2);
+    expect(result.attemptedProviders.map((item) => item.provider)).toEqual([
+      'bing',
+      'duckduckgo',
+      'yahoo_jp',
+      'seznam',
+    ]);
     expect(result.attemptedProviders[0]).toMatchObject({
       provider: 'bing',
       ok: false,
@@ -451,13 +467,15 @@ describe('websearch parsers and provider orchestration', () => {
     expect(result.attemptedProviders.map((entry) => entry.code)).toEqual([
       'PARSE_ERROR',
       'ANTI_BOT',
+      'ANTI_BOT',
+      'ANTI_BOT',
     ]);
     expect(result.escalation).toMatchObject({
       recommended: true,
       code: 'BROWSER_FALLBACK',
     });
     expect(result.escalation?.suggestedCommand).toContain(
-      'browserpaw open "https://www.bing.com/search?q=blocked%20query"',
+      'browserpaw open "https://duckduckgo.com/?q=blocked%20query"',
     );
   });
 
@@ -550,14 +568,15 @@ describe('websearch parsers and provider orchestration', () => {
         makeResponse(body, 200, { 'content-type': 'application/json' }),
       );
       const result = await websearchModule.runWebsearch(
-        { query: 'api search', provider, time: 'day', lang: 'en-US', noThrottle: true },
+        { query: 'api search', provider, time: 'week', lang: 'en-US', noThrottle: true },
         new AbortController().signal,
-        { fetchImpl, lookupImpl: publicLookup, env },
+        { fetchImpl, lookupImpl: publicLookup, env, now: () => Date.parse('2026-12-05T12:00Z') },
       );
 
       expect(result.ok).toBe(true);
       expect(result.provider).toBe(provider);
       expect(result.results[0]).toMatchObject({ title, provider });
+      expect(result.results[0].publishedAt).toMatch(/^2026-12-\d\dT\d\d:00:00\.000Z$/);
     },
   );
 
@@ -673,13 +692,18 @@ describe('websearch parsers and provider orchestration', () => {
     expect(third.cached).toBeUndefined();
   });
 
-  it('caches all-provider failures negatively for 20 seconds only', async () => {
+  it('only caches definitive empty searches and immediately retries transient errors', async () => {
     websearchModule.resetWebsearchStateForTests();
     let clock = 2_000_000;
     let calls = 0;
     const fetchImpl = fetchMock(async () => {
       calls++;
-      return makeResponse('upstream broke', 500);
+      if (calls === 1) return makeResponse('upstream broke', 500);
+      if (calls === 2) return makeResponse('<rss><channel></channel></rss>');
+      if (calls === 3) {
+        return makeResponse('<ol id="b_results"></ol>', 200, { 'content-type': 'text/html' });
+      }
+      return makeResponse(bingRssSample());
     });
     const deps = {
       fetchImpl,
@@ -688,28 +712,19 @@ describe('websearch parsers and provider orchestration', () => {
       now: () => clock,
       enableRuntimeCache: true,
     };
-    const first = await websearchModule.runWebsearch(
-      { query: 'nothing works', noThrottle: true },
-      new AbortController().signal,
-      deps,
-    );
-    expect(first.ok).toBe(false);
-    expect(calls).toBe(2);
-
-    const second = await websearchModule.runWebsearch(
-      { query: 'nothing works', noThrottle: true },
-      new AbortController().signal,
-      deps,
-    );
-    expect(calls).toBe(2);
-    expect(second.cached).toBe(true);
-
+    const search = () =>
+      websearchModule.runWebsearch(
+        { query: 'nothing works', provider: 'bing', noThrottle: true },
+        new AbortController().signal,
+        deps,
+      );
+    expect((await search()).code).toBe('HTTP_ERROR');
+    expect(calls).toBe(1);
+    expect((await search()).code).toBe('NO_RESULTS');
+    expect(await search()).toMatchObject({ code: 'NO_RESULTS', cached: true });
+    expect(calls).toBe(3);
     clock += 20_001;
-    await websearchModule.runWebsearch(
-      { query: 'nothing works', noThrottle: true },
-      new AbortController().signal,
-      deps,
-    );
+    expect((await search()).ok).toBe(true);
     expect(calls).toBe(4);
   });
 
@@ -768,7 +783,7 @@ describe('websearch parsers and provider orchestration', () => {
             { 'content-type': 'application/json' },
           );
         }
-        return makeResponse('rate limited', 429, { 'retry-after': '60' });
+        return makeResponse('unavailable', 502);
       }
       return makeResponse(ddgHtmlSample(), 200, { 'content-type': 'text/html' });
     });
@@ -786,7 +801,7 @@ describe('websearch parsers and provider orchestration', () => {
         new AbortController().signal,
         deps,
       );
-      expect(failed.code).toBe('RATE_LIMITED');
+      expect(failed.code).toBe('HTTP_ERROR');
     }
     expect(exaCalls).toBe(3);
 
@@ -809,7 +824,8 @@ describe('websearch parsers and provider orchestration', () => {
       new AbortController().signal,
       deps,
     );
-    expect(probe.provider).toBe('exa');
+    expect(probe.provider).toBe('multi');
+    expect(probe.providersUsed).toContain('exa');
     expect(exaCalls).toBe(4);
 
     const afterReset = await websearchModule.runWebsearch(
@@ -817,7 +833,7 @@ describe('websearch parsers and provider orchestration', () => {
       new AbortController().signal,
       deps,
     );
-    expect(afterReset.provider).toBe('exa');
+    expect(afterReset.provider).toBe('multi');
     expect(afterReset.attemptedProviders[0]).toMatchObject({ provider: 'exa', ok: true });
     expect(exaCalls).toBe(5);
   });
@@ -930,14 +946,18 @@ describe('websearch parallel --fetch integration', () => {
       code: 'fetch_failed',
       error: 'socket hang up',
     });
-    expect(result.fallbackUrls).toEqual([
-      {
-        url: 'https://cf.example/protected',
-        code: 'BROWSER_FALLBACK',
-        reason: 'cloudflare bot challenge detected',
-        suggestedCommand: 'browserpaw open "https://cf.example/protected" --foreground',
-      },
-    ]);
+    expect(result.fallbackUrls).toHaveLength(2);
+    expect(result.fallbackUrls).toEqual(
+      expect.arrayContaining([
+        {
+          url: 'https://cf.example/protected',
+          code: 'BROWSER_FALLBACK',
+          reason: 'cloudflare bot challenge detected',
+          suggestedCommand: 'browserpaw open "https://cf.example/protected" --foreground',
+        },
+        expect.objectContaining({ url: 'https://broken.example/timeout', code: 'fetch_failed' }),
+      ]),
+    );
     expect(result.citations.map((entry) => entry.fetched)).toEqual([true, false, false, false]);
   });
 
@@ -1107,6 +1127,7 @@ describe('websearch dispatch integration and option validation', () => {
         'text',
         '--timeout',
         '8000',
+        '--no-cache',
         '--no-throttle',
         '--no-memory',
       ]),
@@ -1125,6 +1146,7 @@ describe('websearch dispatch integration and option validation', () => {
         fetchChars: 1500,
         format: 'text',
         timeoutMs: 8000,
+        noCache: true,
         noThrottle: true,
         noMemory: true,
       },

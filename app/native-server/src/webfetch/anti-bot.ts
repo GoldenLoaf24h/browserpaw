@@ -134,6 +134,20 @@ export function detectJsShellEscalation(input: {
   if (contentType !== 'text/html' && contentType !== 'application/xhtml+xml') {
     return { isJsShell: false };
   }
+  const sparseHydration =
+    input.extractedTextLength < 1200 &&
+    input.html.length >= 100_000 &&
+    input.extractedTextLength * 100 < input.html.length &&
+    /(?:__NEXT_DATA__|self\.__next_f|data-astro-cid|<astro-island\b|<script\b[^>]*type=["']module["']|data-reactroot|__NUXT__)/i.test(
+      input.html,
+    );
+  if (sparseHydration && !/<table\b/i.test(input.html)) {
+    return {
+      isJsShell: true,
+      reason:
+        'Sparse text in a large hydrated page; render in a browser to check for missing dynamic content.',
+    };
+  }
   if (input.extractedTextLength >= 200 || input.html.length < 400) {
     return { isJsShell: false };
   }
