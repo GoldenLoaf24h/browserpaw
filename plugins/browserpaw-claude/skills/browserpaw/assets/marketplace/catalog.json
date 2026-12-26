@@ -15,7 +15,7 @@
         "twitter.com"
       ],
       "version": "5.2.0",
-      "sha256": "60d762059179e3f5ef8589f6d9b0b71067699f6cce72f39ed309c9e8acf7c093",
+      "sha256": "84f31f1ad7d536d979890f23b62d5e293ee0758dad25c2b2f9d78f08f3b54d01",
       "recipePath": "skills/browserpaw/assets/recipes/x-search-thread.json"
     },
     {
@@ -28,7 +28,7 @@
       "iconKey": "cat-social",
       "domains": ["x.com", "twitter.com"],
       "version": "5.2.0",
-      "sha256": "057ea4bb95319af3137a3e4f86ad44d773740250d2f16c9e54484f03fa05f48b",
+      "sha256": "8ed81024f85a30e759995a51567ba4a6cd60d954fb3232cd531d860f22ba12f6",
       "recipePath": "skills/browserpaw/assets/recipes/x-post-detail.json"
     },
     {
@@ -44,7 +44,7 @@
         "twitter.com"
       ],
       "version": "5.2.0",
-      "sha256": "1dec71b99e675ad56543f8d304868c0047431ea54b58ef0ccb7503c48a9a1a1e",
+      "sha256": "c3f905ae384551d7c64a1cbcd5a0e899c3b40967baa045eb6146cf865d5aea8f",
       "recipePath": "skills/browserpaw/assets/recipes/x-visible-thread.json"
     },
     {
@@ -60,7 +60,7 @@
         "twitter.com"
       ],
       "version": "5.2.0",
-      "sha256": "a0385df13da567f2f0604f5579cd19ae01af6df81638e04c609053f743cce9ed",
+      "sha256": "d6cd3c192a2124d56fbe16591c753426096aa0145df964fbc7f79f6bb0520722",
       "recipePath": "skills/browserpaw/assets/recipes/x-profile-posts.json"
     },
     {

@@ -75,3 +75,15 @@ Note: unauthenticated `/favicon.ico` returns `401` while `/manage` is locked; th
 - Local web UI entry removed from Options: Search Core settings live inline inside Overview's expandable secondary drawer, with no `/manage` links in `SearchCorePanel.vue` or `XiaohongshuProfilePanel.vue` (only the loopback boundary note remains). The Native Host backend loopback routes (`/v1/*` and `/manage`) are unchanged on disk.
 - Latest UI refinement (`shell.css`, `App.vue`, `MarketplaceTab.vue`, `SearchCorePanel.vue`, `XiaohongshuProfilePanel.vue`) is built and verified in isolated Chromium (`app/chrome-extension/.output/chrome-mv3`), not yet deployed to `D:\workspace\browserpaw-dev` or committed locally.
 - Follow-up changes are local only (`5.2.0` unchanged); nothing has been pushed or tagged.
+
+## 6. Final Search, Crawl, and X Acceptance (2026-12-23)
+
+This section supersedes the earlier intermediate reload notes above for the search/crawl workstream.
+
+- Final candidate build: `paw-e4c6927f8f8d` (`sourceHash=aa31dea8d8e0ece54c664ab2972e59505c13fe9f0c5aed4ac00410e8c68a4608`), delivered to `D:\workspace\browserpaw-dev` and verified with `pnpm verify:delivery`.
+- Final gate: `pnpm verify` passed `15/15` (`extension 2427/2427`, `native 971/971`, `hermes 18/18`, approx. `145` s); the current gate record is in `.artifacts/verification/latest.json` (`status=passed`; its `sourceFingerprint` matches that run's source and documentation snapshot).
+- Runtime: global CLI fingerprint `0f5721a8d8487fb1`; active and running Host slot `5.2.0-8fd0d2387304edc7`; daily Chrome reports `connected=true`, `actualBuildId=expectedBuildId=paw-e4c6927f8f8d`, `buildComparison=match`, `degradedReasons=[]`.
+- CLI acceptance: 20 recorded rows on the final build, with 19 search/read/crawl/X cases succeeding and the explicit unconfigured-provider case returning `MISSING_API_KEY` as designed. Keyless scoped and mixed queries returned in-scope results with fetched bodies; cache hit was `0` ms; Python tutorial crawl returned 3 pages with `PAGE_LIMIT` and 0 failures; all five X plugin routes returned posts or media.
+- Daily Chrome acceptance: Overview auto-route search returned 6 results with source chips and per-source diagnostics; scoped research on `openai.com` cleared prior results and returned 6/6 in-scope results; direct URL 3-page crawl rendered three expandable page bodies with `PAGE_LIMIT`; UI cancel aborted an 8-page crawl and displayed the cancelled state; temporary acceptance tab was closed, leaving only the user's `chrome://extensions/` tab.
+- Boundaries: Exa single-source remains `ECONNRESET` on the current network (automatic fallback works); Brave/Tavily/Serper keys are not configured; Xiaohongshu real QR login was not performed; crawler respects public same-origin limits, `robots.txt`, and does not bypass login walls or captcha challenges.
+- Full evidence table and source analysis are recorded in `docs/development/SEARCH_AND_X_AUDIT_2026-12-23.zh-CN.md` (sections 11.2, 11.5, and 11.6).

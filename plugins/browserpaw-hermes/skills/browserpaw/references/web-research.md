@@ -7,11 +7,15 @@ Use BrowserPaw's native Search Core and intent-routed `webfetch` before opening 
 ```text
 browserpaw websearch "query" --limit 5 --json
 browserpaw websearch "query" --site docs.python.org --time month --lang en-US --json
+browserpaw websearch "generics" --site typescriptlang.org --sources keyless_only --fetch 2 --no-cache --json
 ```
 
-- `--provider auto` aggregates BrowserPaw's built-in keyless sources (`bing`, `duckduckgo`) together with any enabled API providers (`brave`, `exa`, `tavily`, `serper`), deduplicating canonical URLs and near-duplicates, fusing ranks, and capping domain repetition unless `--site` is specified.
-- API providers support multiple key profiles stored in the operating system credential vault (with environment-variable fallback), health-weighted rotation, and automatic cooldown on `429` or authentication failures. Stored secret values are never returned in CLI, UI, or diagnostic output.
+- `--provider auto` starts enabled keyless Bing and DuckDuckGo sources and configured `brave`, `exa`, `tavily`, `serper` APIs. Yahoo! JAPAN (`yahoo_jp`) and Seznam (`seznam`) participate immediately for a site restriction, or as reserves when primary coverage is insufficient. Every participating engine receives the public query. Keep private terms out of searches. Use `--providers bing,seznam`, `--sources keyless_only`, or `--sources api_only` to constrain dispatch. `--sources all_enabled` waits for every eligible source within budget.
+- Search Core merges canonical and near-duplicate URLs, fuses ranks, prefers precise version and path matches, and limits repetitive domains and localized siblings. Inspect `attemptedSources` for timeouts, challenges, and retries. `partial` can include usable results. `staleAgeMs` identifies an older success returned during a transient outage. `--no-cache` on `websearch` or a research `webfetch` bypasses response caching, including stale fallback. It preserves throttling, source cooldowns and site memory.
+- `--provider auto` reports `provider: "multi"` when multiple providers contribute, preserves `providersUsed`, and records enabled API providers without an active key in `skippedSources` as `MISSING_API_KEY` instead of silently omitting them.
+- API providers support multiple key profiles in the operating system credential vault with environment fallback. A query tries up to four distinct keys per provider. Authentication failures and key rate limits cool the affected key. A transient connection reset can retry once within budget. Provider-wide backoff applies across keys. Stored secret values stay out of CLI, UI, and diagnostic output.
 - Explicitly selecting a key-backed provider without an active key returns `MISSING_API_KEY` rather than empty or synthetic results.
+- `--site` accepts a bare domain and is enforced as a hard domain constraint before fusion for every provider, including subdomains; Exa and Tavily also receive structured domain filters. `--time day|week|month|year` is enforced locally by normalized UTC publication dates when an upstream lacks native time filtering, excluding undated entries. Queries are bounded to 512 characters.
 - Prefer `--site`, `--time day|week|month|year`, and `--lang CODE` to narrow public queries before fetching full pages.
 
 ## Tier 2: Intent-Routed Extraction & Site Plugin Bridge (`websearch --fetch` / `webfetch`)
@@ -19,14 +23,19 @@ browserpaw websearch "query" --site docs.python.org --time month --lang en-US --
 ```text
 browserpaw websearch "query" --fetch 3 --fetch-chars 4000 --json
 browserpaw webfetch https://example.com/article --format markdown --max-chars 12000 --json
+browserpaw webfetch https://docs.python.org/3/tutorial/ --crawl 3 --depth 1 --max-chars 2000 --json
+browserpaw webfetch "search terms" --site x.com --limit 3 --json
 browserpaw route https://example.com/post --json
 ```
 
 - `webfetch` classifies intent and selects one explicit path: `native_http` for public pages, `search_core` for research queries, `site_plugin` when an installed, enabled, research-eligible plugin matches the target site, or `browser_escalation` when JavaScript, authentication, or anti-bot gates require Chrome.
 - The plugin bridge invokes only verified, installed, enabled site plugins for their declared domains and preserves typed `coverage` (`visible_only`, `public_http`, `authenticated_page`, `partial_due_to_loading`) and source links. Newly installed plugins are not auto-added to research candidates unless the user opts in.
-- `websearch --fetch N` runs search and concurrently extracts top results over HTTP, returning `citations` and `fallbackUrls`.
-- `webfetch` enforces SSRF and private-network checks, per-host throttling, anti-bot detection, and local site memory (`--format markdown|text|html`, `--max-chars N`, `--raw`, `--header KEY:VALUE`, `--timeout MS`, `--no-throttle`, `--no-memory`).
+- Installed but non-opted-in research plugins produce `skippedReason: "research_not_enabled"` without a misleading reinstall command. Matched public URLs and site-scoped queries are routed with the same path-specificity rules used by `browserpaw route`, including X search, profile, status detail, and visible-thread routes.
+- `websearch --fetch N` extracts ranked public pages, trying up to `N + min(N, 3)` candidates within the returned result set to fill failed extractions. Set `--limit` above `N` to leave room for replacements. Check `fetchedCount`, `citations`, individual `extractionStatus` and `fallbackUrls` before citing body text.
+- `webfetch URL --crawl N` visits up to 8 public pages breadth first on the same origin. `--depth` is 0–3 (default 1). The seed is depth 0. The default budget is 30 seconds and 6,000 characters per page, with a 64,000-character total text ceiling. Failures consume page slots. Follow `pages`, `parent`, `depth`, `citations`, `failures`, `skipped` and `stopReason`. Pagination and neighboring chapters have priority. Crawling observes robots rules, crawl delay and nofollow. It stops at access challenges and skips off-origin, private, sensitive, or action-like links. Custom headers, raw HTML, plugins and disabled throttling are unavailable in crawl mode.
+- `webfetch` enforces SSRF and private-network checks, rejects credential-bearing URLs without echoing userinfo, resolves relative Markdown links to absolute HTTP(S) URLs, detects sparse client-rendered shells, records failed `--fetch` fallbacks, and uses local site memory (`--format markdown|text|html`, `--max-chars N`, `--raw`, `--header KEY:VALUE`, `--timeout MS`, `--no-throttle`, `--no-memory`).
 - For site-specific tasks (such as X or Xiaohongshu), run `browserpaw route URL --json` or `browserpaw search INTENT --brief --limit 3` for a concise capability preflight hint before opening generic tabs.
+- X bundled readers handle the current Base UI and Relay DOM, date-only and relative timestamps, nested quote isolation, empty-search states, and progressively loaded same-author thread replies with a verified `parentId` chain.
 - On Xiaohongshu, bundled capabilities cover visible search (`xiaohongshu-visible-search`), Dots AI summarized search (`xiaohongshu-dots-search`, returning citation-linked answers with tracking and session parameters stripped), note detail (`xiaohongshu-note-detail`), author summary (`xiaohongshu-author-summary`), and media discovery (`xiaohongshu-media-discovery`). All require a user-selected Chrome Profile and surface login/QR states privately without exposing QR images to the Agent.
 
 ## Tier 3: Browser Escalation (`task`)
@@ -51,6 +60,7 @@ browserpaw context clear --yes
 - `webfetch` and `websearch --fetch` persist bare hostnames (never URLs, paths, queries, or credentials) in `~/.browserpaw/site-memory.json` (7-day TTL) when a domain triggers anti-bot or JS-shell escalation, short-circuiting future HTTP attempts into immediate browser escalation.
 - Pass `--no-memory` on `webfetch` or `websearch` to force a fresh HTTP attempt; a clean HTTP extraction automatically updates the host verdict back to `http_ok`.
 
-## Local Management Console
+## Local Management Surfaces
 
-- Native Host serves a loopback-only local management UI at `http://127.0.0.1:<port>/manage` (requiring strict `Host`/`Origin` checks and the local Bridge Token) for configuring Search Core sources, API key labels/health, and opt-in plugin research candidates.
+- Search Core sources, API key profiles, and opt-in plugin research candidates are configured inline in Options -> Overview -> Search settings; no separate local Web management page is required.
+- The Native Host still exposes loopback-only `POST /v1/search`, `POST /v1/webfetch`, and `POST /v1/management` endpoints with strict `Host`/`Origin`, Bridge Token, and body-limit checks for authenticated local clients. Any request to `/manage` remains limited to loopback navigation with the same security boundary.
