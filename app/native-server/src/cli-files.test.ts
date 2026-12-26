@@ -182,4 +182,147 @@ describe('cli-files hardening', () => {
       __resetSelfIdentityCacheForTests();
     }
   });
+
+  it('reclaims a win32 lock whose PID was reused by a protected process via CIM fallback', () => {
+    const originalPlatform = process.platform;
+    const execFileSyncMock = jest.mocked(execFileSync);
+    const foreignPid = 999998;
+    const killSpy = jest.spyOn(process, 'kill').mockImplementation(() => true);
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const mockIdentity = (foreignOutput: string) => {
+      execFileSyncMock.mockReset().mockImplementation(((_file: string, args?: unknown) => {
+        const command = Array.isArray(args) ? String(args[args.length - 1]) : '';
+        return command.includes(`ProcessId=${foreignPid}`) ? foreignOutput : '639338612329202408\n';
+      }) as typeof execFileSync);
+    };
+    mockIdentity('cim:639338570927789390\n');
+    __resetSelfIdentityCacheForTests();
+    const target = join(testDir(), '.reused-pid.lock');
+    writeFileSync(
+      target,
+      JSON.stringify({
+        pid: foreignPid,
+        token: 'stale-owner',
+        createdAt: '2026-12-25T03:13:19.767Z',
+        processIdentity: '639337651996149695',
+      }),
+    );
+    try {
+      const unlock = acquireLock(target, { verifyProcessIdentity: true });
+      expect(JSON.parse(readFileSync(target, 'utf8')).pid).toBe(process.pid);
+      expect(
+        execFileSyncMock.mock.calls.some(([, args]) =>
+          String(Array.isArray(args) ? args[args.length - 1] : '').includes(
+            'Get-CimInstance Win32_Process',
+          ),
+        ),
+      ).toBe(true);
+      unlock();
+    } finally {
+      killSpy.mockRestore();
+      Object.defineProperty(process, 'platform', {
+        value: originalPlatform,
+        configurable: true,
+      });
+      execFileSyncMock.mockReset();
+      __resetSelfIdentityCacheForTests();
+    }
+  });
+
+  it('keeps a win32 lock busy when CIM fallback matches within truncation tolerance', () => {
+    const originalPlatform = process.platform;
+    const execFileSyncMock = jest.mocked(execFileSync);
+    const foreignPid = 999997;
+    const killSpy = jest.spyOn(process, 'kill').mockImplementation(() => true);
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    execFileSyncMock.mockReset().mockImplementation(((_file: string, args?: unknown) => {
+      const command = Array.isArray(args) ? String(args[args.length - 1]) : '';
+      return command.includes(`ProcessId=${foreignPid}`)
+        ? 'cim:639338612329202400\n'
+        : '639338612329202408\n';
+    }) as typeof execFileSync);
+    __resetSelfIdentityCacheForTests();
+    const target = join(testDir(), '.same-pid-cim.lock');
+    writeFileSync(
+      target,
+      JSON.stringify({
+        pid: foreignPid,
+        token: 'live-owner',
+        createdAt: new Date().toISOString(),
+        processIdentity: '639338612329202408',
+      }),
+    );
+    try {
+      expect(() => acquireLock(target, { verifyProcessIdentity: true })).toThrow(
+        /busy or stale lock/i,
+      );
+    } finally {
+      killSpy.mockRestore();
+      Object.defineProperty(process, 'platform', {
+        value: originalPlatform,
+        configurable: true,
+      });
+      execFileSyncMock.mockReset();
+      __resetSelfIdentityCacheForTests();
+    }
+  });
+
+  it('handles second-boundary rounding and exact tolerance for win32 CIM fallback', () => {
+    const originalPlatform = process.platform;
+    const execFileSyncMock = jest.mocked(execFileSync);
+    const foreignPid = 999996;
+    const killSpy = jest.spyOn(process, 'kill').mockImplementation(() => true);
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const targetBusy = join(testDir(), '.boundary-busy.lock');
+      writeFileSync(
+        targetBusy,
+        JSON.stringify({
+          pid: foreignPid,
+          token: 'live-boundary',
+          createdAt: new Date().toISOString(),
+          processIdentity: '639338612330000002',
+        }),
+      );
+      execFileSyncMock.mockReset().mockImplementation(((_file: string, args?: unknown) => {
+        const command = Array.isArray(args) ? String(args[args.length - 1]) : '';
+        return command.includes(`ProcessId=${foreignPid}`)
+          ? 'cim:639338612329999999\n'
+          : '639338612329202408\n';
+      }) as typeof execFileSync);
+      __resetSelfIdentityCacheForTests();
+      expect(() => acquireLock(targetBusy, { verifyProcessIdentity: true })).toThrow(
+        /busy or stale lock/i,
+      );
+
+      const targetStale = join(testDir(), '.boundary-stale.lock');
+      writeFileSync(
+        targetStale,
+        JSON.stringify({
+          pid: foreignPid,
+          token: 'stale-boundary',
+          createdAt: new Date().toISOString(),
+          processIdentity: '639338612320000000',
+        }),
+      );
+      execFileSyncMock.mockReset().mockImplementation(((_file: string, args?: unknown) => {
+        const command = Array.isArray(args) ? String(args[args.length - 1]) : '';
+        return command.includes(`ProcessId=${foreignPid}`)
+          ? 'cim:639338612340000001\n'
+          : '639338612329202408\n';
+      }) as typeof execFileSync);
+      __resetSelfIdentityCacheForTests();
+      const unlock = acquireLock(targetStale, { verifyProcessIdentity: true });
+      expect(JSON.parse(readFileSync(targetStale, 'utf8')).pid).toBe(process.pid);
+      unlock();
+    } finally {
+      killSpy.mockRestore();
+      Object.defineProperty(process, 'platform', {
+        value: originalPlatform,
+        configurable: true,
+      });
+      execFileSyncMock.mockReset();
+      __resetSelfIdentityCacheForTests();
+    }
+  });
 });

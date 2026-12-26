@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const STALE_LOCK_AGE_MS = 10 * 60 * 1000;
+const WINDOWS_CIM_IDENTITY_PREFIX = 'cim:';
+const WINDOWS_SUBSECOND_DIGITS = 7;
+const WINDOWS_TICKS_PER_SECOND = 10_000_000;
+const WINDOWS_CIM_TICK_TOLERANCE = 20_000_000;
 export const MAX_JSON_FILE_BYTES = 4 * 1024 * 1024;
 const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120] as const;
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
@@ -164,11 +168,11 @@ function probeProcessIdentity(pid: number): string | undefined {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+          `try { $proc = Get-Process -Id ${pid} -ErrorAction Stop; if ($null -ne $proc.StartTime) { $proc.StartTime.ToUniversalTime().Ticks; exit 0 } } catch {}; $cimProcess = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop; if ($null -ne $cimProcess -and $null -ne $cimProcess.CreationDate) { '${WINDOWS_CIM_IDENTITY_PREFIX}' + $cimProcess.CreationDate.ToUniversalTime().Ticks }`,
         ],
         options,
       ).trim();
-      return /^\d+$/.test(ticks) ? ticks : undefined;
+      return /^(?:cim:)?\d+$/.test(ticks) ? ticks : undefined;
     }
     if (process.platform === 'darwin') {
       return (
@@ -200,6 +204,42 @@ export function __resetSelfIdentityCacheForTests(): void {
   cachedSelfIdentityComputed = false;
 }
 
+function parseWindowsTicks(identity: string): { seconds: number; subsecond: number } | undefined {
+  const normalized = identity.startsWith(WINDOWS_CIM_IDENTITY_PREFIX)
+    ? identity.slice(WINDOWS_CIM_IDENTITY_PREFIX.length)
+    : identity;
+  if (!/^\d+$/.test(normalized)) return undefined;
+  const secondsPart =
+    normalized.length > WINDOWS_SUBSECOND_DIGITS
+      ? normalized.slice(0, -WINDOWS_SUBSECOND_DIGITS)
+      : '0';
+  const subsecondPart = normalized.slice(-WINDOWS_SUBSECOND_DIGITS);
+  const seconds = Number(secondsPart);
+  const subsecond = Number(subsecondPart);
+  if (!Number.isSafeInteger(seconds) || !Number.isSafeInteger(subsecond)) return undefined;
+  return { seconds, subsecond };
+}
+
+function processIdentitiesDiffer(ownerIdentity: string, currentIdentity: string): boolean {
+  if (currentIdentity === ownerIdentity) return false;
+  if (
+    ownerIdentity.startsWith(WINDOWS_CIM_IDENTITY_PREFIX) ||
+    currentIdentity.startsWith(WINDOWS_CIM_IDENTITY_PREFIX)
+  ) {
+    const ownerTicks = parseWindowsTicks(ownerIdentity);
+    const currentTicks = parseWindowsTicks(currentIdentity);
+    if (!ownerTicks || !currentTicks) return false;
+    const secondDelta = Math.abs(currentTicks.seconds - ownerTicks.seconds);
+    if (secondDelta > 3) return true;
+    const tickDelta = Math.abs(
+      (currentTicks.seconds - ownerTicks.seconds) * WINDOWS_TICKS_PER_SECOND +
+        (currentTicks.subsecond - ownerTicks.subsecond),
+    );
+    return tickDelta > WINDOWS_CIM_TICK_TOLERANCE;
+  }
+  return true;
+}
+
 function ownerExited(owner: LockOwner, now = Date.now()): boolean {
   try {
     process.kill(owner.pid, 0);
@@ -212,7 +252,10 @@ function ownerExited(owner: LockOwner, now = Date.now()): boolean {
   }
   if (typeof owner.processIdentity === 'string') {
     const currentIdentity = readProcessIdentity(owner.pid);
-    return currentIdentity !== undefined && currentIdentity !== owner.processIdentity;
+    return (
+      currentIdentity !== undefined &&
+      processIdentitiesDiffer(owner.processIdentity, currentIdentity)
+    );
   }
   // Without a process identity we can still recover locks left behind after a
   // PID was reused by an unrelated process: fall back to the lock's age.
