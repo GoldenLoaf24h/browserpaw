@@ -7,6 +7,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { validator } from './schema-validation';
 import { BrowserSkillStore, type SkillBrowser, type SkillDefinition } from './browser-skills';
 import { PUBLISHED_READ_ONLY_PROGRAMS, programHash } from './skill-read-program';
+import { resolveBundledStartUrl, resolvePlaceTimeZone } from './bundled-recipe-context';
 import { sanitizeAndLimitOutput } from '../../chrome-extension/utils/output-sanitizer';
 
 type JsonObject = Record<string, any>;
@@ -540,7 +541,7 @@ describe('bundled recipe production contracts', () => {
       .readdirSync(recipeRoot)
       .filter((name) => name.endsWith('.json'))
       .sort();
-    expect(files.length).toBe(27);
+    expect(files.length).toBe(35);
 
     for (const file of files) {
       const def = JSON.parse(
@@ -613,6 +614,53 @@ describe('bundled recipe production contracts', () => {
     });
     expect(result.outputs[0].documents[0].url).toBe(
       'https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API',
+    );
+  });
+
+  it('pairs MDN translations by path and only anchors a verified document heading', async () => {
+    const def = recipe('mdn-search');
+    const read = async (samePath: boolean) =>
+      runPageCode(
+        'const input = {"query":"Array","locale":"zh-CN","heading":"#examples"};\n' +
+          def.steps[0].args.code,
+        {
+          location: pageLocation('https://developer.mozilla.org/zh-CN/search?q=Array'),
+          fetch: async (url) => {
+            if (url.endsWith('/index.json')) {
+              return response(url, {
+                doc: {
+                  mdn_url: samePath
+                    ? '/zh-CN/docs/Web/JavaScript/Array'
+                    : '/zh-CN/docs/Web/JavaScript/ArrayBuffer',
+                  toc: [{ id: 'examples', text: '示例' }],
+                },
+              });
+            }
+            const locale = new URL(url).searchParams.get('locale');
+            return response(url, {
+              documents: [
+                { title: 'Array', mdn_url: '/' + locale + '/docs/Web/JavaScript/Array' },
+                {
+                  title: 'untrusted',
+                  mdn_url: '//outside.example/zh-CN/docs/Web/JavaScript/Array',
+                },
+              ],
+            });
+          },
+        },
+      );
+    const result = await read(true);
+    expect(result.dedupedCount).toBe(1);
+    expect(result.documents).toHaveLength(1);
+    expect(result.documents[0]).toMatchObject({
+      locale: 'zh-CN',
+      section: 'javascript',
+      heading: '示例',
+      url: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Array#examples',
+      alternateUrls: ['https://developer.mozilla.org/en-US/docs/Web/JavaScript/Array'],
+    });
+    expect((await read(false)).documents[0].url).toBe(
+      'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Array',
     );
   });
 
@@ -1337,11 +1385,49 @@ describe('bundled recipe production contracts', () => {
     const code = `const input = {"query":"coffee"};\n${definition.steps[0].args.code}`;
     const output = await runPageCode(code, page);
     expect(output.notes).toEqual([
-      { title: 'Coffee', url: 'https://www.xiaohongshu.com/explore/0123456789abcdef01234567' },
+      {
+        noteId: '0123456789abcdef01234567',
+        title: 'Coffee',
+        url: 'https://www.xiaohongshu.com/explore/0123456789abcdef01234567',
+      },
     ]);
     expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
     page.location = pageLocation('https://www.xiaohongshu.com/search_result?keyword=travel');
     expect(await runPageCode(code, page)).toMatchObject({ success: false, status: 'wrong_search' });
+  });
+
+  it('classifies Xiaohongshu login redirects without leaking query strings', async () => {
+    const definition = recipe('xiaohongshu-visible-search');
+    const code = `const input = {"query":"coffee"};\n${definition.steps[0].args.code}`;
+    const blocked = await runPageCode(code, {
+      ...apiSearchPage('https://www.xiaohongshu.com/website-login/error?redirectPath=secret', {}),
+      document: {
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        body: { innerText: '当前网络环境存在安全限制，请稍后重试' },
+      },
+    });
+    expect(blocked).toEqual({
+      success: false,
+      status: 'blocked',
+      requiresLogin: true,
+      source: 'https://www.xiaohongshu.com/website-login/error',
+    });
+
+    const loginRedirect = await runPageCode(code, {
+      ...apiSearchPage('https://www.xiaohongshu.com/website-login?redirectPath=secret', {}),
+      document: {
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        body: { innerText: '登录后继续浏览' },
+      },
+    });
+    expect(loginRedirect).toEqual({
+      success: false,
+      status: 'requires_auth',
+      requiresLogin: true,
+      source: 'https://www.xiaohongshu.com/website-login',
+    });
   });
 
   it('reads only the focal and later same-author visible articles from the same X section', async () => {
@@ -2959,6 +3045,115 @@ describe('expanded read-only marketplace recipes', () => {
     });
   });
 
+  it('fetches the matching Hacker News feed page on API failure and reports HTTP errors', async () => {
+    const definition = recipe('hackernews-top-stories');
+    const makeRow = (id: string, title: string) => ({
+      getAttribute: (name: string) => (name === 'id' ? id : null),
+      querySelector: (selector: string) =>
+        selector === '.titleline a'
+          ? { innerText: title, getAttribute: () => `https://example.com/${id}` }
+          : null,
+    });
+    const requested: string[] = [];
+    const page = siteLocation('https://news.ycombinator.com/news');
+    const parserFor = (rowsByToken: Record<string, unknown[]>) =>
+      class {
+        parseFromString(html: string) {
+          return {
+            querySelectorAll: (selector: string) =>
+              selector === '.athing' ? rowsByToken[html] || [] : [],
+            body: { innerText: '' },
+          };
+        }
+      };
+    const newsRow = makeRow('100', 'Top page story');
+    const doc = {
+      querySelectorAll: (selector: string) => (selector === '.athing' ? [newsRow] : []),
+    };
+    const fetchedNew = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'new', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        document: doc,
+        DOMParser: parserFor({ NEW_HTML: [makeRow('301', 'Newest story')] }),
+        fetch: async (target) => {
+          requested.push(target);
+          if (target.includes('firebaseio.com')) throw new Error('api down');
+          return response(target, 'NEW_HTML');
+        },
+      },
+    );
+    expect(requested).toContain('https://news.ycombinator.com/newest');
+    expect(fetchedNew).toMatchObject({
+      success: true,
+      status: 'ok',
+      feed: 'new',
+      sources: { api: null, page: 'https://news.ycombinator.com/newest' },
+      stories: [{ id: 301, title: 'Newest story' }],
+    });
+
+    const fetchedBest = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'best', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        document: doc,
+        DOMParser: parserFor({ BEST_HTML: [makeRow('401', 'Best story')] }),
+        fetch: async (target) => {
+          if (target.includes('firebaseio.com')) throw new Error('api down');
+          return response(target, 'BEST_HTML');
+        },
+      },
+    );
+    expect(fetchedBest).toMatchObject({
+      success: true,
+      status: 'ok',
+      feed: 'best',
+      sources: { api: null, page: 'https://news.ycombinator.com/best' },
+      stories: [{ id: 401, title: 'Best story' }],
+    });
+
+    const rateLimited = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'new', limit: 1 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        document: doc,
+        DOMParser: parserFor({}),
+        fetch: async (target) => {
+          if (target.includes('firebaseio.com')) throw new Error('api down');
+          return response(target, 'too many', false, 429);
+        },
+      },
+    );
+    expect(rateLimited).toMatchObject({ success: false, status: 'rate_limited', httpStatus: 429 });
+
+    const httpErr = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'best', limit: 1 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        document: doc,
+        DOMParser: parserFor({}),
+        fetch: async (target) => {
+          if (target.includes('firebaseio.com')) throw new Error('api down');
+          return response(target, 'unavailable', false, 503);
+        },
+      },
+    );
+    expect(httpErr).toMatchObject({ success: false, status: 'http_error', httpStatus: 503 });
+
+    const fetchErr = await runPageCode(
+      `const input = ${JSON.stringify({ feed: 'best', limit: 1 })};\n${definition.steps[0].args.code}`,
+      {
+        location: page,
+        document: doc,
+        DOMParser: parserFor({}),
+        fetch: async () => {
+          throw new Error('offline');
+        },
+      },
+    );
+    expect(fetchErr).toMatchObject({ success: false, status: 'fetch_error' });
+  });
+
   it('parses arXiv Atom entries, empty feeds, and rate limits without inventing papers', async () => {
     const definition = recipe('arxiv-paper-search');
     const xml = `
@@ -3027,6 +3222,77 @@ describe('expanded read-only marketplace recipes', () => {
       },
     );
     expect(limited).toMatchObject({ success: false, status: 'rate_limited', httpStatus: 429 });
+  });
+
+  it('falls back to arXiv DOM cards and accepts produced-no-results copy', async () => {
+    const definition = recipe('arxiv-paper-search');
+    const domCard = {
+      querySelector: (selector: string) => {
+        if (selector.includes('arxiv.org/abs/')) {
+          return { getAttribute: () => 'https://arxiv.org/abs/2501.00001v2' };
+        }
+        if (selector.includes('arxiv.org/pdf/')) {
+          return { getAttribute: () => 'https://arxiv.org/pdf/2501.00001v2' };
+        }
+        if (selector === 'p.title') return { textContent: 'DOM fallback paper' };
+        if (selector === '.abstract-full') return { textContent: 'Abstract text Less' };
+        if (selector === 'p.is-size-7') return { textContent: 'Submitted 1 January, 2026; v2' };
+        return null;
+      },
+      querySelectorAll: (selector: string) => {
+        if (selector === 'p.authors a') return [{ textContent: 'Carol' }];
+        if (selector === '.tags .tag') return [{ textContent: 'cs.AI' }];
+        return [];
+      },
+    };
+    const domOk = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'browser', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://arxiv.org/search/?query=browser&searchtype=all'),
+        fetch: async () => {
+          throw new Error('api unavailable');
+        },
+        document: {
+          querySelectorAll: (selector: string) => (selector === 'li.arxiv-result' ? [domCard] : []),
+          body: { innerText: '' },
+        },
+      },
+    );
+    expect(domOk).toMatchObject({
+      success: true,
+      status: 'ok',
+      sourceType: 'dom',
+      papers: [
+        {
+          id: '2501.00001v2',
+          version: 'v2',
+          title: 'DOM fallback paper',
+          summary: 'Abstract text',
+          authors: ['Carol'],
+          categories: ['cs.AI'],
+        },
+      ],
+    });
+
+    const domEmpty = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'zzqx', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://arxiv.org/search/?query=zzqx&searchtype=all'),
+        fetch: async () => {
+          throw new Error('api unavailable');
+        },
+        document: {
+          querySelectorAll: () => [],
+          body: { innerText: 'Sorry, your query for all: zzqx produced no results.' },
+        },
+      },
+    );
+    expect(domEmpty).toMatchObject({
+      success: true,
+      status: 'empty',
+      sourceType: 'dom',
+      papers: [],
+    });
   });
 
   it('reads visible Zhihu cards and reports login or captcha walls cleanly', async () => {
@@ -3189,6 +3455,623 @@ describe('expanded read-only marketplace recipes', () => {
     expect(limited).toMatchObject({ success: false, status: 'rate_limited' });
   });
 
+  it('does not swallow Douban category fetch errors and handles nullable ratings and forbidden copy', async () => {
+    const definition = recipe('douban-subject-search');
+    const unfilteredDoc = {
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      body: { innerText: '没有找到相关条目' },
+    };
+    const parserClass = (doc: JsonObject) =>
+      class {
+        parseFromString() {
+          return doc;
+        }
+      };
+    for (const [status, httpStatus, expectedStatus] of [
+      [403, 403, 'blocked'],
+      [429, 429, 'rate_limited'],
+    ] as const) {
+      const res = await runPageCode(
+        `const input = ${JSON.stringify({ query: 'Inception', category: 'movie', limit: 2 })};\n${definition.steps[0].args.code}`,
+        {
+          location: siteLocation('https://www.douban.com/search?q=Inception'),
+          document: unfilteredDoc,
+          DOMParser: parserClass(unfilteredDoc),
+          fetch: async (target) => response(target, 'err', false, status),
+        },
+      );
+      expect(res).toMatchObject({ success: false, status: expectedStatus, httpStatus });
+    }
+    const netErr = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'Inception', category: 'movie', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?q=Inception'),
+        document: unfilteredDoc,
+        DOMParser: parserClass(unfilteredDoc),
+        fetch: async () => {
+          throw new Error('reset');
+        },
+      },
+    );
+    expect(netErr).toMatchObject({ success: false, status: 'fetch_error' });
+
+    const musicCard = {
+      querySelector: (selector: string) => {
+        if (selector === 'h3 a') {
+          return {
+            innerText: 'Abbey Road',
+            getAttribute: () => 'https://music.douban.com/subject/1394648/',
+          };
+        }
+        if (selector === 'h3 span') return { innerText: '[音乐]' };
+        if (selector === '.rating_nums') return null;
+        if (selector === '.subject-cast') return { innerText: 'The Beatles / 1969' };
+        return null;
+      },
+    };
+    const musicOk = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'Beatles', category: 'music', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?cat=1003&q=Beatles'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: (selector: string) =>
+            selector === '.result-list .result' ? [musicCard] : [],
+          querySelector: () => null,
+          body: { innerText: '豆瓣音乐' },
+        },
+      },
+    );
+    expect(musicOk).toMatchObject({
+      success: true,
+      status: 'ok',
+      subjects: [{ title: 'Abbey Road', type: '音乐', rating: null }],
+    });
+
+    const forbidden = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'Beatles', category: 'music', limit: 2 })};\n${definition.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.douban.com/search?cat=1003&q=Beatles'),
+        fetch: async () => response('', ''),
+        document: {
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          body: { innerText: 'Access to the requested resource was not permitted.' },
+        },
+      },
+    );
+    expect(forbidden).toMatchObject({ success: false, status: 'blocked', httpStatus: 403 });
+  });
+
+  it('polls Google Maps detail heading and reports unavailable reviews cleanly', async () => {
+    const detailDef = recipe('google-maps-place-detail');
+    const reviewsDef = recipe('google-maps-place-reviews');
+    let ticks = 0;
+    const loc: JsonObject = { hostname: 'about.invalid', pathname: '/', href: 'about:blank' };
+    const detail = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'Golden Gate Bridge' })};\n${detailDef.steps[0].args.code}`,
+      {
+        location: loc,
+        fetch: async () => response('', ''),
+        setTimeout: (cb) => {
+          ticks += 1;
+          if (ticks === 2) {
+            loc.hostname = 'www.google.com';
+            loc.pathname = '/maps/place/Golden+Gate+Bridge/@37.8199,-122.4783';
+            loc.href = 'https://www.google.com/maps/place/Golden+Gate+Bridge/@37.8199,-122.4783';
+          }
+          cb();
+          return ticks;
+        },
+        clearTimeout: () => {},
+        document: {
+          querySelector: (selector: string) => {
+            if (selector === 'h1.DUwDvf, h1' && ticks >= 4)
+              return { innerText: 'Golden Gate Bridge' };
+            if (selector === '.F7nice') return { innerText: '4.8 (1,234)' };
+            if (selector === '[data-item-id="address"]')
+              return { innerText: 'Golden Gate Bridge, SF' };
+            return null;
+          },
+        },
+      },
+    );
+    expect(detail).toMatchObject({
+      success: true,
+      status: 'ok',
+      place: {
+        name: 'Golden Gate Bridge',
+        address: 'Golden Gate Bridge, SF',
+        rating: 4.8,
+        reviewCount: 1234,
+      },
+    });
+    expect(validator.getValidator(detailDef.outputSchema)(detail).valid).toBe(true);
+
+    const missingHeading = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'Missing Place' })};\n${detailDef.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.google.com/maps/search/Missing+Place/'),
+        fetch: async () => response('', ''),
+        setTimeout: (cb) => {
+          cb();
+          return 1;
+        },
+        clearTimeout: () => {},
+        document: { querySelector: () => null },
+      },
+    );
+    expect(missingHeading).toMatchObject({ success: false, status: 'schema_changed' });
+
+    const noReviews = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'Golden Gate Bridge' })};\n${reviewsDef.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.google.com/maps/place/Golden+Gate+Bridge/'),
+        fetch: async () => response('', ''),
+        document: { querySelectorAll: () => [] },
+      },
+    );
+    expect(noReviews).toMatchObject({ success: false, status: 'reviews_unavailable' });
+  });
+
+  it('opens bundled job and place readers with the actual constraints and never changes custom URLs', () => {
+    const job = recipe('linkedin-job-search');
+    const expanded = 'https://www.linkedin.com/jobs/search/?keywords=typescript';
+    const inputs = { location: 'New York & Remote', timeWindow: 'week', start: 25 };
+    const url = new URL(resolveBundledStartUrl(job, expanded, inputs));
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      keywords: 'typescript',
+      location: 'New York & Remote',
+      f_TPR: 'r604800',
+      start: '25',
+    });
+    expect(
+      resolveBundledStartUrl({ id: job.id, source: { type: 'agent' } }, expanded, inputs),
+    ).toBe(expanded);
+    const search = recipe('google-maps-place-search');
+    expect(
+      resolveBundledStartUrl(search, 'https://www.google.com/maps/search/Cafe/', {
+        query: 'Cafe',
+        city: 'San Francisco',
+      }),
+    ).toBe('https://www.google.com/maps/search/Cafe%20San%20Francisco/');
+    for (const id of ['google-maps-place-detail', 'google-maps-place-reviews']) {
+      const target = new URL(
+        resolveBundledStartUrl(recipe(id), 'https://www.google.com/maps/search/Cafe/', {
+          query: 'Cafe & gifts',
+          placeId: 'ChIJw____96GhYARCVVwg5cT7c0',
+        }),
+      );
+      expect(target.searchParams.get('query')).toBe('Cafe & gifts');
+      expect(target.searchParams.get('query_place_id')).toBe('ChIJw____96GhYARCVVwg5cT7c0');
+    }
+  });
+
+  it('rejects unrelated and redirected LinkedIn pages, including plausible recommendation cards', async () => {
+    const run = (id: string, inputs: JsonObject, url: string) =>
+      runPageCode(
+        'const input = ' + JSON.stringify(inputs) + ';\n' + recipe(id).steps[0].args.code,
+        {
+          location: siteLocation(url),
+          fetch: async () => {
+            throw new Error('Unexpected request');
+          },
+          document: {
+            readyState: 'complete',
+            querySelector: () => ({ textContent: 'Recommendation' }),
+            querySelectorAll: () => [],
+          },
+        },
+      );
+    await expect(
+      run(
+        'linkedin-job-search',
+        { keywords: 'typescript', location: 'Remote' },
+        'https://www.linkedin.com/jobs/search/?keywords=typescript',
+      ),
+    ).resolves.toMatchObject({ success: false, status: 'filters_not_applied' });
+    await expect(
+      run('linkedin-job-search', { keywords: 'typescript' }, 'https://www.linkedin.com/authwall/'),
+    ).resolves.toMatchObject({ success: false, status: 'requires_auth' });
+    await expect(
+      run(
+        'linkedin-job-detail',
+        { jobId: '123456' },
+        'https://www.linkedin.com/jobs/view/another-role-123457/',
+      ),
+    ).resolves.toMatchObject({ success: false, status: 'not_found' });
+  });
+
+  it('distinguishes unreadable LinkedIn cards from visible jobs filtered by an exact phrase', async () => {
+    const def = recipe('linkedin-job-search');
+    const read = (title: string) => {
+      const card = {
+        getAttribute: () => 'urn:li:jobPosting:123456',
+        querySelector: (selector: string) =>
+          selector.includes('base-search-card__title') ? { innerText: title } : null,
+      };
+      return runPageCode(
+        'const input = ' +
+          JSON.stringify({ keywords: '"Rust Developer"' }) +
+          ';\n' +
+          def.steps[0].args.code,
+        {
+          location: siteLocation(
+            'https://www.linkedin.com/jobs/search/?keywords=%22Rust%20Developer%22',
+          ),
+          fetch: async () => response('', ''),
+          setTimeout: (callback) => callback(),
+          document: {
+            readyState: 'complete',
+            body: { innerText: 'Job search' },
+            querySelector: (selector: string) => (selector.includes('.base-card') ? card : null),
+            querySelectorAll: () => [card],
+          },
+        },
+      );
+    };
+    await expect(read('')).resolves.toMatchObject({ success: false, status: 'schema_changed' });
+    await expect(read('Software Developer')).resolves.toMatchObject({
+      success: true,
+      status: 'empty',
+      coverage: 'visible_cards',
+    });
+    await expect(read('Rust Developer')).resolves.toMatchObject({
+      success: true,
+      status: 'ok',
+      jobs: [{ jobId: '123456' }],
+    });
+  });
+
+  it('ignores a generic LinkedIn heading and skips a blank company link', async () => {
+    const def = recipe('linkedin-job-detail');
+    const read = (jobHeading: boolean) =>
+      runPageCode('const input = {"jobId":"123456"};\n' + def.steps[0].args.code, {
+        location: siteLocation('https://www.linkedin.com/jobs/view/example-123456/'),
+        fetch: async () => response('', ''),
+        document: {
+          body: { innerText: 'LinkedIn jobs' },
+          querySelector: (selector: string) => {
+            if (selector.includes('main h1')) return { innerText: 'Recommended roles' };
+            if (selector.includes('h1.top-card-layout__title') && jobHeading)
+              return { innerText: 'Engineer' };
+            if (selector === '.topcard__org-name-link') return { innerText: ' ' };
+            if (selector.includes('.sub-nav-cta__optional-url'))
+              return {
+                innerText: 'Example Corp',
+                getAttribute: () => '/company/example/?tracking=discard',
+              };
+            return null;
+          },
+        },
+      });
+    await expect(read(false)).resolves.toMatchObject({ success: false, status: 'schema_changed' });
+    await expect(read(true)).resolves.toMatchObject({
+      success: true,
+      job: {
+        title: 'Engineer',
+        company: 'Example Corp',
+        companyUrl: 'https://www.linkedin.com/company/example/',
+      },
+    });
+  });
+
+  it('reads the matching place panel and never uses viewport coordinates or other places for missing values', async () => {
+    const def = recipe('google-maps-place-detail');
+    const read = (path: string, placeId?: string, hasTable = false, ratingText = '4,8') =>
+      runPageCode(
+        'const input = ' +
+          JSON.stringify({ query: 'Bridge', placeId }) +
+          ';\n' +
+          def.steps[0].args.code,
+        {
+          location: siteLocation('https://www.google.com/maps/' + path),
+          fetch: async () => response('', ''),
+          setTimeout: (callback) => callback(),
+          document: {
+            body: { innerText: 'Nearby cafe temporarily closed 102 reviews' },
+            querySelector: (selector: string) => {
+              if (selector === 'h1.DUwDvf') return { innerText: 'Bridge' };
+              if (selector === '[data-item-id="address"]')
+                return { innerText: 'Address: Waterfront' };
+              if (selector === '.F7nice') return { innerText: ratingText };
+              return null;
+            },
+            querySelectorAll: (selector: string) =>
+              hasTable && selector === 'table tr'
+                ? [{ cells: [{ innerText: 'Monday' }, { innerText: '10:00–17:00' }] }]
+                : [],
+          },
+        },
+      );
+    const missing = await read('place/Bridge/@38.123,-10.456');
+    resolvePlaceTimeZone(def, missing);
+    expect(missing).toMatchObject({
+      success: true,
+      place: {
+        address: 'Waterfront',
+        rating: 4.8,
+        reviewCount: null,
+        timeZone: null,
+        lat: null,
+        lng: null,
+        hoursStatus: 'unknown',
+        closureStatus: 'unknown',
+      },
+    });
+    for (const ratingText of [
+      '4.8 1,234 reviews',
+      '4.8 星级 1,234条评价',
+      '4,8 (1 234)',
+      '4.8 stars 1,234 Google reviews',
+    ]) {
+      await expect(read('place/Bridge/', undefined, false, ratingText)).resolves.toMatchObject({
+        place: { rating: 4.8, reviewCount: 1234 },
+      });
+    }
+    await expect(
+      read('place/Bridge/', undefined, false, '4.8 stars 1.2K reviews'),
+    ).resolves.toMatchObject({ place: { rating: 4.8, reviewCount: null } });
+    const target =
+      'place/Bridge/@38.123,-10.456/data=!1s0x808586deffffffc3:0xcded139783705509!8m2!3d37.8199109!4d-122.4785598';
+    const actual = await read(target, 'ChIJw____96GhYARCVVwg5cT7c0', true);
+    resolvePlaceTimeZone(def, actual);
+    expect(actual).toMatchObject({
+      success: true,
+      place: {
+        timeZone: 'America/Los_Angeles',
+        timeZoneSource: 'coordinate_estimate',
+        hoursText: 'Monday 10:00–17:00',
+        hoursStatus: 'listed',
+      },
+    });
+    expect(validator.getValidator(def.outputSchema)(actual).valid).toBe(true);
+    await expect(read(target, 'ChIJw____96GhYARCVVwg5cT7c1F')).resolves.toMatchObject({
+      success: false,
+      status: 'place_unverified',
+    });
+    await expect(read('search/Bridge/')).resolves.toMatchObject({ success: false });
+  });
+
+  it('keeps arXiv versioned IDs tied to their own abstract and PDF', async () => {
+    const def = recipe('arxiv-paper-search');
+    const code = 'const input = {"query":"generics"};\n' + def.steps[0].args.code;
+    const location = siteLocation('https://arxiv.org/search/?query=generics');
+    const read = (abstract: string) =>
+      runPageCode(code, {
+        location,
+        fetch: async () => {
+          throw new Error('offline');
+        },
+        document: {
+          querySelectorAll: () => [
+            {
+              querySelector: (selector: string) => {
+                if (selector.includes('arxiv.org/abs/'))
+                  return { getAttribute: () => '/abs/2401.00033' };
+                if (selector === 'p.title') return { innerText: 'Generics' };
+                if (selector === '.abstract-full') return { id: abstract, textContent: 'Summary' };
+                return null;
+              },
+            },
+          ],
+        },
+      });
+    await expect(read('2401.00033v12-abstract-full')).resolves.toMatchObject({
+      papers: [
+        { id: '2401.00033v12', version: 'v12', pdfUrl: 'https://arxiv.org/pdf/2401.00033v12' },
+      ],
+    });
+    await expect(read('2401.00034v12-abstract-full')).resolves.toMatchObject({
+      papers: [{ id: '2401.00033', version: null }],
+    });
+    const atom = await runPageCode(code, {
+      location,
+      fetch: async (target) =>
+        response(
+          target,
+          '<feed><entry><id>http://arxiv.org/abs/2401.00033v2</id><title>Generics</title><link href="https://arxiv.org/abs/2401.00033" /></entry></feed>',
+        ),
+      DOMParser: class {
+        parseFromString(xml: string) {
+          return arxivAtomDocument(xml);
+        }
+      },
+    });
+    expect(atom).toMatchObject({
+      papers: [{ id: '2401.00033v2', version: 'v2', pdfUrl: 'https://arxiv.org/pdf/2401.00033v2' }],
+    });
+  });
+
+  it('uses matching YouTube metadata, and distinguishes unavailable duration from zero', async () => {
+    const videoId = 'jNQXAC9IVRw';
+    const def = recipe('youtube-video-read');
+    const read = (canonical: string, player: JsonObject) =>
+      runPageCode(
+        'const input = ' +
+          JSON.stringify({ videoId, includeSubtitles: false }) +
+          ';\n' +
+          def.steps[0].args.code,
+        {
+          location: pageLocation('https://www.youtube.com/watch?v=' + videoId),
+          fetch: async () => response('', ''),
+          globalThis: {},
+          setTimeout: (callback) => callback(),
+          document: {
+            scripts: [
+              { textContent: 'var ytInitialPlayerResponse = ' + JSON.stringify(player) + ';' },
+            ],
+            querySelector: (selector: string) => {
+              if (selector === 'link[rel="canonical"]')
+                return { href: 'https://www.youtube.com/watch?v=' + canonical };
+              if (selector === 'meta[itemprop="duration"]') return { content: 'PT1H2M3S' };
+              return null;
+            },
+          },
+        },
+      );
+    const player = {
+      videoDetails: { videoId, title: 'First upload', author: 'Author' },
+      playabilityStatus: { status: 'OK' },
+    };
+    const fromMeta = await read(videoId, player);
+    expect(fromMeta).toMatchObject({ video: { durationSeconds: 3723 }, subtitleState: 'disabled' });
+    expect(validator.getValidator(def.outputSchema)(fromMeta).valid).toBe(true);
+    await expect(read('differentId', player)).resolves.toMatchObject({
+      video: { durationSeconds: null },
+    });
+    await expect(
+      read(videoId, { playabilityStatus: { status: 'LOGIN_REQUIRED' } }),
+    ).resolves.toMatchObject({ success: false, status: 'requires_auth' });
+  });
+
+  it('spot-checks npm 404, sanitized YouTube subtitle sources, LinkedIn auth gate, GitHub REST releases, and Reddit search', async () => {
+    const npmDef = recipe('npm-compare');
+    const npmMissing = await runPageCode(
+      `const input = ${JSON.stringify({ left: 'react', right: 'missing-pkg' })};\n${npmDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://registry.npmjs.org/react'),
+        fetch: async (target) => {
+          if (target.includes('/missing-pkg/'))
+            return response(target, { error: 'Not found' }, false, 404);
+          if (target.includes('api.npmjs.org'))
+            return response(target, {
+              downloads: 120,
+              start: '2026-01-01',
+              end: '2026-01-07',
+              package: 'react',
+            });
+          return response(target, { name: 'react', version: '19.0.0' });
+        },
+      },
+    );
+    expect(npmMissing).toMatchObject({
+      success: false,
+      status: 'not_found',
+      missing: ['missing-pkg'],
+    });
+
+    const ytDef = recipe('youtube-video-read');
+    const ytOut = await runPageCode(
+      `const input = ${JSON.stringify({ videoId: 'dQw4w9WgXcQ', includeSubtitles: true, lang: 'en' })};\n${ytDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+        fetch: async (target) =>
+          response(target, { events: [{ segs: [{ utf8: 'Hello world' }] }] }),
+        globalThis: {
+          ytInitialPlayerResponse: {
+            playabilityStatus: { status: 'OK' },
+            videoDetails: {
+              videoId: 'dQw4w9WgXcQ',
+              title: 'Track',
+              author: 'Ch',
+              lengthSeconds: '10',
+            },
+            captions: {
+              playerCaptionsTracklistRenderer: {
+                captionTracks: [
+                  {
+                    languageCode: 'en',
+                    baseUrl:
+                      'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&signature=SECRET#frag',
+                  },
+                ],
+              },
+            },
+          },
+        },
+        setTimeout: (cb) => {
+          cb();
+          return 1;
+        },
+        clearTimeout: () => {},
+      },
+    );
+    expect(ytOut.sources.subtitles).toBe('https://www.youtube.com/api/timedtext');
+    expect(ytOut.sources.subtitles).not.toContain('SECRET');
+
+    const liDef = recipe('linkedin-profile-read');
+    const liUnauth = await runPageCode(
+      `const input = ${JSON.stringify({ profileHandle: 'satyanadella' })};\n${liDef.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.linkedin.com/in/satyanadella/'),
+        fetch: async () => response('', ''),
+      },
+    );
+    expect(liUnauth).toMatchObject({
+      success: false,
+      status: 'requires_authorization',
+      requiresAuthorization: '<redacted>',
+    });
+
+    const ghDef = recipe('github-releases');
+    const ghRest = await runPageCode(
+      `const input = ${JSON.stringify({ owner: 'microsoft', repo: 'TypeScript', limit: 2 })};\n${ghDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://github.com/microsoft/TypeScript/releases'),
+        fetch: async (target) =>
+          response(target, [
+            {
+              tag_name: 'v5.9.0',
+              name: 'TypeScript 5.9',
+              html_url: 'https://github.com/microsoft/TypeScript/releases/tag/v5.9.0',
+              published_at: '2026-01-01T00:00:00Z',
+              prerelease: false,
+              draft: false,
+            },
+          ]),
+      },
+    );
+    expect(ghRest).toMatchObject({
+      success: true,
+      status: 'ok',
+      sourceType: 'api',
+      releases: [{ tagName: 'v5.9.0', prerelease: false, draft: false }],
+    });
+
+    const redditDef = recipe('reddit-search');
+    const redditOk = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'typescript', limit: 2 })};\n${redditDef.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.reddit.com/search/?q=typescript'),
+        fetch: async (target) =>
+          response(target, {
+            data: {
+              after: 't3_next',
+              children: [
+                {
+                  data: {
+                    id: 'abc123',
+                    subreddit: 'typescript',
+                    title: 'TS release notes',
+                    author: 'alice',
+                    score: 15,
+                    num_comments: 4,
+                    permalink: '/r/typescript/comments/abc123/ts_release_notes/',
+                  },
+                },
+              ],
+            },
+          }),
+      },
+    );
+    expect(redditOk).toMatchObject({
+      success: true,
+      status: 'ok',
+      sourceType: 'api',
+      posts: [{ id: 'abc123', subreddit: 'typescript', title: 'TS release notes' }],
+    });
+    const reddit403 = await runPageCode(
+      `const input = ${JSON.stringify({ query: 'typescript', limit: 2 })};\n${redditDef.steps[0].args.code}`,
+      {
+        location: siteLocation('https://www.reddit.com/search/?q=typescript'),
+        fetch: async (target) => response(target, 'forbidden', false, 403),
+      },
+    );
+    expect(reddit403).toMatchObject({ success: false, status: 'blocked', httpStatus: 403 });
+  });
+
   it('publishes a catalog whose SHA-256 values match the recipe bytes', () => {
     const catalogPath = path.resolve(
       __dirname,
@@ -3198,7 +4081,7 @@ describe('expanded read-only marketplace recipes', () => {
     expect(catalog.version).toBe(1);
     expect(catalog.appVersion).toBe(rootVersion);
     expect(Array.isArray(catalog.plugins)).toBe(true);
-    expect(catalog.plugins).toHaveLength(27);
+    expect(catalog.plugins).toHaveLength(35);
 
     const expectedCategories: Record<string, string> = {
       'x-search-thread': 'social',
@@ -3211,6 +4094,10 @@ describe('expanded read-only marketplace recipes', () => {
       'xiaohongshu-author-summary': 'social',
       'xiaohongshu-media-discovery': 'social',
       'zhihu-public-search': 'social',
+      'linkedin-profile-read': 'social',
+      'linkedin-company-read': 'social',
+      'linkedin-job-search': 'social',
+      'linkedin-job-detail': 'social',
       'github-repo-search': 'code',
       'github-repo-readme': 'code',
       'github-releases': 'code',
@@ -3221,6 +4108,7 @@ describe('expanded read-only marketplace recipes', () => {
       'youtube-search-videos': 'video',
       'youtube-video-read': 'video',
       'douban-subject-search': 'community',
+      'reddit-search': 'community',
       'reddit-subreddit-posts': 'community',
       'reddit-post-read': 'community',
       'v2ex-node-topics': 'community',
@@ -3228,6 +4116,9 @@ describe('expanded read-only marketplace recipes', () => {
       'hackernews-top-stories': 'community',
       'mdn-search': 'research',
       'arxiv-paper-search': 'research',
+      'google-maps-place-search': 'research',
+      'google-maps-place-detail': 'research',
+      'google-maps-place-reviews': 'research',
     };
     const ids = (catalog.plugins as JsonObject[]).map((entry) => String(entry.id));
     expect(new Set(ids).size).toBe(ids.length);

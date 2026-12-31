@@ -13,6 +13,7 @@ export enum NativeMessageType {
   CALL_TOOL = 'call_tool',
   CANCEL_TOOL = 'cancel_tool',
   TASK_PAGE_CONTROL = 'task_page_control',
+  AGENT_PHASE = 'agent_phase',
   RELEASE_SESSION_AFFINITY = 'release_session_affinity',
   CALL_TOOL_RESPONSE = 'call_tool_response',
   // Additional message types used in Chrome extension
@@ -26,6 +27,91 @@ export enum NativeMessageType {
   MANAGEMENT_OPERATION = 'management_operation',
   MEDIA_INSTALL_PROGRESS = 'media_install_progress',
   MANAGEMENT_OPERATION_RESPONSE = 'management_operation_response',
+  OVERVIEW_INVALIDATED = 'overview_invalidated',
+}
+
+export const AGENT_PHASES = [
+  'reading',
+  'acting',
+  'thinking',
+  'waiting',
+  'question',
+  'retrying',
+  'done',
+  'error',
+] as const;
+export type AgentPhase = (typeof AGENT_PHASES)[number];
+
+export function isAgentPhase(value: unknown): value is AgentPhase {
+  return typeof value === 'string' && AGENT_PHASES.some((phase) => phase === value);
+}
+
+export const SWARM_CURSOR_COLORS = [
+  '#F24E1E',
+  '#A259FF',
+  '#1ABCFE',
+  '#0ACF83',
+  '#FF7262',
+  '#FFC700',
+  '#9747FF',
+  '#E8467C',
+  '#14AE5C',
+  '#0D99FF',
+  '#FF8A00',
+  '#00B5CE',
+] as const;
+export type SwarmCursorColor = (typeof SWARM_CURSOR_COLORS)[number];
+export type AgentCursorRole = 'primary' | 'secondary';
+export type AgentHandoffReason = 'login' | 'verify' | 'choose' | 'confirm';
+
+export interface AgentIdentity {
+  agentId: string;
+  label?: string;
+  color: SwarmCursorColor;
+  client?: string;
+}
+
+export interface AgentPhasePayload {
+  tabId: number;
+  phase: AgentPhase;
+  documentId?: string;
+  agentId?: string;
+  agentLabel?: string;
+  agentColor?: SwarmCursorColor;
+  role?: AgentCursorRole;
+  note?: string;
+  retryKey?: string;
+  handoffReason?: AgentHandoffReason;
+}
+
+export function resolveSwarmCursorColor(
+  agentId: string,
+  preferredIndex?: number,
+): SwarmCursorColor {
+  if (
+    typeof preferredIndex === 'number' &&
+    Number.isInteger(preferredIndex) &&
+    preferredIndex >= 0
+  ) {
+    return SWARM_CURSOR_COLORS[preferredIndex % SWARM_CURSOR_COLORS.length];
+  }
+  const normalized = agentId.trim().toLowerCase();
+  if (!normalized || normalized === 'default' || normalized === 'primary') {
+    return SWARM_CURSOR_COLORS[0];
+  }
+  let hash = 2166136261;
+  for (let index = 0; index < normalized.length; index += 1) {
+    hash ^= normalized.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return SWARM_CURSOR_COLORS[(hash >>> 0) % SWARM_CURSOR_COLORS.length];
+}
+
+export function isSwarmCursorColor(value: unknown): value is SwarmCursorColor {
+  return (
+    typeof value === 'string' &&
+    (SWARM_CURSOR_COLORS as readonly string[]).includes(value.toUpperCase())
+  );
 }
 
 export interface NativeMessage<P = any, E = any> {
@@ -151,6 +237,7 @@ export interface PrunedDOMTreeResult {
   elementCount: number;
   totalCandidates?: number;
   omittedCandidates?: number;
+  scanTruncated?: boolean;
   occlusionBudgetExhausted?: boolean;
   /** Approximate total DOM nodes in the observed frame, used to bound full-tree CDP AX fusion. */
   documentNodeCount?: number;
@@ -337,6 +424,7 @@ export interface BatchActionResult {
 }
 
 export interface ReadDOMParams {
+  hint?: string;
   viewportThreshold?: number;
   tabId?: number;
   windowId?: number;

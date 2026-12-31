@@ -1,0 +1,226 @@
+{
+  "id": "linkedin-company-read",
+  "name": "LinkedIn company reader",
+  "description": "Read a public LinkedIn company page using visible DOM and JSON-LD Organization metadata, detecting authwall and disambiguation states explicitly.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.linkedin.com/company/openai/",
+      "https://www.linkedin.com/company/microsoft/"
+    ]
+  },
+  "domains": [
+    "www.linkedin.com",
+    "linkedin.com"
+  ],
+  "keywords": [
+    "linkedin",
+    "company",
+    "organization",
+    "领英",
+    "公司主页"
+  ],
+  "startUrl": "https://www.linkedin.com/company/{{companySlug}}/",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "companySlug": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9%._-]{1,120}$"
+      }
+    },
+    "required": [
+      "companySlug"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": {
+        "const": true
+      },
+      "status": {
+        "const": "ok"
+      },
+      "company": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tagline": {
+            "type": "string"
+          },
+          "industry": {
+            "type": "string"
+          },
+          "companySize": {
+            "type": "string"
+          },
+          "headquarters": {
+            "type": "string"
+          },
+          "website": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "followersText": {
+            "type": "string"
+          },
+          "about": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https://(?:www\\.)?linkedin\\.com/company/"
+          }
+        },
+        "required": [
+          "slug",
+          "name",
+          "tagline",
+          "industry",
+          "companySize",
+          "headquarters",
+          "website",
+          "followersText",
+          "about",
+          "url"
+        ],
+        "additionalProperties": false
+      },
+      "ambiguousCandidates": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "success",
+      "status",
+      "company",
+      "ambiguousCandidates",
+      "sources"
+    ],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const companySlug = String(input.companySlug || '').trim();\nconst pageUrl = 'https://www.linkedin.com/company/' + encodeURIComponent(companySlug) + '/';\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nif (host !== 'linkedin.com' && !host.endsWith('.linkedin.com')) {\n  return { success: false, status: 'page_not_ready', companySlug, message: 'LinkedIn page origin is not ready', source: pageUrl };\n}\nconst currentHref = typeof location.href === 'string' ? location.href : pageUrl;\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst clean = v => String(v || '').replace(/\\s+/g, ' ').trim();\nconst doc = typeof document !== 'undefined' ? document : null;\nif (!doc || typeof doc.querySelector !== 'function') {\n  return { success: false, status: 'invalid_page', companySlug, source: currentHref };\n}\nconst bodyText = doc.body ? clean(doc.body.innerText || doc.body.textContent) : '';\nif (/^\\/(?:authwall|login|uas\\/login|checkpoint)/i.test(pathname) || /sign in to view|join now.*linkedin|please sign in/i.test(bodyText) && !doc.querySelector('h1.top-card-layout__title, h1.org-top-card-summary__title')) {\n  return { success: false, status: 'requires_auth', companySlug, requiresLogin: true, message: 'LinkedIn redirected this company page to authwall or login.', source: currentHref };\n}\nif (/this page doesn.?t exist|page not found/i.test(bodyText)) {\n  return { success: false, status: 'not_found', companySlug, source: currentHref };\n}\nlet ldOrg = null;\nif (typeof doc.querySelectorAll === 'function') {\n  for (const s of Array.from(doc.querySelectorAll('script[type=\"application/ld+json\"]'))) {\n    try {\n      const parsed = JSON.parse(String(s.textContent || ''));\n      const list = Array.isArray(parsed) ? parsed : [parsed];\n      const match = list.find(item => item && (item['@type'] === 'Organization' || (Array.isArray(item['@type']) && item['@type'].includes('Organization'))));\n      if (match) { ldOrg = match; break; }\n    } catch {}\n  }\n}\nconst textOf = sel => {\n  const el = doc.querySelector(sel);\n  return el ? clean(el.innerText || el.textContent) : '';\n};\nconst name = textOf('h1.top-card-layout__title, h1.org-top-card-summary__title, main h1, h1') || clean(ldOrg && ldOrg.name);\nconst ambiguousCandidates = [];\nif (!name && typeof doc.querySelectorAll === 'function') {\n  for (const a of Array.from(doc.querySelectorAll('a[href*=\"/company/\"]')).slice(0, 10)) {\n    const t = clean(a.innerText || a.textContent);\n    const href = String(a.getAttribute && a.getAttribute('href') || '');\n    if (t && /^https?:\\/\\/(?:www\\.)?linkedin\\.com\\/company\\//i.test(href)) {\n      ambiguousCandidates.push({ name: t, url: href.split('?')[0] });\n    }\n  }\n  if (ambiguousCandidates.length > 0) {\n    return { success: false, status: 'ambiguous_company', companySlug, candidates: ambiguousCandidates, source: currentHref };\n  }\n}\nif (!name) {\n  return { success: false, status: 'schema_changed', companySlug, message: 'Could not read LinkedIn company identity from visible DOM or JSON-LD.', source: currentHref };\n}\nconst tagline = textOf('.top-card-layout__headline, .org-top-card-summary__tagline');\nconst industry = textOf('[data-test-id=\"about-us__industry\"] dd, .org-page-details__definition-text');\nconst companySize = textOf('[data-test-id=\"about-us__size\"] dd');\nconst headquarters = textOf('[data-test-id=\"about-us__headquarters\"] dd') || clean(ldOrg && ldOrg.address && ldOrg.address.addressLocality);\nconst about = textOf('[data-test-id=\"about-us__description\"], .org-about-us-organization-description__text, section.core-section-container p').slice(0, 2000) || clean(ldOrg && ldOrg.description).slice(0, 2000);\nconst followersText = textOf('.top-card-layout__first-subline, .org-top-card-summary-info-list__info-item');\nconst websiteNode = doc.querySelector('[data-test-id=\"about-us__website\"] a');\nconst rawWebsite = (websiteNode && websiteNode.getAttribute && websiteNode.getAttribute('href')) || (ldOrg && ldOrg.sameAs) || '';\nlet website = null;\ntry {\n  const wu = new URL(String(Array.isArray(rawWebsite) ? rawWebsite[0] : rawWebsite));\n  if (wu.protocol === 'http:' || wu.protocol === 'https:') website = wu.href;\n} catch {}\nconst canonicalUrl = /^https:\\/\\/(?:www\\.)?linkedin\\.com\\/company\\//i.test(currentHref) ? currentHref.split('?')[0].split('#')[0] : pageUrl;\nreturn {\n  success: true,\n  status: 'ok',\n  company: {\n    slug: companySlug,\n    name,\n    tagline,\n    industry,\n    companySize,\n    headquarters,\n    website,\n    followersText,\n    about,\n    url: canonicalUrl\n  },\n  ambiguousCandidates: [],\n  sources: { page: canonicalUrl }\n};"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "main, [role=\"main\"], body",
+      "activeViewportOnly": false,
+      "limit": 80,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "companySlug": "openai"
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "company": {
+            "type": "object",
+            "required": [
+              "url"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "company",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "OpenAI|LinkedIn"
+      }
+    },
+    {
+      "inputs": {
+        "companySlug": "microsoft"
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "company": {
+            "type": "object",
+            "required": [
+              "url"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "company",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Microsoft|LinkedIn"
+      }
+    }
+  ]
+}

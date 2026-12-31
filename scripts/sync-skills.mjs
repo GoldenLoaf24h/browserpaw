@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { xReaderProgram } from './templates/x-reader.mjs';
+import { xiaohongshuReaderIds, xiaohongshuReaderProgram } from './templates/xiaohongshu-reader.mjs';
 
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const canonicalDir = 'skills/browserpaw';
@@ -11,11 +12,7 @@ const targets = {
   dsh: 'plugins/browserpaw-dsh/skills/browserpaw',
   hermes: 'plugins/browserpaw-hermes/skills/browserpaw',
 };
-const learnedIndexTemplate = 'scripts/templates/learned-index.mjs';
-const learnedIndexTargets = [
-  'plugins/browserpaw-claude/scripts/learned-index.mjs',
-  'plugins/browserpaw-dsh/learned-index.mjs',
-];
+const observerTemplates = ['learned-index', 'agent-phase'];
 
 const clientLeak = /\b(?:Hermes|Claude|Codex|ChatGPT|DSH)\b|mcp__|\.codex-plugin|mcp-skills/;
 const aliasLeak = /\bbrowserpaw_[a-z]/;
@@ -193,20 +190,28 @@ function assertPackageIdentity(root) {
   return { version };
 }
 
-function syncXReaders(root, check) {
+function syncSiteReaders(root, check) {
   const problems = [];
-  for (const id of ['x-search-thread', 'x-profile-posts', 'x-post-detail', 'x-visible-thread']) {
+  for (const id of [
+    'x-search-thread',
+    'x-profile-posts',
+    'x-post-detail',
+    'x-visible-thread',
+    ...xiaohongshuReaderIds,
+  ]) {
     const file = path.join(root, canonicalDir, 'assets/recipes', `${id}.json`);
     if (!fs.existsSync(file)) continue;
     assertNoLinks(root, file);
     const raw = fs.readFileSync(file, 'utf8');
     const recipe = JSON.parse(raw);
     const previous = JSON.stringify(recipe.steps[0].args.code);
-    const next = JSON.stringify(xReaderProgram(id));
+    const next = JSON.stringify(
+      id.startsWith('xiaohongshu-') ? xiaohongshuReaderProgram(id) : xReaderProgram(id),
+    );
     if (previous === next) continue;
-    if (check) problems.push(`X reader program drift: ${id}`);
+    if (check) problems.push(`Site reader program drift: ${id}`);
     else {
-      if (!raw.includes(previous)) throw new Error(`Cannot locate the X reader in ${id}`);
+      if (!raw.includes(previous)) throw new Error(`Cannot locate the site reader in ${id}`);
       fs.writeFileSync(
         file,
         raw.replace(previous, () => next),
@@ -220,7 +225,7 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
   const absoluteRoot = path.resolve(root);
   assertCanonical(absoluteRoot);
   const identity = assertPackageIdentity(absoluteRoot);
-  const readerProblems = syncXReaders(absoluteRoot, check);
+  const readerProblems = syncSiteReaders(absoluteRoot, check);
   const canonicalTree = readTree(absoluteRoot, canonicalDir);
   const expected = {
     portable: canonicalTree,
@@ -236,22 +241,28 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
     activeTargets.native = nativeTarget;
   }
 
-  const templatePath = normalize(absoluteRoot, learnedIndexTemplate);
-  assertNoLinks(absoluteRoot, templatePath);
-  const template = fs.readFileSync(templatePath);
+  const mirrors = new Map();
+  for (const name of observerTemplates) {
+    const templatePath = normalize(absoluteRoot, 'scripts/templates/' + name + '.mjs');
+    assertNoLinks(absoluteRoot, templatePath);
+    const content = fs.readFileSync(templatePath);
+    for (const folder of ['plugins/browserpaw-claude/scripts', 'plugins/browserpaw-dsh']) {
+      mirrors.set(folder + '/' + name + '.mjs', { name, content });
+    }
+  }
   const mirrorProblems = () =>
-    learnedIndexTargets.flatMap((file) => {
+    Array.from(mirrors).flatMap(([file, { content }]) => {
       const destination = normalize(absoluteRoot, file);
       assertNoLinks(absoluteRoot, destination);
       const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
       if (!stat) return [{ file, reason: 'Missing' }];
-      if (!stat.isFile()) throw new Error(`Expected a learned-index module file: ${file}`);
-      return template.equals(fs.readFileSync(destination))
+      if (!stat.isFile()) throw new Error('Expected an observer module file: ' + file);
+      return content.equals(fs.readFileSync(destination))
         ? []
         : [{ file, reason: 'Content drift' }];
     });
   const describeMirrorProblems = (problems) =>
-    problems.map(({ file, reason }) => `learned-index: ${reason}: ${file}`);
+    problems.map(({ file, reason }) => mirrors.get(file).name + ': ' + reason + ': ' + file);
 
   const collectProblems = () =>
     Object.entries(activeTargets).flatMap(([name, target]) =>
@@ -293,7 +304,7 @@ export function syncSkills(root = repoRoot, { check = false } = {}) {
   for (const { file } of initialMirrorProblems) {
     const destination = normalize(absoluteRoot, file);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
-    fs.writeFileSync(destination, template);
+    fs.writeFileSync(destination, mirrors.get(file).content);
   }
   return {
     problems: [...collectProblems(), ...describeMirrorProblems(mirrorProblems())],

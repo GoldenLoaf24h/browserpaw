@@ -10,6 +10,12 @@ Official BrowserPaw plugin for **Claude Code** (**v5.2.0**). It bundles the read
 - **Local behavior and data**: On `SessionStart` (10s timeout), `scripts/session-start.mjs` inspects `PATH`, `CLAUDE_PLUGIN_ROOT`, and `CLAUDE_PLUGIN_DATA` for the `browserpaw` executable and reads `~/.browserpaw/learned-index.json` (up to 1 MiB, symlink-protected) to inject active workflow summaries as session `additionalContext`. The hook makes no outbound network requests and reads no browser cookies, credentials, or session tokens.
 - **npm dependency note**: Install the CLI directly via npm using the instructions below.
 
+## Optional cursor activity
+
+The shell command observers are separate from `SessionStart`. Supported, explicitly targeted BrowserPaw commands may show a short reading, action, permission, post-tool or failure state. No stdout, prompt or tool argument text is used as a label. A missed signal does not affect the command.
+
+Set `BROWSERPAW_AGENT_PHASES=0` before launching the client to disable these optional activity signals. The browser must already be under recent BrowserPaw control. Status labels are hints, not a trace of the model's reasoning or confirmation of a successful action.
+
 ## Installation
 
 > **Quick Start alternative:** For cross-agent setups, see the root [README](../../README.md) for the global CLI and Skill.

@@ -102,6 +102,13 @@ export const COMMANDS = {
     keywords: ['upgrade launcher', 'slot launcher', '升级启动器'],
     ...metadata({}, {}),
   },
+  'profile list': {
+    usage: 'profile list',
+    summary:
+      'List discovered local Chrome profiles and per-site profile bindings through the connected Native Host.',
+    keywords: ['chrome profile', 'account list', 'xiaohongshu profile', '账号配置', '配置列表'],
+    ...metadata({}, {}),
+  },
   uninstall: {
     usage: 'uninstall [--purge]',
     summary: 'Remove the managed installation. Purge also removes its user data.',
@@ -133,10 +140,10 @@ export const COMMANDS = {
     ...metadata({}, { yes: 'flag' }),
   },
   'plugin uninstall': {
-    usage: 'plugin uninstall ID [--yes]',
-    summary: 'Uninstall a site plugin and remove its local learned recipe.',
+    usage: 'plugin uninstall ID [--kind skill|recipe] [--yes]',
+    summary: 'Uninstall one site reader or workflow. Specify --kind when both use the same ID.',
     keywords: ['remove plugin', '卸载插件'],
-    ...metadata({}, { yes: 'flag' }),
+    ...metadata({}, { yes: 'flag', kind: 'value' }),
   },
   'plugin media status': {
     usage: 'plugin media status',
@@ -187,9 +194,9 @@ export const COMMANDS = {
   },
   observe: {
     usage:
-      'observe [--scope CSS|--selector CSS] [--exclude CSS]... [--viewport] [--main] [--delta] [--text-diff] [--delta-format json|unified] [--max N] [--max-chars N] [--cursor N]',
+      'observe [--scope CSS|--selector CSS] [--hint TEXT] [--exclude CSS]... [--viewport] [--main] [--delta] [--text-diff] [--delta-format json|unified] [--max N] [--max-chars N] [--cursor N]',
     summary:
-      'Read page structure, frame IDs, and actionable refs. Use --main/--viewport/--exclude to cut page chrome noise.',
+      'Read page structure, frame IDs and refs. Rank by visible label with --hint (16 refs by default, no delta). Narrow with --main/--viewport/--exclude.',
     keywords: [
       'DOM snapshot',
       'inspect elements',
@@ -205,6 +212,7 @@ export const COMMANDS = {
       {
         scope: 'value',
         selector: 'value',
+        hint: 'value',
         exclude: 'repeat',
         viewport: 'flag',
         main: 'flag',
@@ -225,7 +233,7 @@ export const COMMANDS = {
   },
   webfetch: {
     usage:
-      'webfetch TARGET... [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--crawl N] [--depth N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-cache] [--no-throttle] [--no-memory]',
+      'webfetch TARGET... [--task ID] [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--crawl N] [--depth N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-cache] [--no-throttle] [--no-memory]',
     summary:
       'Fetch content, crawl up to 8 public same-origin pages (--crawl N, --depth 0..3), or route research through Search Core and validated site plugins.',
     keywords: [
@@ -239,7 +247,7 @@ export const COMMANDS = {
       '正文抽取',
     ],
     ...metadata(
-      {},
+      { task: true },
       {
         intent: 'value',
         site: 'value',
@@ -263,7 +271,7 @@ export const COMMANDS = {
   },
   websearch: {
     usage:
-      'websearch QUERY... [--limit N] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-cache] [--no-throttle] [--no-memory]',
+      'websearch QUERY... [--task ID] [--limit N] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-cache] [--no-throttle] [--no-memory]',
     summary:
       'Aggregate multi-source web search locally with deduplication, rank fusion, API key rotation, and optional parallel webfetch extraction.',
     keywords: [
@@ -276,7 +284,7 @@ export const COMMANDS = {
       '快速搜索',
     ],
     ...metadata(
-      {},
+      { task: true },
       {
         limit: 'value',
         provider: 'value',
@@ -363,8 +371,25 @@ export const COMMANDS = {
     ...metadata({}, {}),
   },
   'context learn suggest': {
-    usage: 'context learn suggest',
-    summary: 'List parameterized suggestions found by the last local analysis.',
+    usage: 'context learn suggest [--domain HOST] [--brief] [--limit N] [--id SUGGESTION_ID]',
+    summary:
+      'Triage redacted patterns. After approval and claim, use --id to read the same non-executable evidence packet shown in Options.',
+    ...metadata({}, { domain: 'value', limit: 'value', id: 'value', brief: 'flag' }),
+  },
+  'context learn claim': {
+    usage: 'context learn claim SUGGESTION_ID',
+    summary:
+      'Claim one approved redacted evidence packet as the current Agent. Claims require a connected Host.',
+    ...metadata({}, {}),
+  },
+  'context learn release': {
+    usage: 'context learn release BATCH_ID',
+    summary: 'Release an unfinished evidence packet for a later attempt by its authorized Agent.',
+    ...metadata({}, {}),
+  },
+  'context learn complete': {
+    usage: 'context learn complete BATCH_ID',
+    summary: 'Close the current Agent review without creating or activating a capability.',
     ...metadata({}, {}),
   },
   'context learn promote': {
@@ -514,10 +539,64 @@ export const COMMANDS = {
     keywords: ['Chrome DevTools Protocol'],
     ...metadata({ tab: true }, {}),
   },
+  'agent state': {
+    usage:
+      'agent state PHASE (--task ID | --tab ID) [--agent ID] [--role primary|secondary] [--handoff login|verify|choose|confirm] [--retry-key KEY] | agent state done --agent ID',
+    summary:
+      'Send a short-lived display signal (reading, acting, thinking, waiting, question, retrying, done or error) for a recently used --task or --tab. End a named instance across its recently controlled tabs with done --agent ID. No page action.',
+    ...metadata(
+      { task: true, tab: true },
+      { agent: 'value', role: 'value', handoff: 'value', 'retry-key': 'value' },
+    ),
+  },
   'ask-human': {
-    usage: 'ask-human MESSAGE [--timeout MS]',
-    summary: 'Pause at a page and ask the user to intervene.',
-    ...metadata({ task: true, tab: true }, { timeout: 'value' }),
+    usage: 'ask-human MESSAGE [--text TEXT|--url URL] [--timeout MS]',
+    summary:
+      'Request user help and verify the result. Without an expected text or URL, check the page before resuming.',
+    ...metadata({ task: true, tab: true }, { timeout: 'value', text: 'value', url: 'value' }),
+  },
+  'workflow save': {
+    usage: 'workflow save FILE|-',
+    summary:
+      'Save a versioned read workflow definition in the connected profile. Validate dependencies before running.',
+    ...metadata({}, {}),
+  },
+  'workflow list': {
+    usage: 'workflow list',
+    summary: 'List saved definitions and current workflow runs in this profile.',
+    ...metadata({}, {}),
+  },
+  'workflow run': {
+    usage: 'workflow run ID [KEY=VALUE...] [--new-run] [--approve-billing] [--approve-changes]',
+    summary:
+      'Start a workflow using typed inputs. Reuse the current checkpoint unless an explicit new run is requested after completion or cancellation.',
+    ...metadata({}, { 'new-run': 'flag', 'approve-billing': 'flag', 'approve-changes': 'flag' }),
+  },
+  'workflow status': {
+    usage: 'workflow status ID',
+    summary: 'Read the current workflow checkpoint, step receipts and verified evidence.',
+    ...metadata({}, {}),
+  },
+  'workflow resume': {
+    usage: 'workflow resume ID [--approve-changes]',
+    summary: 'Recheck access, versions and unresolved steps without replaying successful actions.',
+    ...metadata({}, { 'approve-changes': 'flag' }),
+  },
+  'workflow cancel': {
+    usage: 'workflow cancel ID',
+    summary: 'Stop a workflow and prevent late callbacks from resuming it.',
+    ...metadata({}, {}),
+  },
+  'workflow rollback': {
+    usage: 'workflow rollback ID',
+    summary:
+      'Restore the previous definition for future runs without changing the current checkpoint.',
+    ...metadata({}, {}),
+  },
+  'workflow rm': {
+    usage: 'workflow rm ID',
+    summary: 'Remove a stopped workflow and its saved definitions in this profile.',
+    ...metadata({}, {}),
   },
   'task start': {
     usage:
@@ -593,15 +672,14 @@ export const COMMANDS = {
     ...metadata({}, { url: 'value', all: 'flag' }),
   },
   'recipe show': {
-    usage: 'recipe show ID [--definition]',
-    summary: 'Inspect a learned skill or saved workflow and its inputs.',
-    ...metadata({}, { definition: 'flag' }),
+    usage: 'recipe show ID [--kind skill|recipe] [--definition]',
+    summary: 'Inspect a site reader or saved workflow and its inputs.',
+    ...metadata({}, { definition: 'flag', kind: 'value' }),
   },
   'recipe run': {
-    usage: 'recipe run ID [KEY=VALUE...]',
-    summary:
-      'Run a learned skill or saved workflow with typed inputs. --tab applies to saved workflows.',
-    ...metadata({ task: true, tab: true }, {}),
+    usage: 'recipe run ID [KEY=VALUE...] [--kind skill|recipe]',
+    summary: 'Run a site reader or workflow with typed inputs. --tab applies to saved workflows.',
+    ...metadata({ task: true, tab: true }, { kind: 'value' }),
   },
   'recipe save': {
     usage: 'recipe save FILE|-',
@@ -614,9 +692,10 @@ export const COMMANDS = {
     ...metadata({}, { step: 'value' }),
   },
   'recipe validate': {
-    usage: 'recipe validate ID [KEY=VALUE...] [--dry-run]',
-    summary: 'Validate and activate a read-only candidate. Skills validate in fresh tasks.',
-    ...metadata({ task: true, tab: true }, { 'dry-run': 'flag' }),
+    usage: 'recipe validate ID [KEY=VALUE...] [--kind skill|recipe] [--dry-run]',
+    summary:
+      'Verify a read-only candidate. Learned workflows need a postcondition after navigation. Skills validate in fresh tasks.',
+    ...metadata({ task: true, tab: true }, { 'dry-run': 'flag', kind: 'value' }),
   },
   'recipe lint': {
     usage: 'recipe lint FILE|-|ID',
@@ -654,9 +733,9 @@ export const COMMANDS = {
     ...metadata({}, {}),
   },
   'recipe rm': {
-    usage: 'recipe rm ID',
-    summary: 'Remove a saved workflow or disable a learned skill.',
-    ...metadata({}, {}),
+    usage: 'recipe rm ID [--kind skill|recipe]',
+    summary: 'Remove one saved workflow or disable one site reader.',
+    ...metadata({}, { kind: 'value' }),
   },
   ...pageCommands,
   ...dataCommands,
@@ -969,6 +1048,16 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
       throw new Error(`Missing value for ${label(token)}.`);
     options[key] = repeated.has(key) ? [...((options[key] as string[]) ?? []), value] : value;
   }
+  if (
+    ['plugin uninstall', 'recipe show', 'recipe run', 'recipe validate', 'recipe rm'].includes(
+      name,
+    ) &&
+    options.kind !== undefined &&
+    options.kind !== 'skill' &&
+    options.kind !== 'recipe'
+  ) {
+    throw new Error('--kind must be skill or recipe.');
+  }
   if (name === 'tabs' && options.windows) {
     if (operands.length || options.content || options.limit !== undefined)
       throw new Error('Use window list without a query, --content or --limit.');
@@ -1020,11 +1109,16 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
   ],
   'host rollback': ['host rollback', 'host rollback --slot 5.2.0-abcdef0123456789'],
   'host upgrade-launcher': ['host upgrade-launcher'],
+  'profile list': ['profile list --json'],
   open: [
     'open https://example.com --task TASK_ID --observe',
     'open https://example.com --foreground',
   ],
-  observe: ['observe --task TASK_ID --json', 'observe --selector main --tab 12'],
+  observe: [
+    'observe --task TASK_ID --json',
+    'observe --selector main --tab 12',
+    'observe --hint "Save changes" --max 8 --task TASK_ID',
+  ],
   click: ['click 7 --task TASK_ID --frame 0', 'click @120,240 --capture CAPTURE_ID --tab 12'],
   fill: ['fill label:Email agent@example.com --tab 12', 'fill 8 --task TASK_ID --input draft.txt'],
   select: ['select 19 --tab 12', 'select 19 blue red --tab 12'],
@@ -1115,7 +1209,7 @@ const examples: Partial<Record<CommandName, readonly string[]>> = {
 };
 
 export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
-  install: ['setup', 'status', 'doctor', 'host', 'uninstall'],
+  install: ['setup', 'status', 'doctor', 'host', 'profile list', 'uninstall'],
   page: ['tabs', 'tab', 'window', 'group', 'open', 'nav'],
   read: [
     'observe',
@@ -1145,7 +1239,7 @@ export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
   ],
   data: ['history', 'bookmark', 'downloads', 'storage', 'cookies'],
   debug: ['console', 'network', 'perf', 'emulate', 'pdf', 'eval', 'fetch', 'cdp'],
-  task: ['task'],
+  task: ['task', 'workflow', 'agent state'],
   recipe: [
     'route',
     'plugin install',
@@ -1163,6 +1257,9 @@ export const COMMAND_TOPICS: Readonly<Record<string, readonly string[]>> = {
     'context learn status',
     'context learn run',
     'context learn suggest',
+    'context learn claim',
+    'context learn release',
+    'context learn complete',
     'context learn promote',
     'context learn clear',
   ],

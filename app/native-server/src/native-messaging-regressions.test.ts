@@ -171,6 +171,34 @@ describe('native messaging regressions', () => {
     }
   });
 
+  it.each(['get_server_info', 'get_token'])(
+    'answers %s without a token while the server starts',
+    async (type) => {
+      const host = new NativeMessagingHost();
+      const server = { isRunning: false, port: 53580, instanceId: 'warming' };
+      host.setServer(server as never);
+      const send = jest.spyOn(host, 'sendMessage').mockImplementation(() => undefined);
+      const receive = (
+        host as unknown as { handleMessage(message: unknown): Promise<void> }
+      ).handleMessage.bind(host);
+      await receive({ type, requestId: 'cold' });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][0]).toMatchObject({
+        type: 'server_info_response',
+        responseToRequestId: 'cold',
+        payload: { isRunning: false },
+      });
+      expect(send.mock.calls[0][0]).not.toHaveProperty('payload.token');
+      server.isRunning = true;
+      await receive({ type, requestId: 'ready' });
+      expect(send.mock.calls[1][0]).toMatchObject({
+        type: 'server_info_response',
+        responseToRequestId: 'ready',
+        payload: { isRunning: true, token: expect.any(String) },
+      });
+    },
+  );
+
   it('honors a valid START payload port and restarts when the port changes', async () => {
     const host = new NativeMessagingHost();
     const fakeServer = {

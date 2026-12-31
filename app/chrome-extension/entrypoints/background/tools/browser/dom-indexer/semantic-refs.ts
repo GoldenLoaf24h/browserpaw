@@ -10,6 +10,7 @@
  * bundled in-page engine.
  */
 import { getLocatorAccessibleName } from './accessible-names';
+import { omitSensitiveEcho } from './input-value-preview';
 import { resolveAriaRole } from './aria-roles';
 import { composedChildren, composedParent } from './composed-dom';
 import { querySelectorDeep } from './deep-query';
@@ -107,11 +108,13 @@ export function resolveSemanticName(el: Element, cache?: DomQueryCache): string 
 
   const tag = el.tagName?.toLowerCase();
   if (tag === 'input' || tag === 'textarea') {
-    const placeholder = normalizeSemanticName(el.getAttribute?.('placeholder') || '');
+    const placeholder = normalizeSemanticName(
+      omitSensitiveEcho(el, el.getAttribute?.('placeholder') || ''),
+    );
     if (placeholder) return placeholder;
   }
   if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-    const fieldName = normalizeSemanticName(el.getAttribute?.('name') || '');
+    const fieldName = normalizeSemanticName(omitSensitiveEcho(el, el.getAttribute?.('name') || ''));
     if (fieldName) return fieldName;
   }
   return '';
@@ -132,6 +135,7 @@ export function buildSemanticSignatureKey(
   cache?: DomQueryCache,
 ): SemanticSignatureKey | null {
   const role = resolveSemanticRole(el);
+  if (!role || NON_SEMANTIC_ROLES.has(role)) return null;
   const name = resolveSemanticName(el, cache);
   if (!isReliableSemanticSignature(role, name)) return null;
   return { role, name, baseKey: `${role}::${name}` };
@@ -145,18 +149,25 @@ export function buildSemanticSignatureKey(
 export function computeSemanticSignatures(
   elements: readonly Element[],
   cache?: DomQueryCache,
+  ambiguous?: WeakSet<Element>,
 ): Map<Element, string> {
   const domCache = cache ?? createDomQueryCache();
-  const counts = new Map<string, number>();
+  const counts = new Map<string, { first: Element; count: number }>();
   const signatures = new Map<Element, string>();
   for (const el of elements) {
+    if (signatures.has(el)) continue;
     const key = buildSemanticSignatureKey(el, domCache);
     if (!key) continue;
     // Ordinals are assigned on the case/width-insensitive canonical form, while
     // the emitted signature keeps the original display casing for readability.
     const canonicalKey = `${key.role}::${normalizeSemanticKeyPart(key.name)}`;
-    const nth = counts.get(canonicalKey) ?? 0;
-    counts.set(canonicalKey, nth + 1);
+    const entry = counts.get(canonicalKey) ?? { first: el, count: 0 };
+    const nth = entry.count++;
+    if (nth > 0) {
+      ambiguous?.add(entry.first);
+      ambiguous?.add(el);
+    }
+    counts.set(canonicalKey, entry);
     signatures.set(el, `${key.baseKey}::${nth}`);
   }
   return signatures;
@@ -190,6 +201,7 @@ export function parseSemanticRefSignature(sig: string): ParsedSemanticSignature 
 export interface ResolveSemanticRefOptions {
   scopeSelector?: string;
   maxNodes?: number;
+  requireUnique?: boolean;
 }
 
 function isSubtreePruned(
@@ -260,6 +272,9 @@ export function inPageResolveSemanticRef(
   const domCache = createDomQueryCache();
   if (options?.scopeSelector && hasPrunedAncestor(root, view, domCache)) return null;
 
+  const targetName = normalizeSemanticKeyPart(parsed.name);
+  if (options?.requireUnique && parsed.nth !== 0) return null;
+  let soleMatch: Element | null = null;
   const stack: Element[] = [root];
   let visited = 0;
   let matched = 0;
@@ -274,9 +289,12 @@ export function inPageResolveSemanticRef(
     if (!selfHidden) {
       const role = resolveSemanticRole(current);
       if (role === parsed.role) {
-        const name = resolveSemanticName(current);
-        if (normalizeSemanticKeyPart(name) === normalizeSemanticKeyPart(parsed.name)) {
-          if (matched === parsed.nth) {
+        const name = resolveSemanticName(current, domCache);
+        if (normalizeSemanticKeyPart(name) === targetName) {
+          if (options?.requireUnique) {
+            if (soleMatch) return null;
+            soleMatch = current;
+          } else if (matched === parsed.nth) {
             return current.isConnected && current.ownerDocument === document ? current : null;
           }
           matched++;
@@ -290,5 +308,40 @@ export function inPageResolveSemanticRef(
     }
   }
 
-  return null;
+  return soleMatch?.isConnected && soleMatch.ownerDocument === document ? soleMatch : null;
+}
+
+export function createRemountResolver(cache: DomQueryCache) {
+  let byIdentity: Map<string, Element | null> | undefined;
+  const key = (role: string, name: string) => role + '::' + normalizeSemanticKeyPart(name);
+  return (signature: string): Element | null => {
+    const parsed = parseSemanticRefSignature(signature);
+    if (!parsed || parsed.nth !== 0 || !document.documentElement) return null;
+    if (!byIdentity) {
+      byIdentity = new Map();
+      const queue = [document.documentElement as Element];
+      let visited = 0;
+      while (queue.length) {
+        const current = queue.pop()!;
+        if (++visited > DEFAULT_MAX_NODES) {
+          byIdentity.clear();
+          return null;
+        }
+        const { pruned, selfHidden } = isSubtreePruned(current, document.defaultView, cache);
+        if (pruned) continue;
+        if (!selfHidden) {
+          const role = resolveSemanticRole(current);
+          if (role && !NON_SEMANTIC_ROLES.has(role)) {
+            const name = resolveSemanticName(current, cache);
+            if (name) {
+              const id = key(role, name);
+              byIdentity.set(id, byIdentity.has(id) ? null : current);
+            }
+          }
+        }
+        for (const child of composedChildren(current)) queue.push(child);
+      }
+    }
+    return byIdentity.get(key(parsed.role, parsed.name)) ?? null;
+  };
 }

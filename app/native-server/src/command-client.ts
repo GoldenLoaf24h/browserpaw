@@ -44,7 +44,7 @@ import {
   upgradeHostLauncherExplicit,
 } from './host-updater';
 import { readBridgeToken } from './server/token';
-import { pruneOutput } from './output-retention';
+import { pruneOutput, referencesTemporaryCopy, writeTemporaryCopyMarker } from './output-retention';
 import { CommandError, isOfflineRecipeCommand } from './command-utils';
 import { isFailureData } from './command-result';
 import {
@@ -75,6 +75,7 @@ export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'host activate',
   'host rollback',
   'host upgrade-launcher',
+  'profile list',
   'plugin install',
   'plugin uninstall',
   'plugin media status',
@@ -84,7 +85,9 @@ export const CLIENT_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'recipe list',
   'recipe find',
   'recipe show',
-  ...Object.keys(COMMANDS).filter((name) => name.startsWith('context learn ')),
+  ...Object.keys(COMMANDS).filter(
+    (name) => name.startsWith('context learn ') && name !== 'context learn claim',
+  ),
 ]);
 
 type Fields = Record<string, unknown>;
@@ -159,6 +162,20 @@ const STALE_REF_SIGNAL =
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function commandDisplayIdentity(): string | undefined {
+  const explicit = process.env.BROWSERPAW_AGENT_ID;
+  if (explicit && /^[a-zA-Z0-9._:@-]{1,64}$/.test(explicit)) return explicit;
+  for (const [client, session] of [
+    ['hermes', process.env.HERMES_SESSION_ID],
+    ['dsh', process.env.DSH_SESSION_ID],
+    ['codex', process.env.CODEX_THREAD_ID],
+  ] as const) {
+    if (session)
+      return client + '-' + createHash('sha256').update(session).digest('hex').slice(0, 16);
+  }
+  return undefined;
 }
 
 function inferCommandNameFromArgv(argv: readonly string[]): string | undefined {
@@ -790,14 +807,42 @@ function extractHostname(value: unknown): string | undefined {
   }
 }
 
-function telemetryMetadata(command: ParsedCommand, data: Fields | undefined): Fields {
+function telemetryMetadata(command: ParsedCommand, data: Fields | undefined, view: Fields): Fields {
+  if (
+    command.name === 'observe' &&
+    typeof data?.treeString === 'string' &&
+    typeof view.treePreview === 'string' &&
+    isFields(view.treeString) &&
+    view.treeString.type === 'artifact_ref'
+  ) {
+    const reducedTextBytes =
+      Buffer.byteLength(data.treeString) -
+      Buffer.byteLength(view.treePreview) -
+      Buffer.byteLength(JSON.stringify(view.treeString));
+    return reducedTextBytes > 0 ? { reducedTextBytes } : {};
+  }
   if (command.name === 'webfetch') {
     if (data?.ok === false || data?.searchResult || data?.selectedPath === 'search_core') return {};
     const domain =
       extractHostname(data?.finalUrl) ??
       extractHostname(data?.url) ??
       extractHostname(command.operands[0]);
-    return domain ? { domain } : {};
+    const pages = Array.isArray(data?.pages) ? data.pages : [data];
+    const reducedTextBytes =
+      data?.selectedPath === 'native_http' && !command.options.raw
+        ? pages.reduce((sum: number, page: unknown) => {
+            if (
+              !isFields(page) ||
+              page.ok !== true ||
+              typeof page.reducedTextBytes !== 'number' ||
+              !Number.isSafeInteger(page.reducedTextBytes) ||
+              page.reducedTextBytes <= 0
+            )
+              return sum;
+            return sum + page.reducedTextBytes;
+          }, 0)
+        : 0;
+    return { ...(domain ? { domain } : {}), ...(reducedTextBytes ? { reducedTextBytes } : {}) };
   }
   if (command.name === 'websearch') {
     const metadata: Fields = {};
@@ -899,7 +944,30 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     ensureDirectory(directory);
     atomicWrite(temp, body);
     await copyFile(temp, target, command.options.overwrite === true ? 0 : constants.COPYFILE_EXCL);
-    return { ...resultData(result), outputPath: target, bytes: Buffer.byteLength(body) };
+    const view = { ...resultData(result), outputPath: target, bytes: Buffer.byteLength(body) };
+    const bucketTaskId =
+      typeof command.options.task === 'string' && /^[a-f0-9-]{36}$/i.test(command.options.task)
+        ? command.options.task
+        : undefined;
+    const receiptTaskId = extractReceiptTaskId(command, data);
+    if (
+      !failedReceipt &&
+      (bucketTaskId || !receiptTaskId) &&
+      !referencesTemporaryCopy(view, temp) &&
+      !referencesTemporaryCopy(result, temp)
+    ) {
+      try {
+        await writeTemporaryCopyMarker(outputRoot(), {
+          requestId,
+          taskId: bucketTaskId ?? null,
+          tempFileName: 'bookmarks',
+          formalPath: target,
+        });
+      } catch {
+        // A missing marker only keeps the staging copy; the export already succeeded.
+      }
+    }
+    return view;
   }
   discover(result.content as Block[] | undefined);
   function compact(value: unknown): unknown {
@@ -1032,7 +1100,7 @@ async function saveOutput(result: BackendResult, command: ParsedCommand, request
     requestId,
     command: command.name,
     ok: !failedReceipt,
-    ...(!failedReceipt ? telemetryMetadata(command, data) : {}),
+    ...(!failedReceipt ? telemetryMetadata(command, data, view) : {}),
     ...(typeof data?.status === 'string' ? { status: data.status } : {}),
     ...(typeof data?.code === 'string' ? { code: data.code } : {}),
     ...(resultPath ? { resultPath } : {}),
@@ -1104,7 +1172,7 @@ async function inputFor(command: ParsedCommand) {
     }
   }
   const file =
-    command.name === 'batch' || command.name === 'recipe save'
+    command.name === 'batch' || command.name === 'recipe save' || command.name === 'workflow save'
       ? command.operands[0]
       : command.name === 'fill'
         ? command.options.input
@@ -1324,6 +1392,66 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     // flag (e.g. `recipe show --out`) parse it as boolean, not a string.
     if (typeof command.options.out === 'string' && !command.options.out.trim())
       return failure(2, 'invalid_arguments', '--out requires a non-empty path.');
+    if (
+      command.options.kind !== undefined &&
+      ['plugin uninstall', 'recipe run', 'recipe validate', 'recipe rm'].includes(command.name) &&
+      !isOfflineRecipeCommand(command)
+    ) {
+      await verifyHostPeer(resolveHostPort(), readHostDiscovery(), true);
+      if (!hasCliHostCapability(CLI_HOST_CAPABILITIES.WORKFLOW_KIND_V1)) {
+        return failure(
+          1,
+          'capability_unavailable',
+          'Update the Native Host before selecting a capability by kind.',
+        );
+      }
+    }
+    if (command.name === 'profile list') {
+      if (command.operands.length)
+        return failure(
+          2,
+          'invalid_arguments',
+          `Usage: browserpaw ${COMMANDS['profile list'].usage}.`,
+        );
+      const response = await requestHost(
+        'management',
+        { action: 'profiles_list', params: {} },
+        30_000,
+      );
+      const body = (await response.json().catch(() => ({}))) as Fields;
+      if (!response.ok || body.ok !== true) {
+        const message =
+          typeof body.error === 'string'
+            ? body.error
+            : `Native Host returned HTTP ${response.status}.`;
+        return failure(
+          response.ok ? 1 : response.status >= 500 ? 4 : 2,
+          typeof body.code === 'string' ? body.code : 'management_failed',
+          message,
+          body.data,
+        );
+      }
+      if (json) {
+        writeReceipt(
+          { ok: true, command: 'profile list', requestId, outcome: 'done', data: body.data },
+          true,
+        );
+      } else {
+        const data = (body.data && typeof body.data === 'object' ? body.data : {}) as Fields;
+        const profiles = Array.isArray(data.profiles) ? (data.profiles as Fields[]) : [];
+        if (!profiles.length) {
+          console.log('No Chrome profiles discovered.');
+        } else {
+          for (const profile of profiles) {
+            const name = String(profile.displayName || profile.directory || 'unknown');
+            const dir = String(profile.directory || '');
+            const state = profile.exists === false ? 'missing' : 'present';
+            console.log(`${dir}\t${name}\t${state}`);
+          }
+        }
+      }
+      return 0;
+    }
     if (command.name.startsWith('plugin ')) {
       const mediaAction =
         command.name === 'plugin media status'
@@ -1376,6 +1504,7 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
         ? {
             id: command.operands[0],
             ...(command.options.tool !== undefined ? { tool: command.options.tool } : {}),
+            ...(command.options.kind !== undefined ? { kind: command.options.kind } : {}),
             confirm: true,
           }
         : {};
@@ -1586,21 +1715,29 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       command = parseCommand(argv);
     }
     const offlineRecipe = isOfflineRecipeCommand(command);
-    const offlineLearning = command.name.startsWith('context learn ');
+    const offlineLearning =
+      command.name.startsWith('context learn ') && CLIENT_LOCAL_COMMANDS.has(command.name);
     const isHostLifecycleCommand = command.name.startsWith('host ');
     const allowNetworkUpdateCheck =
       (command.name === 'status' || command.name === 'doctor') &&
       process.env.BROWSERPAW_NO_AUTO_UPDATE !== '1' &&
       process.env.BROWSERPAW_NO_UPDATE_CHECK !== '1';
-    if (command.name !== 'setup' && command.name !== 'uninstall' && !isHostLifecycleCommand)
+    if (
+      command.name !== 'setup' &&
+      command.name !== 'uninstall' &&
+      command.name !== 'agent state' &&
+      !isHostLifecycleCommand
+    )
       update = checkForCliUpdate({ allowNetwork: allowNetworkUpdateCheck });
     if (
       !command.options.task &&
+      command.name !== 'agent state' &&
       commandContext(command.name).task &&
       !command.options.tab &&
       !(command.name === 'task status' && command.operands.length) &&
       process.env.BROWSERPAW_TASK &&
       !isProfileCommand(command.name) &&
+      !command.name.startsWith('workflow ') &&
       ![
         'task start',
         'task list',
@@ -1631,10 +1768,20 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       argv.splice(end === -1 ? argv.length : end, 0, '--task', process.env.BROWSERPAW_TASK);
       command = parseCommand(argv);
     }
+    if (command.options.task && (command.name === 'websearch' || command.name === 'webfetch')) {
+      await verifyHostPeer(resolveHostPort(), readHostDiscovery(), true);
+      if (!hasCliHostCapability(CLI_HOST_CAPABILITIES.TASK_RESEARCH_V1)) {
+        return failure(
+          1,
+          'capability_unavailable',
+          'Update the Native Host to attach research to a task. No request was sent.',
+        );
+      }
+    }
     if (offlineLearning) {
       const { runLearningCommand } = await import('./commands-learning.js');
       try {
-        const data = runLearningCommand(command);
+        const data = runLearningCommand(command, undefined, commandDisplayIdentity());
         writeReceipt({ ok: true, command: command.name, requestId, outcome: 'done', data }, json);
         return 0;
       } catch (error) {
@@ -1701,7 +1848,13 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
       }
       if (command.operands.length !== 1)
         return failure(2, 'invalid_arguments', 'Usage: browserpaw recipe show ID.');
-      const inspected = showLearnedWorkflow(command.operands[0], homeDir);
+      const kind = command.options.kind;
+      const inspected = showLearnedWorkflow(
+        command.operands[0],
+        homeDir,
+        undefined,
+        kind === 'skill' || kind === 'recipe' ? kind : undefined,
+      );
       if (!inspected)
         return failure(
           1,
@@ -2325,8 +2478,8 @@ export async function runCommands(inputArgs: string[]): Promise<number> {
     startProgress();
     const response = await requestHost(
       'run',
-      { requestId, argv, input },
-      360000,
+      { requestId, argv, input, displayAgentId: commandDisplayIdentity() },
+      command.name === 'agent state' ? 800 : 360000,
       controller.signal,
     );
     stopProgress();

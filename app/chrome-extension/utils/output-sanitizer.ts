@@ -52,6 +52,8 @@ const SENSITIVE_KEY_MARKERS = [
   'assertion',
   'apikey',
   'session',
+  'conversationid',
+  'xsecsource',
   'sessionid',
   'sid',
   'csrf',
@@ -165,7 +167,7 @@ export function sanitizeText(text: string): { text: string; redacted: boolean } 
 
   // 5. Sensitive values in URL query parameters
   replace(
-    /(^|[?&#])(authorization|client[_-]?secret|client[_-]?info|session[_-]?state|access[_-]?token|refresh[_-]?token|id[_-]?token|token|assertion|signature|api[_-]?key|password|passwd|pwd|secret|session|sid|credential|auth|oauth|csrf|xsrf|code|sig)=([^&#\s]+)/gi,
+    /(^|[?&#])(authorization|client[_-]?secret|client[_-]?info|session[_-]?(?:state|id)|conversation[_-]?id|xsec[_-]?(?:token|source)|access[_-]?token|refresh[_-]?token|id[_-]?token|token|assertion|signature|api[_-]?key|password|passwd|pwd|secret|session|sid|credential|auth|oauth|csrf|xsrf|code|sig)=([^&#\s]+)/gi,
     (_m, p1, p2) => `${p1}${p2}=<redacted>`,
   );
 
@@ -177,7 +179,7 @@ export function sanitizeText(text: string): { text: string; redacted: boolean } 
   // (Basic/Bearer/Digest); redact the whole value rather than only the scheme.
   replace(/\b(authorization|proxy-authorization)\s*[:=]\s*[^\r\n;,&#]+/gi, '$1=<redacted>');
   replace(
-    /(?:"|'|\b)(set-cookie|authorization|proxy-authorization|cookie|x-api-key|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|client[_-]?info|session[_-]?state|signature|assertion|password|passwd|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|session|sid|credential|auth|oauth|csrf|xsrf)(?:"|'|\b)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&#]+)/gi,
+    /(?:"|'|\b)(set-cookie|authorization|proxy-authorization|cookie|x-api-key|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|client[_-]?info|session[_-]?(?:state|id)|conversation[_-]?id|xsec[_-]?(?:token|source)|signature|assertion|password|passwd|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|session|sid|credential|auth|oauth|csrf|xsrf)(?:"|'|\b)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&#]+)/gi,
     (_m, key) => `${key}=<redacted>`,
   );
 

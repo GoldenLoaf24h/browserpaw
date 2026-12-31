@@ -20,10 +20,18 @@ const EXPECTED_BUNDLED_RECIPES = [
   'github-releases.json',
   'github-repo-readme.json',
   'github-repo-search.json',
+  'google-maps-place-detail.json',
+  'google-maps-place-reviews.json',
+  'google-maps-place-search.json',
   'hackernews-top-stories.json',
+  'linkedin-company-read.json',
+  'linkedin-job-detail.json',
+  'linkedin-job-search.json',
+  'linkedin-profile-read.json',
   'mdn-search.json',
   'npm-compare.json',
   'reddit-post-read.json',
+  'reddit-search.json',
   'reddit-subreddit-posts.json',
   'v2ex-node-topics.json',
   'v2ex-topic-read.json',
@@ -180,7 +188,7 @@ describe('QUAL-01: build script fail-fast verification', () => {
       try {
         copyRecipeDataFiles(canonicalDir, distRecipesDir);
         expect(fs.existsSync(path.join(distRecipesDir, 'developer.mozilla.org.md'))).toBe(false);
-        expect(EXPECTED_BUNDLED_RECIPES).toHaveLength(27);
+        expect(EXPECTED_BUNDLED_RECIPES).toHaveLength(35);
         expect(fs.readdirSync(distRecipesDir).sort()).toEqual(EXPECTED_BUNDLED_RECIPES);
         for (const filename of EXPECTED_BUNDLED_RECIPES) {
           const definition = JSON.parse(

@@ -1,7 +1,7 @@
 {
   "id": "arxiv-paper-search",
   "name": "arXiv paper search",
-  "description": "Search arXiv through its public Atom API and return source-linked paper metadata with an explicit empty-result state.",
+  "description": "Search arXiv through its public Atom API with DOM fallback on search pages, returning source-linked paper metadata including version, PDF link, and categories.",
   "source": {
     "type": "builtin",
     "urls": [
@@ -58,6 +58,12 @@
           "status": {
             "const": "ok"
           },
+          "sourceType": {
+            "enum": [
+              "api",
+              "dom"
+            ]
+          },
           "query": {
             "type": "string",
             "minLength": 1
@@ -73,6 +79,12 @@
                   "type": "string",
                   "minLength": 1
                 },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "title": {
                   "type": "string",
                   "minLength": 1
@@ -82,10 +94,14 @@
                 },
                 "authors": {
                   "type": "array",
-                  "maxItems": 50,
                   "items": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
+                  }
+                },
+                "categories": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
                   }
                 },
                 "published": {
@@ -94,15 +110,21 @@
                 "url": {
                   "type": "string",
                   "pattern": "^https://arxiv\\.org/abs/"
+                },
+                "pdfUrl": {
+                  "type": "string"
                 }
               },
               "required": [
                 "id",
+                "version",
                 "title",
                 "summary",
                 "authors",
+                "categories",
                 "published",
-                "url"
+                "url",
+                "pdfUrl"
               ],
               "additionalProperties": false
             }
@@ -111,8 +133,10 @@
             "type": "object",
             "properties": {
               "api": {
-                "type": "string",
-                "pattern": "^https://export\\.arxiv\\.org/api/query\\?"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "page": {
                 "type": "string",
@@ -129,6 +153,7 @@
         "required": [
           "success",
           "status",
+          "sourceType",
           "query",
           "papers",
           "sources"
@@ -144,6 +169,12 @@
           "status": {
             "const": "empty"
           },
+          "sourceType": {
+            "enum": [
+              "api",
+              "dom"
+            ]
+          },
           "query": {
             "type": "string",
             "minLength": 1
@@ -157,8 +188,10 @@
             "type": "object",
             "properties": {
               "api": {
-                "type": "string",
-                "pattern": "^https://export\\.arxiv\\.org/api/query\\?"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "page": {
                 "type": "string",
@@ -175,6 +208,7 @@
         "required": [
           "success",
           "status",
+          "sourceType",
           "query",
           "papers",
           "sources"
@@ -187,7 +221,7 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst pageFallback = 'https://arxiv.org/search/?query=' + encodeURIComponent(query) + '&searchtype=all';\nif (host !== 'arxiv.org' && host !== 'export.arxiv.org') {\n  return { success: false, status: 'page_not_ready', query, limit, message: 'arXiv page origin is not ready', source: pageFallback };\n}\nconst pageSource = host === 'arxiv.org' && typeof location.href === 'string' && /^https:\\/\\/arxiv\\.org\\/search/.test(location.href) ? location.href : pageFallback;\nconst endpoint = new URL('https://export.arxiv.org/api/query');\nendpoint.searchParams.set('search_query', 'all:' + query);\nendpoint.searchParams.set('start', '0');\nendpoint.searchParams.set('max_results', String(limit));\nlet response;\ntry {\n  response = await fetch(endpoint.href, { credentials: 'omit', headers: { Accept: 'application/atom+xml' } });\n} catch (error) {\n  return { success: false, status: 'fetch_error', query, limit, message: String(error && error.message || error), source: endpoint.href };\n}\nif (response.status === 429) {\n  return { success: false, status: 'rate_limited', query, limit, httpStatus: 429, source: response.url || endpoint.href };\n}\nif (!response.ok) {\n  return { success: false, status: 'http_error', query, limit, httpStatus: response.status, source: response.url || endpoint.href };\n}\nconst xml = await response.text();\nlet parsed;\ntry {\n  parsed = new DOMParser().parseFromString(xml, 'application/xml');\n} catch {\n  return { success: false, status: 'invalid_xml', query, limit, source: response.url || endpoint.href };\n}\nif (!parsed || (typeof parsed.querySelector === 'function' && parsed.querySelector('parsererror'))) {\n  return { success: false, status: 'invalid_xml', query, limit, source: response.url || endpoint.href };\n}\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nconst entries = typeof parsed.querySelectorAll === 'function' ? Array.from(parsed.querySelectorAll('entry')) : [];\nif (!entries.length) {\n  return { success: true, status: 'empty', query, papers: [], sources: { api: response.url || endpoint.href, page: pageSource } };\n}\nconst papers = entries.map(entry => {\n  const text = selector => {\n    const element = chunk => entry.querySelector(chunk);\n    const node = element(selector);\n    return node ? clean(node.textContent || node.innerText) : '';\n  };\n  const rawId = text('id');\n  const link = entry.querySelector('link[rel=\"alternate\"]') || entry.querySelector('link');\n  const rawUrl = link && typeof link.getAttribute === 'function' ? String(link.getAttribute('href') || '') : rawId;\n  const matched = (rawUrl || rawId).match(/arxiv\\.org\\/abs\\/(.+)$/);\n  const id = matched ? matched[1] : rawId;\n  const url = matched ? 'https://arxiv.org/abs/' + matched[1] : '';\n  const authors = typeof entry.querySelectorAll === 'function' ? Array.from(entry.querySelectorAll('author')).map(author => {\n    const name = author && typeof author.querySelector === 'function' ? author.querySelector('name') : null;\n    return clean(name && (name.textContent || name.innerText));\n  }).filter(Boolean).slice(0, 50) : [];\n  return {\n    id,\n    title: text('title'),\n    summary: text('summary'),\n    authors,\n    published: text('published') || text('updated'),\n    url\n  };\n}).filter(paper => paper.id && paper.title && /^https:\\/\\/arxiv\\.org\\/abs\\//.test(paper.url)).slice(0, limit);\nif (!papers.length) {\n  return { success: false, status: 'schema_changed', query, limit, source: response.url || endpoint.href };\n}\nreturn { success: true, status: 'ok', query, papers, sources: { api: response.url || endpoint.href, page: pageSource } };",
+        "code": "const query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst pageFallback = 'https://arxiv.org/search/?query=' + encodeURIComponent(query) + '&searchtype=all';\nif (host !== 'arxiv.org' && host !== 'export.arxiv.org') {\n  return { success: false, status: 'page_not_ready', query, limit, message: 'arXiv page origin is not ready', source: pageFallback };\n}\nconst pageSource = host === 'arxiv.org' && typeof location.href === 'string' && /^https:\\/\\/arxiv\\.org\\/search/.test(location.href) ? location.href : pageFallback;\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nconst extractVersion = id => {\n  const m = String(id || '').match(/v(\\d+)$/i);\n  return m ? 'v' + m[1] : null;\n};\nconst paperId = value => String(value || '').match(/^https?:\\/\\/(?:www\\.)?arxiv\\.org\\/abs\\/((?:\\d{4}\\.\\d{4,5}|[a-z-]+(?:\\.[A-Z]{2})?\\/\\d{7})(?:v[1-9]\\d*)?)\\/?(?:[?#].*)?$/i)?.[1] || '';\nconst baseId = id => id.replace(/v\\d+$/i, '');\nconst parseDomFallback = () => {\n  if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return null;\n  let cards = [];\n  try { cards = Array.from(document.querySelectorAll('li.arxiv-result')); } catch { return null; }\n  if (cards.length > 0) {\n    const seen = new Set();\n    const papers = [];\n    for (const card of cards) {\n      if (!card || typeof card.querySelector !== 'function') continue;\n      const absLink = card.querySelector('p.list-title a[href*=\"arxiv.org/abs/\"]');\n      const rawHref = absLink && typeof absLink.getAttribute === 'function' ? String(absLink.getAttribute('href') || '') : '';\n      let linkedId = '';\n      try { linkedId = paperId(new URL(rawHref, 'https://arxiv.org').href); } catch {}\n      if (!linkedId || seen.has(baseId(linkedId))) continue;\n      const titleNode = card.querySelector('p.title');\n      const title = clean(titleNode && (titleNode.textContent || titleNode.innerText));\n      if (!title) continue;\n      const fullAbs = card.querySelector('.abstract-full');\n      const shortAbs = card.querySelector('.abstract-short');\n      const abstractId = String(fullAbs?.id || shortAbs?.id || '').replace(/-abstract-(?:full|short)$/, '');\n      const id = !extractVersion(linkedId) && baseId(abstractId) === linkedId && extractVersion(abstractId) ? abstractId : linkedId;\n      const absUrl = 'https://arxiv.org/abs/' + id;\n      const pdfUrl = 'https://arxiv.org/pdf/' + id;\n      seen.add(baseId(id));\n      let summary = clean(fullAbs && (fullAbs.textContent || fullAbs.innerText));\n      if (!summary) summary = clean(shortAbs && (shortAbs.textContent || shortAbs.innerText));\n      summary = summary.replace(/\\s*(?:\\u25b3|\\u25bd)?\\s*(?:Less|More)\\s*$/i, '').trim();\n      const authors = typeof card.querySelectorAll === 'function'\n        ? Array.from(card.querySelectorAll('p.authors a')).map(a => clean(a && (a.textContent || a.innerText))).filter(Boolean).slice(0, 50)\n        : [];\n      const categories = typeof card.querySelectorAll === 'function'\n        ? Array.from(card.querySelectorAll('.tags .tag')).map(t => clean(t && (t.textContent || t.innerText))).filter(Boolean).slice(0, 10)\n        : [];\n      const metaNode = card.querySelector('p.is-size-7');\n      const metaText = clean(metaNode && (metaNode.textContent || metaNode.innerText));\n      const subMatch = metaText.match(/Submitted\\s+([^;]+)/i);\n      papers.push({\n        id,\n        version: extractVersion(id),\n        title,\n        summary,\n        authors,\n        categories,\n        published: subMatch ? clean(subMatch[1]) : '',\n        url: absUrl,\n        pdfUrl\n      });\n      if (papers.length >= limit) break;\n    }\n    if (papers.length > 0) {\n      return { success: true, status: 'ok', sourceType: 'dom', query, papers, sources: { api: null, page: pageSource } };\n    }\n  }\n  const bodyText = clean(document.body && (document.body.innerText || document.body.textContent));\n  if (/sorry,\\s*your query\\b[\\s\\S]{0,160}\\b(?:returned|produced)\\s+no\\s+results/i.test(bodyText)) {\n    return { success: true, status: 'empty', sourceType: 'dom', query, papers: [], sources: { api: null, page: pageSource } };\n  }\n  return null;\n};\nconst endpoint = new URL('https://export.arxiv.org/api/query');\nendpoint.searchParams.set('search_query', 'all:' + query);\nendpoint.searchParams.set('start', '0');\nendpoint.searchParams.set('max_results', String(limit));\nlet response;\ntry {\n  response = await fetch(endpoint.href, { signal: AbortSignal.timeout(5500), credentials: 'omit', headers: { Accept: 'application/atom+xml' } });\n} catch (error) {\n  const domFallback = parseDomFallback();\n  if (domFallback) return domFallback;\n  return { success: false, status: 'fetch_error', query, limit, message: String(error && error.message || error), source: endpoint.href };\n}\nif (response.status === 429) {\n  return { success: false, status: 'rate_limited', query, limit, httpStatus: 429, source: response.url || endpoint.href };\n}\nif (!response.ok) {\n  const domFallback = parseDomFallback();\n  if (domFallback) return domFallback;\n  return { success: false, status: 'http_error', query, limit, httpStatus: response.status, source: response.url || endpoint.href };\n}\nconst xml = await response.text();\nlet parsed;\ntry {\n  parsed = new DOMParser().parseFromString(xml, 'application/xml');\n} catch {\n  const domFallback = parseDomFallback();\n  if (domFallback) return domFallback;\n  return { success: false, status: 'invalid_xml', query, limit, source: response.url || endpoint.href };\n}\nif (!parsed || (parsed.documentElement && parsed.documentElement.localName !== 'feed') || (typeof parsed.querySelector === 'function' && parsed.querySelector('parsererror'))) {\n  const domFallback = parseDomFallback();\n  if (domFallback) return domFallback;\n  return { success: false, status: 'invalid_xml', query, limit, source: response.url || endpoint.href };\n}\nconst entries = typeof parsed.querySelectorAll === 'function' ? Array.from(parsed.querySelectorAll('entry')) : [];\nif (!entries.length) {\n  return { success: true, status: 'empty', sourceType: 'api', query, papers: [], sources: { api: response.url || endpoint.href, page: pageSource } };\n}\nconst papers = entries.map(entry => {\n  const text = selector => {\n    const node = entry.querySelector(selector);\n    return node ? clean(node.textContent || node.innerText) : '';\n  };\n  const rawId = text('id');\n  const link = entry.querySelector('link[rel=\"alternate\"]') || entry.querySelector('link');\n  const rawUrl = link && typeof link.getAttribute === 'function' ? String(link.getAttribute('href') || '') : rawId;\n  const primary = paperId(rawId);\n  const alternate = paperId(rawUrl);\n  const id = primary && (!alternate || baseId(primary) !== baseId(alternate) || extractVersion(primary)) ? primary : alternate;\n  const url = id ? 'https://arxiv.org/abs/' + id : '';\n  const pdfUrl = id ? 'https://arxiv.org/pdf/' + id : '';\n  const authors = typeof entry.querySelectorAll === 'function' ? Array.from(entry.querySelectorAll('author')).map(author => {\n    const name = author && typeof author.querySelector === 'function' ? author.querySelector('name') : null;\n    return clean(name && (name.textContent || name.innerText));\n  }).filter(Boolean).slice(0, 50) : [];\n  const categories = typeof entry.querySelectorAll === 'function' ? Array.from(entry.querySelectorAll('category')).map(cat => {\n    return cat && typeof cat.getAttribute === 'function' ? clean(cat.getAttribute('term')) : '';\n  }).filter(Boolean).slice(0, 10) : [];\n  return {\n    id,\n    version: extractVersion(id),\n    title: text('title'),\n    summary: text('summary'),\n    authors,\n    categories,\n    published: text('published') || text('updated'),\n    url,\n    pdfUrl\n  };\n}).filter(paper => paper.id && paper.title && /^https:\\/\\/arxiv\\.org\\/abs\\//.test(paper.url)).slice(0, limit);\nif (!papers.length) {\n  return { success: false, status: 'schema_changed', query, limit, source: response.url || endpoint.href };\n}\nreturn { success: true, status: 'ok', sourceType: 'api', query, papers, sources: { api: response.url || endpoint.href, page: pageSource } };",
         "timeoutMs": 30000
       },
       "resultPath": "/result"

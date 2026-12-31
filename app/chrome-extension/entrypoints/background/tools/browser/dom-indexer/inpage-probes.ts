@@ -202,7 +202,9 @@ export function inPageDispatchSyntheticClick(
   y: number,
   action: 'click' | 'right_click' | 'double_click' = 'click',
 ): boolean {
-  let el = typeof index === 'number' && index > 0 ? findIndexedElement(index) : null;
+  const byRef = typeof index === 'number' && index > 0;
+  let el = byRef ? findIndexedElement(index) : null;
+  if (byRef && !el) return false;
   if (
     !el &&
     typeof document !== 'undefined' &&

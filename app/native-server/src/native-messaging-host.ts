@@ -16,6 +16,7 @@ import {
 import { TIMEOUTS, getBrowserPawPort } from './constant';
 import fileHandler from './file-handler';
 import { handleManagementOperation } from './management-service';
+import { onOverviewInvalidation, type OverviewInvalidationEvent } from './overview-events';
 import { getBridgeToken } from './server/token';
 
 const CANCEL_ACK_TIMEOUT_MS = 5000;
@@ -32,6 +33,7 @@ const MAX_OUTPUT_QUEUE_BYTES = 32 * 1024 * 1024;
 const MAX_CONTROL_QUEUE_BYTES = 2 * 1024 * 1024;
 const RETIRED_CHUNK_RETENTION_MS = CHUNK_TIMEOUT_MS;
 const RETIRED_CHUNK_HIGH_WATER = 1000;
+const OVERVIEW_INVALIDATION_COALESCE_MS = 80;
 const IS_TEST_ENVIRONMENT = process.env.NODE_ENV === 'test';
 
 // Control/handshake frames must always get through even when the data queue is
@@ -39,6 +41,7 @@ const IS_TEST_ENVIRONMENT = process.env.NODE_ENV === 'test';
 const CONTROL_MESSAGE_TYPES = new Set<string>([
   NativeMessageType.CANCEL_TOOL,
   NativeMessageType.ERROR_FROM_NATIVE_HOST,
+  NativeMessageType.OVERVIEW_INVALIDATED,
   NativeMessageType.SERVER_STARTED,
   NativeMessageType.SERVER_STOPPED,
   'pong_to_extension',
@@ -150,6 +153,10 @@ export class NativeMessagingHost {
   private drainTimer?: NodeJS.Timeout;
   private extensionProtocol: ProtocolNegotiationResult | null = null;
   private extensionIdentity: ExtensionHandshakeIdentity | null = null;
+  private canvasIdentity?: { profileScope: string; browserInstanceId: string };
+  private overviewInvalidationUnsubscribe?: () => void;
+  private overviewInvalidationTimer?: NodeJS.Timeout;
+  private pendingOverviewInvalidation?: OverviewInvalidationEvent;
   private resumeOutput = () => {
     this.clearDrainTimer();
     this.outputBlocked = false;
@@ -163,6 +170,10 @@ export class NativeMessagingHost {
 
   public getExtensionIdentity(): ExtensionHandshakeIdentity | null {
     return this.extensionIdentity ? { ...this.extensionIdentity } : null;
+  }
+
+  public getCanvasIdentity() {
+    return this.canvasIdentity ? { ...this.canvasIdentity } : undefined;
   }
 
   public hasExtensionCapability(capability: string): boolean {
@@ -187,8 +198,23 @@ export class NativeMessagingHost {
       legacyPeerCapabilities: LEGACY_EXTENSION_NATIVE_CAPABILITIES,
     });
     this.extensionProtocol = negotiation;
+    this.canvasIdentity = undefined;
     if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
       const fields = payload as Record<string, unknown>;
+      const scope = fields.canvasIdentity as Record<string, unknown> | undefined;
+      if (
+        negotiation.ok &&
+        scope &&
+        typeof scope.profileScope === 'string' &&
+        typeof scope.browserInstanceId === 'string' &&
+        /^[a-f0-9-]{36}$/i.test(scope.profileScope) &&
+        /^[a-f0-9-]{36}$/i.test(scope.browserInstanceId)
+      ) {
+        this.canvasIdentity = {
+          profileScope: scope.profileScope,
+          browserInstanceId: scope.browserInstanceId,
+        };
+      }
       const identity: ExtensionHandshakeIdentity = {
         ...(typeof fields.extensionId === 'string' && fields.extensionId.trim()
           ? { extensionId: fields.extensionId.trim() }
@@ -230,10 +256,43 @@ export class NativeMessagingHost {
   // add message handler to wait for start server
   public start(): void {
     try {
+      this.setupOverviewInvalidation();
       this.setupMessageHandling();
     } catch (error: any) {
       process.exit(1);
     }
+  }
+
+  private setupOverviewInvalidation(): void {
+    this.overviewInvalidationUnsubscribe?.();
+    this.overviewInvalidationUnsubscribe = onOverviewInvalidation((event) => {
+      if (!this.isConnected || this.outputError) return;
+      if (event.revoked) {
+        if (this.overviewInvalidationTimer) {
+          clearTimeout(this.overviewInvalidationTimer);
+          this.overviewInvalidationTimer = undefined;
+        }
+        this.pendingOverviewInvalidation = undefined;
+        this.sendMessage({
+          type: NativeMessageType.OVERVIEW_INVALIDATED,
+          payload: event,
+        });
+        return;
+      }
+      this.pendingOverviewInvalidation = event;
+      if (!this.overviewInvalidationTimer) {
+        this.overviewInvalidationTimer = setTimeout(() => {
+          this.overviewInvalidationTimer = undefined;
+          const pending = this.pendingOverviewInvalidation;
+          this.pendingOverviewInvalidation = undefined;
+          if (!pending || !this.isConnected || this.outputError) return;
+          this.sendMessage({
+            type: NativeMessageType.OVERVIEW_INVALIDATED,
+            payload: pending,
+          });
+        }, OVERVIEW_INVALIDATION_COALESCE_MS).unref();
+      }
+    });
   }
 
   private setupMessageHandling(): void {
@@ -662,14 +721,15 @@ export class NativeMessagingHost {
               }
             }
           }
+          const isRunning = this.associatedServer?.isRunning === true;
           this.sendMessage({
             type: 'server_info_response',
             responseToRequestId: message.requestId,
             payload: {
-              isRunning: this.associatedServer?.isRunning ?? false,
+              isRunning,
               port: this.associatedServer?.port ?? getBrowserPawPort(),
               instanceId: this.associatedServer?.instanceId,
-              token: getBridgeToken(),
+              ...(isRunning ? { token: getBridgeToken() } : {}),
               ...this.buildHostProtocolFields(),
             },
           });
@@ -731,6 +791,7 @@ export class NativeMessagingHost {
     const response = await handleManagementOperation(message.payload, {
       host: this,
       server: this.associatedServer,
+      nativeOptions: true,
       onMediaProgress: (payload) =>
         this.sendMessage({
           type: NativeMessageType.MEDIA_INSTALL_PROGRESS,
@@ -1182,6 +1243,7 @@ export class NativeMessagingHost {
     this.isConnected = false;
     this.extensionProtocol = null;
     this.extensionIdentity = null;
+    this.canvasIdentity = undefined;
     this.clearDrainTimer();
     stdout.removeListener('drain', this.resumeOutput);
     this.outputQueue.length = 0;
@@ -1217,8 +1279,16 @@ export class NativeMessagingHost {
    */
   private cleanup(): void {
     this.isConnected = false;
+    this.overviewInvalidationUnsubscribe?.();
+    this.overviewInvalidationUnsubscribe = undefined;
+    if (this.overviewInvalidationTimer) {
+      clearTimeout(this.overviewInvalidationTimer);
+      this.overviewInvalidationTimer = undefined;
+    }
+    this.pendingOverviewInvalidation = undefined;
     this.extensionProtocol = null;
     this.extensionIdentity = null;
+    this.canvasIdentity = undefined;
     this.clearDrainTimer();
     stdout.removeListener('drain', this.resumeOutput);
     this.outputQueue.length = 0;

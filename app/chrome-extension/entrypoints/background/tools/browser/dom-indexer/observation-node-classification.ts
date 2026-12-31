@@ -6,6 +6,7 @@ import {
   isCustomElement,
 } from './composed-dom';
 import { hasExplicitDismissSemantics } from './dismiss-overlays';
+import { parseExplicitRole } from './aria-roles';
 import {
   getCachedBoundingClientRect,
   getCachedComputedStyle,
@@ -23,7 +24,7 @@ const PRUNER_NON_INFORMATIONAL_TAGS = new Set([
   'template',
 ]);
 
-const INTERACTIVE_ROLES = new Set([
+export const INTERACTIVE_ROLES = new Set([
   'button',
   'link',
   'checkbox',
@@ -36,6 +37,7 @@ const INTERACTIVE_ROLES = new Set([
   'option',
   'textbox',
   'combobox',
+  'listbox',
   'searchbox',
   'switch',
   'slider',
@@ -151,7 +153,7 @@ export function isInteractive(
   ) {
     return true;
   }
-  const role = el.getAttribute('role')?.toLowerCase();
+  const role = parseExplicitRole(el.getAttribute('role'));
   if (role && INTERACTIVE_ROLES.has(role)) {
     return true;
   }
@@ -159,7 +161,7 @@ export function isInteractive(
     el.hasAttribute('onclick') ||
     el.hasAttribute('oncontextmenu') ||
     el.hasAttribute('ondblclick') ||
-    el.hasAttribute('draggable') ||
+    ((el as HTMLElement).draggable === true && el.hasAttribute('draggable')) ||
     el.hasAttribute('data-action') ||
     (el as HTMLElement).tabIndex >= 0 ||
     el.hasAttribute('aria-valuenow') ||

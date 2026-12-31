@@ -28,6 +28,7 @@ function fixture() {
   write(path.join(root, 'plugins/browserpaw-dsh/package.json'), '{"version":"4.0.0"}\n');
   write(path.join(root, 'plugins/browserpaw-hermes/plugin.yaml'), "version: '4.0.0'\n");
   write(path.join(root, 'scripts/templates/learned-index.mjs'), 'export const version = 1;\n');
+  write(path.join(root, 'scripts/templates/agent-phase.mjs'), 'export const phase = 1;\n');
   return root;
 }
 
@@ -48,6 +49,12 @@ try {
   }
   assert.deepEqual(syncSkills(root, { check: true }).problems, []);
 
+  for (const folder of ['plugins/browserpaw-claude/scripts', 'plugins/browserpaw-dsh']) {
+    assert.deepEqual(
+      fs.readFileSync(path.join(root, folder, 'agent-phase.mjs')),
+      fs.readFileSync(path.join(root, 'scripts/templates/agent-phase.mjs')),
+    );
+  }
   const template = fs.readFileSync(path.join(root, 'scripts/templates/learned-index.mjs'));
   const claudeIndex = path.join(root, 'plugins/browserpaw-claude/scripts/learned-index.mjs');
   const dshIndex = path.join(root, 'plugins/browserpaw-dsh/learned-index.mjs');

@@ -43,6 +43,7 @@ const STANDALONE_COMMANDS = new Set([
   'route',
   'batch',
   'task resume',
+  'agent state',
 ]);
 
 export function assertBatchStep({ name, options }: ParsedCommand): void {
@@ -51,6 +52,7 @@ export function assertBatchStep({ name, options }: ParsedCommand): void {
     STANDALONE_COMMANDS.has(name) ||
     isProfileCommand(name) ||
     name.startsWith('recipe ') ||
+    name.startsWith('workflow ') ||
     name.startsWith('context learn ') ||
     options.file ||
     options.input ||

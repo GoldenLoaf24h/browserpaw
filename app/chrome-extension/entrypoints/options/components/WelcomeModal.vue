@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { callManagement } from '@/common/management-client';
 import { useI18n } from '@/common/i18n';
 import type {
+  DiagnosticsDoctorPayload,
   LearningStatus,
   MarketplaceStatePayload,
   MediaToolsStatusPayload,
@@ -11,6 +12,7 @@ import { groupPlugins, type PluginSite } from '../plugin-sites';
 import { launchConfettiBurst } from '../confetti-burst';
 import SiteIcon from './SiteIcon.vue';
 import WelcomeField from './WelcomeField.vue';
+import { cycleDialogFocus } from '../dialog-focus';
 import '../styles/welcome.css';
 
 const WELCOME_SITE_ORDER = [
@@ -45,6 +47,8 @@ const direction = ref<'forward' | 'backward'>('forward');
 const step = ref(1);
 const pinState = ref<'checking' | 'pinned' | 'unpinned'>('checking');
 const doctorState = ref<'idle' | 'running' | 'ok' | 'error'>('idle');
+const doctorLatency = ref<number>();
+let doctorAttempt = 0;
 const catalog = ref<MarketplaceStatePayload>();
 const selected = ref<string[]>([]);
 const learning = ref<LearningStatus>();
@@ -228,11 +232,31 @@ async function copySetupCommand() {
 }
 
 async function runDoctor() {
-  if (doctorState.value === 'running') return;
+  if (doctorState.value === 'running' || doctorState.value === 'ok') return;
+  if (document.activeElement?.matches('.test-conn-btn')) focusStep();
+  const attempt = ++doctorAttempt;
   doctorState.value = 'running';
-  const response = await callManagement('diagnostics_doctor');
-  doctorState.value = response.ok ? 'ok' : 'error';
+  try {
+    const response = await callManagement<DiagnosticsDoctorPayload>('diagnostics_doctor');
+    if (attempt !== doctorAttempt) return;
+    const verified =
+      response.ok && response.data?.connectionOk === true && response.data.healthy === true;
+    doctorLatency.value = verified ? response.data?.latencyMs : undefined;
+    doctorState.value = verified ? 'ok' : 'error';
+  } catch {
+    if (attempt === doctorAttempt) doctorState.value = 'error';
+  }
 }
+
+watch(
+  () => props.connectionStatus,
+  (status) => {
+    if (status !== 'offline' && status !== 'unavailable') return;
+    doctorAttempt++;
+    doctorLatency.value = undefined;
+    doctorState.value = 'idle';
+  },
+);
 
 function toggleSite(key: string) {
   if (selected.value.includes(key)) {
@@ -330,7 +354,24 @@ function focusStep() {
   dialog.value?.querySelector<HTMLElement>('.welcome-scene:not(.wizard-leave-active) h2')?.focus();
 }
 
+let noticeTrigger: HTMLElement | null = null;
+watch(mediaNoticeSite, (site) => {
+  if (site) {
+    noticeTrigger = document.activeElement as HTMLElement | null;
+    void nextTick(() =>
+      dialog.value?.querySelector<HTMLElement>('.welcome-dep-actions button')?.focus(),
+    );
+  } else {
+    const trigger = noticeTrigger;
+    noticeTrigger = null;
+    void nextTick(() => {
+      if (props.open && trigger?.isConnected) trigger.focus({ preventScroll: true });
+    });
+  }
+});
+
 function onDialogKey(event: KeyboardEvent) {
+  if (!props.open || event.defaultPrevented) return;
   if (event.key === 'Escape') {
     event.preventDefault();
     if (mediaNoticeSite.value) {
@@ -340,26 +381,12 @@ function onDialogKey(event: KeyboardEvent) {
     close();
     return;
   }
-  if (event.key !== 'Tab') return;
-  const items = Array.from(
-    dialog.value?.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled), a[href]',
-    ) ?? [],
-  ).filter((item) => !item.closest('.wizard-leave-active'));
-  const first = items[0];
-  const last = items.at(-1);
-  if (
-    event.shiftKey &&
-    [first, dialog.value?.querySelector('.welcome-scene:not(.wizard-leave-active) h2')].includes(
-      document.activeElement as HTMLElement,
-    )
-  ) {
-    event.preventDefault();
-    last?.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first?.focus();
-  }
+  cycleDialogFocus(
+    event,
+    mediaNoticeSite.value
+      ? dialog.value?.querySelector<HTMLElement>('.welcome-dep-dialog')
+      : dialog.value,
+  );
 }
 
 async function prefetchStep3Data() {
@@ -406,7 +433,10 @@ function syncReducedMotion() {
 watch(
   () => props.open,
   (open) => {
+    doctorAttempt++;
+    doctorLatency.value = undefined;
     if (open) {
+      document.addEventListener('keydown', onDialogKey);
       clearMorphAnimation();
       releaseMorphStyles();
       step.value = 1;
@@ -420,6 +450,7 @@ watch(
       void prefetchStep3Data();
       void nextTick(focusStep);
     } else {
+      document.removeEventListener('keydown', onDialogKey);
       step3FetchToken += 1;
       clearMorphAnimation();
       releaseMorphStyles();
@@ -434,6 +465,7 @@ watch(
 );
 onMounted(() => reducedMotion.addEventListener('change', syncReducedMotion));
 onUnmounted(() => {
+  document.removeEventListener('keydown', onDialogKey);
   stopPinPolling();
   if (copiedTimer !== undefined) clearTimeout(copiedTimer);
   clearMorphAnimation();
@@ -443,7 +475,7 @@ onUnmounted(() => {
 
 <template>
   <Transition name="welcome">
-    <div v-if="open" class="welcome-screen">
+    <div v-if="open" class="welcome-screen" :data-paused="backgroundPaused">
       <WelcomeField :paused="backgroundPaused || !open" />
       <div
         ref="dialog"
@@ -451,9 +483,8 @@ onUnmounted(() => {
         role="dialog"
         aria-modal="true"
         :aria-label="t('welcomeTitle')"
-        @keydown="onDialogKey"
       >
-        <section ref="sheetRef" class="welcome-sheet" :data-step="step">
+        <section ref="sheetRef" :inert="!!mediaNoticeSite" class="welcome-sheet" :data-step="step">
           <header class="welcome-top">
             <div class="welcome-wordmark">
               <strong>BrowserPaw</strong>
@@ -486,16 +517,48 @@ onUnmounted(() => {
                 </div>
                 <div
                   class="welcome-stage bridge-stage"
-                  :class="[connectionStatus, { verified: doctorState === 'ok' }]"
+                  :class="[
+                    connectionStatus,
+                    {
+                      verified: doctorState === 'ok',
+                      probing: doctorState === 'running',
+                      failed: doctorState === 'error',
+                    },
+                  ]"
                   aria-hidden="true"
                 >
-                  <div class="stage-node">
-                    <i-lucide-globe />
+                  <div class="stage-node stage-browser">
+                    <div class="bridge-machine">
+                      <div class="bridge-window">
+                        <div class="bridge-titlebar"><i></i><i></i><i></i></div>
+                        <i-lucide-globe />
+                        <i-lucide-mouse-pointer-2 class="bridge-pointer" />
+                      </div>
+                    </div>
                     <span>{{ t('bridgeBrowser') }}</span>
                   </div>
-                  <div class="bridge-link"> <i></i><i></i><i></i> </div>
-                  <div class="stage-node">
-                    <i-lucide-terminal />
+                  <div class="bridge-link">
+                    <svg viewBox="0 0 100 48" fill="none" preserveAspectRatio="none">
+                      <g class="bridge-rails">
+                        <path d="M0 7 H18 C36 7 30 24 50 24 S64 7 82 7 H100" />
+                        <path d="M0 24 H100" />
+                        <path d="M0 41 H18 C36 41 30 24 50 24 S64 41 82 41 H100" />
+                      </g>
+                      <g class="bridge-packets">
+                        <path pathLength="100" d="M0 7 H18 C36 7 30 24 50 24 S64 7 82 7 H100" />
+                        <path pathLength="100" d="M100 24 H0" />
+                        <path pathLength="100" d="M0 41 H18 C36 41 30 24 50 24 S64 41 82 41 H100" />
+                      </g>
+                    </svg>
+                    <span v-if="doctorLatency !== undefined" class="bridge-latency"
+                      >{{ doctorLatency }} ms</span
+                    >
+                  </div>
+                  <div class="stage-node stage-host">
+                    <div class="bridge-machine">
+                      <div class="bridge-server"><i-lucide-terminal /><b></b></div>
+                      <div class="bridge-server-bank"><i></i><i></i><i></i></div>
+                    </div>
                     <span>{{ t('bridgeHost') }}</span>
                   </div>
                 </div>
@@ -503,44 +566,50 @@ onUnmounted(() => {
                   <span class="welcome-state" :class="connectionStatus" role="status">
                     <i></i>{{ connectionLabel }}
                   </span>
-                  <button
-                    class="welcome-secondary test-conn-btn"
-                    :data-state="doctorState"
-                    type="button"
-                    :aria-label="doctorLabel"
-                    :title="doctorState === 'ok' ? t('connectionVerified') : undefined"
-                    :disabled="doctorState === 'running'"
-                    @click="runDoctor"
+                  <span
+                    class="test-conn-control"
+                    :data-verified="doctorState === 'ok'"
+                    :title="doctorLabel"
                   >
-                    <span class="test-conn-glyph" aria-hidden="true">
-                      <svg
-                        v-if="doctorState === 'ok'"
-                        class="test-conn-check"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                      >
-                        <path
-                          d="M3.5 8.4L6.6 11.4L12.6 4.8"
-                          stroke="currentColor"
-                          stroke-width="2.2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
+                    <button
+                      class="welcome-secondary test-conn-btn"
+                      :data-state="doctorState"
+                      type="button"
+                      :aria-label="doctorLabel"
+                      :disabled="doctorState === 'running' || doctorState === 'ok'"
+                      @click="runDoctor"
+                    >
+                      <span class="test-conn-glyph" aria-hidden="true">
+                        <svg
+                          v-if="doctorState === 'ok'"
+                          class="test-conn-check"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                        >
+                          <path
+                            d="M3.5 8.4L6.6 11.4L12.6 4.8"
+                            stroke="currentColor"
+                            stroke-width="2.2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                          />
+                        </svg>
+                        <i-lucide-loader-2
+                          v-else-if="doctorState === 'running'"
+                          class="test-conn-spin"
                         />
-                      </svg>
-                      <i-lucide-loader-2
-                        v-else-if="doctorState === 'running'"
-                        class="test-conn-spin"
-                      />
-                      <i-lucide-activity v-else />
-                    </span>
-                    <span class="test-conn-label">{{
-                      doctorState === 'running'
-                        ? t('testingConnection')
-                        : doctorState === 'error'
-                          ? t('doctorFailed')
-                          : t('testConnection')
-                    }}</span>
-                  </button>
+                        <i-lucide-activity v-else />
+                      </span>
+                      <span class="test-conn-label">{{
+                        doctorState === 'running'
+                          ? t('testingConnection')
+                          : doctorState === 'error'
+                            ? t('doctorFailed')
+                            : t('testConnection')
+                      }}</span>
+                    </button>
+                    <span class="sr-only" role="status">{{ doctorLabel }}</span>
+                  </span>
                 </div>
                 <div
                   class="card-resize-disclosure"
@@ -781,6 +850,7 @@ onUnmounted(() => {
         <button
           v-if="!followsReducedMotion"
           class="welcome-motion-toggle"
+          :inert="!!mediaNoticeSite"
           type="button"
           :aria-label="t('welcomePauseMotion')"
           :aria-pressed="backgroundPaused"

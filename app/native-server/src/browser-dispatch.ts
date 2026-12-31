@@ -5,6 +5,7 @@ import {
   type TaskExecutionGuard,
 } from 'chrome-mcp-shared';
 import host from './native-messaging-host';
+import { commandDisplayAgent } from './command-tab-reservation';
 import { createBrowserServices } from './browser-services';
 import { assertNotSensitivePath } from './file-handler';
 import {
@@ -49,11 +50,13 @@ async function extension(
         : undefined;
   const transportTimeout =
     requestedTimeout === undefined ? timeoutMs : Math.max(timeoutMs, requestedTimeout + 30000);
+  const displayAgentId = commandDisplayAgent.getStore();
   const response = await host.sendRequestToExtensionAndWait(
     {
       name,
       args: { ...args, ...(sessionId ? { sessionId } : {}) },
       sessionId,
+      ...(displayAgentId ? { displayAgentId } : {}),
       ...(taskExecutionGuard ? { taskExecutionGuard } : {}),
       ...(taskExecutionGuard
         ? {
@@ -78,6 +81,15 @@ async function extension(
 
 let services: ReturnType<typeof createBrowserServices> | undefined;
 
+function browserServices() {
+  return (services ??= createBrowserServices(
+    extension,
+    undefined,
+    undefined,
+    () => host.getCanvasIdentity?.()?.profileScope,
+  ));
+}
+
 export function getLearningTaskPage(taskId: string, owner: string) {
   return services?.tasks.getLearningTaskPage(taskId, owner);
 }
@@ -85,8 +97,7 @@ export function getLearningTaskPage(taskId: string, owner: string) {
 export function updateRecipeRecording(
   ...args: Parameters<ReturnType<typeof createBrowserServices>['tasks']['updateRecipeRecording']>
 ) {
-  services ??= createBrowserServices(extension);
-  return services.tasks.updateRecipeRecording(...args);
+  return browserServices().tasks.updateRecipeRecording(...args);
 }
 
 export async function callToolInternal(
@@ -118,8 +129,14 @@ export async function callToolInternal(
     );
   }
   if (typeof args.taskId === 'string') {
-    services ??= createBrowserServices(extension);
-    return services.tasks.callTool(args.taskId, name, args, sessionId, signal, recordLocator);
+    return browserServices().tasks.callTool(
+      args.taskId,
+      name,
+      args,
+      sessionId,
+      signal,
+      recordLocator,
+    );
   }
   if ('_recordLocator' in args) {
     args = { ...args };
@@ -185,8 +202,7 @@ export async function handleBrowserCall(
       }
     }
     if (name === 'chrome_task' || name === 'chrome_skill') {
-      services ??= createBrowserServices(extension);
-      return await services.execute(name, args, sessionId, signal);
+      return await browserServices().execute(name, args, sessionId, signal);
     }
     if (!host.isConnected)
       return withStructuredPayload(undefined, {

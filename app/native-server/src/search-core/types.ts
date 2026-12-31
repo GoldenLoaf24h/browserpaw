@@ -26,6 +26,7 @@ import type {
   SearchProviderConfigView,
 } from 'chrome-mcp-shared';
 import type { FetchDeps } from '../webfetch/fetch';
+import type { LiveEnvLookupFn } from './config';
 import type {
   WebfetchDeps,
   WebfetchEscalation,
@@ -150,6 +151,7 @@ export interface SearchCoreDeps extends FetchDeps {
     deps?: WebfetchDeps,
   ) => Promise<WebfetchResult>;
   env?: NodeJS.ProcessEnv;
+  envLookup?: LiveEnvLookupFn;
   now?: () => number;
   homeDir?: string;
   siteMemory?: false;
@@ -157,6 +159,7 @@ export interface SearchCoreDeps extends FetchDeps {
   enableRuntimeCache?: boolean;
   disableCircuitBreaker?: boolean;
   enableCircuitBreaker?: boolean;
+  ignoreCooldown?: boolean;
   totalFetchBudgetMs?: number;
   credentialVault?: OsCredentialVault;
 }

@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import fs from 'node:fs';
 import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -18,12 +19,22 @@ import {
   pluginMediaToolsFor,
   resolveMarketplaceSourceLabel,
   summarizeNegotiation,
+  type BackupConflictItem,
   type BackupImportResult,
   type BackupPreviewPayload,
   type BrowserPawBackupBundle,
-  type CleanOutResultPayload,
+  type CacheCategoryClearOutcome,
+  type CacheCategoryPreviewItem,
+  type CapabilityChoiceRecord,
+  type CapabilityStableSource,
+  type CapabilityUserChoiceState,
+  type DiagnosticNodeProbe,
+  type DiagnosticsCacheClearPayload,
+  type DiagnosticsCachePreviewPayload,
   type DiagnosticsDoctorPayload,
   type DiagnosticsSummaryPayload,
+  type DiagnosticsTaskFilesDeletePayload,
+  type DiagnosticsTaskFilesPreviewPayload,
   type ExtensionSettingsBackup,
   type LearnedCapabilityView,
   type LearningStatus,
@@ -42,9 +53,12 @@ import {
   type MediaToolStatusItem,
   type MediaToolsStatusPayload,
   type NativePreferences,
+  type RebuildableCacheCategoryId,
   type RemovedCapabilitySummary,
   type SearchCoreRequest,
   type SiteIconFetchPayload,
+  type TaskFilesDeleteItemOutcome,
+  type TaskFilesPreviewItem,
   type XiaohongshuCapability,
 } from 'chrome-mcp-shared';
 import type { Server } from './server';
@@ -63,13 +77,16 @@ import {
   clearLearning,
   clearLearningForHosts,
   configureLearning,
+  previewLearningEvidence,
+  setLearningPermission,
+  takeLearningNotice,
   getLearningStatus,
   runLearning,
 } from './activity-learning';
 import { BrowserSkillStore, type SkillDefinition } from './browser-skills';
-import { readTaskLedger, taskLedgerFile } from './browser-task-ledger';
+import { taskLedgerFile } from './browser-task-ledger';
 import { tryParseCallResult } from './browser-task-results';
-import { computeInsights, readRecentEvents } from './event-log';
+import { computeInsights, readRecentEvents, telemetrySummaryPath } from './event-log';
 import { safeLookup } from './file-handler';
 import {
   activateRecipeCandidate,
@@ -78,10 +95,12 @@ import {
   candidateRecipeFilePath,
   inferDomainsFromSteps,
   isAgentCuratedRecipe,
+  recipeActivationAllowed,
   loadLearnedWorkflows,
   recipesDirectory,
   removeSavedRecipe,
   resolveBundledRecipesDirectory,
+  resolveWorkflowKind,
   rollbackSavedRecipe,
   savedRecipeFilePath,
   serializeSavedRecipe,
@@ -91,26 +110,55 @@ import {
   type SavedRecipe,
 } from './learned-recipes';
 import {
+  capabilityChoiceKey,
+  readCapabilityChoices,
+  readCapabilityChoicesResult,
   readNativePreferences,
+  setCapabilityChoice,
   validateCustomMirrorBase,
   writeNativePreferences,
 } from './preferences';
 import { buildUnifiedCapabilitySummary } from './host-presentation';
+import {
+  buildGatewayStatusPayload,
+  configureGatewayAccess,
+  createGatewayClientRecord,
+  revokeGatewayClientRecord,
+  updateGatewayClientRecord,
+} from './gateway-clients';
+import { buildOverviewCanvasSnapshot } from './overview-canvas';
+import { canvasKey, canvasSiteCheck, profileHome } from './canvas-state';
+import {
+  cancelWorkflowRun,
+  listWorkflowState,
+  visibleWorkflowState,
+  pinWorkflowRecord,
+} from './workflow-store';
+import { dispatchCommand } from './command-dispatch';
+import { continueWorkflow, removeWorkflow } from './commands-workflow';
+import { currentDefinitions } from './workflow-definitions';
 import { parseSourceOptions } from './search-core/request-options';
 import {
   LOCAL_MANAGEMENT_BOUNDARY,
+  PROVIDER_ENV_VARS,
   addApiKeyProfile,
+  buildEffectiveProviderEnv,
+  computeProviderCredentialHash,
   defaultProviderSettings,
   getSearchCoreConfigView,
+  invalidateLiveEnvCache,
   loadSearchCoreConfig,
+  redactSearchSecrets,
   removeApiKeyProfile,
   removeProviderKeyProfiles,
   runSearchCore,
   runWebfetchCapability,
   toggleApiKeyProfile,
   toggleResearchPluginCandidate,
+  updateProviderVerificationMetadata,
   updateSearchCoreSettings,
   updateSearchProviderSettings,
+  type LiveEnvLookupFn,
   type OsCredentialVault,
   type WebfetchCapabilityRequest,
 } from './search-core';
@@ -273,6 +321,7 @@ interface InstalledState {
   installed: boolean;
   active: boolean;
   disabled: boolean;
+  verified?: boolean;
   name?: string;
   sourceType?: MarketplacePluginView['sourceType'];
 }
@@ -581,6 +630,64 @@ function readBundledDefinition(homeDir: string, id: string, bundledDir?: string)
   return readJsonRegular(path.join(directory, `${id}.json`), MAX_SKILL_BYTES);
 }
 
+function readVerifiedBundledCatalogDefinition(
+  homeDir: string,
+  entry: ExtendedCatalogEntry,
+  bundledDir?: string,
+): unknown {
+  if (!entry.sha256 || !/^[0-9a-f]{64}$/i.test(entry.sha256)) return undefined;
+  const directory = bundledRecipesDir(homeDir, bundledDir);
+  if (!directory) return undefined;
+  const filePath = path.join(directory, `${entry.id}.json`);
+  try {
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_SKILL_BYTES) {
+      return undefined;
+    }
+    const bytes = fs.readFileSync(filePath);
+    if (sha256(bytes) !== entry.sha256.toLowerCase()) return undefined;
+    const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
+    return isRecord(parsed) && parsed.id === entry.id ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isExactOfficialCatalogCandidate(
+  homeDir: string,
+  entry: ExtendedCatalogEntry,
+  trustTier: MarketplaceTrustTier,
+  state: InstalledState,
+  bundledDir?: string,
+): boolean {
+  if (trustTier !== 'official' || !state.installed) return false;
+  if (state.sourceType === 'recipe') return false;
+  const record = readSkillRecord(homeDir, entry.id);
+  if (!record || record.userDisabled === true) return false;
+  const latestCandidate = pendingSkillCandidate(record);
+  if (!latestCandidate || !isRecord(latestCandidate.definition)) return false;
+  const bundled = readVerifiedBundledCatalogDefinition(homeDir, entry, bundledDir);
+  if (!isRecord(bundled)) return false;
+  return JSON.stringify(latestCandidate.definition) === JSON.stringify(bundled);
+}
+
+function isExactOfficialCatalogActiveDefinition(
+  homeDir: string,
+  entry: ExtendedCatalogEntry,
+  trustTier: MarketplaceTrustTier,
+  state: InstalledState,
+  bundledDir?: string,
+): boolean {
+  if (trustTier !== 'official' || !state.installed || state.sourceType === 'recipe') return false;
+  const record = readSkillRecord(homeDir, entry.id);
+  if (!record || typeof record.activeVersion !== 'number') return false;
+  const activeVersion = skillVersions(record).find((item) => item.version === record.activeVersion);
+  if (!activeVersion || !isRecord(activeVersion.definition)) return false;
+  const bundled = readVerifiedBundledCatalogDefinition(homeDir, entry, bundledDir);
+  if (!isRecord(bundled)) return false;
+  return JSON.stringify(activeVersion.definition) === JSON.stringify(bundled);
+}
+
 function jsonDirectoryIds(directory: string): string[] {
   try {
     const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
@@ -704,18 +811,7 @@ function inspectCapabilityLifecycle(
       activeVersionNumber !== undefined
         ? versions.find((item) => item.version === activeVersionNumber && item.status === 'active')
         : undefined;
-    const candidateVersions = versions
-      .filter(
-        (item) =>
-          typeof item.version === 'number' &&
-          item.version !== activeVersionNumber &&
-          (item.status === 'candidate' ||
-            (activeVersionNumber !== undefined &&
-              item.version > activeVersionNumber &&
-              item.status !== 'disabled')),
-      )
-      .sort((left, right) => Number(right.version) - Number(left.version));
-    const latestCandidate = candidateVersions[0];
+    const latestCandidate = pendingSkillCandidate(record);
     const previousVerified = versions
       .filter(
         (item) =>
@@ -752,15 +848,16 @@ function inspectCapabilityLifecycle(
   const hasCandidate =
     isRecord(candidateRaw) || (isRecord(activeRaw) && activeRaw.status === 'candidate');
   const candidateVerified = isRecord(candidateRaw)
-    ? hasValidIsoTimestamp(candidateRaw.verifiedAt)
+    ? hasValidIsoTimestamp(candidateRaw.verifiedAt) && recipeActivationAllowed(candidateRaw)
     : isRecord(activeRaw) && activeRaw.status === 'candidate'
-      ? hasValidIsoTimestamp(activeRaw.verifiedAt)
+      ? hasValidIsoTimestamp(activeRaw.verifiedAt) && recipeActivationAllowed(activeRaw)
       : false;
   const canRollback =
     isRecord(activeRaw) &&
     activeRaw.status !== 'candidate' &&
     isRecord(previousRaw) &&
-    previousRaw.status !== 'candidate';
+    previousRaw.status !== 'candidate' &&
+    recipeActivationAllowed(previousRaw);
   return { hasCandidate, candidateVerified, canRollback };
 }
 
@@ -774,6 +871,24 @@ function readSkillRecord(homeDir: string, id: string): SkillRecordLike | undefin
 function skillVersions(record: SkillRecordLike): SkillVersionLike[] {
   if (!Array.isArray(record.versions)) return [];
   return record.versions.filter((item): item is SkillVersionLike => isRecord(item));
+}
+
+function pendingSkillCandidate(record: SkillRecordLike): SkillVersionLike | undefined {
+  const activeVersionNumber =
+    typeof record.activeVersion === 'number' ? record.activeVersion : undefined;
+  return skillVersions(record)
+    .filter((item) => {
+      if (
+        typeof item.version !== 'number' ||
+        item.status === 'disabled' ||
+        item.userDisabled === true
+      )
+        return false;
+      return activeVersionNumber !== undefined
+        ? item.version > activeVersionNumber
+        : item.status === 'candidate';
+    })
+    .sort((left, right) => Number(right.version) - Number(left.version))[0];
 }
 
 function latestSkillVersion(record: SkillRecordLike): SkillVersionLike | undefined {
@@ -801,6 +916,7 @@ function skillState(homeDir: string, id: string): InstalledState {
     installed: true,
     active: Boolean(activeVersion && activeVersion.status === 'active' && !disabled),
     disabled: Boolean(disabled),
+    verified: hasValidIsoTimestamp(chosen?.verifiedAt),
     ...(typeof definition?.name === 'string' ? { name: definition.name } : {}),
     sourceType: source?.type === 'builtin' ? 'builtin' : 'agent',
   };
@@ -822,7 +938,11 @@ function recipeState(homeDir: string, id: string): InstalledState {
       sourceType: 'recipe',
     };
   }
-  const status = typeof raw.status === 'string' ? raw.status : 'active';
+  const status = !recipeActivationAllowed(raw)
+    ? 'candidate'
+    : typeof raw.status === 'string'
+      ? raw.status
+      : 'active';
   return {
     installed: true,
     active: status === 'active',
@@ -852,6 +972,9 @@ function pluginView(
   researchPluginIds: ReadonlySet<string> = new Set(),
   profileSelections: Readonly<Record<string, SelectedChromeProfileRecord>> = {},
   definition?: unknown,
+  lifecycle?: ReturnType<typeof inspectCapabilityLifecycle>,
+  officialCatalogMatch?: boolean,
+  activeOfficialCatalogMatch?: boolean,
 ): MarketplacePluginView {
   const trustTier = entry.trustTier ?? defaultTrustTier;
   const mediaTools = pluginMediaToolsFor(entry.id, entry.category);
@@ -866,13 +989,21 @@ function pluginView(
   const selectedProfileDirectory = profileRequired
     ? profileSelections[normalizeProfileSiteKey(entry.id)]?.profileDirectory
     : undefined;
-  const verificationState: MarketplacePluginView['verificationState'] = state.active
-    ? 'verified'
-    : state.disabled
-      ? 'candidate'
-      : trustTier === 'official'
-        ? 'verified'
-        : 'unverified';
+  const verificationState: MarketplacePluginView['verificationState'] = state.installed
+    ? state.active
+      ? 'verified'
+      : lifecycle?.hasCandidate
+        ? lifecycle.candidateVerified
+          ? 'verified'
+          : 'candidate'
+        : state.verified
+          ? 'verified'
+          : state.disabled
+            ? 'candidate'
+            : 'unverified'
+    : trustTier === 'official'
+      ? 'verified'
+      : 'unverified';
   return {
     id: entry.id,
     name: entry.name,
@@ -900,6 +1031,19 @@ function pluginView(
     profileRequired,
     ...(selectedProfileDirectory ? { selectedProfileDirectory } : {}),
     verificationState,
+    ...(lifecycle?.hasCandidate ? { hasCandidate: true } : {}),
+    ...(officialCatalogMatch ? { officialCatalogMatch: true } : {}),
+    ...(activeOfficialCatalogMatch ? { activeOfficialCatalogMatch: true } : {}),
+    ...(lifecycle?.canRollback ? { canRollback: true } : {}),
+    ...(lifecycle?.activeVersionNumber !== undefined
+      ? { activeVersionNumber: lifecycle.activeVersionNumber }
+      : {}),
+    ...(lifecycle?.candidateVersionNumber !== undefined
+      ? { candidateVersionNumber: lifecycle.candidateVersionNumber }
+      : {}),
+    ...(lifecycle?.previousVersionNumber !== undefined
+      ? { previousVersionNumber: lifecycle.previousVersionNumber }
+      : {}),
   };
 }
 
@@ -960,7 +1104,7 @@ function customPluginView(
   provenance?: ImportProvenanceEntry,
   profileSelections: Readonly<Record<string, SelectedChromeProfileRecord>> = {},
 ): MarketplacePluginView {
-  const record = readSkillRecord(homeDir, id);
+  const record = state.sourceType === 'recipe' ? undefined : readSkillRecord(homeDir, id);
   const chosen = record
     ? (skillVersions(record).find((item) => item.version === record.activeVersion) ??
       latestSkillVersion(record))
@@ -1000,7 +1144,7 @@ function customPluginView(
   const isUncuratedLearnedRecipe =
     isRecord(recipe) && recipe.origin === 'learned' && !isAgentCuratedRecipe(recipe);
   const isLearned =
-    !isImportedThirdParty && (sourceType === 'agent' || isAgentCuratedRecipe(recipe));
+    !isImportedThirdParty && (isAgentSkillDefinition(def) || isAgentCuratedRecipe(recipe));
   const sourceLabel: MarketplaceSourceLabel = isImportedThirdParty
     ? 'imported-third-party'
     : isLearned
@@ -1021,9 +1165,11 @@ function customPluginView(
         ? lifecycle.candidateVerified
           ? 'verified'
           : 'candidate'
-        : state.disabled
-          ? 'candidate'
-          : 'unverified';
+        : state.verified
+          ? 'verified'
+          : state.disabled
+            ? 'candidate'
+            : 'unverified';
   return {
     id,
     name,
@@ -1050,11 +1196,9 @@ function customPluginView(
     ...(author ? { author } : {}),
     ...(sourceUrl ? { sourceUrl } : {}),
     ...(mediaTools.length ? { mediaTools } : {}),
-    researchCapable: isQueryResearchDefinition(
-      state.sourceType === 'recipe' ? recipe : def,
-      resolvedDomains,
-    ),
-    researchEnabled: researchPluginIds.has(id),
+    researchCapable:
+      state.sourceType !== 'recipe' && isQueryResearchDefinition(def, resolvedDomains),
+    researchEnabled: state.sourceType !== 'recipe' && researchPluginIds.has(id),
     loginRequired: pluginRequiresLogin(id),
     profileRequired: pluginRequiresProfile(id),
     ...(pluginRequiresProfile(id) &&
@@ -1091,30 +1235,49 @@ function marketplaceState(
   const researchPluginIds = new Set(searchConfig.researchPluginIds);
   const provenanceMap = readImportProvenanceMap(homeDir);
   const profileSelections = readPluginProfileSelections(homeDir);
-  const plugins: MarketplacePluginView[] = catalog.entries.map((entry) =>
-    pluginView(
+  const buildCatalogPluginView = (
+    entry: ExtendedCatalogEntry,
+    defaultTrustTier: MarketplaceTrustTier,
+  ): MarketplacePluginView => {
+    const state = installedState(homeDir, entry.id, 'catalog');
+    const trustTier = entry.trustTier ?? defaultTrustTier;
+    const lifecycle = state.installed
+      ? inspectCapabilityLifecycle(homeDir, entry.id, state.sourceType ?? 'builtin')
+      : undefined;
+    const officialCatalogMatch = isExactOfficialCatalogCandidate(
+      homeDir,
       entry,
-      installedState(homeDir, entry.id, 'catalog'),
-      'official',
+      trustTier,
+      state,
+      bundledDir,
+    );
+    const activeOfficialCatalogMatch = isExactOfficialCatalogActiveDefinition(
+      homeDir,
+      entry,
+      trustTier,
+      state,
+      bundledDir,
+    );
+    return pluginView(
+      entry,
+      state,
+      defaultTrustTier,
       researchPluginIds,
       profileSelections,
       readInstalledOrBundledDefinition(homeDir, entry.id, bundledDir),
-    ),
+      lifecycle,
+      officialCatalogMatch,
+      activeOfficialCatalogMatch,
+    );
+  };
+  const plugins: MarketplacePluginView[] = catalog.entries.map((entry) =>
+    buildCatalogPluginView(entry, 'official'),
   );
   const catalogIds = new Set(catalog.entries.map((entry) => entry.id));
   for (const entry of community.entries) {
     if (catalogIds.has(entry.id)) continue;
     catalogIds.add(entry.id);
-    plugins.push(
-      pluginView(
-        entry,
-        installedState(homeDir, entry.id, 'catalog'),
-        'reviewed-third-party',
-        researchPluginIds,
-        profileSelections,
-        readInstalledOrBundledDefinition(homeDir, entry.id, bundledDir),
-      ),
-    );
+    plugins.push(buildCatalogPluginView(entry, 'reviewed-third-party'));
   }
   for (const id of jsonDirectoryIds(skillsDirectory(homeDir))) {
     if (catalogIds.has(id)) continue;
@@ -1235,6 +1398,7 @@ interface HttpsDownloadOptions {
   accept?: string;
   signal?: AbortSignal;
   maxRedirects?: number;
+  validateUrl?: (url: URL) => void;
 }
 
 function downloadHttps(
@@ -1250,6 +1414,11 @@ function downloadHttps(
   }
   if (parsedUrl.protocol !== 'https:') {
     return Promise.reject(new Error('Only HTTPS URLs are permitted'));
+  }
+  try {
+    options.validateUrl?.(parsedUrl);
+  } catch (error) {
+    return Promise.reject(error);
   }
   if (options.signal?.aborted) {
     return Promise.reject(new Error('Request aborted'));
@@ -1299,6 +1468,12 @@ function downloadHttps(
           }
           if (nextUrl.protocol !== 'https:') {
             fail(new Error('Redirect to non-HTTPS URL refused'));
+            return;
+          }
+          try {
+            options.validateUrl?.(nextUrl);
+          } catch (error) {
+            fail(error instanceof Error ? error : new Error(String(error)));
             return;
           }
           settle(() => {
@@ -1588,9 +1763,19 @@ async function installPlugin(
   return { installSource: 'bundled', warnings };
 }
 
-function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
+function verificationCommand(homeDir: string, id: string, kind: 'skill' | 'recipe'): string {
+  const conflict = kind === 'skill' ? recipeState(homeDir, id) : skillState(homeDir, id);
+  return `browserpaw recipe validate ${id}${conflict.installed ? ' --kind ' + kind : ''}`;
+}
+
+function togglePlugin(
+  homeDir: string,
+  id: string,
+  enabled: boolean,
+  kind: 'skill' | 'recipe',
+): void {
   const skillFile = path.join(skillsDirectory(homeDir), `${id}.json`);
-  const skillRaw = readJsonRegular(skillFile, 4 * 1024 * 1024);
+  const skillRaw = kind === 'skill' ? readJsonRegular(skillFile, 4 * 1024 * 1024) : undefined;
   if (isRecord(skillRaw) && Array.isArray(skillRaw.versions)) {
     const record = skillRaw as Record<string, unknown> & SkillRecordLike;
     const selected =
@@ -1603,7 +1788,7 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
         (selected.status === 'candidate' || isAgentSkillDefinition(selected.definition))
       ) {
         throw new ManagementError(
-          `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe validate ${id}`,
+          `Candidate ${id} requires independent verification before activation. Run: ${verificationCommand(homeDir, id, 'skill')}`,
           'verification_required',
         );
       }
@@ -1623,7 +1808,7 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
     return;
   }
   const recipeFile = path.join(recipesDirectory(homeDir), `${id}.json`);
-  const recipeRaw = readJsonRegular(recipeFile, MAX_RECIPE_BYTES);
+  const recipeRaw = kind === 'recipe' ? readJsonRegular(recipeFile, MAX_RECIPE_BYTES) : undefined;
   if (isRecord(recipeRaw) && Array.isArray(recipeRaw.steps)) {
     const recipe = validateSavedRecipe(recipeRaw);
     if (enabled && recipe.origin === 'learned' && !isAgentCuratedRecipe(recipe)) {
@@ -1632,14 +1817,9 @@ function togglePlugin(homeDir: string, id: string, enabled: boolean): void {
         'agent_curation_required',
       );
     }
-    if (
-      enabled &&
-      recipe.status === 'candidate' &&
-      recipe.origin === 'learned' &&
-      !hasValidIsoTimestamp(recipe.verifiedAt)
-    ) {
+    if (enabled && recipe.origin === 'learned' && !hasValidIsoTimestamp(recipe.verifiedAt)) {
       throw new ManagementError(
-        `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe validate ${id}`,
+        `Candidate ${id} requires independent verification before activation. Run: ${verificationCommand(homeDir, id, 'recipe')}`,
         'verification_required',
       );
     }
@@ -1685,7 +1865,7 @@ function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
         ? { previousVersion: lifecycle.previousVersionNumber }
         : {}),
       ...(lifecycle.hasCandidate && !lifecycle.candidateVerified
-        ? { verifyCommand: `browserpaw recipe validate ${id}` }
+        ? { verifyCommand: verificationCommand(homeDir, id, 'skill') }
         : {}),
     });
   }
@@ -1716,7 +1896,7 @@ function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
       candidateVerified: lifecycle.candidateVerified,
       canRollback: lifecycle.canRollback,
       ...(lifecycle.hasCandidate && !lifecycle.candidateVerified
-        ? { verifyCommand: `browserpaw recipe validate ${id}` }
+        ? { verifyCommand: verificationCommand(homeDir, id, 'recipe') }
         : {}),
     });
   }
@@ -1724,10 +1904,45 @@ function listLearnedCapabilities(homeDir: string): LearnedCapabilityView[] {
   return capabilities;
 }
 
-function buildLearningStatus(homeDir: string): LearningStatus {
+function workflowDependencies(homeDir: string, context: ManagementContext) {
+  const profile = context.host?.getCanvasIdentity?.()?.profileScope;
+  const dir = profile ? profileHome(homeDir, profile) : homeDir;
+  return [...currentDefinitions(dir), ...listWorkflowState(dir).workflows];
+}
+
+function workflowsReferencingCapability(
+  homeDir: string,
+  id: string,
+  kind?: 'skill' | 'recipe',
+  workflows: ReturnType<typeof workflowDependencies> = listWorkflowState(homeDir).workflows,
+): Array<{ id: string; title: string }> {
+  return Array.from(
+    new Map(
+      workflows
+        .filter((workflow) =>
+          workflow.steps.some(
+            (step) => step.pluginId === id && (!kind || !step.kind || step.kind === kind),
+          ),
+        )
+        .map((workflow) => [workflow.id, { id: workflow.id, title: workflow.name }]),
+    ).values(),
+  );
+}
+
+function buildLearningStatus(homeDir: string, context: ManagementContext): LearningStatus {
+  const workflows = workflowDependencies(homeDir, context);
+  const capabilities = listLearnedCapabilities(homeDir).map((capability) => {
+    const affectedWorkflows = workflowsReferencingCapability(
+      homeDir,
+      capability.id,
+      capability.kind,
+      workflows,
+    );
+    return affectedWorkflows.length ? { ...capability, affectedWorkflows } : capability;
+  });
   return {
     ...getLearningStatus(homeDir),
-    capabilities: listLearnedCapabilities(homeDir),
+    capabilities,
   };
 }
 
@@ -1744,25 +1959,25 @@ function activateLearnedCapability(
     const versions = skillVersions(record);
     const activeVersionNumber =
       typeof record.activeVersion === 'number' ? record.activeVersion : undefined;
-    const candidates = versions
-      .filter(
-        (item) =>
-          typeof item.version === 'number' &&
-          item.version !== activeVersionNumber &&
-          item.status !== 'disabled' &&
-          (requestedVersion !== undefined
-            ? item.version === requestedVersion
-            : item.status === 'candidate' ||
-              (activeVersionNumber !== undefined && item.version > activeVersionNumber)),
-      )
-      .sort((left, right) => Number(right.version) - Number(left.version));
-    const target = candidates[0];
+    const target =
+      requestedVersion !== undefined
+        ? versions
+            .filter(
+              (item) =>
+                typeof item.version === 'number' &&
+                item.version === requestedVersion &&
+                item.version !== activeVersionNumber &&
+                item.status !== 'disabled' &&
+                item.userDisabled !== true,
+            )
+            .sort((left, right) => Number(right.version) - Number(left.version))[0]
+        : pendingSkillCandidate(record);
     if (!target || typeof target.version !== 'number') {
       throw new ManagementError(`No candidate version found for ${id}.`, 'candidate_not_found');
     }
     if (!hasValidIsoTimestamp(target.verifiedAt)) {
       throw new ManagementError(
-        `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe validate ${id}`,
+        `Candidate ${id} requires independent verification before activation. Run: ${verificationCommand(homeDir, id, 'skill')}`,
         'verification_required',
       );
     }
@@ -1812,7 +2027,7 @@ function activateLearnedCapability(
   }
   if (!hasValidIsoTimestamp(definition.verifiedAt)) {
     throw new ManagementError(
-      `Candidate ${id} requires independent verification before activation. Run: browserpaw recipe validate ${id}`,
+      `Candidate ${id} requires independent verification before activation. Run: ${verificationCommand(homeDir, id, 'recipe')}`,
       'verification_required',
     );
   }
@@ -1899,7 +2114,7 @@ function rollbackLearnedCapability(
 function uninstallPlugin(
   homeDir: string,
   id: string,
-  targetKind?: 'skill' | 'recipe',
+  targetKind: 'skill' | 'recipe',
 ): {
   skillRemoved: boolean;
   recipeFilesRemoved: Array<'active' | 'candidate' | 'previous'>;
@@ -1983,16 +2198,200 @@ function sanitizeExtensionSettings(input: unknown): ExtensionSettingsBackup {
   return settings;
 }
 
+const CAPABILITY_CHOICE_SOURCES = new Set<CapabilityStableSource>([
+  'official',
+  'reviewed-third-party',
+  'imported-third-party',
+  'learned',
+  'custom',
+]);
+const CAPABILITY_CHOICE_STATES = new Set<CapabilityUserChoiceState>(['disabled', 'uninstalled']);
+
 function safeNativePreferences(value: unknown): NativePreferences {
+  const record = isRecord(value) ? value : {};
+  const autoDiscoverOfficialPlugins =
+    typeof record.autoDiscoverOfficialPlugins === 'boolean'
+      ? record.autoDiscoverOfficialPlugins
+      : typeof record.pureCore === 'boolean'
+        ? !record.pureCore
+        : true;
   const preferences: NativePreferences = {
-    pureCore: isRecord(value) && value.pureCore === true,
-    mirrorEnabled: isRecord(value) && value.mirrorEnabled === true,
+    autoDiscoverOfficialPlugins,
+    pureCore: !autoDiscoverOfficialPlugins,
+    mirrorEnabled: record.mirrorEnabled === true,
   };
-  if (isRecord(value)) {
-    const customMirrorBase = validateCustomMirrorBase(value.customMirrorBase);
-    if (customMirrorBase) preferences.customMirrorBase = customMirrorBase;
-  }
+  const customMirrorBase = validateCustomMirrorBase(record.customMirrorBase);
+  if (customMirrorBase) preferences.customMirrorBase = customMirrorBase;
   return preferences;
+}
+
+function sanitizeUserChoices(value: unknown): CapabilityChoiceRecord[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const sanitized: CapabilityChoiceRecord[] = [];
+  for (const item of value) {
+    if (sanitized.length >= 200) break;
+    if (!isRecord(item)) continue;
+    const source = item.source;
+    const capabilityId = item.capabilityId;
+    const state = item.state;
+    const updatedAt = item.updatedAt;
+    if (
+      typeof source !== 'string' ||
+      !CAPABILITY_CHOICE_SOURCES.has(source as CapabilityStableSource)
+    ) {
+      continue;
+    }
+    if (typeof capabilityId !== 'string' || !SKILL_ID_PATTERN.test(capabilityId)) continue;
+    if (
+      typeof state !== 'string' ||
+      !CAPABILITY_CHOICE_STATES.has(state as CapabilityUserChoiceState)
+    ) {
+      continue;
+    }
+    const key = capabilityChoiceKey(source as CapabilityStableSource, capabilityId);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    sanitized.push({
+      source: source as CapabilityStableSource,
+      capabilityId,
+      state: state as CapabilityUserChoiceState,
+      updatedAt: hasValidIsoTimestamp(updatedAt) ? (updatedAt as string) : new Date().toISOString(),
+    });
+  }
+  return sanitized;
+}
+
+function planBackupRestore(
+  bundle: BrowserPawBackupBundle,
+  homeDir: string,
+): {
+  conflicts: BackupConflictItem[];
+  willRestoreBuiltins: string[];
+  willRestoreCustomSkills: string[];
+  willRestoreCustomRecipes: string[];
+  choicesToApply: CapabilityChoiceRecord[];
+} {
+  const choicesResult = readCapabilityChoicesResult(homeDir);
+  const localByKey = new Map<string, CapabilityChoiceRecord>();
+  if (choicesResult.status !== 'error') {
+    for (const record of choicesResult.choices) {
+      localByKey.set(capabilityChoiceKey(record.source, record.capabilityId), record);
+    }
+  }
+  const conflicts: BackupConflictItem[] = [];
+  const willRestoreBuiltins: string[] = [];
+  const willRestoreCustomSkills: string[] = [];
+  const willRestoreCustomRecipes: string[] = [];
+  const choicesToApply: CapabilityChoiceRecord[] = [];
+
+  for (const id of bundle.installedSkillIds) {
+    const local = localByKey.get(capabilityChoiceKey('official', id));
+    if (choicesResult.status === 'error') {
+      conflicts.push({
+        source: 'official',
+        capabilityId: id,
+        localChoice: 'disabled',
+        backupAction: 'install',
+        reason: 'Local capability choices file is unreadable; skipping automatic restore.',
+      });
+      continue;
+    }
+    if (local && (local.state === 'disabled' || local.state === 'uninstalled')) {
+      conflicts.push({
+        source: 'official',
+        capabilityId: id,
+        localChoice: local.state,
+        backupAction: 'install',
+        reason: `Local choice marks this capability as ${local.state}.`,
+      });
+      continue;
+    }
+    willRestoreBuiltins.push(id);
+  }
+
+  for (const item of bundle.customSkills) {
+    const local = localByKey.get(capabilityChoiceKey('custom', item.id));
+    if (choicesResult.status === 'error') {
+      conflicts.push({
+        source: 'custom',
+        capabilityId: item.id,
+        localChoice: 'disabled',
+        backupAction: 'restore_custom',
+        reason: 'Local capability choices file is unreadable; skipping automatic restore.',
+      });
+      continue;
+    }
+    if (local && (local.state === 'disabled' || local.state === 'uninstalled')) {
+      conflicts.push({
+        source: 'custom',
+        capabilityId: item.id,
+        localChoice: local.state,
+        backupAction: 'restore_custom',
+        reason: `Local choice marks this custom skill as ${local.state}.`,
+      });
+      continue;
+    }
+    willRestoreCustomSkills.push(item.id);
+  }
+
+  for (const item of bundle.customRecipes) {
+    const local = localByKey.get(capabilityChoiceKey('custom', item.id));
+    if (choicesResult.status === 'error') {
+      conflicts.push({
+        source: 'custom',
+        capabilityId: item.id,
+        localChoice: 'disabled',
+        backupAction: 'restore_custom',
+        reason: 'Local capability choices file is unreadable; skipping automatic restore.',
+      });
+      continue;
+    }
+    if (local && (local.state === 'disabled' || local.state === 'uninstalled')) {
+      conflicts.push({
+        source: 'custom',
+        capabilityId: item.id,
+        localChoice: local.state,
+        backupAction: 'restore_custom',
+        reason: `Local choice marks this custom recipe as ${local.state}.`,
+      });
+      continue;
+    }
+    willRestoreCustomRecipes.push(item.id);
+  }
+
+  for (const choice of bundle.userChoices ?? []) {
+    if (choicesResult.status === 'error') {
+      conflicts.push({
+        source: choice.source,
+        capabilityId: choice.capabilityId,
+        localChoice: 'disabled',
+        backupAction: 'apply_choice',
+        reason: 'Local capability choices file is unreadable; skipping automatic choice import.',
+      });
+      continue;
+    }
+    const local = localByKey.get(capabilityChoiceKey(choice.source, choice.capabilityId));
+    if (local && local.state !== choice.state) {
+      conflicts.push({
+        source: choice.source,
+        capabilityId: choice.capabilityId,
+        localChoice: local.state,
+        backupAction: 'apply_choice',
+        reason: `Local choice (${local.state}) differs from backup choice (${choice.state}).`,
+      });
+      continue;
+    }
+    choicesToApply.push(choice);
+  }
+
+  return {
+    conflicts,
+    willRestoreBuiltins,
+    willRestoreCustomSkills,
+    willRestoreCustomRecipes,
+    choicesToApply,
+  };
 }
 
 function collectCustomSkills(
@@ -2045,9 +2444,10 @@ function exportBackup(homeDir: string, params: Record<string, unknown>): Browser
   const installedSkillIds = catalog.entries
     .filter((entry) => installedState(homeDir, entry.id, 'catalog').installed)
     .map((entry) => entry.id);
+  const userChoices = readCapabilityChoices(homeDir);
   return {
     format: 'browserpaw-backup',
-    schemaVersion: 1,
+    schemaVersion: 2,
     appVersion: CURRENT_VERSION,
     exportedAt: new Date().toISOString(),
     extensionSettings: sanitizeExtensionSettings(params.extensionSettings),
@@ -2055,6 +2455,7 @@ function exportBackup(homeDir: string, params: Record<string, unknown>): Browser
     installedSkillIds,
     customSkills: collectCustomSkills(homeDir, catalogIds),
     customRecipes: collectCustomRecipes(homeDir, catalogIds),
+    ...(userChoices.length ? { userChoices } : {}),
   };
 }
 
@@ -2063,8 +2464,9 @@ function validateBundle(value: unknown): BrowserPawBackupBundle {
     throw new ManagementError('Backup must be a JSON object.', 'invalid_backup');
   if (value.format !== 'browserpaw-backup')
     throw new ManagementError('Backup format must be browserpaw-backup.', 'invalid_backup');
-  if (value.schemaVersion !== 1)
+  if (value.schemaVersion !== 1 && value.schemaVersion !== 2)
     throw new ManagementError('Unsupported backup schemaVersion.', 'unsupported_backup');
+  const schemaVersion = value.schemaVersion as 1 | 2;
   if (typeof value.appVersion !== 'string' || typeof value.exportedAt !== 'string')
     throw new ManagementError('Backup metadata is incomplete.', 'invalid_backup');
   if (!Array.isArray(value.installedSkillIds))
@@ -2088,9 +2490,10 @@ function validateBundle(value: unknown): BrowserPawBackupBundle {
     if (!isRecord(item.recipe)) return [];
     return [{ id: item.id, recipe: item.recipe }];
   });
+  const userChoices = schemaVersion === 2 ? sanitizeUserChoices(value.userChoices) : undefined;
   return {
     format: 'browserpaw-backup',
-    schemaVersion: 1,
+    schemaVersion,
     appVersion: value.appVersion,
     exportedAt: value.exportedAt,
     extensionSettings: sanitizeExtensionSettings(value.extensionSettings),
@@ -2098,6 +2501,7 @@ function validateBundle(value: unknown): BrowserPawBackupBundle {
     installedSkillIds,
     customSkills,
     customRecipes,
+    ...(userChoices && userChoices.length ? { userChoices } : {}),
   };
 }
 
@@ -2119,145 +2523,6 @@ function parseBundleParams(params: Record<string, unknown>): BrowserPawBackupBun
     throw new ManagementError('Backup payload is required.', 'invalid_backup');
   }
   return validateBundle(raw);
-}
-
-function countTree(directory: string, depth = 0): { files: number; bytes: number } {
-  if (depth > 4) return { files: 0, bytes: 0 };
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return { files: 0, bytes: 0 };
-  }
-  let files = 0;
-  let bytes = 0;
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const full = path.join(directory, entry.name);
-    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
-    if (!stat) continue;
-    if (stat.isDirectory()) {
-      const nested = countTree(full, depth + 1);
-      files += nested.files;
-      bytes += nested.bytes;
-    } else if (stat.isFile()) {
-      files += 1;
-      bytes += stat.size;
-    }
-  }
-  return { files, bytes };
-}
-
-async function activeTaskIds(homeDir: string): Promise<Set<string>> {
-  const ids = new Set<string>();
-  let loaded: Awaited<ReturnType<typeof readTaskLedger>>;
-  try {
-    loaded = await readTaskLedger(taskLedgerFile(homeDir));
-  } catch (error) {
-    // Only a missing ledger means there are no active tasks. Any other read,
-    // parse or permission failure must fail closed so cache cleanup cannot
-    // delete the outputs of tasks that are still running.
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ids;
-    throw error;
-  }
-  for (const task of Object.values(loaded.ledger.tasks)) {
-    if (task.status === 'active' || (task.status as string) === 'paused') ids.add(task.id);
-  }
-  return ids;
-}
-
-async function scanOutCache(homeDir: string): Promise<DiagnosticsSummaryPayload['outCache']> {
-  const directory = path.join(homeDir, 'out');
-  const active = await activeTaskIds(homeDir);
-  const result: DiagnosticsSummaryPayload['outCache'] = {
-    directory,
-    totalBytes: 0,
-    bucketCount: 0,
-    fileCount: 0,
-    activeTaskBuckets: 0,
-  };
-  let entries: fs.Dirent[];
-  try {
-    const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return result;
-    entries = fs.readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return result;
-  }
-  for (const entry of entries) {
-    const full = path.join(directory, entry.name);
-    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink()) continue;
-    if (stat.isDirectory()) {
-      result.bucketCount += 1;
-      const counted = countTree(full);
-      result.fileCount += counted.files;
-      result.totalBytes += counted.bytes;
-      if (active.has(entry.name)) result.activeTaskBuckets += 1;
-    } else if (stat.isFile()) {
-      result.fileCount += 1;
-      result.totalBytes += stat.size;
-    }
-  }
-  return result;
-}
-
-async function cleanOutCache(homeDir: string): Promise<CleanOutResultPayload> {
-  const directory = path.join(homeDir, 'out');
-  const active = await activeTaskIds(homeDir);
-  let removedBuckets = 0;
-  let removedFiles = 0;
-  let freedBytes = 0;
-  let skippedActiveBuckets = 0;
-  let entries: fs.Dirent[] = [];
-  try {
-    const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory())
-      return {
-        removedBuckets: 0,
-        removedFiles: 0,
-        freedBytes: 0,
-        skippedActiveBuckets: 0,
-        outCache: await scanOutCache(homeDir),
-      };
-    entries = fs.readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return {
-      removedBuckets: 0,
-      removedFiles: 0,
-      freedBytes: 0,
-      skippedActiveBuckets: 0,
-      outCache: await scanOutCache(homeDir),
-    };
-  }
-  const root = path.resolve(directory) + path.sep;
-  for (const entry of entries) {
-    const full = path.join(directory, entry.name);
-    const resolved = path.resolve(full);
-    if (!resolved.startsWith(root)) continue;
-    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
-    if (active.has(entry.name)) {
-      skippedActiveBuckets += 1;
-      continue;
-    }
-    const counted = countTree(full);
-    try {
-      fs.rmSync(full, { recursive: true, force: true });
-      removedBuckets += 1;
-      removedFiles += counted.files;
-      freedBytes += counted.bytes;
-    } catch {
-      continue;
-    }
-  }
-  return {
-    removedBuckets,
-    removedFiles,
-    freedBytes,
-    skippedActiveBuckets,
-    outCache: await scanOutCache(homeDir),
-  };
 }
 
 let extensionProbeCache:
@@ -2290,25 +2555,1020 @@ async function probeExtension(
   }
 }
 
+const CHROME_WEB_STORE_ID = 'pdkdbmpebopmbnbbkcbnfkcnhkkdfndh';
+const EDGE_ADDONS_ID = 'fndpknjllkmgklnlnhhkhcghhhkjhlnb';
+
+function compareExpectedExtensionBuild(
+  homeDir: string,
+  extension: Record<string, unknown> | undefined,
+): {
+  expectedBuildId?: string;
+  buildComparison?: 'match' | 'mismatch' | 'store' | 'unavailable';
+  buildMismatch?: boolean;
+} {
+  if (!extension) return {};
+  const actualBuildId =
+    typeof extension.buildId === 'string' && extension.buildId.trim()
+      ? extension.buildId.trim()
+      : undefined;
+  const extensionId =
+    typeof extension.extensionId === 'string' ? extension.extensionId.trim() : undefined;
+  const envDir = process.env.BROWSERPAW_EXTENSION_SYNC_DIR?.trim();
+  if (!envDir && (extensionId === CHROME_WEB_STORE_ID || extensionId === EDGE_ADDONS_ID)) {
+    return { buildComparison: 'store', buildMismatch: false };
+  }
+  const candidateDir = envDir || path.join(homeDir, 'extension');
+  try {
+    const provenancePath = path.join(candidateDir, 'browserpaw-build.json');
+    if (!fs.existsSync(provenancePath)) {
+      return { buildComparison: 'unavailable' };
+    }
+    const parsed = JSON.parse(fs.readFileSync(provenancePath, 'utf8')) as Record<string, unknown>;
+    const expectedBuildId =
+      typeof parsed.buildId === 'string' && parsed.buildId.trim()
+        ? parsed.buildId.trim()
+        : undefined;
+    if (!expectedBuildId || !actualBuildId) {
+      return {
+        ...(expectedBuildId ? { expectedBuildId } : {}),
+        buildComparison: 'unavailable',
+      };
+    }
+    const buildMismatch = expectedBuildId !== actualBuildId;
+    return {
+      expectedBuildId,
+      buildComparison: buildMismatch ? 'mismatch' : 'match',
+      buildMismatch,
+    };
+  } catch {
+    return { buildComparison: 'unavailable' };
+  }
+}
+
+const ALLOWLISTED_CATALOG_CACHE_FILES = ['catalog.json', 'community-catalog.json'] as const;
+const ALLOWED_TASK_LEDGER_STATUSES = new Set(['active', 'paused', 'finished', 'cancelled']);
+const TASK_FILES_PREVIEW_TTL_MS = 15 * 60_000;
+const MAX_TASK_FILES_PREVIEWS = 32;
+
+interface FileSnapshot {
+  relativePath: string;
+  size: number;
+  ino: number;
+  dev: number;
+  mtimeMs: number;
+}
+
+interface StoredTaskFilesPreviewItem {
+  opaqueId: string;
+  taskId: string;
+  status: string;
+  bucketPath: string;
+  bytes: number;
+  files: FileSnapshot[];
+}
+
+interface StoredTaskFilesPreview {
+  previewId: string;
+  homeDir: string;
+  profileScope: string;
+  createdAtMs: number;
+  itemsByOpaqueId: Map<string, StoredTaskFilesPreviewItem>;
+}
+
+const taskFilesPreviewStore = new Map<string, StoredTaskFilesPreview>();
+
+function currentProfileScope(context: ManagementContext): string {
+  const scope = context.host?.getCanvasIdentity?.()?.profileScope;
+  return typeof scope === 'string' && scope.trim() ? scope.trim() : '';
+}
+
+function buildDiagnosticNodes(options: {
+  checkedAt: string;
+  extensionConnected: boolean;
+  hostRunning: boolean;
+  buildMismatch?: boolean;
+  doctorMeasured: boolean;
+  serverStatusMeasured?: boolean;
+  serverStatus?: DiagnosticsDoctorPayload['serverStatus'];
+}): DiagnosticNodeProbe[] {
+  const hostMeasured = options.serverStatusMeasured ?? options.doctorMeasured;
+  const extensionStatus: DiagnosticNodeProbe['status'] = !options.extensionConnected
+    ? 'failed'
+    : options.buildMismatch
+      ? 'degraded'
+      : 'ok';
+  const extensionNode: DiagnosticNodeProbe = {
+    id: 'extension',
+    status: extensionStatus,
+    evidenceSource: options.doctorMeasured || options.extensionConnected ? 'measured' : 'fallback',
+    checkedAt: options.checkedAt,
+    ...(options.buildMismatch ? { code: 'build_mismatch' } : {}),
+  };
+  const nativeHostStatus: DiagnosticNodeProbe['status'] = hostMeasured
+    ? options.hostRunning && options.serverStatus === 'connected'
+      ? 'ok'
+      : 'failed'
+    : options.hostRunning
+      ? 'ok'
+      : 'failed';
+  const nativeHostNode: DiagnosticNodeProbe = {
+    id: 'nativeHost',
+    status: nativeHostStatus,
+    evidenceSource: hostMeasured ? 'measured' : 'fallback',
+    checkedAt: options.checkedAt,
+    ...(hostMeasured && options.serverStatus && options.serverStatus !== 'connected'
+      ? { code: options.serverStatus }
+      : {}),
+  };
+  const cliNode: DiagnosticNodeProbe = {
+    id: 'cli',
+    status: 'unchecked',
+    evidenceSource: 'unchecked',
+  };
+  return [extensionNode, nativeHostNode, cliNode];
+}
+
 async function diagnosticsSummary(
   homeDir: string,
   context: ManagementContext,
 ): Promise<DiagnosticsSummaryPayload> {
   const host = context.host;
   const extension = await probeExtension(host);
+  const buildInfo = compareExpectedExtensionBuild(homeDir, extension);
+  const hostFingerprint = context.server?.getBuildFingerprint?.();
+  const protocolSummary =
+    isRecord(extension?.protocol) && typeof extension.protocol.negotiated === 'number'
+      ? `v${extension.protocol.negotiated}`
+      : typeof extension?.protocol === 'string'
+        ? extension.protocol
+        : undefined;
+  const checkedAt = new Date().toISOString();
+  const extensionConnected = host?.isConnected === true;
+  const hostRunning = context.server?.isRunning === true;
   return {
     cliVersion: CURRENT_VERSION,
     port: context.server?.port ?? 0,
     pid: process.pid,
     ...(context.server?.instanceId ? { instanceId: context.server.instanceId } : {}),
-    hostRunning: context.server?.isRunning === true,
-    extensionConnected: host?.isConnected === true,
+    hostRunning,
+    extensionConnected,
+    serverStatusMeasured: false,
+    checkedAt,
+    nodes: buildDiagnosticNodes({
+      checkedAt,
+      extensionConnected,
+      hostRunning,
+      buildMismatch: buildInfo.buildMismatch,
+      doctorMeasured: false,
+    }),
     ...(typeof extension?.manifestVersion === 'string'
       ? { extensionVersion: extension.manifestVersion }
       : {}),
     ...(typeof extension?.buildId === 'string' ? { extensionBuildId: extension.buildId } : {}),
+    ...buildInfo,
+    ...(hostFingerprint ? { hostFingerprint } : {}),
+    ...(protocolSummary ? { protocol: protocolSummary } : {}),
+    ...(typeof extension?.healthy === 'boolean' ? { doctorHealthy: extension.healthy } : {}),
     events: readRecentEvents(homeDir, 60),
-    outCache: await scanOutCache(homeDir),
+  };
+}
+
+function inspectSiteIconDiskOnly(filePath: string): {
+  exists: boolean;
+  isLink: boolean;
+  entryCount: number;
+  diskBytes: number;
+} {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { exists: false, isLink: false, entryCount: 0, diskBytes: 0 };
+    }
+    return { exists: true, isLink: true, entryCount: 0, diskBytes: 0 };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { exists: true, isLink: true, entryCount: 0, diskBytes: 0 };
+  }
+  let entryCount = 0;
+  try {
+    const raw = readJsonRegular(filePath, MAX_ICON_CACHE_BYTES + 256 * 1024);
+    if (isRecord(raw) && raw.version === 1 && isRecord(raw.entries)) {
+      const now = Date.now();
+      for (const value of Object.values(raw.entries)) {
+        if (!isRecord(value) || typeof value.at !== 'number' || !isRecord(value.payload)) continue;
+        const payload = value.payload as unknown as SiteIconFetchPayload;
+        if (typeof payload.domain !== 'string' || typeof payload.source !== 'string') continue;
+        const entry: SiteIconDiskEntry = { at: value.at, payload };
+        if (now - entry.at < siteIconEntryTtl(entry)) entryCount += 1;
+      }
+    }
+  } catch {
+    entryCount = 0;
+  }
+  return { exists: true, isLink: false, entryCount, diskBytes: stat.size };
+}
+
+function isSiteIconCacheBusy(filePath: string): boolean {
+  const prefix = `${filePath}::`;
+  for (const key of siteIconInFlight.keys()) {
+    if (key.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function isMarketplaceCatalogCacheBusy(cacheDir: string): boolean {
+  for (const file of ALLOWLISTED_CATALOG_CACHE_FILES) {
+    if (catalogRequests.has(path.join(cacheDir, file))) return true;
+  }
+  return false;
+}
+
+function previewRebuildableCaches(
+  homeDir: string,
+  profileScope: string,
+): DiagnosticsCachePreviewPayload {
+  const iconFile = siteIconCacheFilePath(homeDir, profileScope || undefined);
+  const iconDisk = inspectSiteIconDiskOnly(iconFile);
+  const iconBusy = isSiteIconCacheBusy(iconFile);
+  const cacheDir = path.join(homeDir, 'marketplace-cache');
+  const catalogBusy = isMarketplaceCatalogCacheBusy(cacheDir);
+  let catalogFiles = 0;
+  let catalogBytes = 0;
+  let catalogHasLink = false;
+  for (const name of ALLOWLISTED_CATALOG_CACHE_FILES) {
+    const filePath = path.join(cacheDir, name);
+    try {
+      const stat = fs.lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        catalogHasLink = true;
+        continue;
+      }
+      catalogFiles += 1;
+      catalogBytes += stat.size;
+    } catch {
+      // Missing file is simply absent from cache totals.
+    }
+  }
+  const siteIconsCategory: CacheCategoryPreviewItem = {
+    id: 'site_icons',
+    scope: 'profile',
+    countUnit: 'entries',
+    count: iconDisk.entryCount,
+    diskBytes: iconDisk.diskBytes,
+    clearable: !iconBusy && !iconDisk.isLink,
+    ...(iconBusy
+      ? { reason: 'Site icon cache write is in progress.' }
+      : iconDisk.isLink
+        ? { reason: 'Site icon cache path is a link and will not be modified.' }
+        : {}),
+  };
+  const catalogCategory: CacheCategoryPreviewItem = {
+    id: 'marketplace_catalog',
+    scope: 'global',
+    countUnit: 'files',
+    count: catalogFiles,
+    diskBytes: catalogBytes,
+    clearable: !catalogBusy && !(catalogHasLink && catalogFiles === 0),
+    ...(catalogBusy
+      ? { reason: 'Marketplace catalog refresh is in progress.' }
+      : catalogHasLink && catalogFiles === 0
+        ? { reason: 'Catalog cache entries are links and will not be modified.' }
+        : {}),
+  };
+  const memoryEntries = siteIconMemoryCache.get(iconFile)?.size ?? 0;
+  return {
+    profileScope: profileScope || 'default',
+    generatedAt: new Date().toISOString(),
+    totalDiskBytes: siteIconsCategory.diskBytes + catalogCategory.diskBytes,
+    categories: [siteIconsCategory, catalogCategory],
+    memoryCache: {
+      entries: memoryEntries,
+      excludedFromDisk: true,
+    },
+  };
+}
+
+function clearRebuildableCaches(
+  homeDir: string,
+  profileScope: string,
+  categories: RebuildableCacheCategoryId[],
+): DiagnosticsCacheClearPayload {
+  const iconFile = siteIconCacheFilePath(homeDir, profileScope || undefined);
+  const cacheDir = path.join(homeDir, 'marketplace-cache');
+  const outcomes: CacheCategoryClearOutcome[] = [];
+  let totalFreed = 0;
+  let totalRemoved = 0;
+
+  for (const category of categories) {
+    if (category === 'site_icons') {
+      if (isSiteIconCacheBusy(iconFile)) {
+        outcomes.push({
+          id: 'site_icons',
+          freedBytes: 0,
+          removedFiles: 0,
+          skippedReason: 'Site icon cache write is in progress.',
+        });
+        continue;
+      }
+      const disk = inspectSiteIconDiskOnly(iconFile);
+      if (disk.isLink) {
+        outcomes.push({
+          id: 'site_icons',
+          freedBytes: 0,
+          removedFiles: 0,
+          skippedReason: 'Site icon cache path is a link and was skipped.',
+        });
+        continue;
+      }
+      let freedBytes = 0;
+      let removedFiles = 0;
+      let errorText: string | undefined;
+      if (disk.exists) {
+        try {
+          fs.unlinkSync(iconFile);
+          freedBytes = disk.diskBytes;
+          removedFiles = 1;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            errorText = `Failed to remove site-icons.json: ${errorMessage(error)}`;
+          }
+        }
+      }
+      if (!errorText) {
+        const memEntries = siteIconMemoryCache.get(iconFile)?.size ?? 0;
+        siteIconMemoryCache.delete(iconFile);
+        totalFreed += freedBytes;
+        totalRemoved += removedFiles;
+        outcomes.push({
+          id: 'site_icons',
+          freedBytes,
+          removedFiles,
+          clearedEntries: Math.max(disk.entryCount, memEntries),
+        });
+      } else {
+        outcomes.push({
+          id: 'site_icons',
+          freedBytes: 0,
+          removedFiles: 0,
+          error: errorText,
+        });
+      }
+      continue;
+    }
+
+    if (category === 'marketplace_catalog') {
+      if (isMarketplaceCatalogCacheBusy(cacheDir)) {
+        outcomes.push({
+          id: 'marketplace_catalog',
+          freedBytes: 0,
+          removedFiles: 0,
+          skippedReason: 'Marketplace catalog refresh is in progress.',
+        });
+        continue;
+      }
+      let freedBytes = 0;
+      let removedFiles = 0;
+      const errors: string[] = [];
+      let skippedLink = false;
+      for (const name of ALLOWLISTED_CATALOG_CACHE_FILES) {
+        const filePath = path.join(cacheDir, name);
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(filePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            errors.push(`Failed to inspect ${name}: ${errorMessage(error)}`);
+          }
+          continue;
+        }
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          skippedLink = true;
+          continue;
+        }
+        try {
+          fs.unlinkSync(filePath);
+          freedBytes += stat.size;
+          removedFiles += 1;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            errors.push(`Failed to remove ${name}: ${errorMessage(error)}`);
+          }
+        }
+      }
+      totalFreed += freedBytes;
+      totalRemoved += removedFiles;
+      outcomes.push({
+        id: 'marketplace_catalog',
+        freedBytes,
+        removedFiles,
+        ...(skippedLink && removedFiles === 0 && !errors.length
+          ? { skippedReason: 'Marketplace catalog cache link was skipped.' }
+          : {}),
+        ...(errors.length ? { error: errors.join('; ') } : {}),
+      });
+    }
+  }
+
+  return {
+    freedBytes: totalFreed,
+    removedFiles: totalRemoved,
+    categories: outcomes,
+    preview: previewRebuildableCaches(homeDir, profileScope),
+  };
+}
+
+function pruneExpiredTaskFilesPreviews(now = Date.now()): void {
+  for (const [id, entry] of taskFilesPreviewStore.entries()) {
+    if (now - entry.createdAtMs > TASK_FILES_PREVIEW_TTL_MS) {
+      taskFilesPreviewStore.delete(id);
+    }
+  }
+  while (taskFilesPreviewStore.size > MAX_TASK_FILES_PREVIEWS) {
+    const oldest = taskFilesPreviewStore.keys().next().value;
+    if (oldest === undefined) break;
+    taskFilesPreviewStore.delete(oldest);
+  }
+}
+
+type StrictTaskLedgerResult =
+  | { ok: true; tasks: Map<string, { status: string; createdAt?: string; updatedAt?: string }> }
+  | { ok: false };
+
+function readTaskLedgerStrict(homeDir: string): StrictTaskLedgerResult {
+  const filePath = taskLedgerFile(homeDir);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch {
+    return { ok: false };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) return { ok: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return { ok: false };
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.tasks)) return { ok: false };
+  const tasks = new Map<string, { status: string; createdAt?: string; updatedAt?: string }>();
+  for (const [id, rawTask] of Object.entries(parsed.tasks)) {
+    if (!isRecord(rawTask) || typeof rawTask.status !== 'string') return { ok: false };
+    if (!ALLOWED_TASK_LEDGER_STATUSES.has(rawTask.status)) return { ok: false };
+    const createdAt =
+      typeof rawTask.createdAt === 'number'
+        ? new Date(rawTask.createdAt).toISOString()
+        : typeof rawTask.createdAt === 'string'
+          ? rawTask.createdAt
+          : undefined;
+    const updatedAt =
+      typeof rawTask.updatedAt === 'number'
+        ? new Date(rawTask.updatedAt).toISOString()
+        : typeof rawTask.updatedAt === 'string'
+          ? rawTask.updatedAt
+          : undefined;
+    tasks.set(id, {
+      status: rawTask.status,
+      ...(createdAt ? { createdAt } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
+    });
+  }
+  return { ok: true, tasks };
+}
+
+function normalizePathForCompare(raw: string): string {
+  const resolved = path.resolve(raw);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+type StrictWorkflowRefsResult =
+  { ok: true; taskIds: Set<string>; outputPaths: Set<string> } | { ok: false };
+
+function collectWorkflowReferencesStrict(homeDir: string): StrictWorkflowRefsResult {
+  const workflowFiles: string[] = [path.join(homeDir, 'workflows.json')];
+  const profilesDir = path.join(homeDir, 'profiles');
+  try {
+    const profilesStat = fs.lstatSync(profilesDir);
+    if (profilesStat.isSymbolicLink()) return { ok: false };
+    if (profilesStat.isDirectory()) {
+      for (const entry of fs.readdirSync(profilesDir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        workflowFiles.push(path.join(profilesDir, entry.name, 'workflows.json'));
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return { ok: false };
+  }
+
+  const taskIds = new Set<string>();
+  const outputPaths = new Set<string>();
+
+  for (const filePath of workflowFiles) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      return { ok: false };
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) return { ok: false };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      return { ok: false };
+    }
+    if (!isRecord(parsed) || !Array.isArray(parsed.workflows)) return { ok: false };
+    for (const wf of parsed.workflows) {
+      if (!isRecord(wf)) continue;
+      if (typeof wf.taskId === 'string' && wf.taskId) taskIds.add(wf.taskId);
+      if (Array.isArray(wf.outputs)) {
+        for (const out of wf.outputs) {
+          if (typeof out === 'string' && out.trim()) outputPaths.add(normalizePathForCompare(out));
+        }
+      }
+      if (Array.isArray(wf.steps)) {
+        for (const step of wf.steps) {
+          if (!isRecord(step)) continue;
+          if (isRecord(step.receipt) && typeof step.receipt.taskId === 'string') {
+            taskIds.add(step.receipt.taskId);
+          }
+          if (isRecord(step.receipt) && Array.isArray(step.receipt.outputs)) {
+            for (const out of step.receipt.outputs) {
+              if (typeof out === 'string' && out.trim()) {
+                outputPaths.add(normalizePathForCompare(out));
+              }
+            }
+          }
+          if (Array.isArray(step.outputs)) {
+            for (const out of step.outputs) {
+              if (typeof out === 'string' && out.trim()) {
+                outputPaths.add(normalizePathForCompare(out));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { ok: true, taskIds, outputPaths };
+}
+
+interface BucketScanResult {
+  bytes: number;
+  files: FileSnapshot[];
+  dirs: string[];
+  fileTypes: string[];
+  hasLink: boolean;
+  incomplete: boolean;
+}
+
+function scanTaskBucketStrict(bucketPath: string): BucketScanResult {
+  const files: FileSnapshot[] = [];
+  const dirs: string[] = [];
+  const types = new Set<string>();
+  let bytes = 0;
+  let hasLink = false;
+  let incomplete = false;
+
+  const visit = (currentDir: string) => {
+    let dirStat: fs.Stats;
+    try {
+      dirStat = fs.lstatSync(currentDir);
+    } catch {
+      incomplete = true;
+      return;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      hasLink = true;
+      return;
+    }
+    dirs.push(currentDir);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      incomplete = true;
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(fullPath);
+      } catch {
+        incomplete = true;
+        continue;
+      }
+      if (stat.isSymbolicLink()) {
+        hasLink = true;
+        continue;
+      }
+      if (stat.isDirectory()) {
+        visit(fullPath);
+      } else if (stat.isFile()) {
+        const relativePath = path.relative(bucketPath, fullPath);
+        files.push({
+          relativePath,
+          size: stat.size,
+          ino: stat.ino,
+          dev: stat.dev,
+          mtimeMs: stat.mtimeMs,
+        });
+        bytes += stat.size;
+        const ext = path.extname(entry.name).toLowerCase().replace(/^\./, '');
+        if (ext) types.add(ext);
+      } else {
+        hasLink = true;
+      }
+    }
+  };
+
+  visit(bucketPath);
+  return {
+    bytes,
+    files,
+    dirs,
+    fileTypes: [...types].sort(),
+    hasLink,
+    incomplete,
+  };
+}
+
+function buildTaskFilesPreview(
+  homeDir: string,
+  profileScope: string,
+): DiagnosticsTaskFilesPreviewPayload {
+  pruneExpiredTaskFilesPreviews();
+  const outDir = path.join(homeDir, 'out');
+  const ledger = readTaskLedgerStrict(homeDir);
+  const workflowRefs = collectWorkflowReferencesStrict(homeDir);
+  const ledgerUnavailable = !ledger.ok;
+  let scanIncomplete = !workflowRefs.ok;
+
+  const items: TaskFilesPreviewItem[] = [];
+  const storedItems = new Map<string, StoredTaskFilesPreviewItem>();
+  let deletableBytes = 0;
+  let protectedBytes = 0;
+
+  let outEntries: fs.Dirent[] = [];
+  try {
+    const outStat = fs.lstatSync(outDir);
+    if (outStat.isSymbolicLink() || !outStat.isDirectory()) {
+      scanIncomplete = true;
+    } else {
+      outEntries = fs.readdirSync(outDir, { withFileTypes: true });
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      scanIncomplete = true;
+    }
+  }
+
+  for (const entry of outEntries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const entryPath = path.join(outDir, entry.name);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(entryPath);
+    } catch {
+      scanIncomplete = true;
+      continue;
+    }
+    const opaqueId = randomUUID();
+    if (stat.isSymbolicLink()) {
+      const item: TaskFilesPreviewItem = {
+        opaqueId,
+        status: 'unowned',
+        fileTypes: [],
+        fileCount: 0,
+        bytes: 0,
+        deletable: false,
+        protectedReason: ledgerUnavailable ? 'ledger_unavailable' : 'symlink',
+      };
+      items.push(item);
+      continue;
+    }
+    if (!stat.isDirectory()) {
+      const ext = path.extname(entry.name).toLowerCase().replace(/^\./, '');
+      const bytes = stat.isFile() ? stat.size : 0;
+      protectedBytes += bytes;
+      items.push({
+        opaqueId,
+        status: 'unowned',
+        fileTypes: ext ? [ext] : [],
+        fileCount: stat.isFile() ? 1 : 0,
+        bytes,
+        deletable: false,
+        protectedReason: ledgerUnavailable ? 'ledger_unavailable' : 'loose_file',
+      });
+      continue;
+    }
+
+    const scan = scanTaskBucketStrict(entryPath);
+    if (scan.incomplete) scanIncomplete = true;
+    const task = ledger.ok ? ledger.tasks.get(entry.name) : undefined;
+    const referencedByWorkflow =
+      workflowRefs.ok &&
+      (workflowRefs.taskIds.has(entry.name) ||
+        scan.files.some((f) =>
+          workflowRefs.outputPaths.has(
+            normalizePathForCompare(path.join(entryPath, f.relativePath)),
+          ),
+        ));
+
+    let protectedReason: string | undefined;
+    if (ledgerUnavailable) protectedReason = 'ledger_unavailable';
+    else if (scan.hasLink) protectedReason = 'contains_link';
+    else if (scan.incomplete) protectedReason = 'scan_incomplete';
+    else if (!workflowRefs.ok) protectedReason = 'workflow_store_unavailable';
+    else if (!task) protectedReason = 'unowned';
+    else if (task.status === 'active') protectedReason = 'task_active';
+    else if (task.status === 'paused') protectedReason = 'task_paused';
+    else if (referencedByWorkflow) protectedReason = 'referenced_by_workflow';
+
+    const deletable = !protectedReason;
+    if (deletable) {
+      deletableBytes += scan.bytes;
+      storedItems.set(opaqueId, {
+        opaqueId,
+        taskId: entry.name,
+        status: task!.status,
+        bucketPath: entryPath,
+        bytes: scan.bytes,
+        files: scan.files,
+      });
+    } else {
+      protectedBytes += scan.bytes;
+    }
+
+    items.push({
+      opaqueId,
+      ...(task ? { taskId: entry.name } : {}),
+      status: task?.status ?? 'unowned',
+      ...(task?.createdAt ? { createdAt: task.createdAt } : {}),
+      ...(task?.updatedAt ? { updatedAt: task.updatedAt } : {}),
+      fileTypes: scan.fileTypes,
+      fileCount: scan.files.length,
+      bytes: scan.bytes,
+      deletable,
+      ...(protectedReason ? { protectedReason } : {}),
+    });
+  }
+
+  const previewId = randomUUID();
+  taskFilesPreviewStore.set(previewId, {
+    previewId,
+    homeDir,
+    profileScope,
+    createdAtMs: Date.now(),
+    itemsByOpaqueId: storedItems,
+  });
+
+  return {
+    previewId,
+    profileScope: profileScope || 'default',
+    generatedAt: new Date().toISOString(),
+    totalDiskBytes: deletableBytes + protectedBytes,
+    deletableBytes,
+    protectedBytes,
+    items,
+    ...(ledgerUnavailable ? { ledgerUnavailable: true } : {}),
+    ...(scanIncomplete ? { scanIncomplete: true } : {}),
+  };
+}
+
+function snapshotsMatch(expected: FileSnapshot[], actual: FileSnapshot[]): boolean {
+  if (expected.length !== actual.length) return false;
+  const byRel = new Map(actual.map((item) => [item.relativePath, item]));
+  for (const exp of expected) {
+    const cur = byRel.get(exp.relativePath);
+    if (
+      !cur ||
+      cur.size !== exp.size ||
+      cur.ino !== exp.ino ||
+      cur.dev !== exp.dev ||
+      cur.mtimeMs !== exp.mtimeMs
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function deleteSelectedTaskFiles(
+  homeDir: string,
+  profileScope: string,
+  params: Record<string, unknown>,
+): DiagnosticsTaskFilesDeletePayload {
+  const allowedKeys = new Set(['previewId', 'opaqueIds', 'confirmed']);
+  for (const key of Object.keys(params)) {
+    if (!allowedKeys.has(key)) {
+      throw new ManagementError(`Unexpected parameter: ${key}`, 'invalid_params');
+    }
+  }
+  if (params.confirmed !== true) {
+    throw new ManagementError('Explicit confirmation is required.', 'invalid_params');
+  }
+  if (typeof params.previewId !== 'string' || !params.previewId.trim()) {
+    throw new ManagementError('previewId is required.', 'invalid_params');
+  }
+  if (
+    !Array.isArray(params.opaqueIds) ||
+    params.opaqueIds.length === 0 ||
+    !params.opaqueIds.every((id) => typeof id === 'string' && id.trim().length > 0)
+  ) {
+    throw new ManagementError('opaqueIds must be a non-empty array of strings.', 'invalid_params');
+  }
+
+  pruneExpiredTaskFilesPreviews();
+  const preview = taskFilesPreviewStore.get(params.previewId);
+  if (!preview) {
+    throw new ManagementError('Preview not found or expired. Preview again.', 'invalid_preview');
+  }
+  if (preview.homeDir !== homeDir || preview.profileScope !== profileScope) {
+    throw new ManagementError('Preview does not match this home or profile.', 'invalid_preview');
+  }
+  if (Date.now() - preview.createdAtMs > TASK_FILES_PREVIEW_TTL_MS) {
+    taskFilesPreviewStore.delete(params.previewId);
+    throw new ManagementError('Preview expired. Preview again.', 'preview_expired');
+  }
+
+  const requestedIds = [...new Set(params.opaqueIds as string[])];
+  for (const id of requestedIds) {
+    if (!preview.itemsByOpaqueId.has(id)) {
+      throw new ManagementError(
+        'Selection contains an invalid or protected item.',
+        'invalid_selection',
+      );
+    }
+  }
+
+  // Single-use token: consume once validation passes.
+  taskFilesPreviewStore.delete(params.previewId);
+
+  const deleted: TaskFilesDeleteItemOutcome[] = [];
+  const skipped: TaskFilesDeleteItemOutcome[] = [];
+  const failed: TaskFilesDeleteItemOutcome[] = [];
+  let totalFreed = 0;
+  let totalRemoved = 0;
+
+  for (const opaqueId of requestedIds) {
+    const target = preview.itemsByOpaqueId.get(opaqueId)!;
+    const ledger = readTaskLedgerStrict(homeDir);
+    if (!ledger.ok) {
+      skipped.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes: 0,
+        removedFiles: 0,
+        reason: 'ledger_unavailable',
+      });
+      continue;
+    }
+    const task = ledger.tasks.get(target.taskId);
+    if (
+      !task ||
+      task.status !== target.status ||
+      (task.status !== 'finished' && task.status !== 'cancelled')
+    ) {
+      skipped.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes: 0,
+        removedFiles: 0,
+        reason: 'task_status_changed',
+      });
+      continue;
+    }
+    const workflowRefs = collectWorkflowReferencesStrict(homeDir);
+    if (!workflowRefs.ok) {
+      skipped.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes: 0,
+        removedFiles: 0,
+        reason: 'workflow_store_unavailable',
+      });
+      continue;
+    }
+    if (
+      workflowRefs.taskIds.has(target.taskId) ||
+      target.files.some((f) =>
+        workflowRefs.outputPaths.has(
+          normalizePathForCompare(path.join(target.bucketPath, f.relativePath)),
+        ),
+      )
+    ) {
+      skipped.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes: 0,
+        removedFiles: 0,
+        reason: 'referenced_by_workflow',
+      });
+      continue;
+    }
+    let rootStat: fs.Stats;
+    try {
+      rootStat = fs.lstatSync(target.bucketPath);
+    } catch {
+      skipped.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes: 0,
+        removedFiles: 0,
+        reason: 'missing',
+      });
+      continue;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      skipped.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes: 0,
+        removedFiles: 0,
+        reason: 'contains_link',
+      });
+      continue;
+    }
+    const currentScan = scanTaskBucketStrict(target.bucketPath);
+    if (currentScan.hasLink || currentScan.incomplete) {
+      skipped.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes: 0,
+        removedFiles: 0,
+        reason: currentScan.hasLink ? 'contains_link' : 'scan_incomplete',
+      });
+      continue;
+    }
+    if (!snapshotsMatch(target.files, currentScan.files)) {
+      skipped.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes: 0,
+        removedFiles: 0,
+        reason: 'files_changed',
+      });
+      continue;
+    }
+
+    let freedBytes = 0;
+    let removedFiles = 0;
+    const errors: string[] = [];
+    for (const file of currentScan.files) {
+      const fullPath = path.join(target.bucketPath, file.relativePath);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          errors.push(`Skipped non-regular file ${file.relativePath}`);
+          continue;
+        }
+        fs.unlinkSync(fullPath);
+        freedBytes += file.size;
+        removedFiles += 1;
+      } catch (error) {
+        errors.push(`Failed to remove ${file.relativePath}: ${errorMessage(error)}`);
+      }
+    }
+    if (!errors.length) {
+      for (const dir of [...currentScan.dirs].sort((a, b) => b.length - a.length)) {
+        try {
+          fs.rmdirSync(dir);
+        } catch (error) {
+          errors.push(`Failed to remove directory: ${errorMessage(error)}`);
+        }
+      }
+    }
+    totalFreed += freedBytes;
+    totalRemoved += removedFiles;
+    if (errors.length) {
+      failed.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes,
+        removedFiles,
+        error: errors.join('; '),
+      });
+    } else {
+      deleted.push({
+        opaqueId,
+        taskId: target.taskId,
+        freedBytes,
+        removedFiles,
+      });
+    }
+  }
+
+  return {
+    freedBytes: totalFreed,
+    removedFiles: totalRemoved,
+    deleted,
+    skipped,
+    failed,
+    preview: buildTaskFilesPreview(homeDir, profileScope),
   };
 }
 
@@ -2402,12 +3662,15 @@ function restoreCustomRecipe(
 
 export interface ManagementContext {
   host?: NativeMessagingHost | null;
+  nativeOptions?: boolean;
   onMediaProgress?: (progress: MediaInstallProgress) => void;
   server?: Server | null;
   homeDir?: string;
   catalogPath?: string;
   bundledDir?: string;
   vault?: OsCredentialVault;
+  envLookup?: LiveEnvLookupFn;
+  searchFetchImpl?: typeof fetch;
   chromeUserDataDir?: string;
   xhsHandoffStore?: XiaohongshuQrHandoffStore;
 }
@@ -3043,6 +4306,13 @@ function assertCustomPluginId(
   catalogPath?: string,
 ) {
   const id = requireId(parsed);
+  const kind = resolveWorkflowKind(id, homeDir);
+  if (kind && kind !== (isRecord(parsed.source) ? 'skill' : 'recipe')) {
+    throw new ManagementError(
+      'Choose a unique ID. A different capability already uses this ID.',
+      'recipe_id_conflict',
+    );
+  }
   if (
     catalogEntryFor(homeDir, id, catalogPath) ||
     bundledCatalog.plugins.some((item) => isRecord(item) && item.id === id)
@@ -3128,29 +4398,129 @@ function buildImportPreview(
   };
 }
 
-const ICON_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const siteIconCache = new Map<string, { at: number; payload: SiteIconFetchPayload }>();
+const ICON_HIT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ICON_MISS_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_ICON_CACHE_ENTRIES = 128;
+const MAX_ICON_CACHE_BYTES = 4 * 1024 * 1024;
 
-function allowedPluginDomains(homeDir: string, catalogPath?: string): Set<string> {
-  const domains = new Set<string>();
-  const state = marketplaceState(homeDir, catalogPath);
-  for (const plugin of state.plugins) {
-    for (const rawDomain of plugin.domains) {
-      const normalized = normalizeLearningHost(rawDomain.replace(/^\*\./, ''));
-      if (normalized) domains.add(normalized);
-    }
-  }
-  return domains;
+interface SiteIconDiskEntry {
+  at: number;
+  payload: SiteIconFetchPayload;
 }
 
-function isDomainAllowedForIcon(domain: string, allowed: Set<string>): boolean {
-  if (allowed.has(domain)) return true;
-  for (const entry of allowed) {
-    if (domain === entry || domain.endsWith(`.${entry}`) || entry.endsWith(`.${domain}`)) {
-      return true;
+interface SiteIconDiskFile {
+  version: 1;
+  entries: Record<string, SiteIconDiskEntry>;
+}
+
+const siteIconMemoryCache = new Map<string, Map<string, SiteIconDiskEntry>>();
+const siteIconInFlight = new Map<string, Promise<SiteIconFetchPayload>>();
+
+function isPublicIconHostname(host: string): boolean {
+  if (!host || !host.includes('.')) return false;
+  if (net.isIP(host) !== 0) return false;
+  if (/\.(?:invalid|local|localhost|internal|test|home\.arpa)$/i.test(host)) return false;
+  return true;
+}
+
+function siteIconCacheFilePath(homeDir: string, profileScope?: string): string {
+  return profileScope
+    ? path.join(profileHome(homeDir, profileScope), 'site-icons.json')
+    : path.join(homeDir, 'site-icons.json');
+}
+
+function siteIconEntryTtl(entry: SiteIconDiskEntry): number {
+  return entry.payload.source === 'none' || !entry.payload.dataUrl
+    ? ICON_MISS_TTL_MS
+    : ICON_HIT_TTL_MS;
+}
+
+function loadSiteIconCacheMap(filePath: string): Map<string, SiteIconDiskEntry> {
+  const existing = siteIconMemoryCache.get(filePath);
+  if (existing) return existing;
+  const map = new Map<string, SiteIconDiskEntry>();
+  try {
+    const raw = readJsonRegular(filePath, MAX_ICON_CACHE_BYTES + 256 * 1024);
+    if (isRecord(raw) && raw.version === 1 && isRecord(raw.entries)) {
+      const now = Date.now();
+      for (const [domain, value] of Object.entries(raw.entries)) {
+        if (!isRecord(value) || typeof value.at !== 'number' || !isRecord(value.payload)) continue;
+        const payload = value.payload as unknown as SiteIconFetchPayload;
+        if (typeof payload.domain !== 'string' || typeof payload.source !== 'string') continue;
+        const entry: SiteIconDiskEntry = { at: value.at, payload };
+        if (now - entry.at < siteIconEntryTtl(entry)) {
+          map.set(domain, entry);
+        }
+      }
     }
+  } catch {
+    // Start with an empty icon cache when missing or unreadable.
   }
-  return false;
+  siteIconMemoryCache.set(filePath, map);
+  return map;
+}
+
+function persistSiteIconCacheMap(filePath: string, map: Map<string, SiteIconDiskEntry>): void {
+  const now = Date.now();
+  const valid = [...map.entries()]
+    .filter(([, entry]) => now - entry.at < siteIconEntryTtl(entry))
+    .sort((left, right) => right[1].at - left[1].at)
+    .slice(0, MAX_ICON_CACHE_ENTRIES);
+  const entries: Record<string, SiteIconDiskEntry> = {};
+  for (const [domain, entry] of valid) entries[domain] = entry;
+  let serialized = JSON.stringify({ version: 1, entries } satisfies SiteIconDiskFile);
+  const orderedKeys = valid.map(([domain]) => domain);
+  while (Buffer.byteLength(serialized, 'utf8') > MAX_ICON_CACHE_BYTES && orderedKeys.length > 0) {
+    const drop = orderedKeys.pop()!;
+    delete entries[drop];
+    map.delete(drop);
+    serialized = JSON.stringify({ version: 1, entries } satisfies SiteIconDiskFile);
+  }
+  try {
+    ensureDirectory(path.dirname(filePath));
+    atomicWrite(filePath, serialized);
+  } catch {
+    // Best-effort profile icon cache persistence.
+  }
+}
+
+export function inspectSiteIconCache(
+  homeDir: string,
+  profileScope?: string,
+): { entryCount: number; hitCount: number; missCount: number; bytes: number } {
+  const filePath = siteIconCacheFilePath(homeDir, profileScope);
+  const map = loadSiteIconCacheMap(filePath);
+  const now = Date.now();
+  let hitCount = 0;
+  let missCount = 0;
+  for (const entry of map.values()) {
+    if (now - entry.at >= siteIconEntryTtl(entry)) continue;
+    if (entry.payload.dataUrl && entry.payload.source !== 'none') hitCount += 1;
+    else missCount += 1;
+  }
+  let bytes = 0;
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isFile()) bytes = stat.size;
+  } catch {
+    bytes = 0;
+  }
+  return { entryCount: hitCount + missCount, hitCount, missCount, bytes };
+}
+
+export function clearSiteIconCache(
+  homeDir: string,
+  profileScope?: string,
+): { removedEntries: number; freedBytes: number } {
+  const info = inspectSiteIconCache(homeDir, profileScope);
+  const filePath = siteIconCacheFilePath(homeDir, profileScope);
+  siteIconMemoryCache.delete(filePath);
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    // Ignore missing cache file.
+  }
+  return { removedEntries: info.entryCount, freedBytes: info.bytes };
 }
 
 function detectSafeImageMime(body: Buffer, headerContentType: string): string | undefined {
@@ -3250,77 +4620,209 @@ function extractIconCandidatesFromHtml(html: string, baseUrl: string): string[] 
 async function fetchVerifiedSiteIcon(
   domain: string,
   homeDir: string,
-  catalogPath?: string,
+  options?: { profileScope?: string; sitePolicy?: unknown },
 ): Promise<SiteIconFetchPayload> {
   const normalized = normalizeLearningHost(domain.replace(/^\*\./, ''));
-  if (!normalized) {
+  if (!normalized || !isPublicIconHostname(normalized)) {
     throw new ManagementError('Invalid site domain.', 'invalid_domain');
   }
-  const allowed = allowedPluginDomains(homeDir, catalogPath);
-  if (!isDomainAllowedForIcon(normalized, allowed)) {
+  const canVisit = canvasSiteCheck(options?.sitePolicy);
+  if (!canVisit(`https://${normalized}/`)) {
     throw new ManagementError(
-      `Domain ${normalized} is not declared by any marketplace plugin.`,
+      `Domain ${normalized} is not permitted by the current site policy.`,
       'domain_not_allowed',
     );
   }
-  const cached = siteIconCache.get(normalized);
-  if (cached && Date.now() - cached.at < ICON_CACHE_TTL_MS) {
+  const cacheFile = siteIconCacheFilePath(homeDir, options?.profileScope);
+  const cacheMap = loadSiteIconCacheMap(cacheFile);
+  const cached = cacheMap.get(normalized);
+  if (cached && Date.now() - cached.at < siteIconEntryTtl(cached)) {
     return cached.payload;
   }
 
-  const tryFetchImage = async (
-    url: string,
-    source: 'homepage' | 'favicon',
-  ): Promise<SiteIconFetchPayload | undefined> => {
-    try {
-      const downloaded = await downloadHttps(url, {
-        maxBytes: MAX_ICON_BYTES,
-        timeoutMs: ICON_FETCH_TIMEOUT_MS,
-        accept: 'image/png,image/svg+xml,image/webp,image/x-icon,image/*;q=0.8',
-        maxRedirects: 3,
-      });
-      const mimeType = detectSafeImageMime(downloaded.body, downloaded.contentType);
-      if (!mimeType) return undefined;
-      return {
-        domain: normalized,
-        dataUrl: `data:${mimeType};base64,${downloaded.body.toString('base64')}`,
-        mimeType,
-        source,
-      };
-    } catch {
-      return undefined;
+  const inFlightKey = `${cacheFile}::${normalized}`;
+  const pending = siteIconInFlight.get(inFlightKey);
+  if (pending) return pending;
+
+  const validateUrl = (url: URL) => {
+    if (!isPublicIconHostname(url.hostname) || !canVisit(url.href)) {
+      throw new ManagementError(
+        `Redirect target ${url.hostname} is not permitted by the current site policy.`,
+        'domain_not_allowed',
+      );
     }
   };
 
-  const homepageUrl = `https://${normalized}/`;
-  try {
-    const page = await downloadHttps(homepageUrl, {
-      maxBytes: MAX_ICON_HTML_BYTES,
-      timeoutMs: ICON_FETCH_TIMEOUT_MS,
-      accept: 'text/html,application/xhtml+xml',
-      maxRedirects: 3,
-    });
-    const candidates = extractIconCandidatesFromHtml(page.body.toString('utf8'), page.finalUrl);
-    for (const candidateUrl of candidates) {
-      const found = await tryFetchImage(candidateUrl, 'homepage');
-      if (found) {
-        siteIconCache.set(normalized, { at: Date.now(), payload: found });
-        return found;
+  const run = (async (): Promise<SiteIconFetchPayload> => {
+    const save = (payload: SiteIconFetchPayload): SiteIconFetchPayload => {
+      cacheMap.set(normalized, { at: Date.now(), payload });
+      persistSiteIconCacheMap(cacheFile, cacheMap);
+      return payload;
+    };
+    const tryFetchImage = async (
+      url: string,
+      source: 'homepage' | 'favicon',
+    ): Promise<SiteIconFetchPayload | undefined> => {
+      try {
+        const downloaded = await downloadHttps(url, {
+          maxBytes: MAX_ICON_BYTES,
+          timeoutMs: ICON_FETCH_TIMEOUT_MS,
+          accept: 'image/png,image/svg+xml,image/webp,image/x-icon,image/*;q=0.8',
+          maxRedirects: 3,
+          validateUrl,
+        });
+        const mimeType = detectSafeImageMime(downloaded.body, downloaded.contentType);
+        if (!mimeType) return undefined;
+        return {
+          domain: normalized,
+          dataUrl: `data:${mimeType};base64,${downloaded.body.toString('base64')}`,
+          mimeType,
+          source,
+        };
+      } catch (error) {
+        if (error instanceof ManagementError && error.code === 'domain_not_allowed') {
+          throw error;
+        }
+        return undefined;
       }
+    };
+
+    const homepageUrl = `https://${normalized}/`;
+    try {
+      const page = await downloadHttps(homepageUrl, {
+        maxBytes: MAX_ICON_HTML_BYTES,
+        timeoutMs: ICON_FETCH_TIMEOUT_MS,
+        accept: 'text/html,application/xhtml+xml',
+        maxRedirects: 3,
+        validateUrl,
+      });
+      const candidates = extractIconCandidatesFromHtml(page.body.toString('utf8'), page.finalUrl);
+      for (const candidateUrl of candidates) {
+        const found = await tryFetchImage(candidateUrl, 'homepage');
+        if (found) return save(found);
+      }
+    } catch (error) {
+      if (error instanceof ManagementError && error.code === 'domain_not_allowed') {
+        throw error;
+      }
+      // Fall through to /favicon.ico.
     }
-  } catch {
-    // Fall through to /favicon.ico.
-  }
 
-  const fallback = await tryFetchImage(`https://${normalized}/favicon.ico`, 'favicon');
-  if (fallback) {
-    siteIconCache.set(normalized, { at: Date.now(), payload: fallback });
-    return fallback;
-  }
+    const fallback = await tryFetchImage(`https://${normalized}/favicon.ico`, 'favicon');
+    if (fallback) return save(fallback);
 
-  const empty: SiteIconFetchPayload = { domain: normalized, source: 'none' };
-  siteIconCache.set(normalized, { at: Date.now(), payload: empty });
-  return empty;
+    return save({ domain: normalized, source: 'none' });
+  })();
+
+  siteIconInFlight.set(inFlightKey, run);
+  try {
+    return await run;
+  } finally {
+    if (siteIconInFlight.get(inFlightKey) === run) siteIconInFlight.delete(inFlightKey);
+  }
+}
+
+function requireInstalledKind(homeDir: string, id: string, kind: unknown): 'skill' | 'recipe' {
+  const resolved = resolveWorkflowKind(id, homeDir, kind);
+  if (!resolved) throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
+  return resolved;
+}
+
+function removeCapability(
+  homeDir: string,
+  context: ManagementContext,
+  id: string,
+  kind: 'skill' | 'recipe',
+  learnedOnly: boolean,
+  clearRecords: boolean,
+) {
+  const state = kind === 'skill' ? skillState(homeDir, id) : recipeState(homeDir, id);
+  const view = customPluginView(
+    homeDir,
+    id,
+    state,
+    new Set(),
+    readImportProvenanceMap(homeDir)[id],
+  );
+  if (learnedOnly && !state.installed) {
+    throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
+  }
+  if (learnedOnly && view.sourceLabel !== 'learned') {
+    throw new ManagementError(`Capability ${id} is not a learned capability.`, 'not_learned');
+  }
+  const domains =
+    view.domains.length || kind === 'recipe'
+      ? view.domains
+      : (catalogEntryFor(homeDir, id, context.catalogPath)?.domains ?? []);
+  const { skillRemoved, recipeFilesRemoved } = uninstallPlugin(homeDir, id, kind);
+  const remainingSkill = skillState(homeDir, id).installed;
+  const provenanceRemoved =
+    !remainingSkill && !recipeState(homeDir, id).installed && removeImportProvenance(homeDir, id);
+  const researchCandidateRemoved =
+    !remainingSkill && loadSearchCoreConfig(homeDir).researchPluginIds.includes(id);
+  if (researchCandidateRemoved) toggleResearchPluginCandidate(id, false, homeDir);
+  const affectedWorkflowIds = workflowsReferencingCapability(
+    homeDir,
+    id,
+    kind,
+    workflowDependencies(homeDir, context),
+  ).map((workflow) => workflow.id);
+  syncLearnedRouting(homeDir);
+  const remainingState = marketplaceState(
+    homeDir,
+    context.catalogPath,
+    context.host,
+    context.bundledDir,
+  );
+  const remainingHosts = new Set(
+    remainingState.plugins
+      .filter((plugin) => plugin.installed)
+      .flatMap((plugin) =>
+        plugin.domains.map((domain) => domain.toLowerCase().replace(/^www\./, '')),
+      ),
+  );
+  const clearable = clearRecords
+    ? domains.filter((domain) => !remainingHosts.has(domain.toLowerCase().replace(/^www\./, '')))
+    : [];
+  const cleared = clearLearningForHosts(clearable, homeDir);
+  const removed: RemovedCapabilitySummary = {
+    id,
+    skillRemoved,
+    recipeFilesRemoved,
+    provenanceRemoved,
+    researchCandidateRemoved,
+    ...(affectedWorkflowIds.length ? { affectedWorkflowIds } : {}),
+    clearedLearningSites: cleared.clearedSites,
+    clearedLearningTraces: cleared.clearedTraces,
+    clearedLearningSuggestions: cleared.clearedSuggestions,
+  };
+  return { removed, state: remainingState } satisfies MarketplaceMutationPayload;
+}
+
+function buildProfileStatuses(
+  selectedProfiles: Record<string, SelectedChromeProfileRecord>,
+  homeDir: string,
+  context: ManagementContext,
+): Record<
+  string,
+  { ok: boolean; code?: 'profile_not_configured' | 'profile_unavailable'; message?: string }
+> {
+  const profileScope = context.host?.getCanvasIdentity?.()?.profileScope;
+  const statuses: Record<
+    string,
+    { ok: boolean; code?: 'profile_not_configured' | 'profile_unavailable'; message?: string }
+  > = {};
+  for (const site of Object.keys(selectedProfiles)) {
+    const verified = verifySelectedChromeProfile(site, {
+      homeDir,
+      userDataDir: context.chromeUserDataDir,
+      profileScope,
+    });
+    statuses[site] = verified.ok
+      ? { ok: true }
+      : { ok: false, code: verified.code, message: verified.message };
+  }
+  return statuses;
 }
 
 const managementHandlers: Record<string, ManagementHandler> = {
@@ -3387,16 +4889,37 @@ const managementHandlers: Record<string, ManagementHandler> = {
       },
     };
   },
-  'learning.status': (_params, homeDir) => ({ ok: true, data: buildLearningStatus(homeDir) }),
-  'learning.configure': (params, homeDir) => {
+  'learning.status': (params, homeDir, context) =>
+    params.noticeOnly === true
+      ? {
+          ok: true,
+          data: { pendingReview: context.nativeOptions === true && takeLearningNotice(homeDir) },
+        }
+      : { ok: true, data: buildLearningStatus(homeDir, context) },
+  'learning.preview': (params, homeDir) => ({
+    ok: true,
+    data: previewLearningEvidence(typeof params.id === 'string' ? params.id : '', homeDir),
+  }),
+  'learning.authorize': (params, homeDir, context) => {
+    setLearningPermission(
+      { id: params.id, agentId: params.agentId, auto: params.auto, revision: params.revision },
+      homeDir,
+    );
+    return { ok: true, data: buildLearningStatus(homeDir, context) };
+  },
+  'learning.revoke': (params, homeDir, context) => {
+    setLearningPermission({ id: params.id, auto: params.auto, revoke: true }, homeDir);
+    return { ok: true, data: buildLearningStatus(homeDir, context) };
+  },
+  'learning.configure': (params, homeDir, context) => {
     configureLearning(params, homeDir);
-    return { ok: true, data: buildLearningStatus(homeDir) };
+    return { ok: true, data: buildLearningStatus(homeDir, context) };
   },
-  'learning.run': (_params, homeDir) => {
+  'learning.run': (_params, homeDir, context) => {
     runLearning({ homeDir });
-    return { ok: true, data: buildLearningStatus(homeDir) };
+    return { ok: true, data: buildLearningStatus(homeDir, context) };
   },
-  'learning.clear': (params, homeDir) => {
+  'learning.clear': (params, homeDir, context) => {
     if (params.confirm !== true) {
       throw new ManagementError(
         'Confirm before deleting local learning data.',
@@ -3404,7 +4927,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       );
     }
     clearLearning(homeDir);
-    return { ok: true, data: buildLearningStatus(homeDir) };
+    return { ok: true, data: buildLearningStatus(homeDir, context) };
   },
   'learning.capture': (params, homeDir) => ({
     ok: true,
@@ -3420,14 +4943,14 @@ const managementHandlers: Record<string, ManagementHandler> = {
       typeof params.version === 'number' && Number.isInteger(params.version)
         ? params.version
         : undefined;
-    const kind = params.kind === 'skill' || params.kind === 'recipe' ? params.kind : undefined;
+    const kind = resolveWorkflowKind(id, homeDir, params.kind);
     const activated = activateLearnedCapability(homeDir, id, version, kind);
     syncLearnedRouting(homeDir);
     return {
       ok: true,
       data: {
         ...activated,
-        status: buildLearningStatus(homeDir),
+        status: buildLearningStatus(homeDir, context),
         state: marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir),
       },
     };
@@ -3438,87 +4961,30 @@ const managementHandlers: Record<string, ManagementHandler> = {
       typeof params.version === 'number' && Number.isInteger(params.version)
         ? params.version
         : undefined;
-    const kind = params.kind === 'skill' || params.kind === 'recipe' ? params.kind : undefined;
+    const kind = resolveWorkflowKind(id, homeDir, params.kind);
     const rolledBack = rollbackLearnedCapability(homeDir, id, version, kind);
     syncLearnedRouting(homeDir);
     return {
       ok: true,
       data: {
         ...rolledBack,
-        status: buildLearningStatus(homeDir),
+        status: buildLearningStatus(homeDir, context),
         state: marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir),
       },
     };
   },
   'learning.delete': (params, homeDir, context) => {
     const id = requireId(params);
-    const requestedKind =
-      params.kind === 'skill' || params.kind === 'recipe' ? params.kind : undefined;
-    const state =
-      requestedKind === 'skill'
-        ? skillState(homeDir, id)
-        : requestedKind === 'recipe'
-          ? recipeState(homeDir, id)
-          : installedState(homeDir, id, 'custom');
-    if (!state.installed) {
-      throw new ManagementError(`Plugin ${id} is not installed.`, 'not_installed');
-    }
-    const provenanceMap = readImportProvenanceMap(homeDir);
-    const view = customPluginView(homeDir, id, state, new Set(), provenanceMap[id], {});
-    if (view.sourceLabel !== 'learned') {
-      throw new ManagementError(
-        `Capability ${id} is not a learned capability and cannot be deleted from Learned capabilities.`,
-        'not_learned',
-      );
-    }
-    const targetDomains = view.domains;
-    const { skillRemoved, recipeFilesRemoved } = uninstallPlugin(homeDir, id, requestedKind);
-    const stillInstalled = installedState(homeDir, id, 'custom').installed;
-    const provenanceRemoved = stillInstalled ? false : removeImportProvenance(homeDir, id);
-    const searchConfig = loadSearchCoreConfig(homeDir);
-    const researchCandidateRemoved = !stillInstalled && searchConfig.researchPluginIds.includes(id);
-    if (researchCandidateRemoved) {
-      toggleResearchPluginCandidate(id, false, homeDir);
-    }
-    syncLearnedRouting(homeDir);
-    const remainingState = marketplaceState(
+    const kind = requireInstalledKind(homeDir, id, params.kind);
+    const data = removeCapability(
       homeDir,
-      context.catalogPath,
-      context.host,
-      context.bundledDir,
-    );
-    const remainingInstalledHosts = new Set(
-      remainingState.plugins
-        .filter((plugin) => plugin.installed)
-        .flatMap((plugin) =>
-          plugin.domains.map((domain) => domain.toLowerCase().replace(/^www\./, '')),
-        ),
-    );
-    const hostsToClear =
-      params.clearLearnedRecords === true
-        ? targetDomains.filter(
-            (domain) => !remainingInstalledHosts.has(domain.toLowerCase().replace(/^www\./, '')),
-          )
-        : [];
-    const clearedLearning = clearLearningForHosts(hostsToClear, homeDir);
-    const removed: RemovedCapabilitySummary = {
+      context,
       id,
-      skillRemoved,
-      recipeFilesRemoved,
-      provenanceRemoved,
-      researchCandidateRemoved,
-      clearedLearningSites: clearedLearning.clearedSites,
-      clearedLearningTraces: clearedLearning.clearedTraces,
-      clearedLearningSuggestions: clearedLearning.clearedSuggestions,
-    };
-    return {
-      ok: true,
-      data: {
-        removed,
-        status: buildLearningStatus(homeDir),
-        state: remainingState,
-      },
-    };
+      kind,
+      true,
+      params.clearLearnedRecords === true,
+    );
+    return { ok: true, data: { ...data, status: buildLearningStatus(homeDir, context) } };
   },
   get_insights: (_params, homeDir) => {
     const active = loadLearnedWorkflows(homeDir, {
@@ -3583,10 +5049,13 @@ const managementHandlers: Record<string, ManagementHandler> = {
     const id = requireId(params);
     if (typeof params.enabled !== 'boolean')
       throw new ManagementError('enabled must be a boolean.', 'invalid_params');
-    togglePlugin(homeDir, id, params.enabled);
+    const kind = requireInstalledKind(homeDir, id, params.kind);
+    togglePlugin(homeDir, id, params.enabled, kind);
     syncLearnedRouting(homeDir);
     const state = marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir);
-    const plugin = state.plugins.find((item) => item.id === id);
+    const plugin = state.plugins.find(
+      (item) => item.id === id && (item.sourceType === 'recipe' ? 'recipe' : 'skill') === kind,
+    );
     return {
       ok: true,
       data: {
@@ -3597,59 +5066,16 @@ const managementHandlers: Record<string, ManagementHandler> = {
   },
   marketplace_uninstall: (params, homeDir, context) => {
     const id = requireId(params);
-    const beforeState = marketplaceState(
+    const kind = requireInstalledKind(homeDir, id, params.kind);
+    const data = removeCapability(
       homeDir,
-      context.catalogPath,
-      context.host,
-      context.bundledDir,
-    );
-    const targetPlugin = beforeState.plugins.find((plugin) => plugin.id === id);
-    const targetDomains = targetPlugin?.domains ?? [];
-    const { skillRemoved, recipeFilesRemoved } = uninstallPlugin(homeDir, id);
-    const provenanceRemoved = removeImportProvenance(homeDir, id);
-    const searchConfig = loadSearchCoreConfig(homeDir);
-    const researchCandidateRemoved = searchConfig.researchPluginIds.includes(id);
-    if (researchCandidateRemoved) {
-      toggleResearchPluginCandidate(id, false, homeDir);
-    }
-    syncLearnedRouting(homeDir);
-    const remainingState = marketplaceState(
-      homeDir,
-      context.catalogPath,
-      context.host,
-      context.bundledDir,
-    );
-    const remainingInstalledHosts = new Set(
-      remainingState.plugins
-        .filter((plugin) => plugin.installed)
-        .flatMap((plugin) =>
-          plugin.domains.map((domain) => domain.toLowerCase().replace(/^www\./, '')),
-        ),
-    );
-    const hostsToClear =
-      params.clearLearnedRecords === false
-        ? []
-        : targetDomains.filter(
-            (domain) => !remainingInstalledHosts.has(domain.toLowerCase().replace(/^www\./, '')),
-          );
-    const clearedLearning = clearLearningForHosts(hostsToClear, homeDir);
-    const removed: RemovedCapabilitySummary = {
+      context,
       id,
-      skillRemoved,
-      recipeFilesRemoved,
-      provenanceRemoved,
-      researchCandidateRemoved,
-      clearedLearningSites: clearedLearning.clearedSites,
-      clearedLearningTraces: clearedLearning.clearedTraces,
-      clearedLearningSuggestions: clearedLearning.clearedSuggestions,
-    };
-    return {
-      ok: true,
-      data: {
-        removed,
-        state: remainingState,
-      } satisfies MarketplaceMutationPayload,
-    };
+      kind,
+      false,
+      params.clearLearnedRecords !== false,
+    );
+    return { ok: true, data };
   },
   marketplace_preview_import: async (params, homeDir, context) => {
     const payload = await resolveImportPayload(params);
@@ -3675,7 +5101,8 @@ const managementHandlers: Record<string, ManagementHandler> = {
     assertCustomPluginId(parsed, homeDir, context.catalogPath);
     let importedId: string;
     if (Array.isArray(parsed.steps) && isRecord(parsed.source)) {
-      const definition = parsed as unknown as SkillDefinition;
+      const definition = { ...parsed } as unknown as SkillDefinition;
+      delete definition.curation;
       importedId = requireId({ id: definition.id });
       await validateAndStoreSkillDefinition(homeDir, definition);
     } else if (Array.isArray(parsed.steps)) {
@@ -3732,9 +5159,13 @@ const managementHandlers: Record<string, ManagementHandler> = {
     if (typeof params.domain !== 'string' || !params.domain.trim()) {
       throw new ManagementError('domain is required.', 'invalid_params');
     }
+    const profileScope = context.host?.getCanvasIdentity?.()?.profileScope;
     return {
       ok: true,
-      data: await fetchVerifiedSiteIcon(params.domain, homeDir, context.catalogPath),
+      data: await fetchVerifiedSiteIcon(params.domain, homeDir, {
+        profileScope,
+        sitePolicy: params.sitePolicy,
+      }),
     };
   },
   preferences_get: (_params, homeDir) => ({
@@ -3743,6 +5174,9 @@ const managementHandlers: Record<string, ManagementHandler> = {
   }),
   preferences_set: (params, homeDir) => {
     const patch: Partial<NativePreferences> = {};
+    if (params.autoDiscoverOfficialPlugins !== undefined) {
+      patch.autoDiscoverOfficialPlugins = params.autoDiscoverOfficialPlugins as boolean;
+    }
     if (params.pureCore !== undefined) patch.pureCore = params.pureCore as boolean;
     if (params.mirrorEnabled !== undefined) patch.mirrorEnabled = params.mirrorEnabled as boolean;
     if (Object.prototype.hasOwnProperty.call(params, 'customMirrorBase'))
@@ -3752,10 +5186,12 @@ const managementHandlers: Record<string, ManagementHandler> = {
     return { ok: true, data: { preferences } };
   },
   backup_export: (params, homeDir) => ({ ok: true, data: exportBackup(homeDir, params) }),
-  backup_preview: (params) => {
+  backup_preview: (params, homeDir) => {
     const bundle = parseBundleParams(params);
+    const plan = planBackupRestore(bundle, homeDir);
     const preview: BackupPreviewPayload = {
       valid: true,
+      schemaVersion: bundle.schemaVersion,
       appVersion: bundle.appVersion,
       exportedAt: bundle.exportedAt,
       settingsCount: Object.keys(bundle.extensionSettings).length,
@@ -3764,13 +5200,20 @@ const managementHandlers: Record<string, ManagementHandler> = {
       customRecipeIds: bundle.customRecipes.map((item) => item.id),
       hasSitePolicy: Boolean(bundle.extensionSettings.agentSitePolicy),
       mirrorEnabled: bundle.nativePreferences.mirrorEnabled,
+      userChoicesCount: bundle.userChoices?.length ?? 0,
+      conflicts: plan.conflicts,
+      willRestoreBuiltins: plan.willRestoreBuiltins,
+      willRestoreCustomSkills: plan.willRestoreCustomSkills,
+      willRestoreCustomRecipes: plan.willRestoreCustomRecipes,
     };
     return { ok: true, data: preview };
   },
   backup_import: async (params, homeDir, context) => {
     const bundle = parseBundleParams(params);
+    const plan = planBackupRestore(bundle, homeDir);
     const warnings: string[] = [];
     const preferencesPatch: Partial<NativePreferences> = {
+      autoDiscoverOfficialPlugins: bundle.nativePreferences.autoDiscoverOfficialPlugins,
       pureCore: bundle.nativePreferences.pureCore,
       mirrorEnabled: bundle.nativePreferences.mirrorEnabled,
     };
@@ -3778,18 +5221,37 @@ const managementHandlers: Record<string, ManagementHandler> = {
       preferencesPatch.customMirrorBase = bundle.nativePreferences.customMirrorBase;
     writeNativePreferences(homeDir, preferencesPatch);
     const restoredBuiltins: string[] = [];
-    for (const id of bundle.installedSkillIds) {
+    for (const id of plan.willRestoreBuiltins) {
       if (await installBundledForRestore(homeDir, id, context, warnings)) restoredBuiltins.push(id);
     }
+    const willRestoreSkills = new Set(plan.willRestoreCustomSkills);
     const restoredCustomSkills: string[] = [];
     for (const item of bundle.customSkills) {
+      if (!willRestoreSkills.has(item.id)) continue;
       if (restoreCustomSkill(homeDir, item.id, item.record, warnings))
         restoredCustomSkills.push(item.id);
     }
+    const willRestoreRecipes = new Set(plan.willRestoreCustomRecipes);
     const restoredCustomRecipes: string[] = [];
     for (const item of bundle.customRecipes) {
+      if (!willRestoreRecipes.has(item.id)) continue;
       if (restoreCustomRecipe(homeDir, item.id, item.recipe, warnings))
         restoredCustomRecipes.push(item.id);
+    }
+    let appliedChoices = 0;
+    for (const choice of plan.choicesToApply) {
+      try {
+        setCapabilityChoice(
+          homeDir,
+          choice.source,
+          choice.capabilityId,
+          choice.state,
+          choice.updatedAt,
+        );
+        appliedChoices += 1;
+      } catch (error) {
+        warnings.push(`Skipped capability choice ${choice.capabilityId}: ${errorMessage(error)}`);
+      }
     }
     syncLearnedRouting(homeDir);
     const result: BackupImportResult = {
@@ -3798,6 +5260,8 @@ const managementHandlers: Record<string, ManagementHandler> = {
       restoredCustomSkills,
       restoredCustomRecipes,
       warnings,
+      ...(plan.conflicts.length ? { skippedConflicts: plan.conflicts } : {}),
+      appliedChoices,
     };
     return { ok: true, data: result };
   },
@@ -3805,9 +5269,50 @@ const managementHandlers: Record<string, ManagementHandler> = {
     ok: true,
     data: await diagnosticsSummary(homeDir, context),
   }),
-  diagnostics_clean_out: async (_params, homeDir) => ({
+  diagnostics_cache_preview: (_params, homeDir, context) => ({
     ok: true,
-    data: await cleanOutCache(homeDir),
+    data: previewRebuildableCaches(homeDir, currentProfileScope(context)),
+  }),
+  diagnostics_cache_clear: (params, homeDir, context) => {
+    const allowedKeys = new Set(['categories']);
+    for (const key of Object.keys(params)) {
+      if (!allowedKeys.has(key)) {
+        throw new ManagementError(`Unexpected parameter: ${key}`, 'invalid_params');
+      }
+    }
+    if (!Array.isArray(params.categories) || params.categories.length === 0) {
+      throw new ManagementError('categories must be a non-empty array.', 'invalid_params');
+    }
+    const validCategories = new Set<RebuildableCacheCategoryId>([
+      'site_icons',
+      'marketplace_catalog',
+    ]);
+    const categories: RebuildableCacheCategoryId[] = [];
+    for (const raw of params.categories) {
+      if (typeof raw !== 'string' || !validCategories.has(raw as RebuildableCacheCategoryId)) {
+        throw new ManagementError(`Invalid cache category: ${String(raw)}`, 'invalid_params');
+      }
+      if (!categories.includes(raw as RebuildableCacheCategoryId)) {
+        categories.push(raw as RebuildableCacheCategoryId);
+      }
+    }
+    return {
+      ok: true,
+      data: clearRebuildableCaches(homeDir, currentProfileScope(context), categories),
+    };
+  },
+  diagnostics_task_files_preview: (_params, homeDir, context) => ({
+    ok: true,
+    data: buildTaskFilesPreview(homeDir, currentProfileScope(context)),
+  }),
+  diagnostics_task_files_delete: (params, homeDir, context) => ({
+    ok: true,
+    data: deleteSelectedTaskFiles(homeDir, currentProfileScope(context), params),
+  }),
+  diagnostics_clean_out: () => ({
+    ok: false,
+    code: 'legacy_clean_out_disabled',
+    error: 'Legacy clean-out is disabled. Update to split cache and task-file cleanup.',
   }),
   diagnostics_doctor: async (_params, homeDir, context) => {
     if (!context.host?.isConnected)
@@ -3829,28 +5334,79 @@ const managementHandlers: Record<string, ManagementHandler> = {
     const latencyMs = Math.max(1, Date.now() - startedAt);
     extensionProbeCache = { host: context.host, at: Date.now(), value: doctor };
     const diagnostics = await diagnosticsSummary(homeDir, context);
-    const connectionOk = diagnostics.extensionConnected && diagnostics.hostRunning;
-    const healthy = connectionOk && doctor.ok !== false;
-    const serverStatus: DiagnosticsDoctorPayload['serverStatus'] = diagnostics.hostRunning
-      ? 'connected'
-      : 'offline';
+    const reportedServerStatus =
+      doctor.serverStatus === 'connected' ||
+      doctor.serverStatus === 'unreachable' ||
+      doctor.serverStatus === 'offline' ||
+      doctor.serverStatus === 'unknown'
+        ? doctor.serverStatus
+        : undefined;
+    const serverStatus: DiagnosticsDoctorPayload['serverStatus'] =
+      reportedServerStatus ?? (diagnostics.hostRunning ? 'connected' : 'offline');
+    const rawChecks = Array.isArray(doctor.checks) ? doctor.checks : [];
+    const failedChecks = rawChecks
+      .filter(
+        (item): item is { name: string; status: string } =>
+          isRecord(item) && item.status === 'fail' && typeof item.name === 'string',
+      )
+      .map((item) => item.name);
+    const buildMismatch = diagnostics.buildMismatch === true;
+    if (buildMismatch && !failedChecks.includes('Extension Build ID')) {
+      failedChecks.push('Extension Build ID');
+    }
+    const portReachable = serverStatus === 'connected';
+    const connectionOk = diagnostics.extensionConnected && diagnostics.hostRunning && portReachable;
+    const doctorExplicitFalse = doctor.healthy === false || doctor.ok === false;
+    const checksPassed = !doctorExplicitFalse && failedChecks.length === 0 && !buildMismatch;
+    const healthy = connectionOk && checksPassed;
+    const serverStatusMeasured = reportedServerStatus !== undefined;
+    const checkedAt = new Date().toISOString();
+    const nodes = buildDiagnosticNodes({
+      checkedAt,
+      extensionConnected: diagnostics.extensionConnected,
+      hostRunning: diagnostics.hostRunning,
+      buildMismatch,
+      doctorMeasured: true,
+      serverStatusMeasured,
+      serverStatus,
+    });
     return {
       ok: true,
       data: {
         doctor,
-        diagnostics,
+        diagnostics: {
+          ...diagnostics,
+          serverStatusMeasured,
+          checkedAt,
+          nodes,
+        },
         connectionOk,
         healthy,
+        checksPassed,
+        failedChecks,
+        ...(diagnostics.buildComparison ? { buildComparison: diagnostics.buildComparison } : {}),
+        ...(diagnostics.expectedBuildId ? { expectedBuildId: diagnostics.expectedBuildId } : {}),
+        ...(typeof diagnostics.buildMismatch === 'boolean'
+          ? { buildMismatch: diagnostics.buildMismatch }
+          : {}),
         latencyMs,
         serverStatus,
+        serverStatusMeasured,
+        checkedAt,
+        nodes,
       } satisfies DiagnosticsDoctorPayload,
     };
   },
-  search_config_get: (_params, homeDir) => ({
+  search_config_get: (_params, homeDir, context) => ({
     ok: true,
-    data: getSearchCoreConfigView({ homeDir }),
+    data: getSearchCoreConfigView({
+      homeDir,
+      vault: context.vault,
+      envLookup: context.envLookup,
+      freshEnv: true,
+    }),
   }),
-  search_config_set: (params, homeDir) => {
+  search_config_set: (params, homeDir, context) => {
     if (
       typeof params.togglePluginId === 'string' &&
       typeof params.togglePluginEnabled === 'boolean'
@@ -3860,7 +5416,12 @@ const managementHandlers: Record<string, ManagementHandler> = {
       toggleResearchPluginCandidate(pluginId, params.togglePluginEnabled, homeDir);
       return {
         ok: true,
-        data: getSearchCoreConfigView({ homeDir }),
+        data: getSearchCoreConfigView({
+          homeDir,
+          vault: context.vault,
+          envLookup: context.envLookup,
+          freshEnv: true,
+        }),
       };
     }
     const patch: Parameters<typeof updateSearchCoreSettings>[0] = {};
@@ -3887,10 +5448,15 @@ const managementHandlers: Record<string, ManagementHandler> = {
     updateSearchCoreSettings(patch, homeDir);
     return {
       ok: true,
-      data: getSearchCoreConfigView({ homeDir }),
+      data: getSearchCoreConfigView({
+        homeDir,
+        vault: context.vault,
+        envLookup: context.envLookup,
+        freshEnv: true,
+      }),
     };
   },
-  search_provider_set: (params, homeDir) => {
+  search_provider_set: (params, homeDir, context) => {
     if (!isSearchCoreProviderName(params.provider)) {
       throw new ManagementError('Valid search provider is required.', 'invalid_params');
     }
@@ -3901,7 +5467,12 @@ const managementHandlers: Record<string, ManagementHandler> = {
     updateSearchProviderSettings(params.provider, patch, homeDir);
     return {
       ok: true,
-      data: getSearchCoreConfigView({ homeDir }),
+      data: getSearchCoreConfigView({
+        homeDir,
+        vault: context.vault,
+        envLookup: context.envLookup,
+        freshEnv: true,
+      }),
     };
   },
   search_key_add: (params, homeDir, context) => {
@@ -3919,15 +5490,21 @@ const managementHandlers: Record<string, ManagementHandler> = {
       homeDir,
       vault: context.vault,
     });
+    invalidateLiveEnvCache();
     return {
       ok: true,
       data: {
         key,
-        config: getSearchCoreConfigView({ homeDir }),
+        config: getSearchCoreConfigView({
+          homeDir,
+          vault: context.vault,
+          envLookup: context.envLookup,
+          freshEnv: true,
+        }),
       },
     };
   },
-  search_key_toggle: (params, homeDir) => {
+  search_key_toggle: (params, homeDir, context) => {
     const keyId =
       typeof params.id === 'string'
         ? params.id.trim()
@@ -3942,10 +5519,16 @@ const managementHandlers: Record<string, ManagementHandler> = {
     } catch (error) {
       throw new ManagementError(errorMessage(error), 'key_not_found');
     }
+    invalidateLiveEnvCache();
     return {
       ok: true,
       data: {
-        config: getSearchCoreConfigView({ homeDir }),
+        config: getSearchCoreConfigView({
+          homeDir,
+          vault: context.vault,
+          envLookup: context.envLookup,
+          freshEnv: true,
+        }),
       },
     };
   },
@@ -3960,11 +5543,114 @@ const managementHandlers: Record<string, ManagementHandler> = {
       throw new ManagementError('Key id is required.', 'invalid_params');
     }
     const removed = removeApiKeyProfile({ keyId, homeDir, vault: context.vault });
+    invalidateLiveEnvCache();
     return {
       ok: true,
       data: {
         removed,
-        config: getSearchCoreConfigView({ homeDir }),
+        config: getSearchCoreConfigView({
+          homeDir,
+          vault: context.vault,
+          envLookup: context.envLookup,
+          freshEnv: true,
+        }),
+      },
+    };
+  },
+  search_provider_verify: async (params, homeDir, context) => {
+    if (!isSearchCoreProviderName(params.provider)) {
+      throw new ManagementError('Valid search provider is required.', 'invalid_params');
+    }
+    const provider = params.provider;
+    invalidateLiveEnvCache();
+    const resolvedEnv = buildEffectiveProviderEnv(undefined, {
+      fresh: true,
+      lookup: context.envLookup,
+    });
+    const configSnapshot = loadSearchCoreConfig(homeDir);
+    const isApi = isSearchCoreApiProvider(provider);
+    const envValue = isApi ? resolvedEnv.env[PROVIDER_ENV_VARS[provider]] : undefined;
+    const hasSavedKey =
+      isApi && configSnapshot.keys.some((item) => item.provider === provider && item.enabled);
+    if (isApi && !hasSavedKey && resolvedEnv.statuses[provider] !== 'present') {
+      const status = resolvedEnv.statuses[provider] === 'unknown' ? 'unknown' : 'unconfigured';
+      const message =
+        status === 'unknown'
+          ? 'Unable to inspect environment variable state for this provider.'
+          : 'No API key configured for this provider.';
+      return {
+        ok: true,
+        data: {
+          verified: false,
+          status,
+          error: message,
+          config: getSearchCoreConfigView({
+            homeDir,
+            vault: context.vault,
+            envLookup: context.envLookup,
+            freshEnv: true,
+          }),
+        },
+      };
+    }
+    const credentialHash = computeProviderCredentialHash(provider, configSnapshot, envValue);
+    const result = await runSearchCore(
+      {
+        query: 'OpenAI documentation',
+        provider,
+        limit: 1,
+        fetchCount: 0,
+        noCache: true,
+        noThrottle: true,
+        timeoutMs: 10_000,
+      },
+      new AbortController().signal,
+      {
+        homeDir,
+        env: resolvedEnv.env,
+        envLookup: context.envLookup,
+        credentialVault: context.vault,
+        fetchImpl: context.searchFetchImpl,
+        disableCache: true,
+        disableCircuitBreaker: true,
+        ignoreCooldown: true,
+      },
+    );
+    const attempt = result.attemptedSources[0];
+    const verified = result.ok === true || attempt?.code === 'NO_RESULTS';
+    const rawError = result.error || attempt?.reason || 'Verification failed.';
+    const safeError = verified
+      ? undefined
+      : redactSearchSecrets(rawError, envValue ? [envValue] : []).slice(0, 240);
+    const failureStatus =
+      attempt?.code === 'AUTH_FAILED'
+        ? 'auth_failed'
+        : attempt?.code === 'RATE_LIMITED' || attempt?.code === 'KEY_COOLDOWN'
+          ? 'rate_limited'
+          : attempt?.code === 'TIMEOUT'
+            ? 'timeout'
+            : attempt?.code === 'NETWORK_ERROR'
+              ? 'network_error'
+              : 'failed';
+    updateProviderVerificationMetadata({
+      provider,
+      status: verified ? 'verified' : 'failed',
+      error: safeError,
+      credentialHash,
+      homeDir,
+    });
+    return {
+      ok: true,
+      data: {
+        verified,
+        status: verified ? 'verified' : failureStatus,
+        ...(safeError ? { error: safeError } : {}),
+        config: getSearchCoreConfigView({
+          homeDir,
+          vault: context.vault,
+          envLookup: context.envLookup,
+          freshEnv: true,
+        }),
       },
     };
   },
@@ -3988,11 +5674,17 @@ const managementHandlers: Record<string, ManagementHandler> = {
       defaultProviderSettings(params.provider),
       homeDir,
     );
+    invalidateLiveEnvCache();
     return {
       ok: true,
       data: {
         removedKeys,
-        config: getSearchCoreConfigView({ homeDir }),
+        config: getSearchCoreConfigView({
+          homeDir,
+          vault: context.vault,
+          envLookup: context.envLookup,
+          freshEnv: true,
+        }),
       },
     };
   },
@@ -4122,11 +5814,13 @@ const managementHandlers: Record<string, ManagementHandler> = {
   profiles_list: (_params, homeDir, context) => {
     const profiles = discoverChromeProfiles({ userDataDir: context.chromeUserDataDir });
     const selectedProfiles = readPluginProfileSelections(homeDir);
+    const profileStatuses = buildProfileStatuses(selectedProfiles, homeDir, context);
     return {
       ok: true,
       data: {
         profiles,
         selectedProfiles,
+        profileStatuses,
       },
     };
   },
@@ -4143,13 +5837,16 @@ const managementHandlers: Record<string, ManagementHandler> = {
         profileDirectory: rawDir ?? null,
         homeDir,
         userDataDir: context.chromeUserDataDir,
+        profileScope: context.host?.getCanvasIdentity?.()?.profileScope,
       });
+      const selectedProfiles = readPluginProfileSelections(homeDir);
       return {
         ok: true,
         data: {
           site: result.site,
           selection: result.selection,
-          selectedProfiles: readPluginProfileSelections(homeDir),
+          selectedProfiles,
+          profileStatuses: buildProfileStatuses(selectedProfiles, homeDir, context),
           state: marketplaceState(homeDir, context.catalogPath, context.host, context.bundledDir),
         },
       };
@@ -4166,20 +5863,12 @@ const managementHandlers: Record<string, ManagementHandler> = {
       rawCap === 'media_discovery'
         ? rawCap
         : 'search';
-    let port = context.server?.port ?? 0;
-    if (!port) {
-      const hostInfo = readJsonRegular(path.join(homeDir, 'host.json'), 16 * 1024);
-      if (isRecord(hostInfo) && typeof hostInfo.port === 'number' && hostInfo.port > 0) {
-        port = hostInfo.port;
-      }
-    }
-    const manageBaseUrl = port
-      ? `http://${LOCAL_MANAGEMENT_BOUNDARY.listenHost}:${port}`
-      : undefined;
     const store = context.xhsHandoffStore ?? defaultXiaohongshuHandoffStore;
+    const profileScope = context.host?.getCanvasIdentity?.()?.profileScope;
     const profileVerification = verifySelectedChromeProfile('xiaohongshu', {
       homeDir,
       userDataDir: context.chromeUserDataDir,
+      profileScope,
     });
     const signals = isRecord(params.signals)
       ? (params.signals as XiaohongshuPageSignals)
@@ -4203,11 +5892,11 @@ const managementHandlers: Record<string, ManagementHandler> = {
     const outcome = evaluateXiaohongshuExecutionGate({
       capability,
       signals,
+      profileScope,
       qrImageDataUrl,
       qrBounds,
       homeDir,
       userDataDir: context.chromeUserDataDir,
-      manageBaseUrl,
       handoffStore: store,
     });
     return {
@@ -4247,6 +5936,207 @@ const managementHandlers: Record<string, ManagementHandler> = {
       },
     };
   },
+  overview_canvas_snapshot: async (params, homeDir, context) => {
+    const connected = context.host?.isConnected === true;
+    const identity =
+      context.nativeOptions && connected ? context.host?.getCanvasIdentity?.() : undefined;
+    const protectedTaskIds =
+      identity && Array.isArray(params.protectedTaskIds)
+        ? params.protectedTaskIds
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => item.trim())
+            .slice(0, 12)
+        : undefined;
+    const snapshot = await buildOverviewCanvasSnapshot(homeDir, {
+      connected,
+      ...identity,
+      protectedTaskIds,
+      groupLocalHistory: !!identity && params.groupLocalHistory === true,
+      groupSiteTasks: !!identity && params.groupSiteTasks === true,
+      liveDocuments: identity ? params.liveDocuments : undefined,
+      sitePolicy: identity ? params.sitePolicy : undefined,
+      restrictions: identity ? params.restrictions : undefined,
+      liveRequests: identity ? context.server?.getActiveRequestSummaries?.() : undefined,
+    });
+    if (identity && params.groupLocalHistory === true) {
+      try {
+        const entry = fs.lstatSync(telemetrySummaryPath(homeDir), { throwIfNoEntry: false });
+        snapshot.insightsRevision = entry?.isFile() ? entry.mtimeMs : 0;
+      } catch {
+        snapshot.insightsRevision = undefined;
+      }
+    }
+    return { ok: true, data: snapshot };
+  },
+  workflow_list: (params, homeDir) => ({
+    ok: true,
+    data: visibleWorkflowState(homeDir, canvasSiteCheck(params.sitePolicy)),
+  }),
+  workflow_pin: (params, homeDir) => {
+    const id =
+      params.id === null
+        ? null
+        : typeof params.id === 'string' && params.id.trim()
+          ? params.id.trim()
+          : undefined;
+    if (id === undefined) {
+      throw new ManagementError('Workflow id (or null) is required.', 'invalid_params');
+    }
+    try {
+      pinWorkflowRecord(homeDir, id);
+      return { ok: true, data: visibleWorkflowState(homeDir, canvasSiteCheck(params.sitePolicy)) };
+    } catch (error) {
+      throw new ManagementError(errorMessage(error), 'workflow_not_found');
+    }
+  },
+  workflow_resume: async (params, homeDir, context) => {
+    const id = typeof params.id === 'string' ? params.id.trim() : '';
+    const scope = context.host?.getCanvasIdentity?.()?.profileScope;
+    if (!id || !scope)
+      throw new ManagementError('Workflow and profile are required.', 'invalid_params');
+    const canRead = canvasSiteCheck(params.sitePolicy);
+    await continueWorkflow(
+      {
+        dir: homeDir,
+        homeDir: context.homeDir,
+        signal: AbortSignal.timeout(300000),
+        canRead,
+        current: () =>
+          Boolean(
+            context.host?.isConnected && context.host.getCanvasIdentity?.()?.profileScope === scope,
+          ),
+        dispatch: dispatchCommand,
+      },
+      id,
+    );
+    return { ok: true, data: visibleWorkflowState(homeDir, canRead) };
+  },
+  workflow_cancel: (params, homeDir) => {
+    const id = typeof params.id === 'string' ? params.id.trim() : '';
+    const canRead = canvasSiteCheck(params.sitePolicy);
+    const running = visibleWorkflowState(homeDir, canRead).workflows.find((item) => item.id === id);
+    if (!running) throw new ManagementError('Workflow not found.', 'workflow_not_found');
+    if (!running.cancelledAt && running.status !== 'completed') cancelWorkflowRun(homeDir, id);
+    return { ok: true, data: visibleWorkflowState(homeDir, canRead) };
+  },
+  workflow_delete: (params, homeDir) => {
+    const id = typeof params.id === 'string' ? params.id.trim() : '';
+    if (!id) throw new ManagementError('Workflow id is required.', 'invalid_params');
+    try {
+      removeWorkflow(homeDir, id);
+      return { ok: true, data: visibleWorkflowState(homeDir, canvasSiteCheck(params.sitePolicy)) };
+    } catch (error) {
+      throw new ManagementError(errorMessage(error), 'workflow_not_found');
+    }
+  },
+  gateway_status: (_params, homeDir, context) => {
+    const port = context.server?.port ?? 0;
+    const scope = context.host?.getCanvasIdentity?.()?.profileScope;
+    return {
+      ok: true,
+      data: {
+        ...buildGatewayStatusPayload(homeDir, port, port > 0),
+        ...(scope ? { currentProfileScope: canvasKey(scope) } : {}),
+      },
+    };
+  },
+  gateway_configure: (params, homeDir, context) => {
+    if (typeof params.enabled !== 'boolean')
+      throw new ManagementError('Set enabled to true or false.', 'invalid_params');
+    const port = context.server?.port ?? 0;
+    configureGatewayAccess(homeDir, params.enabled);
+    if (!params.enabled) context.server?.abortGatewayClientRequests?.();
+    return { ok: true, data: buildGatewayStatusPayload(homeDir, port, port > 0) };
+  },
+  gateway_client_create: (params, homeDir, context) => {
+    const name = typeof params.name === 'string' ? params.name.trim() : '';
+    if (!name) throw new ManagementError('Client name is required.', 'invalid_params');
+    const port = context.server?.port ?? 0;
+    const running = port > 0;
+    try {
+      return {
+        ok: true,
+        data: createGatewayClientRecord(
+          homeDir,
+          {
+            name,
+            scopes: params.scopes,
+            mcpEnabled: params.mcpEnabled === true,
+            ...(params.allowedDomains !== undefined
+              ? { allowedDomains: params.allowedDomains }
+              : {}),
+            ...(params.allowedProfileScopes !== undefined
+              ? { allowedProfileScopes: params.allowedProfileScopes }
+              : {}),
+            ...(params.allowedTaskIds !== undefined
+              ? { allowedTaskIds: params.allowedTaskIds }
+              : {}),
+            ...(params.allowedWorkflowIds !== undefined
+              ? { allowedWorkflowIds: params.allowedWorkflowIds }
+              : {}),
+          },
+          port,
+          running,
+        ),
+      };
+    } catch (error) {
+      throw new ManagementError(errorMessage(error), 'invalid_params');
+    }
+  },
+  gateway_client_update: (params, homeDir, context) => {
+    const id = typeof params.id === 'string' ? params.id.trim() : '';
+    if (!id) throw new ManagementError('Client id is required.', 'invalid_params');
+    const port = context.server?.port ?? 0;
+    const running = port > 0;
+    try {
+      const updatedResult = updateGatewayClientRecord(
+        homeDir,
+        id,
+        {
+          scopes: params.scopes,
+          name: params.name,
+          ...(typeof params.mcpEnabled === 'boolean' ? { mcpEnabled: params.mcpEnabled } : {}),
+          ...(params.allowedDomains !== undefined ? { allowedDomains: params.allowedDomains } : {}),
+          ...(params.allowedProfileScopes !== undefined
+            ? { allowedProfileScopes: params.allowedProfileScopes }
+            : {}),
+          ...(params.allowedTaskIds !== undefined ? { allowedTaskIds: params.allowedTaskIds } : {}),
+          ...(params.allowedWorkflowIds !== undefined
+            ? { allowedWorkflowIds: params.allowedWorkflowIds }
+            : {}),
+        },
+        port,
+        running,
+      );
+      context.server?.abortGatewayClientRequests?.(id);
+      return { ok: true, data: updatedResult };
+    } catch (error) {
+      throw new ManagementError(
+        errorMessage(error),
+        errorMessage(error).includes('not found') ? 'client_not_found' : 'invalid_params',
+      );
+    }
+  },
+  gateway_client_revoke: (params, homeDir, context) => {
+    const id = typeof params.id === 'string' ? params.id.trim() : '';
+    if (!id) throw new ManagementError('Client id is required.', 'invalid_params');
+    const livePort = context.server?.port ?? 0;
+    const running = livePort > 0;
+    let port = livePort;
+    if (!port) {
+      const hostInfo = readJsonRegular(path.join(homeDir, 'host.json'), 16 * 1024);
+      if (isRecord(hostInfo) && typeof hostInfo.port === 'number' && hostInfo.port > 0) {
+        port = hostInfo.port;
+      }
+    }
+    try {
+      const revoked = revokeGatewayClientRecord(homeDir, id, port, running);
+      context.server?.abortGatewayClientRequests?.(id);
+      return { ok: true, data: revoked };
+    } catch (error) {
+      throw new ManagementError(errorMessage(error), 'client_not_found');
+    }
+  },
 };
 
 export async function handleManagementOperation(
@@ -4266,6 +6156,45 @@ export async function handleManagementOperation(
         `Unsupported management action: ${String(request.action)}`,
         'unsupported_action',
       );
+    }
+    if (
+      ['learning.preview', 'learning.authorize', 'learning.revoke'].includes(request.action) &&
+      !context.nativeOptions
+    )
+      throw new ManagementError(
+        'Use the extension settings to review or authorize learning evidence.',
+        'forbidden',
+      );
+    if (
+      request.action.startsWith('gateway_') &&
+      request.action !== 'gateway_status' &&
+      !context.nativeOptions
+    ) {
+      throw new ManagementError(
+        'Use the extension settings to manage external clients.',
+        'forbidden',
+      );
+    }
+    if (request.action.startsWith('workflow_')) {
+      const identity =
+        context.nativeOptions && context.host?.isConnected
+          ? context.host.getCanvasIdentity?.()
+          : undefined;
+      if (!identity)
+        throw new ManagementError(
+          'Reconnect the browser profile to manage workflows.',
+          'profile_required',
+        );
+      const dir = profileHome(homeDir, identity.profileScope);
+      if (
+        typeof params.id === 'string' &&
+        !visibleWorkflowState(dir, canvasSiteCheck(params.sitePolicy)).workflows.some(
+          (item) => item.id === params.id,
+        )
+      ) {
+        throw new ManagementError('Workflow is unavailable in this profile.', 'workflow_not_found');
+      }
+      return await handler(params, dir, context);
     }
     return await handler(params, homeDir, context);
   } catch (error) {

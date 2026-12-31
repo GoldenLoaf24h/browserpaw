@@ -340,16 +340,12 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
 
       const enableSoM = args.som === true || args.highlight === true || args.setOfMark === true;
       const unsupportedCaptureReason = fullPage
-        ? 'Coordinate validation is unavailable for full-page screenshots'
-        : selector || typeof args.targetIndex === 'number'
-          ? 'Coordinate validation is unavailable for element screenshots'
-          : typeof args.assetIndex === 'number'
-            ? 'Coordinate validation is unavailable for asset screenshots'
-            : args.region || args.crop
-              ? 'Coordinate validation is unavailable for cropped screenshots'
-              : enableSoM
-                ? 'Coordinate validation is unavailable when Set-of-Mark overlays are enabled'
-                : undefined;
+        ? 'Full-page screenshots can contain stitched or repositioned elements. Scroll to the target and capture the viewport before acting.'
+        : typeof args.assetIndex === 'number'
+          ? 'Coordinate validation is unavailable for asset screenshots'
+          : enableSoM
+            ? 'Coordinate validation is unavailable when Set-of-Mark overlays are enabled'
+            : undefined;
       coordinateValidationSupported = !unsupportedCaptureReason && pageStateProbeAvailable;
       coordinateValidationUnsupportedReason =
         unsupportedCaptureReason ||
@@ -807,15 +803,7 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
         await this.injectScreenshotHelper(tab.id!);
         await new Promise((resolve) => setTimeout(resolve, SCREENSHOT_CONSTANTS.SCRIPT_INIT_DELAY));
 
-        // Hiding scrollbars changes the layout that viewport coordinates must describe.
-        const skipPrepareForViewport =
-          !fullPage && !selector && typeof args.targetIndex !== 'number';
-
-        // Prepare page (hide scrollbars, handle fixed elements)
-        // Helper messages can die with a stale listener after extension
-        // reloads or renderer swaps. One re-inject + retry recovers them;
-        // a second failure surfaces as the original error.
-        if (!skipPrepareForViewport) {
+        if (fullPage) {
           if (fullPage && preCaptureState) {
             originalScroll = { x: preCaptureState.scrollX, y: preCaptureState.scrollY };
           }
@@ -993,9 +981,9 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             coordinateValidationSupported = false;
             coordinateValidationUnsupportedReason =
               'DOM mutation observer continuity was lost during capture';
-          } else if (preDomRevision === undefined || captureState.domRevision !== preDomRevision) {
+          } else if (captureState.domRevision !== preCaptureState.domRevision) {
             throw new ScreenshotDomChangedError(
-              `DOM changed during screenshot capture: pre=${preDomRevision ?? 'unknown'} post=${captureState.domRevision}`,
+              `DOM changed during screenshot capture: pre=${preCaptureState.domRevision} post=${captureState.domRevision}`,
               tab.id!,
               preCaptureState,
             );
@@ -1027,22 +1015,24 @@ class ScreenshotTool extends BaseBrowserToolExecutor {
             const cropH =
               elementOriginalCrop?.height ?? (isRoiOrElement ? finalImageHeightCss : undefined);
             const viewportWidth =
+              captureViewport?.viewportWidth ??
               captureState?.width ??
               pageDetails?.viewportWidth ??
-              captureViewport?.viewportWidth ??
               finalImageWidthCss;
             const viewportHeight =
+              captureViewport?.viewportHeight ??
               captureState?.height ??
               pageDetails?.viewportHeight ??
-              captureViewport?.viewportHeight ??
               finalImageHeightCss;
             const captureMode: 'viewport' | 'fullpage' | 'element' = isRoiOrElement
               ? 'element'
               : fullPage
                 ? 'fullpage'
                 : 'viewport';
-            const scrollX = originalScroll?.x ?? pageDetails?.currentScrollX ?? 0;
-            const scrollY = originalScroll?.y ?? pageDetails?.currentScrollY ?? 0;
+            const scrollX =
+              captureState?.scrollX ?? originalScroll?.x ?? pageDetails?.currentScrollX ?? 0;
+            const scrollY =
+              captureState?.scrollY ?? originalScroll?.y ?? pageDetails?.currentScrollY ?? 0;
             const docWidth =
               captureMode === 'fullpage'
                 ? (capturedDocWidth ?? pageDetails?.totalWidth ?? finalImageWidthCss)

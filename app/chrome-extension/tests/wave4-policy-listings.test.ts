@@ -71,6 +71,7 @@ describe('wave4 site-policy listings', () => {
       groupId: 42,
       pinned: true,
     });
+    expect(payload.windows[0].tabs[0]).not.toHaveProperty('navigationError');
     expect(JSON.stringify(payload)).not.toContain('denied.test');
     expect(JSON.stringify(payload)).not.toContain('Denied page');
   });
@@ -470,7 +471,7 @@ describe('wave4 site-policy policy-hardening regressions', () => {
       width: 1280,
       height: 800,
     });
-    const getFrame = vi.fn().mockResolvedValue({ documentId: 'doc-42' });
+    const getFrame = vi.fn().mockResolvedValue({ documentId: 'doc-42', errorOccurred: true });
     vi.stubGlobal('chrome', {
       windows: { getAll, get: windowGet },
       tabs: { get: tabGet },
@@ -493,6 +494,7 @@ describe('wave4 site-policy policy-hardening regressions', () => {
     expect(payload.windows[0].tabs[0]).toMatchObject({
       tabId: 42,
       documentId: 'doc-42',
+      navigationError: true,
       url: 'https://allowed.test/dashboard',
     });
   });

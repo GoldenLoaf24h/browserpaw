@@ -1,3 +1,4 @@
+import { requireGatewayTarget } from '../gateway-policy';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseRetryAfterMs } from 'chrome-mcp-shared';
 import { browserPawHome } from '../learned-recipes';
@@ -15,7 +16,6 @@ import {
   type FetchDeps,
 } from './fetch';
 import { extractWebContent, type WebfetchFormat, type WebfetchTier } from './extract';
-import { runThrottledForHost } from './throttle-registry';
 
 export type { WebfetchFormat, WebfetchTier } from './extract';
 export type {
@@ -64,6 +64,7 @@ export interface WebfetchResult {
   tier: WebfetchTier;
   content: string;
   bytes: number;
+  reducedTextBytes?: number;
   chars?: number;
   truncated: boolean;
   redirects: number;
@@ -140,6 +141,7 @@ export async function runWebfetch(
       'UNSUPPORTED_SCHEME',
     );
   }
+  requireGatewayTarget(url.hostname, 'webfetch');
   assertStaticSafeUrl(url);
 
   const memoryHome = resolveSiteMemoryHome(deps);
@@ -173,20 +175,22 @@ export async function runWebfetch(
   const deadline = AbortSignal.timeout(timeoutMs);
   const requestSignal = AbortSignal.any([signal, deadline]);
   const read = () =>
-    runThrottledForHost(
-      url.hostname,
-      () =>
-        fetchWebPage(
-          url.href,
-          {
-            headers: options.headers,
-            timeoutMs: Math.max(1, timeoutMs - (Date.now() - startedAt)),
-            maxBytes: WEBFETCH_MAX_BYTES,
-            signal: requestSignal,
-          },
-          deps,
-        ),
-      { signal: requestSignal, disabled: options.noThrottle === true },
+    fetchWebPage(
+      url.href,
+      {
+        headers: options.headers,
+        timeoutMs: Math.max(1, timeoutMs - (Date.now() - startedAt)),
+        maxBytes: WEBFETCH_MAX_BYTES,
+        signal: requestSignal,
+        throttleHops: options.noThrottle !== true,
+      },
+      {
+        ...deps,
+        validateUrl(target, checkSignal) {
+          requireGatewayTarget(target.hostname, 'webfetch');
+          return deps.validateUrl?.(target, checkSignal);
+        },
+      },
     );
   let retries = 0;
   const fetched = await read()
@@ -301,6 +305,10 @@ export async function runWebfetch(
     tier: extraction.tier,
     content: extraction.content,
     bytes: extraction.outputBytes,
+    ...((extraction.tier === 'readability' || extraction.tier === 'semantic-fallback') &&
+    extraction.rawBytes > extraction.extractedBytes
+      ? { reducedTextBytes: extraction.rawBytes - extraction.extractedBytes }
+      : {}),
     ...(retries ? { retries } : {}),
     chars: extraction.outputChars,
     truncated: extraction.truncated,

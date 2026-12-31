@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import InsightCharts from './InsightCharts.vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import OverviewCanvas from './OverviewCanvas.vue';
+import WorkflowHeroCard from './WorkflowHeroCard.vue';
 import SearchCorePanel from './SearchCorePanel.vue';
+import GatewayAccessCard from './GatewayAccessCard.vue';
 import AnimatedNumber from './AnimatedNumber.vue';
-import { successRate } from '../chart-model';
 import { useOptionsCenterContext } from '../composables/useOptionsCenter';
 
 const {
@@ -11,108 +12,264 @@ const {
   language,
   insights,
   insightsLoading,
-  savedDurationParts,
-  installGuide,
-  commands,
-  copiedCommand,
-  copyCliCommand,
+  activePluginCount,
   selectMarketplaceView,
+  overviewPanel,
+  openOverviewPanel,
 } = useOptionsCenterContext();
 
-const completion = computed(() => {
-  const totals = insights.value;
-  return totals
-    ? successRate(totals.totalCommands, totals.successfulCommands, totals.totalTasks)
-    : null;
+const tokens = computed(() => insights.value?.estimatedTokensSaved);
+const tokenTotal = computed(() =>
+  tokens.value == null
+    ? undefined
+    : new Intl.NumberFormat(language.value).format(tokens.value) + ' Tokens',
+);
+const tokenPrecision = computed(() => {
+  const count = tokens.value ?? 0;
+  if (count < 1000) return 6;
+  if (count < 10_000) return 5;
+  if (count < 100_000) return 4;
+  return count < 1_000_000 ? 3 : 2;
 });
-const number = computed(() => new Intl.NumberFormat(language.value));
+const metrics = computed(() => [
+  {
+    label: t('metricTokens'),
+    value: tokens.value == null ? undefined : tokens.value / 1_000_000,
+    unit: 'M',
+    exact: tokenTotal.value,
+    hint: [tokenTotal.value, t('metricTokenHint')].filter(Boolean).join(' · '),
+  },
+  { label: t('metricCommands'), value: insights.value?.totalCommands },
+  { label: t('metricUsageDays'), value: insights.value?.usageDays, hint: t('metricDaysHint') },
+  { label: t('metricActivePlugins'), value: activePluginCount.value, link: true },
+]);
+const stage = ref<HTMLElement>();
+
+watch(overviewPanel, async (panel) => {
+  if (!panel) return;
+  await nextTick();
+  const target = stage.value?.querySelector<HTMLElement>(`[data-type="${panel}"] .bp-x`);
+  target?.focus({ preventScroll: true });
+});
+
+function onGlobalKey(event: KeyboardEvent) {
+  if (event.key === 'Escape' && overviewPanel.value !== null) {
+    event.preventDefault();
+    openOverviewPanel(null, null, true);
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onGlobalKey));
+onUnmounted(() => window.removeEventListener('keydown', onGlobalKey));
 </script>
 
 <template>
-  <section class="card-stack overview">
-    <section
-      class="kpi-strip surface-card"
-      :aria-label="t('observability')"
-      :aria-busy="insightsLoading"
-    >
-      <div class="kpi-card saved-time">
-        <svg viewBox="0 0 180 90" preserveAspectRatio="none" aria-hidden="true">
-          <path
-            v-for="row in 13"
-            :key="row"
-            :d="`M0 ${66 + row * 3} C78 ${72 - row * 4} 102 ${-48 + row * 9} 184 ${36 + row * 5}`"
-          />
-        </svg>
-        <small><i-lucide-clock aria-hidden="true" />{{ t('metricTimeSaved') }}</small>
-        <span :key="savedDurationParts.value" class="kpi-value pop-in-text">
-          {{ insights ? savedDurationParts.value : '—' }}
-          <em v-if="insights && savedDurationParts.unit" class="kpi-unit">{{
-            savedDurationParts.unit
-          }}</em>
-        </span>
-      </div>
-      <div class="kpi-card">
-        <small><i-lucide-terminal aria-hidden="true" />{{ t('metricCommands') }}</small>
-        <span class="kpi-value">
-          <AnimatedNumber
-            v-if="insights"
-            :value="insights.totalCommands"
+  <section class="overview overview-desk">
+    <section class="kpi-strip" :aria-label="t('observability')" :aria-busy="insightsLoading">
+      <component
+        :is="metric.link ? 'button' : 'div'"
+        v-for="metric in metrics"
+        :key="metric.label"
+        :type="metric.link ? 'button' : undefined"
+        class="kpi-card"
+        :title="metric.hint"
+        @click="metric.link && selectMarketplaceView('installed')"
+      >
+        <span class="kpi-value" :class="{ 'is-long': (metric.value ?? 0) >= 100000000 }"
+          ><AnimatedNumber
+            :value="metric.value ?? '—'"
+            :aria-label="metric.exact"
+            :suffix="metric.value != null ? metric.unit : undefined"
+            :maximum-fraction-digits="metric.unit ? tokenPrecision : undefined"
             :locale="language"
-            :aria-label="number.format(insights.totalCommands)"
-          />
-          <span v-else>—</span>
-        </span>
-      </div>
-      <div class="kpi-card">
-        <small><i-lucide-circle-check aria-hidden="true" />{{ t('chartBrushSuccessRate') }}</small>
-        <span class="kpi-value">
-          <AnimatedNumber v-if="completion !== null" :value="completion" suffix="%" />
-          <span v-else>—</span>
-        </span>
-      </div>
-      <button type="button" class="kpi-card" @click="selectMarketplaceView('installed')">
-        <small><i-lucide-box aria-hidden="true" />{{ t('metricActivePlugins') }}</small>
-        <span class="kpi-value">
-          <AnimatedNumber v-if="insights" :value="insights.activePluginsCount" :locale="language" />
-          <span v-else>—</span>
-        </span>
-        <i-lucide-arrow-up-right class="kpi-link" aria-hidden="true" />
-      </button>
+        /></span>
+        <small
+          >{{ metric.label }} <i-lucide-arrow-up-right v-if="metric.link" aria-hidden="true"
+        /></small>
+        <span v-if="metric.hint" class="sr-only">{{ metric.hint }}</span>
+      </component>
     </section>
-
-    <SearchCorePanel />
-
-    <InsightCharts :insights="insights" :loading="insightsLoading" />
-
-    <section class="surface-card quick-card">
-      <div class="card-heading">
-        <div>
-          <h2>{{ t('cliSetup') }}</h2>
-        </div>
-        <a class="text-link" :href="installGuide" target="_blank" rel="noopener noreferrer">
-          INSTALL.md
-        </a>
+    <div ref="stage" class="overview-stage">
+      <div
+        class="overview-stage-canvas"
+        :class="{ 'is-dimmed': overviewPanel !== null }"
+        :inert="overviewPanel !== null"
+      >
+        <OverviewCanvas />
       </div>
-      <ul class="command-list">
-        <li v-for="entry in commands" :key="entry.command">
-          <div>
-            <span>{{ entry.name }}</span>
-            <code>{{ entry.command }}</code>
-          </div>
-          <button
-            class="icon-button"
-            :class="{ copied: copiedCommand === entry.command }"
-            type="button"
-            :aria-label="t('copyCommand')"
-            @click="copyCliCommand(entry.command)"
-          >
-            <Transition name="icon-swap" mode="out-in">
-              <i-lucide-check v-if="copiedCommand === entry.command" key="ok" aria-hidden="true" />
-              <i-lucide-copy v-else key="cp" aria-hidden="true" />
-            </Transition>
-          </button>
-        </li>
-      </ul>
-    </section>
+
+      <Transition name="overview-panel-swap">
+        <SearchCorePanel
+          v-if="overviewPanel === 'sources'"
+          key="sources"
+          mode="panel"
+          class="overview-stage-panel"
+        />
+        <GatewayAccessCard
+          v-else-if="overviewPanel === 'gateway'"
+          key="gateway"
+          mode="panel"
+          class="overview-stage-panel"
+        />
+        <WorkflowHeroCard
+          v-else-if="overviewPanel === 'work'"
+          key="work"
+          mode="panel"
+          class="overview-stage-panel"
+        />
+      </Transition>
+    </div>
+
+    <div class="overview-hub">
+      <WorkflowHeroCard mode="card" />
+      <SearchCorePanel mode="card" />
+      <GatewayAccessCard mode="card" />
+    </div>
   </section>
 </template>
+
+<style scoped>
+.overview-desk {
+  --hub-gap: clamp(9px, 1.55dvh, 14px);
+  --slab-h: clamp(132px, 20.5dvh, 170px);
+  container: desk / size;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) var(--slab-h);
+  gap: var(--hub-gap);
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.overview-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+
+.overview-stage-canvas {
+  grid-area: 1 / 1;
+  min-width: 0;
+  display: grid;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  transition:
+    opacity 260ms var(--ease-out),
+    transform 420ms var(--ease-out);
+}
+
+.overview-stage-canvas.is-dimmed {
+  opacity: 0;
+  transform: scale(0.96);
+  pointer-events: none;
+}
+
+.overview-stage-panel {
+  grid-area: 1 / 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  z-index: 2;
+}
+
+.overview-panel-swap-enter-active,
+.overview-panel-swap-leave-active {
+  transition:
+    opacity 240ms var(--ease-out),
+    transform 340ms var(--ease-out);
+}
+
+.overview-panel-swap-enter-from,
+.overview-panel-swap-leave-to {
+  opacity: 0;
+  transform: translateY(8px) scale(0.988);
+}
+
+.overview-hub {
+  display: grid;
+  min-width: 0;
+  align-items: stretch;
+  gap: var(--hub-gap);
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  min-height: 0;
+  container: hub / size;
+}
+.overview-hub > * {
+  min-height: 0;
+}
+@media (max-width: 760px) {
+  .overview-desk {
+    --hub-gap: 9px;
+    --slab-h: clamp(127px, 19dvh, 159px);
+  }
+}
+@media (max-width: 575px) {
+  .overview-desk {
+    --hub-gap: 8px;
+    --slab-h: clamp(116px, 20dvh, 149px);
+  }
+}
+@media (max-height: 540px) {
+  .overview-desk {
+    --hub-gap: 6px;
+    --slab-h: 94px;
+  }
+}
+@media (max-height: 470px) {
+  .overview-desk {
+    --slab-h: clamp(56px, 16dvh, 72px);
+  }
+  .overview-desk:has(.overview-stage-canvas.is-dimmed) {
+    grid-template-rows: minmax(0, 1fr) var(--slab-h);
+  }
+  .overview-desk:has(.overview-stage-canvas.is-dimmed) .kpi-strip {
+    display: none;
+  }
+}
+@media (max-height: 550px), (max-width: 690px) and (max-height: 800px) {
+  .overview-hub {
+    grid-row: -2;
+  }
+  .overview-stage:has(.bp-canvas.is-zoom):not(:has(.is-dimmed)) {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+  }
+  .overview-desk:has(.bp-canvas.is-zoom):not(:has(.is-dimmed)) > :is(.overview-hub, .kpi-strip) {
+    visibility: hidden;
+  }
+}
+@container desk (max-width:620px) {
+  .overview-hub {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.02fr);
+  }
+}
+@container desk (max-width:539px) {
+  .overview-hub {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 7px;
+  }
+}
+@container desk (max-height:365px) or ((max-height:430px) and (min-width:500px)) {
+  .overview-hub {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-rows: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overview-stage-canvas,
+  .overview-panel-swap-enter-active,
+  .overview-panel-swap-leave-active {
+    transition: none;
+  }
+}
+</style>

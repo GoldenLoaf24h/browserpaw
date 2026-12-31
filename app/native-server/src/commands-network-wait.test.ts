@@ -2,7 +2,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { parseCommand, type CallToolResult } from 'chrome-mcp-shared';
 import type { CommandContext } from './command-context';
 import { dispatchActions } from './commands-actions';
-import { dispatchWait } from './commands-wait';
+import { dispatchWait, matchesUrlExpectation } from './commands-wait';
 import { parseTarget } from './command-utils';
 
 function makeContext() {
@@ -105,11 +105,105 @@ describe('CLI network action options', () => {
     expect(String(args.code)).toContain('MutationObserver');
     expect(String(args.code)).toContain('"Order confirmed"');
     expect(String(args.code)).toContain('attributeFilter');
+    expect(String(args.code)).toContain('host.shadowRoot');
+    expect(String(args.code)).toContain('checkVisibility');
     expect(res.structuredContent).toEqual({
       matched: true,
       conditionMet: true,
       expectedText: 'Order confirmed',
     });
+  });
+
+  it.each([
+    {
+      gone: false,
+      receipt: {
+        result: '{"matched":true,"done":true}',
+        resultValue: { matched: true, done: true },
+      },
+    },
+    { gone: false, receipt: { result: '{"matched":true,"done":true}' } },
+    {
+      gone: true,
+      receipt: {
+        result: '{"matched":false,"done":true}',
+        resultValue: { matched: false, done: true },
+      },
+    },
+    { gone: true, receipt: { result: '{"matched":false,"done":true}' } },
+  ])(
+    'consumes structured and serialized observer receipts without searching their keys: %j',
+    async ({ gone, receipt }) => {
+      const context = makeContext();
+      jest.mocked(context.run).mockResolvedValueOnce({ content: [], structuredContent: receipt });
+      const result = await dispatchWait(
+        parseCommand(['wait', '--text', gone ? 'matched' : 'Save', ...(gone ? ['--gone'] : [])]),
+        context,
+        new AbortController().signal,
+      );
+      expect(result.structuredContent).toMatchObject({ matched: !gone, conditionMet: true });
+      expect(context.run).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    { result: '{"matched":false,"done":true}', truncated: true },
+    { result: '{"matched":false,"done":true}', resultMeta: { structuralTruncated: true } },
+    { result: '{"matched":false,"done":true}', redacted: true },
+    { result: '{"matched":' },
+    { result: { matched: 'false' } },
+    { result: { matched: null, done: false } },
+    { result: { matched: false, done: false } },
+    {},
+  ])('never confirms disappearance from an unreadable observer receipt: %j', async (receipt) => {
+    const context = makeContext();
+    jest.mocked(context.run).mockResolvedValueOnce({ content: [], structuredContent: receipt });
+    const result = await dispatchWait(
+      parseCommand(['wait', '--text', 'Save', '--gone']),
+      context,
+      new AbortController().signal,
+    );
+    expect(result.isError).toBe(true);
+    expect(context.run).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses changed URL objects and distinguishes same-document hash routes', async () => {
+    const context = makeContext();
+    jest
+      .mocked(context.run)
+      .mockResolvedValueOnce({
+        content: [],
+        structuredContent: { result: 'https://shop.test/#cart' },
+      })
+      .mockResolvedValueOnce({
+        content: [],
+        structuredContent: { result: '{"url":"https://shop.test/#pay","changed":true}' },
+      });
+    const result = await dispatchWait(
+      parseCommand(['wait', '--url', '#pay']),
+      context,
+      new AbortController().signal,
+    );
+    expect(result.structuredContent).toMatchObject({
+      conditionMet: true,
+      actualUrl: 'https://shop.test/#pay',
+    });
+    expect(context.run).toHaveBeenCalledTimes(2);
+    expect(
+      matchesUrlExpectation('https://shop.test/#done', 'https://shop.test/#draft').matched,
+    ).toBe(false);
+    jest
+      .mocked(context.run)
+      .mockResolvedValueOnce({ content: [], structuredContent: { result: {} } });
+    expect(
+      (
+        await dispatchWait(
+          parseCommand(['wait', '--url', '/pay', '--gone']),
+          context,
+          new AbortController().signal,
+        )
+      ).isError,
+    ).toBe(true);
   });
 
   it('waits in-page for URL changes after initial mismatch and applies matchesUrlExpectation', async () => {

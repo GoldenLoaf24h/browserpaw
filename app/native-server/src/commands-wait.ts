@@ -1,5 +1,5 @@
 import type { CallToolResult, ParsedCommand } from 'chrome-mcp-shared';
-import { tryParseCallResult } from './browser-tasks';
+import { isRecord, tryParseCallResult } from './browser-task-results';
 import type { CommandContext } from './command-context';
 import { commandFailed } from './command-result';
 import { argumentCount, CommandError, integer } from './command-utils';
@@ -21,12 +21,29 @@ function buildTextObserverCode(expectedText: string, gone: boolean, chunkMs: num
     const expectAbsent = ${gone ? 'true' : 'false'};
     const readHasText = () => {
       const root = document.body || document.documentElement;
-      if (!root) return false;
-      const text = String(root.innerText || root.textContent || '');
-      return text.includes(needle);
+      if (!root) return null;
+      if (String(root.innerText ?? root.textContent ?? '').includes(needle)) return true;
+      const roots = [root];
+      let budget = 12000;
+      for (const scope of roots) {
+        const walk = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+        for (let host = walk.nextNode(); host; host = walk.nextNode()) {
+          if (--budget < 0) return null;
+          const shadow = host.shadowRoot;
+          if (!shadow) continue;
+          roots.push(shadow);
+          for (const child of shadow.childNodes) {
+            if (child.nodeType === Node.TEXT_NODE) {
+              if (child.textContent.includes(needle) && host.checkVisibility({visibilityProperty:true})) return true;
+            } else if (child.nodeType === Node.ELEMENT_NODE && child.checkVisibility({visibilityProperty:true}) &&
+                String(child.innerText ?? child.textContent ?? '').includes(needle)) return true;
+          }
+        }
+      }
+      return false;
     };
     const initialMatched = readHasText();
-    if (initialMatched !== expectAbsent) {
+    if (initialMatched !== null && initialMatched !== expectAbsent) {
       resolve({ matched: initialMatched, done: true });
       return;
     }
@@ -54,14 +71,14 @@ function buildTextObserverCode(expectedText: string, gone: boolean, chunkMs: num
     const evaluate = () => {
       if (settled) return;
       const matched = readHasText();
-      if (matched !== expectAbsent) finish(matched, true);
+      if (matched !== null && matched !== expectAbsent) finish(matched, true);
     };
     const scheduleCheck = () => {
       if (settled || pendingCheck) return;
       pendingCheck = setTimeout(() => {
         pendingCheck = 0;
         evaluate();
-      }, 16);
+      }, 48);
     };
     try {
       const targetNode = document.documentElement || document;
@@ -79,7 +96,7 @@ function buildTextObserverCode(expectedText: string, gone: boolean, chunkMs: num
     const fallbackTimer = setInterval(evaluate, 200);
     const chunkTimer = setTimeout(() => {
       const matched = readHasText();
-      finish(matched, matched !== expectAbsent);
+      finish(matched, matched !== null && matched !== expectAbsent);
     }, ${waitMs});
   });`;
 }
@@ -134,6 +151,36 @@ function isTransientNavigationFailure(result: CallToolResult, hasTask: boolean):
       : []),
   ];
   return TRANSIENT_NAV_CONTEXT_ERROR.test(textParts.join(' '));
+}
+
+function readWaitValue(result: CallToolResult): unknown {
+  const receipt = tryParseCallResult(result);
+  if (
+    !receipt ||
+    receipt.truncated === true ||
+    receipt.redacted === true ||
+    (isRecord(receipt.resultMeta) && receipt.resultMeta.structuralTruncated === true)
+  )
+    return;
+  const value = receipt.resultValue ?? receipt.result;
+  if (typeof value !== 'string' || !value.trimStart().startsWith('{')) return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function unreadableWaitResult(): CallToolResult {
+  return {
+    content: [
+      {
+        type: 'text',
+        text: 'Cannot verify the wait condition from an incomplete observation. Re-observe the tab.',
+      },
+    ],
+    isError: true,
+  };
 }
 
 function normalizePathname(pathname: string): string {
@@ -192,7 +239,8 @@ export function matchesUrlExpectation(expected: string, actualUrl: string): UrlE
     } catch {
       return { matched: false, mode: 'full-url' };
     }
-    if (actual.origin !== target.origin) return { matched: false, mode: 'full-url' };
+    if (actual.origin !== target.origin || (target.hash && target.hash !== actual.hash))
+      return { matched: false, mode: 'full-url' };
     if (!pathnameMatches(target.pathname, actual.pathname)) {
       return { matched: false, mode: 'full-url' };
     }
@@ -205,6 +253,7 @@ export function matchesUrlExpectation(expected: string, actualUrl: string): UrlE
 
   const queryOnly = expected.startsWith('?');
   const parsed = new URL(queryOnly ? `/${expected}` : expected, 'https://wait.invalid');
+  if (parsed.hash && parsed.hash !== actual.hash) return { matched: false, mode: 'path' };
   const expectedQuery = [...parsed.searchParams.keys()];
   const expectedPath = parsed.pathname;
   const hasGlob = expectedPath.includes('*') || expectedPath.includes('?');
@@ -270,6 +319,8 @@ export async function dispatchWait(
   }
   const expectedUrl = options.url === undefined ? undefined : String(options.url);
   const expectedText = options.text === undefined ? undefined : String(options.text);
+  if (expectedUrl?.trim() === '' || expectedText === '')
+    throw new CommandError('A nonempty wait condition is required.');
   const gone = Boolean(options.gone);
   const hasTask = Boolean(context.taskId);
   const deadlineAt = Date.now() + (timeoutMs ?? 10000);
@@ -304,14 +355,10 @@ export async function dispatchWait(
       }
       return result;
     }
-    const rawResult: unknown = tryParseCallResult(result)?.result;
+    const rawResult = readWaitValue(result);
     if (expectedUrl !== undefined) {
-      const urlValue: string =
-        rawResult &&
-        typeof rawResult === 'object' &&
-        typeof (rawResult as { url?: unknown }).url === 'string'
-          ? String((rawResult as { url: string }).url)
-          : String(rawResult ?? '');
+      const urlValue = isRecord(rawResult) ? rawResult.url : rawResult;
+      if (typeof urlValue !== 'string' || !URL.canParse(urlValue)) return unreadableWaitResult();
       lastSeenUrl = urlValue;
       const urlMatch = matchesUrlExpectation(expectedUrl, urlValue);
       if (urlMatch.matched !== gone) {
@@ -327,15 +374,17 @@ export async function dispatchWait(
         };
       }
     } else {
-      const structured =
-        rawResult &&
-        typeof rawResult === 'object' &&
-        typeof (rawResult as { matched?: unknown }).matched === 'boolean'
-          ? (rawResult as { matched: boolean; done?: boolean })
-          : null;
+      const structured = isRecord(rawResult);
       const matched = structured
-        ? structured.matched
-        : String(rawResult ?? '').includes(expectedText ?? '');
+        ? rawResult.matched
+        : typeof rawResult === 'string'
+          ? rawResult.includes(expectedText ?? '')
+          : undefined;
+      if (
+        typeof matched !== 'boolean' ||
+        (structured && rawResult.done === false && matched !== gone)
+      )
+        return unreadableWaitResult();
       if (matched !== gone) {
         return {
           content: [],

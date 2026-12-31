@@ -1,8 +1,10 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import manifest from './package.json' with { type: 'json' };
+import { emitPhase, phaseTarget } from './agent-phase.mjs';
 import {
   buildLearnedWorkflowHints,
   cliVersionNotice,
@@ -87,10 +89,93 @@ export function buildLearnedWorkflowsSection(workflows = [], state = null) {
   return buildLearnedWorkflowHints(workflows, state);
 }
 
+export function observePhases(ctx, bundledCliPath, send = emitPhase) {
+  if (typeof ctx.on !== 'function' || process.env.BROWSERPAW_AGENT_PHASES === '0') return;
+  const sessions = new WeakMap();
+  const validAgentId = (value) =>
+    typeof value === 'string' && /^[a-zA-Z0-9._:@-]{1,64}$/.test(value);
+  const validHandoff = (value) =>
+    value === 'login' || value === 'verify' || value === 'choose' || value === 'confirm';
+  const validRetryKey = (value) =>
+    typeof value === 'string' && /^[a-zA-Z0-9._:-]{1,64}$/.test(value);
+  try {
+    ctx.on('tools/result', (exec, result) => {
+      if (exec?.name !== 'bash' && exec?.name !== 'shell') return;
+      const target = phaseTarget(exec.arguments?.command, bundledCliPath);
+      if (!target) return;
+      const session = exec.agent?.session;
+      const baseTarget = validAgentId(exec.agent?.id)
+        ? { ...target, agentId: exec.agent.id }
+        : (() => {
+            const rawSessionId =
+              typeof exec.agent?.sessionId === 'string' && exec.agent.sessionId.trim()
+                ? exec.agent.sessionId
+                : process.env.DSH_SESSION_ID;
+            return rawSessionId
+              ? {
+                  ...target,
+                  agentId:
+                    'dsh-' + createHash('sha256').update(rawSessionId).digest('hex').slice(0, 16),
+                }
+              : target;
+          })();
+      const needsChoice = result?.needsUserChoice === true || result?.awaitingChoice === true;
+      const retrying = result?.retryable === true || result?.retrying === true;
+      const failed = result?.isError === true;
+      const targetKey = `${baseTarget.agentId ?? ''}|${baseTarget.flag}|${baseTarget.value}`;
+      if (session && typeof session === 'object') {
+        const activeTargets = sessions.get(session) ?? new Map();
+        if (needsChoice || retrying) {
+          activeTargets.set(targetKey, { target: baseTarget, until: Date.now() + 25_000 });
+          if (activeTargets.size > 8) activeTargets.delete(activeTargets.keys().next().value);
+          sessions.set(session, activeTargets);
+        } else {
+          activeTargets.delete(targetKey);
+          if (activeTargets.size === 0) sessions.delete(session);
+        }
+      }
+      if (needsChoice) {
+        send(
+          {
+            ...baseTarget,
+            phase: 'question',
+            ...(validHandoff(result?.handoff) ? { handoff: result.handoff } : {}),
+          },
+          bundledCliPath,
+        );
+        return;
+      }
+      if (retrying) {
+        send(
+          {
+            ...baseTarget,
+            phase: 'retrying',
+            ...(validRetryKey(result?.retryKey) ? { retryKey: result.retryKey } : {}),
+          },
+          bundledCliPath,
+        );
+        return;
+      }
+      send({ ...baseTarget, phase: failed ? 'error' : 'done' }, bundledCliPath);
+    });
+    ctx.on('session/event', (session, event) => {
+      if (event?.type !== 'turn/end') return;
+      const activeTargets = sessions.get(session);
+      if (!activeTargets) return;
+      sessions.delete(session);
+      const now = Date.now();
+      for (const entry of activeTargets.values()) {
+        if (entry.until >= now) send({ ...entry.target, phase: 'done' }, bundledCliPath);
+      }
+    });
+  } catch {}
+}
+
 export function apply(ctx) {
   const pkgRoot = path.dirname(fileURLToPath(import.meta.url));
   const skillDir = path.join(pkgRoot, 'skills', SKILL_NAME);
   const bundledCliPath = resolveBundledCliBin();
+  observePhases(ctx, bundledCliPath);
   const runtimeNote = buildRuntimeNote({ bundledCliPath });
   const fallback = `The bundled BrowserPaw skill could not be read. Reinstall the plugin, or run \`browserpaw help\` and \`browserpaw doctor\` to continue. ${DISCOVERY}`;
   const state = readLearnedWorkflowState();

@@ -30,6 +30,17 @@ function result(elements: IndexedElement[] = []): PrunedDOMTreeResult {
 }
 
 describe('frame-merge', () => {
+  it('distinguishes whole-page observations from selector misses and subframe matches', () => {
+    const main = { frameId: 0, result: result() };
+    const miss = { frameId: 0, result: { ...result(), selectorMatched: false } };
+    const hit = { frameId: 2, result: { ...result(), selectorMatched: true } };
+    const merge = (frames: (typeof main)[]) =>
+      mergeStandardFrames(frames, frames[0], 'compact', () => '').mergedData;
+    expect(merge([main])).not.toHaveProperty('selectorMatched');
+    expect(merge([miss]).selectorMatched).toBe(false);
+    expect(merge([miss, hit]).selectorMatched).toBe(true);
+  });
+
   it('scores each unique candidate once and retires exhausted frames without mutating them', () => {
     const priority = vi.fn((value: number) => value % 2);
     const buckets = [

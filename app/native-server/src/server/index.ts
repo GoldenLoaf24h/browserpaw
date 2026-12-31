@@ -5,6 +5,8 @@ import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   commandLockKeys,
+  isAgentPhase,
+  resolveSwarmCursorColor,
   CLI_HOST_PROTOCOL_RANGE,
   HOST_CLI_CAPABILITIES,
   NATIVE_CAPABILITIES,
@@ -14,20 +16,49 @@ import {
   summarizeNegotiation,
   CURRENT_VERSION,
   TOOL_NAMES,
+  type AgentCursorRole,
+  type AgentHandoffReason,
+  type AgentPhase,
+  type AgentPhasePayload,
   type ParsedCommand,
+  type GatewayClientView,
+  type GatewayPermissionScope,
   type ManagementRequestPayload,
   type SearchCoreRequest,
 } from 'chrome-mcp-shared';
 import type { NativeMessagingHost } from '../native-messaging-host';
 import { parseSourceOptions } from '../search-core/request-options';
+import { browserPawHome } from '../learned-recipes';
+import {
+  canvasResultCount,
+  profileHome,
+  recordCanvasResult,
+  type CanvasRequest,
+} from '../canvas-state';
+import { listLearningSuggestions, summarizeLearningSuggestion } from '../activity-learning';
+import {
+  authenticateGatewayClient,
+  authorizeGatewayClientById,
+  isGatewayDomainAllowed,
+  sameGatewayGrant,
+  isGatewayWorkflowAllowed,
+} from '../gateway-clients';
+import { visibleWorkflowState, workflowExecutionContext } from '../workflow-store';
+import { continueWorkflow, dispatchWorkflow } from '../commands-workflow';
 import {
   batchCommands,
   CommandError,
   dispatchCommand,
   resolveBatchInput,
 } from '../command-dispatch';
-import { commandTabReservation, getActiveTabReservationCount } from '../command-tab-reservation';
+import {
+  commandDisplayAgent,
+  commandTabReservation,
+  getActiveTabReservationCount,
+} from '../command-tab-reservation';
 import { captureCliLearning } from '../learning-cli-capture';
+import { createCommandContext, taskPrefix } from '../command-context';
+import { getLearningTaskPage } from '../browser-dispatch';
 import { tryParseCallResult } from '../browser-tasks';
 import { readTaskLedger, releaseTaskLedgerWriter, taskLedgerFile } from '../browser-task-ledger';
 import fileHandler from '../file-handler';
@@ -54,6 +85,16 @@ import {
 } from '../search-core';
 import { renderLocalManagementPage } from './local-management';
 import { DEFAULT_LOCAL_ONLY_TRANSPORT, type RemoteAccessTransportHook } from './remote-transport';
+import {
+  checkGatewayClientTargetConstraints,
+  checkGatewayPluginDomainAccess,
+  classifyGatewayCommand,
+  extractBearerToken,
+  extractInlineSiteHosts,
+  gatewayRequestPolicy,
+  handleMcpJsonRpc,
+} from './gateway-auth';
+import { GatewayDenied } from '../gateway-policy';
 
 export { getBridgeToken, isValidBridgeToken } from './token';
 export {
@@ -85,6 +126,7 @@ const ORIGIN_AWARE_API_PATHS = new Set([
   '/v1/management',
   '/v1/status',
   '/v1/capabilities',
+  '/mcp',
 ]);
 
 function allowedLoopbackOriginsFor(port: number): string[] {
@@ -244,6 +286,12 @@ type RequestStage = 'dispatching' | 'cancelling' | 'completed' | 'failed' | 'can
 type ServerLifecycle = 'stopped' | 'starting' | 'running' | 'stopping';
 
 interface RequestState {
+  profileScope?: string;
+  taskId?: string;
+  workflowId?: string;
+  workflowRunId?: string;
+  gatewayClientId?: string;
+  resultCount?: number;
   controller: AbortController;
   command: string;
   startedAt: number;
@@ -356,7 +404,8 @@ export class Server {
       // A body-read timeout destroys the request/socket; never write a
       // response to an already-destroyed or completed reply.
       if (reply.destroyed || reply.writableEnded) return;
-      if (error instanceof CommandLockError)
+      if (error instanceof GatewayDenied) send(reply, 403, { code: error.code, message });
+      else if (error instanceof CommandLockError)
         send(reply, error.status, { code: error.code, message });
       else if (error instanceof CommandError) send(reply, 400, { code: error.code, message });
       else if (code === 'protocol_incompatible' || code === 'protocol_invalid')
@@ -380,6 +429,734 @@ export class Server {
   get port() {
     const address = this.server.address();
     return address && typeof address !== 'string' ? address.port : undefined;
+  }
+
+  public getActiveRequestSummaries(): CanvasRequest[] {
+    return Array.from(this.requests.entries(), ([requestId, state]) => ({
+      requestId,
+      command: state.command,
+      startedAt: state.startedAt,
+      profileScope: state.profileScope,
+      taskId: state.taskId,
+      ...(state.workflowId ? { workflowId: state.workflowId } : {}),
+      ...(state.workflowRunId ? { workflowRunId: state.workflowRunId } : {}),
+    }));
+  }
+
+  public abortGatewayClientRequests(clientId?: string): number {
+    let aborted = 0;
+    for (const state of this.requests.values()) {
+      if (!state.gatewayClientId || (clientId && state.gatewayClientId !== clientId)) continue;
+      if (state.stage !== 'cancelled') {
+        state.stage = 'cancelled';
+        state.stageStartedAt = Date.now();
+        state.stages.push({ stage: 'cancelled', at: state.stageStartedAt });
+      }
+      state.controller.abort();
+      aborted += 1;
+    }
+    return aborted;
+  }
+
+  private finishRequest(requestId: string, state: RequestState): void {
+    this.requests.delete(requestId);
+    if (!state.profileScope || state.stage === 'dispatching') return;
+    const outcome =
+      state.controller.signal.aborted || state.stage === 'cancelling' ? 'cancelled' : state.stage;
+    try {
+      recordCanvasResult(
+        browserPawHome(),
+        {
+          requestId,
+          command: state.command,
+          startedAt: state.startedAt,
+          profileScope: state.profileScope,
+          taskId: state.taskId,
+          ...(state.workflowId ? { workflowId: state.workflowId } : {}),
+          ...(state.workflowRunId ? { workflowRunId: state.workflowRunId } : {}),
+          resultCount: state.resultCount,
+        },
+        outcome,
+      );
+    } catch {
+      return;
+    }
+  }
+
+  private filterGatewaySearchResponse<
+    T extends { results?: Array<{ url?: string }>; citations?: Array<{ url?: string }> },
+  >(result: T, allowedDomains?: string[]): T {
+    if (!allowedDomains?.length) return result;
+    const allowUrl = (raw?: string) => {
+      if (!raw) return false;
+      try {
+        return isGatewayDomainAllowed(new URL(raw).hostname, allowedDomains);
+      } catch {
+        return false;
+      }
+    };
+    return {
+      ...result,
+      ...(Array.isArray(result.results)
+        ? { results: result.results.filter((item) => allowUrl(item.url)) }
+        : {}),
+      ...(Array.isArray(result.citations)
+        ? { citations: result.citations.filter((item) => allowUrl(item.url)) }
+        : {}),
+    };
+  }
+
+  private filterGatewayCommandResult<
+    T extends {
+      content: Array<{ type: string; text?: string }>;
+      structuredContent?: Record<string, unknown>;
+      isError?: boolean;
+    },
+  >(commandName: string, result: T, client: GatewayClientView): T {
+    if (!client.allowedDomains?.length || !result.structuredContent) return result;
+    if (commandName === 'websearch') {
+      const filtered = this.filterGatewaySearchResponse(
+        result.structuredContent as {
+          results?: Array<{ url?: string }>;
+          citations?: Array<{ url?: string }>;
+        },
+        client.allowedDomains,
+      );
+      return {
+        ...result,
+        structuredContent: filtered,
+        content: [{ type: 'text', text: JSON.stringify(filtered, null, 2) }],
+      };
+    }
+    if (commandName === 'tabs' || commandName === 'tab list' || commandName === 'window list') {
+      const allowUrl = (raw: unknown) => {
+        if (typeof raw !== 'string') return false;
+        try {
+          return isGatewayDomainAllowed(new URL(raw).hostname, client.allowedDomains);
+        } catch {
+          return false;
+        }
+      };
+      const sc = result.structuredContent;
+      const next: Record<string, unknown> = { ...sc };
+      if (Array.isArray(sc.tabs)) {
+        next.tabs = sc.tabs.filter(
+          (tab) => tab && typeof tab === 'object' && allowUrl((tab as { url?: unknown }).url),
+        );
+      }
+      if (Array.isArray(sc.windows)) {
+        next.windows = sc.windows.map((win) => {
+          if (!win || typeof win !== 'object') return win;
+          const w = win as { tabs?: unknown[] };
+          return Array.isArray(w.tabs)
+            ? {
+                ...w,
+                tabs: w.tabs.filter(
+                  (tab) =>
+                    tab && typeof tab === 'object' && allowUrl((tab as { url?: unknown }).url),
+                ),
+              }
+            : win;
+        });
+      }
+      return {
+        ...result,
+        structuredContent: next,
+        content: [{ type: 'text', text: JSON.stringify(next, null, 2) }],
+      };
+    }
+    return result;
+  }
+
+  private gatewayUrlVisible(client: GatewayClientView, raw: string) {
+    if (!client.allowedDomains?.length) return true;
+    try {
+      return isGatewayDomainAllowed(new URL(raw).hostname, client.allowedDomains);
+    } catch {
+      return false;
+    }
+  }
+
+  private gatewayContext(client: GatewayClientView) {
+    const currentProfile = () => this.host?.getCanvasIdentity?.()?.profileScope;
+    return {
+      client,
+      homeDir: browserPawHome(),
+      profileScope: currentProfile(),
+      currentProfile,
+      allowPlugins: client.scopes.includes('plugins'),
+      allowBrowserEscalation:
+        client.scopes.includes('interact') && client.scopes.includes('plugins'),
+    };
+  }
+
+  private authorizeResearch(
+    client: GatewayClientView,
+    search?: SearchCoreRequest,
+    fetch?: WebfetchCapabilityRequest,
+  ) {
+    const policy = this.gatewayContext(client);
+    const scopes: GatewayPermissionScope[] = search ? ['search'] : ['webfetch'];
+    const sites: string[] = [];
+    const urls: string[] = [];
+    if (search) {
+      if ((search.fetchCount ?? 0) > 0) scopes.push('webfetch');
+      if (search.sourcePolicy === 'plugin_only') scopes.push('plugins');
+      if (search.site) sites.push(search.site);
+      sites.push(...extractInlineSiteHosts(search.query));
+      if (!policy.allowPlugins) search.pluginCandidatePolicy = 'disabled';
+      if (!policy.allowBrowserEscalation) search.browserEscalationPolicy = 'never';
+      if (client.allowedDomains?.length === 1 && !sites.length)
+        search.site = client.allowedDomains[0];
+    }
+    if (fetch) {
+      const target = fetch.url ?? fetch.input ?? '';
+      const wantsPlugin = Boolean(
+        fetch.pluginId || fetch.pluginInputs || fetch.sourcePolicy === 'plugin_only',
+      );
+      if (wantsPlugin) scopes.push('plugins');
+      if (!wantsPlugin && !/^https?:\/\//i.test(target)) scopes.push('search');
+      if (fetch.site) sites.push(fetch.site);
+      for (const candidate of [fetch.url, fetch.input]) {
+        if (!candidate) continue;
+        if (/^https?:\/\//i.test(candidate)) urls.push(candidate);
+        else sites.push(...extractInlineSiteHosts(candidate));
+      }
+      if (!policy.allowPlugins) fetch.allowPlugin = false;
+      if (!policy.allowBrowserEscalation) fetch.browserEscalationPolicy = 'never';
+    }
+    const check = checkGatewayClientTargetConstraints(client, {
+      requiredScopes: scopes,
+      urls,
+      sites,
+      profileScope: policy.profileScope,
+    });
+    if (!check.ok) throw new GatewayDenied(check.message);
+    if (fetch?.pluginId) {
+      const match = checkGatewayPluginDomainAccess(client, policy.homeDir, fetch.pluginId);
+      if (!match.ok) throw new GatewayDenied(match.message);
+    }
+    return scopes;
+  }
+
+  private async runResearch(
+    request: IncomingMessage,
+    reply: ServerResponse,
+    command: 'websearch' | 'webfetch',
+    body: Record<string, unknown>,
+    gatewayClient?: GatewayClientView,
+  ) {
+    if (this.draining || this.restarting)
+      return send(reply, 503, { code: this.draining ? 'draining' : 'restarting' });
+    const search = command === 'websearch' ? parseSearchRequestBody(body) : undefined;
+    const fetch = command === 'webfetch' ? parseWebfetchRequestBody(body) : undefined;
+    if (gatewayClient) this.authorizeResearch(gatewayClient, search, fetch);
+    const requestId = randomUUID();
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const workflowLink = workflowExecutionContext.getStore();
+    const state: RequestState = {
+      controller,
+      command,
+      startedAt,
+      stage: 'dispatching',
+      stageStartedAt: startedAt,
+      stages: [{ stage: 'dispatching', at: startedAt }],
+      profileScope: this.host?.getCanvasIdentity?.()?.profileScope,
+      ...(workflowLink
+        ? {
+            workflowId: workflowLink.workflowId,
+            ...(workflowLink.workflowRunId ? { workflowRunId: workflowLink.workflowRunId } : {}),
+          }
+        : {}),
+      ...(gatewayClient ? { gatewayClientId: gatewayClient.id } : {}),
+    };
+    const abort = () => {
+      if (!reply.writableEnded) controller.abort();
+    };
+    this.requests.set(requestId, state);
+    request.once('aborted', abort);
+    reply.once('close', abort);
+    try {
+      const execute = async () =>
+        search
+          ? runSearchCore(search, controller.signal)
+          : runWebfetchCapability(fetch!, controller.signal);
+      const result = gatewayClient
+        ? await gatewayRequestPolicy.run(this.gatewayContext(gatewayClient), execute)
+        : await execute();
+      if (gatewayClient) {
+        const recheck = authorizeGatewayClientById(browserPawHome(), gatewayClient.id);
+        if (!recheck.ok) {
+          state.stage = 'cancelled';
+          return send(reply, recheck.code === 'forbidden' ? 403 : 401, {
+            code: recheck.code,
+            message: 'Gateway client authorization changed while the request was running.',
+          });
+        }
+        if (
+          !sameGatewayGrant(gatewayClient, recheck.client) ||
+          controller.signal.aborted ||
+          state.profileScope !== this.host?.getCanvasIdentity?.()?.profileScope
+        ) {
+          state.stage = 'cancelled';
+          return send(reply, 403, {
+            code: 'forbidden',
+            message: 'Client permissions changed while running.',
+          });
+        }
+        if (command === 'webfetch' && recheck.client.allowedDomains?.length) {
+          const finalUrl = (result as { finalUrl?: string }).finalUrl;
+          if (finalUrl) {
+            const finalCheck = checkGatewayClientTargetConstraints(recheck.client, {
+              urls: [finalUrl],
+              profileScope: state.profileScope,
+            });
+            if (!finalCheck.ok) {
+              state.stage = 'cancelled';
+              return send(reply, 403, { code: finalCheck.code, message: finalCheck.message });
+            }
+          }
+        }
+        state.stage = result.ok ? 'completed' : 'failed';
+        const filtered = this.filterGatewaySearchResponse(
+          result as { results?: Array<{ url?: string }>; citations?: Array<{ url?: string }> },
+          recheck.client.allowedDomains,
+        );
+        state.resultCount = canvasResultCount(command, filtered);
+        return send(reply, 200, filtered);
+      }
+      state.stage = result.ok ? 'completed' : 'failed';
+      state.resultCount = canvasResultCount(command, result);
+      return send(reply, 200, result);
+    } catch (error) {
+      if (gatewayClient && controller.signal.aborted) {
+        state.stage = 'cancelled';
+        return send(reply, 403, { code: 'forbidden', message: 'Client request was cancelled.' });
+      }
+      state.stage = 'failed';
+      throw error;
+    } finally {
+      request.removeListener('aborted', abort);
+      reply.removeListener('close', abort);
+      this.finishRequest(requestId, state);
+    }
+  }
+
+  private async verifyGatewayCommands(
+    client: GatewayClientView,
+    commands: ParsedCommand[],
+    signal: AbortSignal,
+  ): Promise<{
+    ok: true;
+    requiredScopes: GatewayPermissionScope[];
+    allowPlugins: boolean;
+    allowBrowserEscalation: boolean;
+  }> {
+    const homeDir = browserPawHome();
+    const profileScope = this.host?.getCanvasIdentity?.()?.profileScope;
+    const scopeSet = new Set<GatewayPermissionScope>();
+    let needsTabUrls = false;
+    let checksActiveIfMissing = false;
+    const tabIds = new Set<number>();
+    let allowPlugins = client.scopes.includes('plugins');
+
+    for (const command of commands) {
+      const cls = classifyGatewayCommand(command);
+      if (!cls.ok) throw new CommandLockError(403, cls.code, cls.message);
+      if (client.allowedTaskIds?.length) {
+        const task = command.options.task;
+        if (
+          (task !== undefined &&
+            (typeof task !== 'string' || !client.allowedTaskIds.includes(task))) ||
+          (!task && !['websearch', 'webfetch'].includes(command.name)) ||
+          (command.name.startsWith('task ') && task === undefined)
+        ) {
+          throw new CommandLockError(403, 'forbidden', 'Select an authorized task with --task.');
+        }
+      }
+      if (
+        client.allowedDomains?.length &&
+        /^(?:history |bookmark |window |group |context$|context learn |task list|recipe list|recipe find|eval$|javascript$|nav$|tab move|task borrow|task release)/.test(
+          command.name,
+        )
+      ) {
+        throw new CommandLockError(
+          403,
+          'forbidden',
+          'Use a command with a verifiable site target.',
+        );
+      }
+      if (command.name === 'webfetch' && cls.disallowsPluginPivot) {
+        allowPlugins = false;
+      }
+      const check = checkGatewayClientTargetConstraints(client, {
+        requiredScopes: cls.requiredScopes,
+        urls: cls.urls,
+        sites: cls.sites,
+        profileScope,
+      });
+      if (!check.ok) throw new CommandLockError(403, check.code, check.message);
+      if (cls.pluginId) {
+        const pluginCheck = checkGatewayPluginDomainAccess(
+          client,
+          homeDir,
+          cls.pluginId,
+          command.name.startsWith('recipe ') ? (command.options.kind ?? null) : 'skill',
+          command.name !== 'recipe show',
+        );
+        if (!pluginCheck.ok) throw new CommandLockError(403, pluginCheck.code, pluginCheck.message);
+      }
+      for (const scope of cls.requiredScopes) scopeSet.add(scope);
+      if (cls.requiresTabUrlCheck) {
+        needsTabUrls = true;
+        for (const id of cls.tabIds) tabIds.add(id);
+      }
+      if (cls.checksActiveTabIfMissing) checksActiveIfMissing = true;
+    }
+
+    if (client.allowedDomains?.length && (needsTabUrls || checksActiveIfMissing)) {
+      const inventory = await this.extensionCommandData('get_windows_and_tabs', {}, signal);
+      const windows = Array.isArray(inventory.windows) ? inventory.windows : [];
+      const allTabs: Array<{ tabId?: number; url?: string; active?: boolean }> = [];
+      for (const win of windows) {
+        if (win && typeof win === 'object' && Array.isArray((win as { tabs?: unknown }).tabs)) {
+          allTabs.push(
+            ...(win as { tabs: Array<{ tabId?: number; url?: string; active?: boolean }> }).tabs,
+          );
+        }
+      }
+      const targetTabs =
+        tabIds.size > 0
+          ? allTabs.filter((tab) => typeof tab.tabId === 'number' && tabIds.has(tab.tabId))
+          : allTabs.filter((tab) => tab.active === true);
+      if (targetTabs.length === 0 || (tabIds.size && targetTabs.length !== tabIds.size)) {
+        throw new CommandLockError(
+          403,
+          'forbidden',
+          'Target tab could not be resolved against allowed domains.',
+        );
+      }
+      for (const tab of targetTabs) {
+        const tabCheck = checkGatewayClientTargetConstraints(client, {
+          urls: typeof tab.url === 'string' ? [tab.url] : ['invalid://missing'],
+          profileScope,
+        });
+        if (!tabCheck.ok) throw new CommandLockError(403, tabCheck.code, tabCheck.message);
+      }
+    }
+
+    return {
+      ok: true,
+      requiredScopes: [...scopeSet],
+      allowPlugins: allowPlugins && client.scopes.includes('plugins'),
+      allowBrowserEscalation:
+        client.scopes.includes('interact') && client.scopes.includes('plugins'),
+    };
+  }
+
+  private async handleGatewayMcp(
+    request: IncomingMessage,
+    reply: ServerResponse,
+    gatewayClient: GatewayClientView,
+  ) {
+    if (request.method !== 'POST') {
+      return send(reply, 405, {
+        code: 'method_not_allowed',
+        message: 'MCP endpoint accepts POST.',
+      });
+    }
+    if (!gatewayClient.mcpEnabled || !gatewayClient.scopes.includes('mcp')) {
+      return send(reply, 403, {
+        code: 'forbidden',
+        message: 'MCP access is disabled for this client.',
+      });
+    }
+    const body = await readJsonBody(request);
+    const requestId = randomUUID();
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const state: RequestState = {
+      controller,
+      command: 'mcp',
+      startedAt,
+      stage: 'dispatching',
+      stageStartedAt: startedAt,
+      stages: [{ stage: 'dispatching', at: startedAt }],
+      profileScope: this.host?.getCanvasIdentity?.()?.profileScope,
+      gatewayClientId: gatewayClient.id,
+    };
+    const abort = () => {
+      if (!reply.writableEnded) controller.abort();
+    };
+    this.requests.set(requestId, state);
+    request.once('aborted', abort);
+    reply.once('close', abort);
+    const homeDir = browserPawHome();
+    try {
+      const rpcResult = await gatewayRequestPolicy.run(this.gatewayContext(gatewayClient), () =>
+        handleMcpJsonRpc(body, {
+          homeDir,
+          client: gatewayClient,
+          signal: controller.signal,
+          executeTool: async (liveClient, toolName, args, signal) => {
+            const profileScope = this.host?.getCanvasIdentity?.()?.profileScope;
+            if (toolName === 'browserpaw_websearch' || toolName === 'browserpaw_webfetch') {
+              const requiredScopes: GatewayPermissionScope[] = [];
+              try {
+                const search =
+                  toolName === 'browserpaw_websearch' ? parseSearchRequestBody(args) : undefined;
+                const fetch = search ? undefined : parseWebfetchRequestBody(args);
+                requiredScopes.push(...this.authorizeResearch(liveClient, search, fetch));
+                const raw = search
+                  ? await runSearchCore(search, signal)
+                  : await runWebfetchCapability(fetch!, signal);
+                if ('finalUrl' in raw && raw.finalUrl && /^https?:\/\//i.test(raw.finalUrl)) {
+                  const finalCheck = checkGatewayClientTargetConstraints(liveClient, {
+                    profileScope,
+                    urls: [raw.finalUrl],
+                  });
+                  if (!finalCheck.ok)
+                    return { ok: false, status: 403, payload: finalCheck, requiredScopes };
+                }
+                const data = this.filterGatewaySearchResponse(raw, liveClient.allowedDomains);
+                return { ok: raw.ok, status: 200, payload: data, requiredScopes };
+              } catch (error) {
+                if (error instanceof GatewayDenied || signal.aborted)
+                  return {
+                    ok: false,
+                    status: 403,
+                    payload: {
+                      code: 'forbidden',
+                      message: error instanceof Error ? error.message : 'Cancelled.',
+                    },
+                    requiredScopes,
+                  };
+                if (!(error instanceof CommandError)) throw error;
+                return {
+                  ok: false,
+                  status: 400,
+                  rpcErrorCode: -32602,
+                  payload: { code: 'invalid_params', message: error.message },
+                  requiredScopes,
+                };
+              }
+            }
+            if (toolName === 'browserpaw_route') {
+              const requiredScopes: GatewayPermissionScope[] = ['plugins'];
+              const url = typeof args.url === 'string' ? args.url.trim() : '';
+              const check = checkGatewayClientTargetConstraints(liveClient, {
+                requiredScopes,
+                urls: [url],
+                profileScope,
+              });
+              if (!check.ok) return { ok: false, status: 403, payload: check, requiredScopes };
+              return {
+                ok: true,
+                status: 200,
+                payload: { route: resolveUnifiedPluginRoute(url, []) },
+                requiredScopes,
+              };
+            }
+            if (toolName === 'browserpaw_plugin_run') {
+              const requiredScopes: GatewayPermissionScope[] = ['plugins'];
+              const pluginId = typeof args.pluginId === 'string' ? args.pluginId.trim() : '';
+              const url = typeof args.url === 'string' ? args.url.trim() : '';
+              const check = checkGatewayClientTargetConstraints(liveClient, {
+                requiredScopes,
+                urls: url ? [url] : [],
+                profileScope,
+              });
+              if (!check.ok) return { ok: false, status: 403, payload: check, requiredScopes };
+              const pluginCheck = checkGatewayPluginDomainAccess(liveClient, homeDir, pluginId);
+              if (!pluginCheck.ok)
+                return { ok: false, status: 403, payload: pluginCheck, requiredScopes };
+              const inputs =
+                args.inputs && typeof args.inputs === 'object' && !Array.isArray(args.inputs)
+                  ? (args.inputs as Record<string, unknown>)
+                  : undefined;
+              const raw = await runWebfetchCapability(
+                {
+                  pluginId,
+                  ...(url ? { url } : {}),
+                  ...(inputs ? { pluginInputs: inputs } : {}),
+                  browserEscalationPolicy: liveClient.scopes.includes('interact')
+                    ? 'auto'
+                    : 'never',
+                },
+                signal,
+              );
+              if (liveClient.allowedDomains?.length && raw.finalUrl) {
+                const finalCheck = checkGatewayClientTargetConstraints(liveClient, {
+                  urls: [raw.finalUrl],
+                  profileScope,
+                });
+                if (!finalCheck.ok)
+                  return { ok: false, status: 403, payload: finalCheck, requiredScopes };
+              }
+              return { ok: raw.ok, status: 200, payload: raw, requiredScopes };
+            }
+            if (toolName === 'browserpaw_workflow_list') {
+              const requiredScopes: GatewayPermissionScope[] = ['workflows'];
+              if (!profileScope) {
+                return {
+                  ok: false,
+                  status: 409,
+                  payload: { code: 'profile_required', message: 'Reconnect the browser profile.' },
+                  requiredScopes,
+                };
+              }
+              const list = visibleWorkflowState(profileHome(homeDir, profileScope), (url) =>
+                this.gatewayUrlVisible(liveClient, url),
+              );
+              const filtered = liveClient.allowedWorkflowIds?.length
+                ? list.workflows.filter((item) =>
+                    isGatewayWorkflowAllowed(item.id, liveClient.allowedWorkflowIds),
+                  )
+                : list.workflows;
+              return { ok: true, status: 200, payload: { workflows: filtered }, requiredScopes };
+            }
+            if (toolName === 'browserpaw_workflow_resume') {
+              const requiredScopes: GatewayPermissionScope[] = ['workflows'];
+              const id = typeof args.id === 'string' ? args.id.trim() : '';
+              if (!profileScope) {
+                return {
+                  ok: false,
+                  status: 409,
+                  payload: { code: 'profile_required', message: 'Reconnect the browser profile.' },
+                  requiredScopes,
+                };
+              }
+              const check = checkGatewayClientTargetConstraints(liveClient, {
+                requiredScopes,
+                profileScope,
+                workflowId: id,
+              });
+              if (!check.ok) return { ok: false, status: 403, payload: check, requiredScopes };
+              try {
+                const dir = profileHome(homeDir, profileScope);
+                if (
+                  !visibleWorkflowState(dir, (url) =>
+                    this.gatewayUrlVisible(liveClient, url),
+                  ).workflows.some((item) => item.id === id)
+                )
+                  throw new Error('No authorized workflow found.');
+                const canRead = (url: string) => this.gatewayUrlVisible(liveClient, url);
+                await continueWorkflow(
+                  {
+                    dir,
+                    signal,
+                    homeDir,
+                    dispatch: dispatchCommand,
+                    current: () => profileScope === this.host?.getCanvasIdentity?.()?.profileScope,
+                    canRead,
+                  },
+                  id,
+                );
+                const workflows = visibleWorkflowState(dir, canRead).workflows.filter(
+                  (item) => item.id === id,
+                );
+                return { ok: true, status: 200, payload: { workflows }, requiredScopes };
+              } catch (error) {
+                if (error instanceof GatewayDenied)
+                  return {
+                    ok: false,
+                    status: 403,
+                    payload: { code: 'forbidden', message: error.message },
+                    requiredScopes,
+                  };
+                return {
+                  ok: false,
+                  status: 404,
+                  payload: {
+                    code: 'workflow_not_found',
+                    message: error instanceof Error ? error.message : String(error),
+                  },
+                  requiredScopes,
+                };
+              }
+            }
+            if (toolName === 'browserpaw_learning_suggest') {
+              const requiredScopes: GatewayPermissionScope[] = ['learning'];
+              const suggestions = listLearningSuggestions(homeDir)
+                .filter((item) => isGatewayDomainAllowed(item.host, liveClient.allowedDomains))
+                .map((item) => summarizeLearningSuggestion(item));
+              return { ok: true, status: 200, payload: { suggestions }, requiredScopes };
+            }
+            const cliArgv: string[] =
+              toolName === 'browserpaw_tabs'
+                ? ['tabs']
+                : toolName === 'browserpaw_read_page'
+                  ? ['observe', '--tab', String(args.tabId ?? '')]
+                  : toolName === 'browserpaw_open'
+                    ? ['open', String(args.url ?? '')]
+                    : toolName === 'browserpaw_click'
+                      ? ['click', String(args.target ?? ''), '--tab', String(args.tabId ?? '')]
+                      : [];
+            if (!cliArgv.length) {
+              return {
+                ok: false,
+                status: 403,
+                payload: { code: 'forbidden', message: `Unsupported MCP tool "${toolName}".` },
+                requiredScopes: [],
+              };
+            }
+            const parsedCmd = parseCommand(cliArgv);
+            let policy;
+            try {
+              policy = await this.verifyGatewayCommands(liveClient, [parsedCmd], signal);
+            } catch (error) {
+              if (error instanceof CommandLockError) {
+                return {
+                  ok: false,
+                  status: error.status,
+                  payload: { code: error.code, message: error.message },
+                  requiredScopes: [],
+                };
+              }
+              throw error;
+            }
+            const raw = await gatewayRequestPolicy.run(
+              {
+                ...this.gatewayContext(liveClient),
+                allowPlugins: policy.allowPlugins,
+                allowBrowserEscalation: policy.allowBrowserEscalation,
+              },
+              () => dispatchCommand(parsedCmd, signal),
+            );
+            const filteredRaw = this.filterGatewayCommandResult(parsedCmd.name, raw, liveClient);
+            const presented = applyHostResultPresentation(filteredRaw, parsedCmd);
+            return {
+              ok: !presented.isError,
+              status: 200,
+              payload: presented,
+              requiredScopes: policy.requiredScopes,
+            };
+          },
+        }),
+      );
+      if (
+        state.profileScope !== this.host?.getCanvasIdentity?.()?.profileScope ||
+        controller.signal.aborted
+      )
+        return send(reply, 403, { code: 'forbidden', message: 'Gateway call was cancelled.' });
+      state.stage = rpcResult.status < 400 ? 'completed' : 'failed';
+      if (rpcResult.response === null) {
+        if (!reply.destroyed && !reply.writableEnded) {
+          reply.writeHead(rpcResult.status);
+          reply.end();
+        }
+        return;
+      }
+      return send(reply, rpcResult.status, rpcResult.response);
+    } catch (error) {
+      state.stage = controller.signal.aborted ? 'cancelled' : 'failed';
+      throw error;
+    } finally {
+      request.removeListener('aborted', abort);
+      reply.removeListener('close', abort);
+      this.finishRequest(requestId, state);
+    }
   }
 
   get requestedPort(): number | undefined {
@@ -757,6 +1534,7 @@ export class Server {
         if (task.pendingCreations.length > 0) pendingTaskConfirmation = true;
         for (const page of task.pages) {
           if (
+            task.status === 'active' &&
             page.ownership === 'owned' &&
             (page.state === 'active' || page.navigationPending === true || Boolean(page.recovery))
           ) {
@@ -911,11 +1689,56 @@ export class Server {
       });
     }
     const token = request.headers['x-browserpaw-token'];
-    if (typeof token !== 'string' || !isValidBridgeToken(token))
+    const bearerToken = extractBearerToken(request.headers.authorization);
+    let gatewayClient: GatewayClientView | undefined;
+    if (token !== undefined) {
+      if (typeof token !== 'string' || !isValidBridgeToken(token))
+        return send(reply, 401, {
+          code: 'unauthorized',
+          message: 'Local BrowserPaw credentials are invalid.',
+        });
+    } else if (bearerToken) {
+      const auth = authenticateGatewayClient(browserPawHome(), bearerToken);
+      if (!auth.ok) {
+        return send(reply, auth.code === 'forbidden' ? 403 : 401, {
+          code: auth.code,
+          message:
+            auth.code === 'revoked'
+              ? 'Gateway client token has been revoked.'
+              : 'Gateway client credentials are invalid.',
+        });
+      }
+      gatewayClient = auth.client;
+      const profileCheck = checkGatewayClientTargetConstraints(gatewayClient, {
+        profileScope: this.host?.getCanvasIdentity?.()?.profileScope,
+      });
+      if (!profileCheck.ok) return send(reply, 403, profileCheck);
+    } else {
       return send(reply, 401, {
         code: 'unauthorized',
         message: 'Local BrowserPaw credentials are invalid.',
       });
+    }
+    if (pathname === '/mcp') {
+      if (!gatewayClient) {
+        return send(reply, 401, {
+          code: 'unauthorized',
+          message: 'MCP requires an authorized gateway client Bearer token.',
+        });
+      }
+      return this.handleGatewayMcp(request, reply, gatewayClient);
+    }
+    if (
+      gatewayClient &&
+      (pathname === '/v1/management' ||
+        pathname === '/v1/restart' ||
+        pathname.startsWith('/v1/updater/'))
+    ) {
+      return send(reply, 403, {
+        code: 'forbidden',
+        message: 'External gateway clients cannot access host management or updater endpoints.',
+      });
+    }
     const cliRangeHeader = request.headers['x-browserpaw-protocol-range'];
     if (cliRangeHeader !== undefined) {
       const headerValue = Array.isArray(cliRangeHeader) ? cliRangeHeader[0] : cliRangeHeader;
@@ -976,12 +1799,22 @@ export class Server {
         connected,
         pid: process.pid,
         port: this.port,
-        extension: connected && this.host === statusHost ? extension : undefined,
+        extension:
+          connected &&
+          this.host === statusHost &&
+          (!gatewayClient || gatewayClient.scopes.includes('observe'))
+            ? extension
+            : undefined,
         ...(nativeNegotiation ? { nativeProtocol: summarizeNegotiation(nativeNegotiation) } : {}),
-        ...(extensionHandshakeIdentity ? { extensionHandshakeIdentity } : {}),
+        ...(!gatewayClient && extensionHandshakeIdentity ? { extensionHandshakeIdentity } : {}),
       });
     }
     if (request.method === 'GET' && request.url === '/v1/capabilities') {
+      if (gatewayClient)
+        return send(reply, 200, {
+          scopes: gatewayClient.scopes,
+          mcpEnabled: gatewayClient.mcpEnabled,
+        });
       const statusHost = this.host;
       const connected = statusHost?.isConnected === true;
       const nativeNegotiation =
@@ -1008,6 +1841,9 @@ export class Server {
     if (requestMatch) {
       const state = this.requests.get(requestMatch[1]);
       if (!state) return send(reply, 404, { code: 'request_not_found' });
+      if (gatewayClient && state.gatewayClientId !== gatewayClient.id) {
+        return send(reply, 404, { code: 'request_not_found' });
+      }
       const now = Date.now();
       return send(reply, 200, {
         requestId: requestMatch[1],
@@ -1032,37 +1868,14 @@ export class Server {
       );
       return send(reply, 200, result);
     }
-    if (request.url === '/v1/search') {
-      const body = await readJsonBody(request);
-      const searchRequest = parseSearchRequestBody(body);
-      const controller = new AbortController();
-      const onAbort = () => controller.abort();
-      request.once('aborted', onAbort);
-      reply.once('close', () => {
-        if (!reply.writableEnded) controller.abort();
-      });
-      try {
-        const result = await runSearchCore(searchRequest, controller.signal);
-        return send(reply, 200, result);
-      } finally {
-        request.removeListener('aborted', onAbort);
-      }
-    }
-    if (request.url === '/v1/webfetch') {
-      const body = await readJsonBody(request);
-      const webfetchRequest = parseWebfetchRequestBody(body);
-      const controller = new AbortController();
-      const onAbort = () => controller.abort();
-      request.once('aborted', onAbort);
-      reply.once('close', () => {
-        if (!reply.writableEnded) controller.abort();
-      });
-      try {
-        const result = await runWebfetchCapability(webfetchRequest, controller.signal);
-        return send(reply, 200, result);
-      } finally {
-        request.removeListener('aborted', onAbort);
-      }
+    if (request.url === '/v1/search' || request.url === '/v1/webfetch') {
+      return this.runResearch(
+        request,
+        reply,
+        request.url === '/v1/search' ? 'websearch' : 'webfetch',
+        await readJsonBody(request),
+        gatewayClient,
+      );
     }
     if (request.url === '/v1/restart') {
       if (this.restarting)
@@ -1156,6 +1969,23 @@ export class Server {
     if (request.url === '/v1/route') {
       const body = await readJsonBody(request);
       const url = typeof body.url === 'string' ? body.url : '';
+      if (gatewayClient) {
+        const hasRouteScope =
+          gatewayClient.scopes.includes('plugins') || gatewayClient.scopes.includes('observe');
+        if (!hasRouteScope) {
+          return send(reply, 403, {
+            code: 'forbidden',
+            message: 'Gateway client lacks plugins or observe scope for route lookup.',
+          });
+        }
+        const targetCheck = checkGatewayClientTargetConstraints(gatewayClient, {
+          urls: url ? [url] : [],
+          profileScope: this.host?.getCanvasIdentity?.()?.profileScope,
+        });
+        if (!targetCheck.ok) {
+          return send(reply, 403, { code: targetCheck.code, message: targetCheck.message });
+        }
+      }
       if (body.inputs !== undefined && !Array.isArray(body.inputs)) {
         throw new CommandError('Expected route inputs to be an array of strings.');
       }
@@ -1186,11 +2016,18 @@ export class Server {
         code: 'draining',
         message: 'Native host is draining for an update handoff.',
       });
-    const { requestId, argv, input } = await readJsonBody(request);
+    const { requestId, argv, input, displayAgentId } = await readJsonBody(request);
+    const actor =
+      typeof displayAgentId === 'string' && /^[a-zA-Z0-9._:@-]{1,64}$/.test(displayAgentId)
+        ? displayAgentId
+        : undefined;
     if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId))
       throw new CommandError('Expected a valid request ID.');
     if (request.url === '/v1/cancel') {
       const state = this.requests.get(requestId);
+      if (gatewayClient && state && state.gatewayClientId !== gatewayClient.id) {
+        return send(reply, 200, { cancelled: false });
+      }
       if (state && state.stage === 'dispatching') {
         state.stage = 'cancelling';
         state.stageStartedAt = Date.now();
@@ -1217,6 +2054,116 @@ export class Server {
     } catch (error) {
       throw new CommandError(error instanceof Error ? error.message : String(error));
     }
+    if (command.name === 'agent state') {
+      const [phase] = command.operands;
+      if (input !== undefined || command.operands.length !== 1 || !isAgentPhase(phase)) {
+        throw new CommandError('Expected one fixed Agent phase, without any free text.');
+      }
+      if (
+        phase === 'done' &&
+        !command.options.tab &&
+        !command.options.task &&
+        typeof command.options.agent === 'string'
+      ) {
+        const agentId = command.options.agent;
+        if (
+          !/^[a-zA-Z0-9._:@-]{1,64}$/.test(agentId) ||
+          ['primary', 'default'].includes(agentId) ||
+          command.options.role ||
+          command.options.handoff ||
+          command.options['retry-key']
+        )
+          throw new CommandError('Ending an Agent requires only its explicit instance ID.');
+        const current = this.host;
+        const forwarded = Boolean(
+          current?.isConnected &&
+          current.getProtocolNegotiation?.()?.ok &&
+          current.hasExtensionCapability?.(NATIVE_CAPABILITIES.AGENT_PHASE_V1) &&
+          current.hasExtensionCapability?.(NATIVE_CAPABILITIES.AGENT_SWARM_V1),
+        );
+        if (forwarded)
+          current!.sendMessage({
+            type: NativeMessageType.AGENT_PHASE,
+            payload: { phase, agentId, scope: 'agent' },
+          });
+        return send(reply, 200, {
+          result: { content: [{ type: 'text', text: JSON.stringify({ forwarded }) }] },
+        });
+      }
+      const { taskId, tabId } = createCommandContext(command, new AbortController().signal);
+      if (Boolean(taskId) === Boolean(tabId)) {
+        throw new CommandError('Select exactly one --task or --tab for the Agent phase.');
+      }
+      const rawAgent = command.options.agent ?? actor;
+      if (
+        rawAgent !== undefined &&
+        (typeof rawAgent !== 'string' || !/^[a-zA-Z0-9._:@-]{1,64}$/.test(rawAgent))
+      ) {
+        throw new CommandError('Invalid --agent identifier for Agent phase.');
+      }
+      const rawRole = command.options.role;
+      if (rawRole !== undefined && rawRole !== 'primary' && rawRole !== 'secondary') {
+        throw new CommandError('Expected --role to be primary or secondary.');
+      }
+      const rawHandoff = command.options.handoff;
+      if (
+        rawHandoff !== undefined &&
+        rawHandoff !== 'login' &&
+        rawHandoff !== 'verify' &&
+        rawHandoff !== 'choose' &&
+        rawHandoff !== 'confirm'
+      ) {
+        throw new CommandError('Expected --handoff to be login, verify, choose, or confirm.');
+      }
+      const rawRetryKey = command.options['retry-key'];
+      if (
+        rawRetryKey !== undefined &&
+        (typeof rawRetryKey !== 'string' || !/^[a-zA-Z0-9._:-]{1,64}$/.test(rawRetryKey))
+      ) {
+        throw new CommandError('Invalid --retry-key identifier for Agent phase.');
+      }
+      const page = taskId ? getLearningTaskPage(taskId, taskPrefix + taskId) : undefined;
+      const target = page?.tabId ?? tabId;
+      const host = this.host;
+      const forwarded = Boolean(
+        target &&
+        (!taskId || page?.documentId) &&
+        host?.isConnected &&
+        host.getProtocolNegotiation?.()?.ok &&
+        host.hasExtensionCapability?.(NATIVE_CAPABILITIES.AGENT_PHASE_V1),
+      );
+      if (forwarded) {
+        const supportsSwarm = Boolean(
+          host!.hasExtensionCapability?.(NATIVE_CAPABILITIES.AGENT_SWARM_V1),
+        );
+        const effectivePhase: AgentPhase =
+          !supportsSwarm && phase === 'question'
+            ? 'waiting'
+            : !supportsSwarm && phase === 'retrying'
+              ? 'acting'
+              : phase;
+        const payload: AgentPhasePayload = {
+          tabId: target!,
+          phase: effectivePhase,
+          ...(page?.documentId ? { documentId: page.documentId } : {}),
+          ...(supportsSwarm && rawAgent
+            ? { agentId: rawAgent, agentColor: resolveSwarmCursorColor(rawAgent) }
+            : {}),
+          ...(supportsSwarm && rawRole ? { role: rawRole as AgentCursorRole } : {}),
+          ...(supportsSwarm && rawHandoff
+            ? { handoffReason: rawHandoff as AgentHandoffReason }
+            : {}),
+          ...(supportsSwarm && rawRetryKey ? { retryKey: rawRetryKey } : {}),
+        };
+        host!.sendMessage({
+          type: NativeMessageType.AGENT_PHASE,
+          payload,
+        });
+      }
+      return send(reply, 200, {
+        result: { content: [{ type: 'text', text: JSON.stringify({ forwarded }) }] },
+      });
+    }
     const batch =
       command.name === 'batch'
         ? batchCommands(resolveBatchInput(command, input), command.options)
@@ -1226,15 +2173,40 @@ export class Server {
         code: 'busy',
         message: 'A command is already running for this page, task, or profile command group.',
       });
+    let gatewayPolicy:
+      | {
+          requiredScopes: GatewayPermissionScope[];
+          allowPlugins: boolean;
+          allowBrowserEscalation: boolean;
+        }
+      | undefined;
+    if (gatewayClient) {
+      const tmpAbort = new AbortController();
+      gatewayPolicy = await this.verifyGatewayCommands(
+        gatewayClient,
+        batch ? batch : [command],
+        tmpAbort.signal,
+      );
+    }
 
     // Register request state and the disconnect hook BEFORE resolving locks so
     // that /v1/cancel and /v1/restart observe in-flight requests immediately,
     // even while lock resolution is still awaiting the task ledger or extension.
     const controller = new AbortController();
     const startedAt = Date.now();
+    const workflowLink = workflowExecutionContext.getStore();
     const requestState: RequestState = {
       controller,
       command: command.name,
+      profileScope: this.host?.getCanvasIdentity?.()?.profileScope,
+      taskId: typeof command.options.task === 'string' ? command.options.task : undefined,
+      ...(workflowLink
+        ? {
+            workflowId: workflowLink.workflowId,
+            ...(workflowLink.workflowRunId ? { workflowRunId: workflowLink.workflowRunId } : {}),
+          }
+        : {}),
+      ...(gatewayClient ? { gatewayClientId: gatewayClient.id } : {}),
       startedAt,
       stage: 'dispatching',
       stageStartedAt: startedAt,
@@ -1297,19 +2269,85 @@ export class Server {
         this.context.add(key);
         owned.add(key);
       }
-      const result = await commandTabReservation.run(reserveTab, () =>
-        captureCliLearning(
-          command,
-          controller.signal,
-          () => dispatchCommand(command, controller.signal, input, batch),
-          batch,
-        ),
-      );
-      const presented = applyHostResultPresentation(result, command);
+      let idleForLearning = false;
+      if (command.name === 'context learn claim' && !gatewayClient) {
+        const snapshot = await this.evaluateUpdaterIdle();
+        idleForLearning =
+          this.requests.size === 1 &&
+          this.context.size === owned.size &&
+          snapshot.reasons.every(
+            (reason) => reason === 'in_flight_requests' || reason === 'command_locks_active',
+          );
+      }
+      const executeDispatch = () =>
+        commandDisplayAgent.run(gatewayClient ? undefined : actor, () =>
+          commandTabReservation.run(reserveTab, () =>
+            captureCliLearning(
+              command,
+              controller.signal,
+              () =>
+                command.name.startsWith('workflow ')
+                  ? dispatchWorkflow(command, controller.signal, input, {
+                      currentProfile: () => this.host?.getCanvasIdentity?.()?.profileScope,
+                      dispatch: dispatchCommand,
+                    })
+                  : idleForLearning
+                    ? dispatchCommand(command, controller.signal, input, batch, true)
+                    : dispatchCommand(command, controller.signal, input, batch),
+              batch,
+            ),
+          ),
+        );
+      const result =
+        gatewayClient && gatewayPolicy
+          ? await gatewayRequestPolicy.run(
+              { ...this.gatewayContext(gatewayClient), ...gatewayPolicy },
+              executeDispatch,
+            )
+          : await executeDispatch();
+      if (gatewayClient && gatewayPolicy) {
+        const recheck = authorizeGatewayClientById(browserPawHome(), gatewayClient.id);
+        if (!recheck.ok) {
+          requestState.stage = 'cancelled';
+          return send(reply, recheck.code === 'forbidden' ? 403 : 401, {
+            code: recheck.code,
+            message: 'Gateway client authorization changed while the command was running.',
+          });
+        }
+        if (
+          !sameGatewayGrant(gatewayClient, recheck.client) ||
+          requestState.controller.signal.aborted ||
+          requestState.profileScope !== this.host?.getCanvasIdentity?.()?.profileScope
+        ) {
+          requestState.stage = 'cancelled';
+          return send(reply, 403, {
+            code: 'forbidden',
+            message: 'Client permissions changed while running.',
+          });
+        }
+        for (const scope of gatewayPolicy.requiredScopes) {
+          if (!recheck.client.scopes.includes(scope)) {
+            requestState.stage = 'cancelled';
+            return send(reply, 403, {
+              code: 'forbidden',
+              message: `Scope "${scope}" was revoked while the command was running.`,
+            });
+          }
+        }
+      }
+      const scopedResult = gatewayClient
+        ? this.filterGatewayCommandResult(command.name, result, gatewayClient)
+        : result;
+      requestState.resultCount = canvasResultCount(command.name, scopedResult.structuredContent);
+      const presented = applyHostResultPresentation(scopedResult, command);
       this.observeConfirmationWindow(presented);
-      requestState.stage = 'completed';
+      requestState.stage = controller.signal.aborted
+        ? 'cancelled'
+        : result.isError || result.structuredContent?.ok === false
+          ? 'failed'
+          : 'completed';
       requestState.stageStartedAt = Date.now();
-      requestState.stages.push({ stage: 'completed', at: requestState.stageStartedAt });
+      requestState.stages.push({ stage: requestState.stage, at: requestState.stageStartedAt });
       send(reply, 200, { result: presented });
     } catch (error) {
       if (controller.signal.aborted) {
@@ -1323,7 +2361,7 @@ export class Server {
     } finally {
       active = false;
       reply.removeListener('close', abort);
-      this.requests.delete(requestId);
+      this.finishRequest(requestId, requestState);
       for (const key of owned) this.context.delete(key);
     }
   }
@@ -1351,6 +2389,32 @@ export class Server {
       }
     }
     checkAbort();
+    for (const command of commands) {
+      if (!command.options.task || (command.name !== 'websearch' && command.name !== 'webfetch'))
+        continue;
+      const { taskId } = createCommandContext(command, signal ?? new AbortController().signal);
+      const task = taskId && ledger?.tasks[taskId];
+      if (
+        !task ||
+        task.status !== 'active' ||
+        task.ownerSessionId !== taskPrefix + taskId ||
+        !task.profileScope ||
+        task.profileScope !== this.host?.getCanvasIdentity?.()?.profileScope
+      ) {
+        throw new CommandLockError(
+          409,
+          'task_unavailable',
+          'Choose an active CLI task in this browser profile.',
+        );
+      }
+      if (task.policy) {
+        throw new CommandLockError(
+          403,
+          'task_domain_restricted',
+          'External research is unavailable in a domain-restricted browser task.',
+        );
+      }
+    }
     if (ledger) {
       for (const taskId of taskIds) {
         const task = ledger.tasks[taskId];

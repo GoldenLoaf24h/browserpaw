@@ -6,6 +6,7 @@ import { tryParseCallResult } from './browser-tasks';
 import type { CommandContext, Fields } from './command-context';
 import { commandFailed } from './command-result';
 import { argumentCount, CommandError, integer } from './command-utils';
+import { dispatchWait } from './commands-wait';
 
 function object(value: string) {
   let parsed: unknown;
@@ -19,10 +20,88 @@ function object(value: string) {
   return parsed as Fields;
 }
 
+async function requestHandoff(
+  command: ParsedCommand,
+  context: CommandContext,
+  signal: AbortSignal,
+): Promise<CallToolResult> {
+  const { text, url } = command.options;
+  if (
+    [text, url].filter((value) => value !== undefined).length > 1 ||
+    [text, url].some((value) => value !== undefined && (typeof value !== 'string' || !value.trim()))
+  ) {
+    throw new CommandError('Use one nonempty --text or --url condition.');
+  }
+  const timeoutMs = context.timeoutMs ?? 60000;
+  const deadline = Date.now() + timeoutMs;
+  const reply = await context.run('chrome_request_human_intervention', {
+    reason: command.operands[0],
+    timeoutMs,
+  });
+  if (commandFailed(reply)) return reply;
+  const receipt = tryParseCallResult(reply);
+  if (receipt?.resolved !== true || receipt.action !== 'completed_by_user') {
+    throw new CommandError(
+      'No explicit handoff receipt. Re-observe before continuing.',
+      'handoff_unverified',
+    );
+  }
+  const outcome = {
+    action: receipt.action,
+    durationSeconds: receipt.durationSeconds,
+    navigationsSurvived: receipt.navigationsSurvived,
+  };
+  if (text === undefined && url === undefined) {
+    return {
+      content: [],
+      structuredContent: {
+        ...outcome,
+        success: true,
+        resolved: true,
+        readyToResume: false,
+        verification: 'required',
+        message: 'Observe and verify the page before continuing.',
+      },
+    };
+  }
+  if (context.tabId && receipt.tabId !== undefined && receipt.tabId !== context.tabId) {
+    throw new CommandError(
+      'Handoff tab changed. Re-observe before continuing.',
+      'handoff_unverified',
+    );
+  }
+  const remaining = Math.min(5000, deadline - Date.now());
+  const checked =
+    remaining > 0
+      ? await dispatchWait(
+          { ...command, name: 'wait', operands: [], options: command.options },
+          { ...context, timeoutMs: remaining },
+          signal,
+        )
+      : undefined;
+  if (!checked || commandFailed(checked) || tryParseCallResult(checked)?.conditionMet !== true) {
+    throw new CommandError(
+      'User confirmed, but the page did not verify the requested result. Re-observe before continuing.',
+      'handoff_unverified',
+    );
+  }
+  return {
+    content: [],
+    structuredContent: {
+      ...outcome,
+      success: true,
+      resolved: true,
+      readyToResume: true,
+      verification: 'verified',
+    },
+  };
+}
+
 export function dispatchAdvanced(
   command: ParsedCommand,
   context: CommandContext,
   input: unknown,
+  signal: AbortSignal,
 ): Promise<CallToolResult> | undefined {
   const { name, options } = command;
   const [first, second] = command.operands;
@@ -72,7 +151,7 @@ export function dispatchAdvanced(
       });
     case 'ask-human':
       argumentCount(command, 1);
-      return run('chrome_request_human_intervention', { reason: first, timeoutMs });
+      return requestHandoff(command, context, signal);
     default:
       return undefined;
   }

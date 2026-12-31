@@ -3,11 +3,15 @@
  * Prevents polluting global window scope and prevents host page hijacking.
  * Stored as WeakRef to prevent Detached DOM Trees in Blink C++ memory.
  */
+import { getControlGroupName } from './accessible-names';
+import type { DomQueryCache } from './dom-cache';
 import {
   buildSemanticSignatureKey,
   inPageResolveSemanticRef,
   isReliableSemanticSignature,
+  normalizeSemanticKeyPart,
   parseSemanticRefSignature,
+  resolveSemanticRole,
 } from './semantic-refs';
 
 const ISOLATED_INDEX_MAP_KEY = Symbol.for('__browser_use_isolated_index_map__');
@@ -45,6 +49,7 @@ interface IndexState {
   base: number;
   /** Durable semantic signature (`role::name::nth`) per issued numeric index. */
   indexToSignature: Map<number, string>;
+  observedKeys: Map<number, string>;
   /** Recently detached indices keyed by their signature, for remount adoption. */
   replacedCandidates: Map<string, number>;
 }
@@ -66,12 +71,14 @@ function getIndexState(): IndexState {
       next,
       base,
       indexToSignature: new Map<number, string>(),
+      observedKeys: new Map<number, string>(),
       replacedCandidates: new Map<string, number>(),
     };
   }
   const state = g[INDEX_IDENTITY_KEY] as IndexState;
   // Defensive lazy-init for state created by an older engine build.
   if (!state.indexToSignature) state.indexToSignature = new Map<number, string>();
+  state.observedKeys ??= new Map<number, string>();
   if (!state.replacedCandidates) state.replacedCandidates = new Map<string, number>();
   return state;
 }
@@ -107,6 +114,10 @@ export function indexElement(el: Element, key = '', minimum = 1): number {
     state.ids.set(el, ids);
   }
   let index = ids.get(key);
+  if (index !== undefined && derefElement(map.get(index)) !== el) {
+    ids.delete(key);
+    index = undefined;
+  }
   if (index === undefined) {
     state.next = Math.max(state.next, minimum);
     while (map.has(state.next)) state.next++;
@@ -148,14 +159,24 @@ export function pruneDetachedIndices(): void {
       // Remember the detached index under its durable semantic signature so a
       // newly remounted element with the exact same signature can adopt it.
       const signature = state.indexToSignature.get(index);
+      if (el) state.ids.delete(el);
+      if (!signature) state.observedKeys.delete(index);
       if (signature) {
-        if (state.replacedCandidates.has(signature)) {
+        const previous = state.replacedCandidates.get(signature);
+        if (previous !== undefined) {
           state.replacedCandidates.delete(signature);
+          state.indexToSignature.delete(previous);
+          state.observedKeys.delete(previous);
         }
         state.replacedCandidates.set(signature, index);
         while (state.replacedCandidates.size > MAX_REPLACED_CANDIDATES) {
           const oldest = state.replacedCandidates.keys().next().value;
           if (oldest === undefined) break;
+          const evicted = state.replacedCandidates.get(oldest);
+          if (evicted !== undefined) {
+            state.indexToSignature.delete(evicted);
+            state.observedKeys.delete(evicted);
+          }
           state.replacedCandidates.delete(oldest);
         }
       }
@@ -192,6 +213,7 @@ export function adoptReplacedIndex(
   el: Element,
   signature: string | null | undefined,
   key = '',
+  resolveUnique = (value: string) => inPageResolveSemanticRef(value, { requireUnique: true }),
 ): number | undefined {
   if (!signature || !el || !el.isConnected || el.ownerDocument !== document) return undefined;
   const state = getIndexState();
@@ -201,14 +223,19 @@ export function adoptReplacedIndex(
   const ids = state.ids.get(el);
   if (ids) {
     const existing = ids.get(key);
-    if (existing !== undefined) {
-      map.set(existing, wrapElement(el));
+    if (existing !== undefined && derefElement(map.get(existing)) === el) {
       return existing;
     }
   }
 
   const oldIndex = state.replacedCandidates.get(signature);
-  if (oldIndex === undefined) return undefined;
+  if (
+    oldIndex === undefined ||
+    state.indexToSignature.get(oldIndex) !== signature ||
+    resolveUnique(signature) !== el ||
+    !sameObservedKey(oldIndex, el)
+  )
+    return undefined;
 
   // Only adopt if the previously bound element is genuinely gone.
   const oldEl = derefElement(map.get(oldIndex));
@@ -252,7 +279,11 @@ export function adoptDetachedIndexForElement(el: Element, key = ''): number | un
     if (!signature.startsWith(prefix)) return undefined;
     const bound = derefElement(map.get(candidateIndex));
     if (bound && bound.isConnected && bound.ownerDocument === document) return undefined;
-    if (inPageResolveSemanticRef(signature) !== el) return undefined;
+    if (
+      inPageResolveSemanticRef(signature, { requireUnique: true }) !== el ||
+      !sameObservedKey(candidateIndex, el)
+    )
+      return undefined;
     state.replacedCandidates.delete(signature);
     map.set(candidateIndex, wrapElement(el));
     let elIds = state.ids.get(el);
@@ -280,6 +311,90 @@ export function adoptDetachedIndexForElement(el: Element, key = ''): number | un
   return undefined;
 }
 
+function observedKey(
+  element: Element,
+  semantic?: { role: string; name: string } | null,
+  cache?: DomQueryCache,
+) {
+  const form =
+    element.localName === 'button' || element.localName === 'input'
+      ? (element as HTMLButtonElement | HTMLInputElement).form
+      : null;
+  return JSON.stringify([
+    semantic?.role ?? resolveSemanticRole(element),
+    semantic ? normalizeSemanticKeyPart(semantic.name) : '',
+    element.getAttribute('type'),
+    element.localName === 'a' && element.hasAttribute('href')
+      ? (element as HTMLAnchorElement).href
+      : element.getAttribute('href'),
+    element.getAttribute('formaction') ?? form?.getAttribute('action'),
+    element.getAttribute('formmethod') ?? form?.getAttribute('method'),
+    getControlGroupName(element, cache),
+  ]);
+}
+
+function sameObservedKey(index: number, element: Element) {
+  const key = getIndexState().observedKeys.get(index);
+  return key === undefined || key === observedKey(element, buildSemanticSignatureKey(element));
+}
+
+export function indexObservedElement(
+  element: Element,
+  signature: string | undefined,
+  unique: boolean,
+  resolveUnique: (signature: string) => Element | null,
+  minimum = 1,
+  cache?: DomQueryCache,
+): number {
+  const state = getIndexState();
+  const ids = state.ids.get(element);
+  const existing = ids?.get('');
+  const key = observedKey(
+    element,
+    signature ? parseSemanticRefSignature(signature) : undefined,
+    cache,
+  );
+  if (
+    existing !== undefined &&
+    state.observedKeys.has(existing) &&
+    state.observedKeys.get(existing) !== key
+  ) {
+    ids!.delete('');
+    const map = getIsolatedIndexMap();
+    if (derefElement(map.get(existing)) === element) {
+      map.delete(existing);
+      state.indexToSignature.delete(existing);
+      state.observedKeys.delete(existing);
+    }
+  }
+  const recoverable = unique ? signature : undefined;
+  const assigned =
+    (recoverable ? adoptReplacedIndex(element, recoverable, '', resolveUnique) : undefined) ??
+    indexElement(element, '', minimum);
+  state.observedKeys.set(assigned, key);
+  setElementSemanticSignature(assigned, recoverable);
+  return assigned;
+}
+
+export function matchesObservedIdentity(
+  index: number,
+  element: Element,
+  expectedSignature?: string,
+): boolean {
+  const signature = getElementSemanticSignature(index);
+  if (expectedSignature && expectedSignature !== signature) return false;
+  if (getIndexState().observedKeys.has(index)) return sameObservedKey(index, element);
+  if (!signature) return true;
+  const expected = parseSemanticRefSignature(signature);
+  const current = buildSemanticSignatureKey(element);
+  return Boolean(
+    expected &&
+    current &&
+    current.role === expected.role &&
+    normalizeSemanticKeyPart(current.name) === normalizeSemanticKeyPart(expected.name),
+  );
+}
+
 export interface SemanticRecoveryResult {
   element: Element | null;
   index: number | null;
@@ -296,11 +411,15 @@ export function resolveIndexedElementWithSemanticRecovery(
   refOrIndex: unknown,
   expectedSignature?: string,
 ): SemanticRecoveryResult {
-  const direct = findIndexedElement(refOrIndex as number | string);
+  const direct = rawIndexedElement(refOrIndex as number | string);
   if (direct) {
     const parsedDirect = parseElementIndex(refOrIndex);
     return {
-      element: direct,
+      element:
+        parsedDirect &&
+        matchesObservedIdentity(parsedDirect.numericIndex, direct, expectedSignature)
+          ? direct
+          : null,
       index: parsedDirect ? parsedDirect.numericIndex : null,
       recovered: false,
     };
@@ -309,8 +428,10 @@ export function resolveIndexedElementWithSemanticRecovery(
   const parsed = parseElementIndex(refOrIndex);
   if (!parsed) return { element: null, index: null, recovered: false };
 
-  const signature = expectedSignature || getElementSemanticSignature(parsed.numericIndex);
-  if (!signature) return { element: null, index: parsed.numericIndex, recovered: false };
+  const signature = getElementSemanticSignature(parsed.numericIndex);
+  if (!signature || (expectedSignature && signature !== expectedSignature)) {
+    return { element: null, index: parsed.numericIndex, recovered: false };
+  }
 
   const parsedSignature = parseSemanticRefSignature(signature);
   if (
@@ -320,8 +441,13 @@ export function resolveIndexedElementWithSemanticRecovery(
     return { element: null, index: parsed.numericIndex, recovered: false };
   }
 
-  const resolved = inPageResolveSemanticRef(signature);
-  if (!resolved || !resolved.isConnected || resolved.ownerDocument !== document) {
+  const resolved = inPageResolveSemanticRef(signature, { requireUnique: true });
+  if (
+    !resolved ||
+    !resolved.isConnected ||
+    resolved.ownerDocument !== document ||
+    !sameObservedKey(parsed.numericIndex, resolved)
+  ) {
     return { element: null, index: parsed.numericIndex, recovered: false };
   }
 
@@ -421,6 +547,13 @@ export function parseElementIndex(refOrIndex: unknown): ParsedIndex | null {
 }
 
 export function findIndexedElement(index: number | string): Element | null {
+  const element = rawIndexedElement(index);
+  if (!element) return null;
+  const parsed = parseElementIndex(index);
+  return parsed && matchesObservedIdentity(parsed.numericIndex, element) ? element : null;
+}
+
+function rawIndexedElement(index: number | string): Element | null {
   const parsed = parseElementIndex(index);
   if (!parsed) return null;
 

@@ -86,16 +86,22 @@ export function parseUnifiedCoordinate(
     const point = { x: Math.round(x + ox), y: Math.round(y + oy) };
     return Number.isFinite(point.x) && Number.isFinite(point.y) ? point : null;
   };
+  const isAutoFraction = (values: number[]): boolean =>
+    targetW > 1 &&
+    values.every((value) => value >= 0 && value <= 1.0) &&
+    values.some((value) => value > 0 && value < 1.0);
 
   // Handle nested wrapper objects
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     const object = raw as Record<string, unknown>;
     if (Array.isArray(object.box_2d) && object.box_2d.length === 4) {
-      const maxVal = Math.max(...object.box_2d.map(Number));
+      const boxValues = object.box_2d.map(Number);
+      const minVal = Math.min(...boxValues);
+      const maxVal = Math.max(...boxValues);
       const boxOpts: UnifiedCoordinateOptions = {
         ...options,
         pointFormat: options?.pointFormat || 'gemini',
-        scale: options?.scale || (maxVal > 1 ? '1000' : 'fraction'),
+        scale: options?.scale || (minVal >= 0 && maxVal <= 1 ? 'fraction' : '1000'),
       };
       return parseUnifiedCoordinate(object.box_2d, boxOpts);
     }
@@ -151,22 +157,19 @@ export function parseUnifiedCoordinate(
 
       if (
         options?.scale === 'fraction' ||
-        (options?.scale !== 'pixel' &&
-          options?.scale !== '1000' &&
-          rawX <= 1.0 &&
-          rawY <= 1.0 &&
-          (rawX > 0 || rawY > 0) &&
-          targetW > 1)
+        (options?.scale !== 'pixel' && options?.scale !== '1000' && isAutoFraction([rawX, rawY]))
       ) {
         finalX = rawX * targetW;
         finalY = rawY * targetH;
       } else if (
         options?.scale === '1000' ||
         (options?.scale !== 'pixel' &&
+          pointFormat === 'gemini' &&
+          rawX >= 0 &&
+          rawY >= 0 &&
           (rawX > 1 || rawY > 1) &&
           rawX <= 1000 &&
-          rawY <= 1000 &&
-          (pointFormat === 'gemini' || rawX > targetW || rawY > targetH))
+          rawY <= 1000)
       ) {
         finalX = (rawX / 1000) * targetW;
         finalY = (rawY / 1000) * targetH;
@@ -226,7 +229,7 @@ export function parseUnifiedCoordinate(
 
     if (
       options?.scale === 'fraction' ||
-      (options?.scale !== 'pixel' && options?.scale !== '1000' && maxVal <= 1.0 && maxVal > 0)
+      (options?.scale !== 'pixel' && options?.scale !== '1000' && isAutoFraction([a, b, c, d]))
     ) {
       // 0~1.0 normalized
       finalX = cx * targetW;
@@ -234,7 +237,9 @@ export function parseUnifiedCoordinate(
     } else if (
       options?.scale === '1000' ||
       (options?.scale !== 'pixel' &&
-        (pointFormat === 'gemini' || (maxVal <= 1000 && (ymax > targetH || xmax > targetW))))
+        pointFormat === 'gemini' &&
+        Math.min(a, b, c, d) >= 0 &&
+        maxVal <= 1000)
     ) {
       // 0~1000 per-mille
       finalX = (cx / 1000) * targetW;
@@ -309,21 +314,19 @@ export function parseUnifiedCoordinate(
 
     if (
       options?.scale === 'fraction' ||
-      (options?.scale !== 'pixel' &&
-        options?.scale !== '1000' &&
-        rawX <= 1.0 &&
-        rawY <= 1.0 &&
-        (rawX > 0 || rawY > 0))
+      (options?.scale !== 'pixel' && options?.scale !== '1000' && isAutoFraction([rawX, rawY]))
     ) {
       finalX = rawX * targetW;
       finalY = rawY * targetH;
     } else if (
       options?.scale === '1000' ||
       (options?.scale !== 'pixel' &&
+        pointFormat === 'gemini' &&
+        rawX >= 0 &&
+        rawY >= 0 &&
         (rawX > 1 || rawY > 1) &&
         rawX <= 1000 &&
-        rawY <= 1000 &&
-        (pointFormat === 'gemini' || rawX > targetW || rawY > targetH))
+        rawY <= 1000)
     ) {
       finalX = (rawX / 1000) * targetW;
       finalY = (rawY / 1000) * targetH;

@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -40,6 +42,140 @@ export interface StoredProviderSettings {
   enabled: boolean;
   weight: number;
   timeoutMs: number;
+  verificationStatus?: 'unverified' | 'verified' | 'failed';
+  lastVerifiedAt?: string;
+  lastVerificationError?: string;
+  verifiedCredentialHash?: string;
+}
+
+export type LiveEnvEntry =
+  { status: 'present'; value: string } | { status: 'missing' } | { status: 'unknown' };
+
+export type LiveEnvLookupFn = (varName: string) => LiveEnvEntry;
+
+const ALLOWED_PROVIDER_ENV_VARS = new Set<string>(Object.values(PROVIDER_ENV_VARS));
+const LIVE_ENV_CACHE_TTL_MS = 1_500;
+const liveEnvCache = new Map<string, { at: number; entry: LiveEnvEntry }>();
+
+export function invalidateLiveEnvCache(): void {
+  liveEnvCache.clear();
+}
+
+function parseRegQueryValue(output: string, varName: string): LiveEnvEntry {
+  const lines = output.split(/\r?\n/);
+  const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`^\\s*${escaped}\\s+REG_(?:EXPAND_)?SZ\\s*(.*)$`, 'i');
+  for (const line of lines) {
+    const match = pattern.exec(line);
+    if (!match) continue;
+    const raw = (match[1] ?? '').trim();
+    return raw ? { status: 'present', value: raw } : { status: 'missing' };
+  }
+  return { status: 'missing' };
+}
+
+function querySingleRegistryEnvVar(hivePath: string, varName: string): LiveEnvEntry {
+  if (!ALLOWED_PROVIDER_ENV_VARS.has(varName)) return { status: 'unknown' };
+  try {
+    const res = spawnSync('reg.exe', ['query', hivePath, '/v', varName], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 1_500,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.error) return { status: 'unknown' };
+    if (res.status === 0) {
+      return parseRegQueryValue(res.stdout ?? '', varName);
+    }
+    const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+    if (/unable to find/i.test(combined) || res.status === 1) {
+      return { status: 'missing' };
+    }
+    return { status: 'unknown' };
+  } catch {
+    return { status: 'unknown' };
+  }
+}
+
+export function queryWindowsRegistryEnvVar(varName: string): LiveEnvEntry {
+  if (!ALLOWED_PROVIDER_ENV_VARS.has(varName)) return { status: 'unknown' };
+  const userEntry = querySingleRegistryEnvVar('HKCU\\Environment', varName);
+  if (userEntry.status === 'present') return userEntry;
+  const machineEntry = querySingleRegistryEnvVar(
+    'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
+    varName,
+  );
+  if (machineEntry.status === 'present') return machineEntry;
+  if (userEntry.status === 'unknown' || machineEntry.status === 'unknown') {
+    return { status: 'unknown' };
+  }
+  return { status: 'missing' };
+}
+
+export function resolveProviderEnvEntry(
+  provider: SearchCoreApiProvider,
+  explicitEnv?: NodeJS.ProcessEnv,
+  options?: { fresh?: boolean; lookup?: LiveEnvLookupFn; nowMs?: number },
+): LiveEnvEntry {
+  const envVar = PROVIDER_ENV_VARS[provider];
+  if (explicitEnv !== undefined) {
+    const value = typeof explicitEnv[envVar] === 'string' ? explicitEnv[envVar]!.trim() : '';
+    return value ? { status: 'present', value } : { status: 'missing' };
+  }
+  if (options?.lookup || process.platform === 'win32') {
+    const nowMs = options?.nowMs ?? Date.now();
+    if (!options?.fresh && !options?.lookup) {
+      const cached = liveEnvCache.get(envVar);
+      if (cached && nowMs - cached.at < LIVE_ENV_CACHE_TTL_MS) {
+        return cached.entry;
+      }
+    }
+    const entry = (options?.lookup ?? queryWindowsRegistryEnvVar)(envVar);
+    if (!options?.lookup) {
+      liveEnvCache.set(envVar, { at: nowMs, entry });
+    }
+    return entry;
+  }
+  const value = typeof process.env[envVar] === 'string' ? process.env[envVar]!.trim() : '';
+  return value ? { status: 'present', value } : { status: 'missing' };
+}
+
+export function buildEffectiveProviderEnv(
+  explicitEnv?: NodeJS.ProcessEnv,
+  options?: { fresh?: boolean; lookup?: LiveEnvLookupFn; nowMs?: number },
+): {
+  env: NodeJS.ProcessEnv;
+  statuses: Record<SearchCoreApiProvider, 'present' | 'missing' | 'unknown'>;
+} {
+  const env: NodeJS.ProcessEnv = {};
+  const statuses = {} as Record<SearchCoreApiProvider, 'present' | 'missing' | 'unknown'>;
+  for (const provider of SEARCH_CORE_API_PROVIDERS) {
+    const entry = resolveProviderEnvEntry(provider, explicitEnv, options);
+    statuses[provider] = entry.status;
+    if (entry.status === 'present') {
+      env[PROVIDER_ENV_VARS[provider]] = entry.value;
+    }
+  }
+  return { env, statuses };
+}
+
+export function computeProviderCredentialHash(
+  provider: SearchCoreProviderName,
+  config: StoredSearchCoreConfig,
+  envValue?: string,
+): string {
+  if (!isSearchCoreApiProvider(provider)) return 'keyless';
+  const enabledKeyIds = config.keys
+    .filter((item) => item.provider === provider && item.enabled)
+    .map((item) => `${item.id}:${item.maskedHint}`)
+    .sort();
+  const envDigest = envValue?.trim()
+    ? createHash('sha256').update(envValue.trim()).digest('hex').slice(0, 16)
+    : 'no-env';
+  return createHash('sha256')
+    .update(JSON.stringify({ provider, keys: enabledKeyIds, envDigest }))
+    .digest('hex')
+    .slice(0, 24);
 }
 
 export interface StoredKeyProfileMetadata {
@@ -193,6 +329,20 @@ export function loadSearchCoreConfig(homeDir?: string): StoredSearchCoreConfig {
         enabled: rec.enabled !== false,
         weight: clampNumber(rec.weight, 0.1, 3.0, fallback.weight),
         timeoutMs: Math.round(clampNumber(rec.timeoutMs, 1_000, 60_000, fallback.timeoutMs)),
+        ...(rec.verificationStatus === 'verified' ||
+        rec.verificationStatus === 'failed' ||
+        rec.verificationStatus === 'unverified'
+          ? { verificationStatus: rec.verificationStatus }
+          : {}),
+        ...(typeof rec.lastVerifiedAt === 'string' && rec.lastVerifiedAt.trim()
+          ? { lastVerifiedAt: rec.lastVerifiedAt.trim().slice(0, 64) }
+          : {}),
+        ...(typeof rec.lastVerificationError === 'string' && rec.lastVerificationError.trim()
+          ? { lastVerificationError: rec.lastVerificationError.trim().slice(0, 240) }
+          : {}),
+        ...(typeof rec.verifiedCredentialHash === 'string' && rec.verifiedCredentialHash.trim()
+          ? { verifiedCredentialHash: rec.verifiedCredentialHash.trim().slice(0, 64) }
+          : {}),
       };
     }
   }
@@ -303,6 +453,7 @@ export function updateSearchProviderSettings(
   const current = loadSearchCoreConfig(homeDir);
   const existing = current.providers[provider] ?? defaultProviderSettings(provider);
   current.providers[provider] = {
+    ...existing,
     enabled: typeof patch.enabled === 'boolean' ? patch.enabled : existing.enabled,
     weight:
       patch.weight !== undefined
@@ -314,6 +465,35 @@ export function updateSearchProviderSettings(
         : existing.timeoutMs,
   };
   saveSearchCoreConfig(current, homeDir);
+  return current;
+}
+
+export function updateProviderVerificationMetadata(options: {
+  provider: SearchCoreProviderName;
+  status: 'unverified' | 'verified' | 'failed';
+  error?: string;
+  credentialHash?: string;
+  homeDir?: string;
+  nowMs?: number;
+}): StoredSearchCoreConfig {
+  if (!isSearchCoreProviderName(options.provider)) {
+    throw new Error(`Unsupported search provider: ${String(options.provider)}`);
+  }
+  const current = loadSearchCoreConfig(options.homeDir);
+  const existing = current.providers[options.provider] ?? defaultProviderSettings(options.provider);
+  const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
+  current.providers[options.provider] = {
+    enabled: existing.enabled,
+    weight: existing.weight,
+    timeoutMs: existing.timeoutMs,
+    verificationStatus: options.status,
+    lastVerifiedAt: nowIso,
+    ...(options.status === 'failed' && options.error?.trim()
+      ? { lastVerificationError: options.error.trim().slice(0, 240) }
+      : {}),
+    ...(options.credentialHash ? { verifiedCredentialHash: options.credentialHash } : {}),
+  };
+  saveSearchCoreConfig(current, options.homeDir);
   return current;
 }
 
@@ -335,6 +515,18 @@ export function toggleResearchPluginCandidate(
 export function exportSearchCoreConfigForBackup(homeDir?: string): Record<string, unknown> {
   const current = loadSearchCoreConfig(homeDir);
   // Backup flows strictly exclude key profiles and secret material.
+  const sanitizedProviders = {} as Record<
+    SearchCoreProviderName,
+    { enabled: boolean; weight: number; timeoutMs: number }
+  >;
+  for (const provider of SEARCH_CORE_PROVIDERS) {
+    const entry = current.providers[provider] ?? defaultProviderSettings(provider);
+    sanitizedProviders[provider] = {
+      enabled: entry.enabled,
+      weight: entry.weight,
+      timeoutMs: entry.timeoutMs,
+    };
+  }
   return {
     version: current.version,
     autoAddResearchPlugins: current.autoAddResearchPlugins,
@@ -343,24 +535,39 @@ export function exportSearchCoreConfigForBackup(homeDir?: string): Record<string
     defaultTimeoutMs: current.defaultTimeoutMs,
     defaultLimit: current.defaultLimit,
     domainDiversityCap: current.domainDiversityCap,
-    providers: current.providers,
+    providers: sanitizedProviders,
   };
 }
 
 export function buildSearchCoreConfigView(options: {
   config: StoredSearchCoreConfig;
   env?: NodeJS.ProcessEnv;
+  envStatuses?: Partial<Record<SearchCoreApiProvider, 'present' | 'missing' | 'unknown'>>;
+  envLookup?: LiveEnvLookupFn;
+  freshEnv?: boolean;
   nowMs?: number;
   getCircuitStatus?: (provider: SearchCoreProviderName) => { open: boolean; openUntil?: number };
   getEnvHealth?: (provider: SearchCoreApiProvider) => Partial<SearchKeyProfileView> | undefined;
+  availableIds?: ReadonlySet<string>;
 }): SearchCoreConfigView {
-  const env = options.env ?? process.env;
+  const resolved = options.envStatuses
+    ? { env: options.env ?? {}, statuses: options.envStatuses }
+    : buildEffectiveProviderEnv(options.env, {
+        fresh: options.freshEnv,
+        lookup: options.envLookup,
+        nowMs: options.nowMs,
+      });
+  const env = resolved.env;
   const nowMs = options.nowMs ?? Date.now();
   const providers: SearchProviderConfigView[] = SEARCH_CORE_PROVIDERS.map((provider) => {
     const settings = options.config.providers[provider] ?? defaultProviderSettings(provider);
     const isApi = isSearchCoreApiProvider(provider);
     const envVar = isApi ? PROVIDER_ENV_VARS[provider] : undefined;
-    const envKeyPresent = Boolean(envVar && typeof env[envVar] === 'string' && env[envVar]?.trim());
+    const envVarStatus: 'present' | 'missing' | 'unknown' | undefined = isApi
+      ? (resolved.statuses[provider] ??
+        (envVar && typeof env[envVar] === 'string' && env[envVar]?.trim() ? 'present' : 'missing'))
+      : undefined;
+    const envKeyPresent = envVarStatus === 'present';
     const storedKeys: SearchKeyProfileView[] = isApi
       ? options.config.keys
           .filter((item) => item.provider === provider)
@@ -368,11 +575,13 @@ export function buildSearchCoreConfigView(options: {
             const cooldownActive = item.cooldownUntil && Date.parse(item.cooldownUntil) > nowMs;
             const effectiveHealth: SearchKeyHealthState = !item.enabled
               ? 'disabled'
-              : cooldownActive && item.health === 'auth_failed'
-                ? 'auth_failed'
-                : cooldownActive
-                  ? 'cooldown'
-                  : 'healthy';
+              : options.availableIds && !options.availableIds.has(item.id)
+                ? 'unavailable'
+                : item.health === 'auth_failed'
+                  ? 'auth_failed'
+                  : cooldownActive
+                    ? 'cooldown'
+                    : 'healthy';
             return {
               id: item.id,
               provider: item.provider,
@@ -391,6 +600,35 @@ export function buildSearchCoreConfigView(options: {
             };
           })
       : [];
+
+    const hasEnabledSavedKey =
+      isApi && storedKeys.some((item) => item.enabled && item.health !== 'unavailable');
+    const unavailable = storedKeys.some((item) => item.health === 'unavailable');
+    const effectiveKeySource: SearchProviderConfigView['effectiveKeySource'] = !isApi
+      ? 'keyless'
+      : hasEnabledSavedKey && envKeyPresent
+        ? 'both'
+        : hasEnabledSavedKey
+          ? 'saved_key'
+          : envKeyPresent
+            ? 'env_var'
+            : unavailable || envVarStatus === 'unknown'
+              ? 'unknown'
+              : 'none';
+
+    const currentCredentialHash = computeProviderCredentialHash(
+      provider,
+      options.config,
+      envVar && envKeyPresent ? env[envVar] : undefined,
+    );
+    const verificationMatches =
+      settings.verificationStatus &&
+      settings.verificationStatus !== 'unverified' &&
+      settings.verifiedCredentialHash === currentCredentialHash &&
+      !unavailable;
+    const verificationStatus: SearchProviderConfigView['verificationStatus'] = verificationMatches
+      ? settings.verificationStatus
+      : 'unverified';
 
     if (isApi && envKeyPresent && envVar) {
       storedKeys.push({
@@ -414,7 +652,17 @@ export function buildSearchCoreConfigView(options: {
       enabled: settings.enabled,
       weight: settings.weight,
       timeoutMs: settings.timeoutMs,
-      ...(envVar ? { envVar, hasEnvFallback: envKeyPresent } : {}),
+      ...(envVar ? { envVar, hasEnvFallback: envKeyPresent, envVarStatus } : {}),
+      effectiveKeySource,
+      verificationStatus,
+      ...(verificationMatches && settings.lastVerifiedAt
+        ? { lastVerifiedAt: settings.lastVerifiedAt }
+        : {}),
+      ...(verificationMatches &&
+      settings.verificationStatus === 'failed' &&
+      settings.lastVerificationError
+        ? { lastVerificationError: settings.lastVerificationError }
+        : {}),
       keys: storedKeys,
       circuitState: circuit.open ? 'open' : 'closed',
       ...(circuit.open && circuit.openUntil

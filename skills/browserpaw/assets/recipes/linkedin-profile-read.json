@@ -1,0 +1,233 @@
+{
+  "id": "linkedin-profile-read",
+  "name": "LinkedIn profile reader",
+  "description": "Read visible public fields of a LinkedIn member profile only when explicit user authorization (authorized: true) is provided.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.linkedin.com/in/satyanadella/"
+    ]
+  },
+  "domains": [
+    "www.linkedin.com",
+    "linkedin.com"
+  ],
+  "keywords": [
+    "linkedin",
+    "profile",
+    "person",
+    "bio",
+    "领英",
+    "个人主页"
+  ],
+  "startUrl": "https://www.linkedin.com/in/{{profileHandle}}/",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "profileHandle": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9%._-]{2,120}$"
+      },
+      "authorized": {
+        "type": "boolean",
+        "default": false,
+        "description": "Must be true after explicit user authorization."
+      }
+    },
+    "required": [
+      "profileHandle"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": {
+        "const": true
+      },
+      "status": {
+        "const": "ok"
+      },
+      "profile": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "headline": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "about": {
+            "type": "string"
+          },
+          "experienceSummary": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https://(?:www\\.)?linkedin\\.com/in/"
+          }
+        },
+        "required": [
+          "handle",
+          "name",
+          "headline",
+          "location",
+          "about",
+          "experienceSummary",
+          "url"
+        ],
+        "additionalProperties": false
+      },
+      "coverage": {
+        "type": "object",
+        "properties": {
+          "visibleOnly": {
+            "const": true
+          },
+          "publicFieldsOnly": {
+            "const": true
+          }
+        },
+        "required": [
+          "visibleOnly",
+          "publicFieldsOnly"
+        ],
+        "additionalProperties": false
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "success",
+      "status",
+      "profile",
+      "coverage",
+      "sources"
+    ],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const profileHandle = String(input.profileHandle || '').trim();\nconst authorized = input.authorized === true;\nconst pageUrl = 'https://www.linkedin.com/in/' + encodeURIComponent(profileHandle) + '/';\nif (!authorized) {\n  return {\n    success: false,\n    status: 'requires_authorization',\n    profileHandle,\n    requiresAuthorization: true,\n    message: 'Explicit user authorization (authorized: true) is required to read a LinkedIn member profile.',\n    source: pageUrl\n  };\n}\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nif (host !== 'linkedin.com' && !host.endsWith('.linkedin.com')) {\n  return { success: false, status: 'page_not_ready', profileHandle, message: 'LinkedIn page origin is not ready', source: pageUrl };\n}\nconst currentHref = typeof location.href === 'string' ? location.href : pageUrl;\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst clean = v => String(v || '').replace(/\\s+/g, ' ').trim();\nconst bodyText = typeof document !== 'undefined' && document.body ? clean(document.body.innerText || document.body.textContent) : '';\nif (/^\\/(?:authwall|login|uas\\/login|checkpoint)/i.test(pathname) || /sign in to view|join linkedin to view|you've reached the commercial use limit/i.test(bodyText)) {\n  return { success: false, status: 'requires_auth', profileHandle, requiresLogin: true, message: 'LinkedIn requires login or verification to view this profile.', source: currentHref };\n}\nif (/this page doesn.?t exist|profile was not found|page not found/i.test(bodyText)) {\n  return { success: false, status: 'not_found', profileHandle, source: currentHref };\n}\nconst doc = typeof document !== 'undefined' ? document : null;\nif (!doc || typeof doc.querySelector !== 'function') {\n  return { success: false, status: 'invalid_page', profileHandle, source: currentHref };\n}\nconst textOf = sel => {\n  const el = doc.querySelector(sel);\n  return el ? clean(el.innerText || el.textContent) : '';\n};\nconst name = textOf('h1.top-card-layout__title, h1.text-heading-xlarge, main h1, h1');\nif (!name) {\n  return { success: false, status: 'schema_changed', profileHandle, message: 'Could not read visible LinkedIn profile heading.', source: currentHref };\n}\nconst headline = textOf('.top-card-layout__headline, .text-body-medium.break-words');\nconst locationText = textOf('.top-card__subline-item, .text-body-small.inline.t-black--light.break-words');\nconst about = textOf('section.summary .core-section-container__content, #about ~ .display-flex span[aria-hidden=\"true\"]').slice(0, 2000);\nconst experienceEls = typeof doc.querySelectorAll === 'function'\n  ? Array.from(doc.querySelectorAll('section.experience li, #experience ~ .pvs-list__outer-container li')).slice(0, 5)\n  : [];\nconst experienceSummary = experienceEls.map(el => clean(el.innerText || el.textContent).slice(0, 240)).filter(Boolean);\nconst canonicalUrl = /^https:\\/\\/(?:www\\.)?linkedin\\.com\\/in\\//i.test(currentHref) ? currentHref.split('?')[0].split('#')[0] : pageUrl;\nreturn {\n  success: true,\n  status: 'ok',\n  profile: {\n    handle: profileHandle,\n    name,\n    headline,\n    location: locationText,\n    about,\n    experienceSummary,\n    url: canonicalUrl\n  },\n  coverage: {\n    visibleOnly: true,\n    publicFieldsOnly: true\n  },\n  sources: { page: canonicalUrl }\n};"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "main, [role=\"main\"], body",
+      "activeViewportOnly": false,
+      "limit": 80,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "profileHandle": "satyanadella",
+        "authorized": true
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "profile": {
+            "type": "object",
+            "required": [
+              "url"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "profile",
+          "coverage",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Satya|Microsoft|LinkedIn"
+      }
+    },
+    {
+      "inputs": {
+        "profileHandle": "williamhgates",
+        "authorized": true
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "profile": {
+            "type": "object",
+            "required": [
+              "url"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "profile",
+          "coverage",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Gates|LinkedIn"
+      }
+    }
+  ]
+}

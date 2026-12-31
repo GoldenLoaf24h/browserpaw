@@ -1,5 +1,6 @@
 {
   "TWO_WORD_COMMANDS": [
+    "agent state",
     "bookmark add",
     "bookmark dedupe",
     "bookmark export",
@@ -41,6 +42,7 @@
     "perf trace",
     "plugin install",
     "plugin uninstall",
+    "profile list",
     "recipe export",
     "recipe find",
     "recipe install",
@@ -73,11 +75,22 @@
     "window close",
     "window focus",
     "window list",
-    "window open"
+    "window open",
+    "workflow cancel",
+    "workflow list",
+    "workflow resume",
+    "workflow rm",
+    "workflow rollback",
+    "workflow run",
+    "workflow save",
+    "workflow status"
   ],
   "THREE_WORD_COMMANDS": [
+    "context learn claim",
     "context learn clear",
+    "context learn complete",
     "context learn promote",
+    "context learn release",
     "context learn run",
     "context learn start",
     "context learn status",
@@ -91,6 +104,7 @@
     "recipe record stop"
   ],
   "VALUE_OPTIONS": [
+    "agent",
     "allow-domain",
     "body",
     "browser",
@@ -123,14 +137,17 @@
     "goal",
     "grep",
     "group",
+    "handoff",
     "header",
     "height",
+    "hint",
     "id",
     "idle",
     "index",
     "input",
     "intent",
     "keep",
+    "kind",
     "lang",
     "latency",
     "level",
@@ -158,6 +175,8 @@
     "query",
     "resolution",
     "response",
+    "retry-key",
+    "role",
     "same-site",
     "scale",
     "scope",
@@ -199,6 +218,8 @@
     "allow-search",
     "append",
     "apply",
+    "approve-billing",
+    "approve-changes",
     "auto-stop",
     "background",
     "bodies",
@@ -235,6 +256,7 @@
     "main",
     "media",
     "mobile",
+    "new-run",
     "no-background",
     "no-browser",
     "no-cache",
@@ -283,10 +305,29 @@
       "json": false,
       "tab": true,
       "task": true
-    }
+    },
+    "workflow save": { "help": false, "json": false }
   },
   "COMMAND_OPTIONS": {
-    "ask-human": { "help": false, "json": false, "tab": true, "task": true, "timeout": true },
+    "agent state": {
+      "agent": true,
+      "handoff": true,
+      "help": false,
+      "json": false,
+      "retry-key": true,
+      "role": true,
+      "tab": true,
+      "task": true
+    },
+    "ask-human": {
+      "help": false,
+      "json": false,
+      "tab": true,
+      "task": true,
+      "text": true,
+      "timeout": true,
+      "url": true
+    },
     "batch": { "help": false, "json": false, "steps": true, "tab": true, "task": true },
     "bookmark add": { "folder": true, "help": false, "json": false, "title": true },
     "bookmark dedupe": { "apply": false, "folder": true, "help": false, "json": false },
@@ -337,13 +378,23 @@
       "task": true
     },
     "context clear": { "domain": true, "help": false, "json": false, "yes": false },
+    "context learn claim": { "help": false, "json": false },
     "context learn clear": { "help": false, "json": false, "yes": false },
+    "context learn complete": { "help": false, "json": false },
     "context learn promote": { "help": false, "id": true, "json": false },
+    "context learn release": { "help": false, "json": false },
     "context learn run": { "help": false, "json": false },
     "context learn start": { "domain": true, "help": false, "json": false },
     "context learn status": { "help": false, "json": false },
     "context learn stop": { "help": false, "json": false },
-    "context learn suggest": { "help": false, "json": false },
+    "context learn suggest": {
+      "brief": false,
+      "domain": true,
+      "help": false,
+      "id": true,
+      "json": false,
+      "limit": true
+    },
     "context memory": {
       "domain": true,
       "help": false,
@@ -558,6 +609,7 @@
       "delta-format": true,
       "exclude": true,
       "help": false,
+      "hint": true,
       "json": false,
       "main": false,
       "max": true,
@@ -607,8 +659,9 @@
     "plugin media install": { "help": false, "json": false, "tool": true, "yes": false },
     "plugin media status": { "help": false, "json": false },
     "plugin media uninstall": { "help": false, "json": false, "tool": true, "yes": false },
-    "plugin uninstall": { "help": false, "json": false, "yes": false },
+    "plugin uninstall": { "help": false, "json": false, "kind": true, "yes": false },
     "press": { "frame": true, "help": false, "json": false, "tab": true, "task": true },
+    "profile list": { "help": false, "json": false },
     "recipe export": { "force": false, "help": false, "json": false, "out": true },
     "recipe find": { "all": false, "help": false, "json": false, "url": true },
     "recipe install": { "help": false, "json": false },
@@ -618,15 +671,16 @@
     "recipe record": { "help": false, "id": true, "json": false, "task": true, "title": true },
     "recipe record start": { "help": false, "json": false, "task": true },
     "recipe record stop": { "help": false, "json": false, "task": true },
-    "recipe rm": { "help": false, "json": false },
+    "recipe rm": { "help": false, "json": false, "kind": true },
     "recipe rollback": { "help": false, "json": false },
-    "recipe run": { "help": false, "json": false, "tab": true, "task": true },
+    "recipe run": { "help": false, "json": false, "kind": true, "tab": true, "task": true },
     "recipe save": { "help": false, "json": false },
-    "recipe show": { "definition": false, "help": false, "json": false },
+    "recipe show": { "definition": false, "help": false, "json": false, "kind": true },
     "recipe validate": {
       "dry-run": false,
       "help": false,
       "json": false,
+      "kind": true,
       "tab": true,
       "task": true
     },
@@ -781,6 +835,7 @@
       "plugin": true,
       "raw": false,
       "site": true,
+      "task": true,
       "timeout": true
     },
     "websearch": {
@@ -799,6 +854,7 @@
       "providers": true,
       "site": true,
       "sources": true,
+      "task": true,
       "time": true,
       "timeout": true
     },
@@ -811,6 +867,20 @@
       "help": false,
       "json": false,
       "width": true
-    }
+    },
+    "workflow cancel": { "help": false, "json": false },
+    "workflow list": { "help": false, "json": false },
+    "workflow resume": { "approve-changes": false, "help": false, "json": false },
+    "workflow rm": { "help": false, "json": false },
+    "workflow rollback": { "help": false, "json": false },
+    "workflow run": {
+      "approve-billing": false,
+      "approve-changes": false,
+      "help": false,
+      "json": false,
+      "new-run": false
+    },
+    "workflow save": { "help": false, "json": false },
+    "workflow status": { "help": false, "json": false }
   }
 }

@@ -259,7 +259,6 @@ export interface CreateHandoffInput {
   screenshotPng?: Buffer;
   qrBounds?: QrCropBounds;
   qrImageDataUrl?: string;
-  manageBaseUrl?: string;
   ttlMs?: number;
   nowMs?: number;
 }
@@ -311,10 +310,6 @@ export class XiaohongshuQrHandoffStore {
       qrBounds = input.qrBounds;
     }
 
-    const handoffUrl = input.manageBaseUrl
-      ? `${input.manageBaseUrl.replace(/\/$/, '')}/manage#xhs-handoff=${handoffId}`
-      : undefined;
-
     const surface: XiaohongshuQrHandoffUserSurface = {
       handoffId,
       site: 'xiaohongshu.com',
@@ -323,7 +318,6 @@ export class XiaohongshuQrHandoffStore {
       state: input.state,
       qrAvailable: Boolean(qrImageDataUrl),
       userActionRequired: input.state !== 'ready_authenticated' && input.state !== 'ready_public',
-      ...(handoffUrl ? { handoffUrl } : {}),
       recoveryMessage: input.recoveryMessage,
       expiresAt: new Date(expiresAtMs).toISOString(),
       ...(qrImageDataUrl ? { qrImageDataUrl } : {}),

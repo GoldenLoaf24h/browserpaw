@@ -6,6 +6,12 @@ import { commandFailed } from './command-result';
 import { CommandError } from './command-utils';
 import { batchCommands, recipeSteps, runBatch, type BatchDispatch } from './commands-batch';
 import {
+  checkLiveGrant,
+  isReadOnlyPluginCommand,
+  GatewayDenied,
+  requireGatewayTarget,
+} from './gateway-policy';
+import {
   coerceWorkflowInputs,
   expandRecipeSteps,
   savedRecipeInputs,
@@ -27,6 +33,33 @@ export async function executeSavedRecipe(
     steps = expandRecipeSteps(templateSteps, coercedInputs);
   } catch (error) {
     throw new CommandError(error instanceof Error ? error.message : String(error));
+  }
+  const grant = checkLiveGrant('plugins');
+  if (grant) {
+    if (!grant.allowPlugins) throw new GatewayDenied('Plugins are not allowed for this request.');
+    const commands = batchCommands(steps, options);
+    if (commands[0]?.name !== 'open' && !options.tab)
+      throw new GatewayDenied('Select an authorized page for this recipe.');
+    for (const command of commands) {
+      if (command.name === 'open' || command.name === 'nav') {
+        const target = URL.parse(command.operands[0]);
+        if (!target || !['https:', 'http:'].includes(target.protocol))
+          throw new GatewayDenied('Select an explicit web page.');
+        requireGatewayTarget(target.hostname, 'plugins');
+      }
+      if (
+        command.options.out !== undefined ||
+        command.options.tab !== options.tab ||
+        command.options.task !== options.task
+      )
+        throw new GatewayDenied('This recipe changes the requested execution target.');
+      if (!isReadOnlyPluginCommand(command.name)) checkLiveGrant('interact');
+    }
+    const inner = dispatch;
+    dispatch = (...args) => {
+      checkLiveGrant('plugins');
+      return inner(...args);
+    };
   }
   const needsAutoTask = !options.task && !options.tab && steps.some((step) => step[0] === 'open');
   if (!needsAutoTask) {

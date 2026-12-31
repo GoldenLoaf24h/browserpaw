@@ -5,7 +5,12 @@ import fs from 'node:fs';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { parseCommand } from 'chrome-mcp-shared';
+import {
+  parseCommand,
+  type DiagnosticsTaskFilesPreviewPayload,
+  type MarketplaceStatePayload,
+} from 'chrome-mcp-shared';
+import { profileHome } from './canvas-state';
 import type { SkillDefinition } from './browser-skills';
 import { appendEventLog, computeInsights, readRecentEvents } from './event-log';
 import {
@@ -17,7 +22,10 @@ import { NativeMessagingHost } from './native-messaging-host';
 import { BrowserType, getBrowserConfig } from './scripts/browser-config';
 import { manageInstallation } from './cli-setup';
 import {
+  capabilityChoicesPath,
   ensureInitialPreferences,
+  getCapabilityChoice,
+  setCapabilityChoice,
   preferencesPath,
   readNativePreferences,
   writeNativePreferences,
@@ -29,6 +37,7 @@ import {
   saveRecipeCandidate,
   syncLearnedRouting,
 } from './learned-recipes';
+import { upsertWorkflow } from './workflow-store';
 import { InMemoryCredentialVault, searchCoreConfigPath } from './search-core';
 
 jest.mock('./scripts/browser-config', () => {
@@ -238,6 +247,40 @@ describe('Native management backend', () => {
       expect(events.every((event) => typeof event.ts === 'string')).toBe(true);
     });
 
+    it('counts distinct active days across pruning and estimates only measured text savings', () => {
+      const activity = {
+        type: 'command_completed',
+        command: 'webfetch',
+        ok: true,
+        reducedTextBytes: 21,
+      };
+      const first = '2025-02-10T00:00:00Z';
+      appendEventLog({ ...activity, ts: first });
+      appendEventLog({ ...activity, ts: first, ok: false });
+      appendEventLog({ ...activity, ts: first, command: 'click' });
+      appendEventLog({
+        ...activity,
+        ts: '2025-02-14T20:03:00Z',
+        command: 'observe',
+        reducedTextBytes: 11,
+      });
+      expect(computeInsights(homeDir, 0)).toMatchObject({ usageDays: 2, estimatedTokensSaved: 8 });
+      const file = path.join(homeDir, 'logs', 'telemetry-summary.json');
+      const legacy = JSON.parse(fs.readFileSync(file, 'utf8'));
+      delete legacy.usageDays;
+      delete legacy.reducedTextBytes;
+      fs.writeFileSync(file, JSON.stringify(legacy));
+      expect(computeInsights(homeDir, 0)).toMatchObject({ usageDays: 2, estimatedTokensSaved: 0 });
+      for (let index = 0; index < 90; index += 1) {
+        appendEventLog({ ...activity, ts: new Date(Date.UTC(2025, 2, 1 + index)).toISOString() });
+      }
+      expect(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).daily)).toHaveLength(90);
+      expect(computeInsights(homeDir, 0)).toMatchObject({
+        usageDays: 92,
+        estimatedTokensSaved: 472,
+      });
+    });
+
     it('computes 14-day daily points, 56-day heatmap and badges', () => {
       for (let index = 0; index < 3; index += 1) {
         appendEventLog({ type: 'command_completed', command: 'click', ok: true });
@@ -324,14 +367,19 @@ describe('Native management backend', () => {
   });
 
   describe('preferences', () => {
-    it('defaults to compatibility mode and preserves valid HTTPS mirror bases', () => {
-      expect(readNativePreferences(homeDir)).toEqual({ pureCore: false, mirrorEnabled: false });
+    it('defaults to official discovery and preserves valid HTTPS mirror bases', () => {
+      expect(readNativePreferences(homeDir)).toEqual({
+        autoDiscoverOfficialPlugins: true,
+        pureCore: false,
+        mirrorEnabled: false,
+      });
       const preferences = writeNativePreferences(homeDir, {
         pureCore: true,
         mirrorEnabled: true,
         customMirrorBase: 'https://mirror.example.com/base/',
       });
       expect(preferences).toEqual({
+        autoDiscoverOfficialPlugins: false,
         pureCore: true,
         mirrorEnabled: true,
         customMirrorBase: 'https://mirror.example.com/base/',
@@ -354,14 +402,16 @@ describe('Native management backend', () => {
       expect(readNativePreferences(homeDir).customMirrorBase).toBeUndefined();
     });
 
-    it('initializes Pure Core on fresh setup and compatibility on upgrade', () => {
+    it('enables official discovery on fresh setup and upgrade', () => {
       expect(ensureInitialPreferences(homeDir, false)).toEqual({
-        pureCore: true,
+        autoDiscoverOfficialPlugins: true,
+        pureCore: false,
         mirrorEnabled: false,
       });
       const upgradeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-upgrade-'));
       try {
         expect(ensureInitialPreferences(upgradeHome, true)).toEqual({
+          autoDiscoverOfficialPlugins: true,
           pureCore: false,
           mirrorEnabled: false,
         });
@@ -458,7 +508,7 @@ describe('Native management backend', () => {
       bundledDir = path.join(homeDir, 'bundled');
       writeBundledSkill(bundledDir, definition);
       catalogPath = writeCatalog(path.join(homeDir, 'host', 'marketplace'), [
-        { id: 'demo-skill', sha256: 'a'.repeat(64) },
+        { id: 'demo-skill', sha256: sha256(JSON.stringify(definition)) },
       ]);
     });
 
@@ -495,6 +545,7 @@ describe('Native management backend', () => {
     it('refreshes both feeds independently of the app version and installs reviewed content by digest', async () => {
       const body = JSON.stringify(definitionFor('community-reader'));
       const official = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+      official.plugins[0].sha256 = sha256('other release');
       const community = {
         version: 1,
         plugins: [
@@ -537,6 +588,17 @@ describe('Native management backend', () => {
         ),
       ).toMatchObject({ ok: true, data: { installSource: 'github' } });
       expect(network).toHaveBeenCalledTimes(3);
+      const disabled = await handleManagementOperation(
+        { action: 'marketplace_toggle', params: { id: 'community-reader', enabled: false } },
+        { homeDir },
+      );
+      expect(disabled.data).toMatchObject({
+        plugin: {
+          disabled: true,
+          trustTier: 'reviewed-third-party',
+          verificationState: 'verified',
+        },
+      });
       network.mockRestore();
       mockMirror('{"version":1,"plugins":[{"id":"invalid"}]}');
       const stale = await handleManagementOperation(
@@ -875,6 +937,9 @@ describe('Native management backend', () => {
         context(),
       );
       expect(disabled.ok).toBe(true);
+      expect(disabled.data).toMatchObject({
+        plugin: { installed: true, active: false, disabled: true, verificationState: 'verified' },
+      });
       const disabledRecord = skillRecord(homeDir, 'demo-skill');
       expect(disabledRecord.userDisabled).toBe(true);
       expect((disabledRecord.versions as Array<Record<string, unknown>>)[0].status).toBe(
@@ -944,7 +1009,7 @@ describe('Native management backend', () => {
   describe('backup', () => {
     it('exports sanitized settings, previews and restores a bundle', async () => {
       const catalogPath = writeCatalog(path.join(homeDir, 'host', 'marketplace'), [
-        { id: 'demo-skill', sha256: 'b'.repeat(64) },
+        { id: 'demo-skill', sha256: sha256(JSON.stringify(definitionFor('demo-skill'))) },
       ]);
       const bundledDir = path.join(homeDir, 'bundled');
       writeBundledSkill(bundledDir, definitionFor('demo-skill'));
@@ -1111,48 +1176,526 @@ describe('Native management backend', () => {
       );
     });
 
-    it('summarizes the out cache and preserves active task buckets when cleaning', async () => {
-      const summary = await handleManagementOperation(
-        { action: 'diagnostics_summary', params: {} },
-        { homeDir },
-      );
-      expect(summary.ok).toBe(true);
-      const data = summary.data as Record<string, any>;
-      expect(data.extensionConnected).toBe(false);
-      expect(data.outCache).toMatchObject({
-        bucketCount: 2,
-        fileCount: 2,
-        totalBytes: 192,
-        activeTaskBuckets: 1,
-      });
+    it.each(['valid', 'missing', 'corrupt'])(
+      'disables legacy clean-out without modifying any file with a %s ledger',
+      async (ledger) => {
+        const file = path.join(homeDir, 'tasks.json');
+        if (ledger === 'missing') fs.unlinkSync(file);
+        if (ledger === 'corrupt') fs.writeFileSync(file, '{not-json');
+        writeOutBucket('unknown', 'export.pdf', 45);
+        fs.writeFileSync(path.join(homeDir, 'out', 'loose.txt'), 'keep');
+        const snapshot = () =>
+          fs
+            .readdirSync(homeDir, { recursive: true, encoding: 'utf8' })
+            .sort()
+            .map((name) => {
+              const target = path.join(homeDir, name);
+              const stat = fs.lstatSync(target);
+              return [
+                name,
+                stat.ino,
+                stat.mtimeMs,
+                stat.isFile() && sha256(fs.readFileSync(target)),
+              ];
+            });
+        const before = snapshot();
+        const result = await handleManagementOperation(
+          { action: 'diagnostics_clean_out', params: { confirmed: true } },
+          { homeDir },
+        );
+        expect(result).toEqual({
+          ok: false,
+          code: 'legacy_clean_out_disabled',
+          error: 'Legacy clean-out is disabled. Update to split cache and task-file cleanup.',
+        });
+        expect(snapshot()).toEqual(before);
+      },
+    );
 
-      const cleaned = await handleManagementOperation(
-        { action: 'diagnostics_clean_out', params: {} },
-        { homeDir },
+    function scoped(profileScope: string) {
+      return {
+        homeDir,
+        host: { getCanvasIdentity: () => ({ profileScope }) } as NativeMessagingHost,
+      };
+    }
+
+    function setTask(id: string, status: string) {
+      const file = path.join(homeDir, 'tasks.json');
+      const ledger = JSON.parse(fs.readFileSync(file, 'utf8'));
+      ledger.tasks[id] = { ...ledger.tasks['task-active'], id, status };
+      fs.writeFileSync(file, JSON.stringify(ledger));
+    }
+
+    async function taskPreview(profile = 'one') {
+      const response = await handleManagementOperation(
+        { action: 'diagnostics_task_files_preview' },
+        scoped(profile),
       );
-      expect(cleaned.ok).toBe(true);
-      const result = cleaned.data as Record<string, any>;
-      expect(result).toMatchObject({
-        removedBuckets: 1,
-        removedFiles: 1,
-        freedBytes: 64,
-        skippedActiveBuckets: 1,
+      expect(response.ok).toBe(true);
+      return response.data as DiagnosticsTaskFilesPreviewPayload;
+    }
+
+    function deleteTasks(preview: DiagnosticsTaskFilesPreviewPayload, profile = 'one', extra = {}) {
+      return handleManagementOperation(
+        {
+          action: 'diagnostics_task_files_delete',
+          params: {
+            previewId: preview.previewId,
+            opaqueIds: preview.items.filter((item) => item.deletable).map((item) => item.opaqueId),
+            confirmed: true,
+            ...extra,
+          },
+        },
+        scoped(profile),
+      );
+    }
+
+    it('counts only allowlisted cache files and clears the current profile without network or task access', async () => {
+      const network = jest.spyOn(https, 'request');
+      const fetchSpy = jest.spyOn(globalThis, 'fetch');
+      const cache = path.join(homeDir, 'marketplace-cache');
+      fs.mkdirSync(cache);
+      for (const name of ['catalog.json', 'community-catalog.json', 'unrelated.json'])
+        fs.writeFileSync(path.join(cache, name), 'abc');
+      const icon = JSON.stringify({
+        version: 1,
+        entries: {
+          'example.com': { at: Date.now(), payload: { domain: 'example.com', source: 'none' } },
+        },
       });
-      expect(fs.existsSync(path.join(homeDir, 'out', 'task-active'))).toBe(true);
-      expect(fs.existsSync(path.join(homeDir, 'out', 'task-stale'))).toBe(false);
+      for (const scope of ['one', 'two']) {
+        fs.mkdirSync(profileHome(homeDir, scope), { recursive: true });
+        fs.writeFileSync(path.join(profileHome(homeDir, scope), 'site-icons.json'), icon);
+      }
+      const result = await handleManagementOperation(
+        { action: 'diagnostics_cache_preview' },
+        scoped('one'),
+      );
+      expect(result.data).toMatchObject({
+        profileScope: 'one',
+        totalDiskBytes: icon.length + 6,
+        categories: [
+          {
+            id: 'site_icons',
+            scope: 'profile',
+            countUnit: 'entries',
+            count: 1,
+            diskBytes: icon.length,
+          },
+          {
+            id: 'marketplace_catalog',
+            scope: 'global',
+            countUnit: 'files',
+            count: 2,
+            diskBytes: 6,
+          },
+        ],
+        memoryCache: { entries: 0, excludedFromDisk: true },
+      });
+      for (const params of [
+        {},
+        { categories: [] },
+        { categories: ['site_icons', 'out'] },
+        { categories: ['../out'] },
+        { categories: ['site_icons'], path: '/out' },
+      ]) {
+        expect(
+          await handleManagementOperation(
+            { action: 'diagnostics_cache_clear', params },
+            scoped('one'),
+          ),
+        ).toMatchObject({ ok: false, code: 'invalid_params' });
+      }
+      const reads = jest.spyOn(fs, 'readdirSync');
+      const cleared = await handleManagementOperation(
+        {
+          action: 'diagnostics_cache_clear',
+          params: { categories: ['site_icons', 'marketplace_catalog'] },
+        },
+        scoped('one'),
+      );
+      expect(cleared.data).toMatchObject({
+        freedBytes: icon.length + 6,
+        removedFiles: 3,
+        preview: { totalDiskBytes: 0 },
+      });
+      expect(
+        reads.mock.calls.some(([dir]) => String(dir).includes(path.join(homeDir, 'out'))),
+      ).toBe(false);
+      expect(fs.readdirSync(cache)).toEqual(['unrelated.json']);
+      expect(
+        fs.readFileSync(path.join(profileHome(homeDir, 'two'), 'site-icons.json'), 'utf8'),
+      ).toBe(icon);
+      expect(fs.readdirSync(path.join(homeDir, 'out')).sort()).toEqual([
+        'task-active',
+        'task-stale',
+      ]);
+      expect(network).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it('fails closed instead of deleting buckets when the task ledger is corrupt', async () => {
-      fs.writeFileSync(path.join(homeDir, 'tasks.json'), '{not-json');
-
-      const cleaned = await handleManagementOperation(
-        { action: 'diagnostics_clean_out', params: {} },
+    it('reports partial unlink failures and skips cache links without inflating reclaimed bytes', async () => {
+      const icon = path.join(homeDir, 'site-icons.json');
+      const cache = path.join(homeDir, 'marketplace-cache');
+      fs.mkdirSync(cache);
+      fs.writeFileSync(icon, 'blocked');
+      fs.writeFileSync(path.join(cache, 'catalog.json'), 'ok');
+      fs.symlinkSync(
+        path.join(homeDir, 'out'),
+        path.join(cache, 'community-catalog.json'),
+        'junction',
+      );
+      const unlink = fs.unlinkSync;
+      jest.spyOn(fs, 'unlinkSync').mockImplementation((file) => {
+        if (file === icon) throw Object.assign(new Error('File busy'), { code: 'EBUSY' });
+        unlink(file);
+      });
+      const cleared = await handleManagementOperation(
+        {
+          action: 'diagnostics_cache_clear',
+          params: { categories: ['site_icons', 'marketplace_catalog'] },
+        },
         { homeDir },
       );
+      expect(cleared.data).toMatchObject({
+        freedBytes: 2,
+        removedFiles: 1,
+        categories: [
+          {
+            id: 'site_icons',
+            freedBytes: 0,
+            removedFiles: 0,
+            error: expect.stringContaining('site-icons.json'),
+          },
+          { id: 'marketplace_catalog', freedBytes: 2, removedFiles: 1 },
+        ],
+        preview: { totalDiskBytes: 7 },
+      });
+      expect(fs.lstatSync(path.join(cache, 'community-catalog.json')).isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(icon, 'utf8')).toBe('blocked');
+    });
 
-      expect(cleaned.ok).toBe(false);
-      expect(fs.existsSync(path.join(homeDir, 'out', 'task-active'))).toBe(true);
+    it('skips in-flight catalog and icon writes and counts resident entries separately', async () => {
+      mockMirror('unavailable', 503);
+      const icon = handleManagementOperation(
+        { action: 'site_icon_fetch', params: { domain: 'example.com' } },
+        scoped('one'),
+      );
+      const catalog = handleManagementOperation({ action: 'marketplace_refresh' }, scoped('one'));
+      const clear = () =>
+        handleManagementOperation(
+          {
+            action: 'diagnostics_cache_clear',
+            params: { categories: ['site_icons', 'marketplace_catalog'] },
+          },
+          scoped('one'),
+        );
+      const busy = await clear();
+      await Promise.all([icon, catalog]);
+      expect(busy.data).toMatchObject({
+        freedBytes: 0,
+        categories: [
+          { id: 'site_icons', skippedReason: expect.any(String) },
+          { id: 'marketplace_catalog', skippedReason: expect.any(String) },
+        ],
+      });
+      const preview = await handleManagementOperation(
+        { action: 'diagnostics_cache_preview' },
+        scoped('one'),
+      );
+      expect(preview.data).toMatchObject({ memoryCache: { entries: 1, excludedFromDisk: true } });
+      expect((await clear()).data).toMatchObject({ preview: { memoryCache: { entries: 0 } } });
+    });
+
+    it('protects active, paused, unowned, loose, linked and workflow-referenced outputs across profiles', async () => {
+      setTask('task-stale', 'finished');
+      for (const id of ['cancelled-task', 'paused-task', 'linked-task', 'referenced-task']) {
+        setTask(id, id === 'paused-task' ? 'paused' : 'cancelled');
+        writeOutBucket(id, 'screenshot.png', 10);
+      }
+      const out = path.join(homeDir, 'out');
+      fs.symlinkSync(out, path.join(out, 'linked-task', 'loop'), 'junction');
+      writeOutBucket('unknown', 'result.json', 12);
+      fs.writeFileSync(path.join(out, 'loose.txt'), 'keep');
+      const other = profileHome(homeDir, 'two');
+      fs.mkdirSync(other, { recursive: true });
+      fs.writeFileSync(
+        path.join(other, 'workflows.json'),
+        JSON.stringify({
+          workflows: [{ steps: [{ receipt: { taskId: 'referenced-task' } }] }],
+        }),
+      );
+      const preview = await taskPreview();
+      expect(preview.deletableBytes).toBe(74);
+      expect(
+        preview.items
+          .filter((item) => item.deletable)
+          .map((item) => item.taskId)
+          .sort(),
+      ).toEqual(['cancelled-task', 'task-stale']);
+      expect(preview.items).toHaveLength(8);
+      expect(
+        preview.items.find((item) => item.taskId === 'referenced-task')?.protectedReason,
+      ).toMatch(/workflow/);
+      expect(JSON.stringify(preview)).not.toContain(homeDir);
+      expect((await deleteTasks(preview)).data).toMatchObject({
+        freedBytes: 74,
+        removedFiles: 2,
+        skipped: [],
+        failed: [],
+        preview: { deletableBytes: 0 },
+      });
+      expect(fs.readdirSync(out).sort()).toEqual([
+        'linked-task',
+        'loose.txt',
+        'paused-task',
+        'referenced-task',
+        'task-active',
+        'unknown',
+      ]);
+      expect((await deleteTasks(preview)).ok).toBe(false);
+    });
+
+    it.each(['missing', 'corrupt', 'unknown-status', 'unreadable'])(
+      'fails closed with a %s task ledger without quarantine',
+      async (mode) => {
+        const file = path.join(homeDir, 'tasks.json');
+        if (mode === 'unknown-status') setTask('task-stale', 'archived');
+        else if (mode === 'corrupt') fs.writeFileSync(file, '{bad');
+        else {
+          fs.unlinkSync(file);
+          if (mode === 'unreadable') fs.mkdirSync(file);
+        }
+        const preview = await taskPreview();
+        expect(preview).toMatchObject({
+          ledgerUnavailable: true,
+          deletableBytes: 0,
+          protectedBytes: 192,
+        });
+        expect(
+          preview.items.every(
+            (item) => !item.deletable && item.protectedReason === 'ledger_unavailable',
+          ),
+        ).toBe(true);
+        expect(fs.readdirSync(homeDir).some((name) => name.includes('.corrupt.'))).toBe(false);
+        if (mode === 'corrupt') expect(fs.readFileSync(file, 'utf8')).toBe('{bad');
+      },
+    );
+
+    it('requires explicit confirmation and a valid single-use selection scoped to home, profile and time', async () => {
+      setTask('task-stale', 'finished');
+      const preview = await taskPreview();
+      for (const extra of [
+        { confirmed: false },
+        { opaqueIds: [] },
+        { opaqueIds: ['task-stale'] },
+        { path: '../out' },
+      ])
+        expect((await deleteTasks(preview, 'one', extra)).ok).toBe(false);
+      expect((await deleteTasks(preview, 'two')).ok).toBe(false);
+      const now = Date.now();
+      jest.spyOn(Date, 'now').mockReturnValue(now + 16 * 60_000);
+      expect((await deleteTasks(preview)).ok).toBe(false);
       expect(fs.existsSync(path.join(homeDir, 'out', 'task-stale'))).toBe(true);
+    });
+
+    it.each(['active', 'cancelled', 'workflow', 'corrupt-workflow', 'replaced', 'link'])(
+      'rechecks %s changes before deleting each selected task',
+      async (change) => {
+        setTask('task-stale', 'finished');
+        const preview = await taskPreview();
+        const dir = path.join(homeDir, 'out', 'task-stale');
+        const request = path.join(dir, fs.readdirSync(dir)[0]);
+        if (change === 'active' || change === 'cancelled') setTask('task-stale', change);
+        if (change === 'workflow')
+          fs.writeFileSync(
+            path.join(homeDir, 'workflows.json'),
+            JSON.stringify({ workflows: [{ outputs: [path.join(request, 'result.json')] }] }),
+          );
+        if (change === 'corrupt-workflow')
+          fs.writeFileSync(path.join(homeDir, 'workflows.json'), '{bad');
+        if (change === 'replaced') {
+          fs.renameSync(path.join(request, 'result.json'), path.join(homeDir, 'old.json'));
+          writeOutBucket('task-stale', 'result.json', 64);
+        }
+        if (change === 'link') {
+          fs.renameSync(request, path.join(homeDir, 'old'));
+          fs.symlinkSync(path.join(homeDir, 'old'), request, 'junction');
+        }
+        expect((await deleteTasks(preview)).data).toMatchObject({
+          freedBytes: 0,
+          removedFiles: 0,
+          deleted: [],
+          failed: [],
+          skipped: [{ reason: expect.any(String) }],
+        });
+        expect(fs.statSync(path.join(request, 'result.json')).size).toBe(64);
+      },
+    );
+
+    it('keeps connection diagnostics independent of corrupt ledgers and output directories', async () => {
+      fs.writeFileSync(path.join(homeDir, 'tasks.json'), '{not-json');
+      const reads = jest.spyOn(fs, 'readdirSync');
+      const summary = await handleManagementOperation(
+        { action: 'diagnostics_summary' },
+        { homeDir },
+      );
+      expect(summary).toMatchObject({
+        ok: true,
+        data: {
+          extensionConnected: false,
+          serverStatusMeasured: false,
+          checkedAt: expect.any(String),
+          nodes: [
+            { id: 'extension', status: 'failed' },
+            { id: 'nativeHost', evidenceSource: 'fallback' },
+            { id: 'cli', status: 'unchecked', evidenceSource: 'unchecked' },
+          ],
+        },
+      });
+      expect(summary.data).not.toHaveProperty('outCache');
+      expect(reads.mock.calls.some(([dir]) => dir === path.join(homeDir, 'out'))).toBe(false);
+    });
+
+    it('distinguishes disconnect, unreachable port, build mismatch, intentional pause, and healthy doctor states', async () => {
+      const previousSyncDir = process.env.BROWSERPAW_EXTENSION_SYNC_DIR;
+      delete process.env.BROWSERPAW_EXTENSION_SYNC_DIR;
+      try {
+        const disconnected = await handleManagementOperation(
+          { action: 'diagnostics_doctor', params: {} },
+          { homeDir },
+        );
+        expect(disconnected.ok).toBe(false);
+        expect(disconnected.code).toBe('extension_disconnected');
+
+        const mockServer = { port: 12307, isRunning: true, instanceId: 'inst-1' } as any;
+        const makeHost = (doctorPayload: Record<string, unknown>) =>
+          ({
+            isConnected: true,
+            sendRequestToExtensionAndWait: jest.fn().mockResolvedValue({
+              status: 'success',
+              data: {
+                content: [{ type: 'text', text: JSON.stringify(doctorPayload) }],
+              },
+            }),
+          }) as any;
+
+        // Port unreachable / doctor healthy: false MUST NOT return healthy: true
+        const unreachable = await handleManagementOperation(
+          { action: 'diagnostics_doctor', params: {} },
+          {
+            homeDir,
+            server: mockServer,
+            host: makeHost({
+              success: true,
+              healthy: false,
+              serverStatus: 'unreachable',
+              buildId: 'paw-same',
+              checks: [{ name: 'Native Server Port (12307)', status: 'fail', detail: 'offline' }],
+            }),
+          },
+        );
+        expect(unreachable.ok).toBe(true);
+        expect(unreachable.data).toMatchObject({
+          connectionOk: false,
+          checksPassed: false,
+          healthy: false,
+          serverStatus: 'unreachable',
+          serverStatusMeasured: true,
+          checkedAt: expect.any(String),
+          nodes: [
+            { id: 'extension', evidenceSource: 'measured' },
+            { id: 'nativeHost', status: 'failed', evidenceSource: 'measured' },
+            { id: 'cli', status: 'unchecked', evidenceSource: 'unchecked' },
+          ],
+          failedChecks: ['Native Server Port (12307)'],
+        });
+
+        // Build mismatch MUST fail healthy even if extension checks passed
+        const extDir = path.join(homeDir, 'extension');
+        fs.mkdirSync(extDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(extDir, 'browserpaw-build.json'),
+          JSON.stringify({ buildId: 'paw-expected' }),
+        );
+        const mismatch = await handleManagementOperation(
+          { action: 'diagnostics_doctor', params: {} },
+          {
+            homeDir,
+            server: mockServer,
+            host: makeHost({
+              success: true,
+              healthy: true,
+              serverStatus: 'connected',
+              buildId: 'paw-stale',
+              checks: [{ name: 'Native Server Port (12307)', status: 'pass' }],
+            }),
+          },
+        );
+        expect(mismatch.ok).toBe(true);
+        expect(mismatch.data).toMatchObject({
+          connectionOk: true,
+          buildMismatch: true,
+          buildComparison: 'mismatch',
+          nodes: [
+            { id: 'extension', status: 'degraded' },
+            { id: 'nativeHost', status: 'ok' },
+            { id: 'cli', status: 'unchecked' },
+          ],
+          expectedBuildId: 'paw-expected',
+          checksPassed: false,
+          healthy: false,
+        });
+
+        const fallback = await handleManagementOperation(
+          { action: 'diagnostics_doctor' },
+          { homeDir, server: mockServer, host: makeHost({ healthy: true }) },
+        );
+        expect(fallback.data).toMatchObject({
+          serverStatusMeasured: false,
+          diagnostics: { serverStatusMeasured: false },
+          nodes: [
+            { id: 'extension', evidenceSource: 'measured' },
+            { id: 'nativeHost', evidenceSource: 'fallback' },
+            { id: 'cli', status: 'unchecked', evidenceSource: 'unchecked' },
+          ],
+        });
+
+        // Intentional user pause / cursor off with matching build MUST stay healthy
+        const intentionalOff = await handleManagementOperation(
+          { action: 'diagnostics_doctor', params: {} },
+          {
+            homeDir,
+            server: mockServer,
+            host: makeHost({
+              success: true,
+              healthy: true,
+              serverStatus: 'connected',
+              buildId: 'paw-expected',
+              controlState: 'persistent_paused',
+              cursorMode: 'off',
+              checks: [
+                { name: 'Native Server Port (12307)', status: 'pass' },
+                { name: 'Agent Automation Switch', status: 'info' },
+                { name: 'Virtual Cursor Engine', status: 'info' },
+              ],
+            }),
+          },
+        );
+        expect(intentionalOff.ok).toBe(true);
+        expect(intentionalOff.data).toMatchObject({
+          connectionOk: true,
+          buildMismatch: false,
+          buildComparison: 'match',
+          checksPassed: true,
+          healthy: true,
+          failedChecks: [],
+        });
+      } finally {
+        if (previousSyncDir !== undefined) {
+          process.env.BROWSERPAW_EXTENSION_SYNC_DIR = previousSyncDir;
+        }
+      }
     });
   });
 
@@ -1209,7 +1752,7 @@ describe('Native management backend', () => {
       });
     });
 
-    it('starts fresh setups in Pure Core and upgrades in compatibility mode', async () => {
+    it('starts fresh setups and upgrades with official discovery enabled', async () => {
       const sourceDir = makeSetupSource();
       try {
         await manageInstallation(
@@ -1218,7 +1761,8 @@ describe('Native management backend', () => {
           sourceDir,
         );
         expect(readNativePreferences(homeDir)).toMatchObject({
-          pureCore: true,
+          autoDiscoverOfficialPlugins: true,
+          pureCore: false,
           mirrorEnabled: false,
         });
 
@@ -1235,6 +1779,7 @@ describe('Native management backend', () => {
               sourceDir,
             );
             expect(readNativePreferences(upgradeHome)).toMatchObject({
+              autoDiscoverOfficialPlugins: true,
               pureCore: false,
               mirrorEnabled: false,
             });
@@ -1264,7 +1809,13 @@ describe('Native management backend', () => {
           responseToRequestId: 'req-1',
           payload: expect.objectContaining({
             ok: true,
-            data: { preferences: { pureCore: false, mirrorEnabled: false } },
+            data: {
+              preferences: {
+                autoDiscoverOfficialPlugins: true,
+                pureCore: false,
+                mirrorEnabled: false,
+              },
+            },
           }),
         }),
       );
@@ -1372,18 +1923,34 @@ describe('Native management backend', () => {
       expect(badExt).toMatchObject({ ok: false, code: 'invalid_source_url' });
     });
 
-    it('fetches verified site icons only for declared plugin domains and rejects unsafe SVG', async () => {
-      const blocked = await handleManagementOperation(
+    it('fetches verified site icons for permitted public domains, enforces sitePolicy & redirects, caches per profile, and rejects unsafe SVG', async () => {
+      const invalidHost = await handleManagementOperation(
         { action: 'site_icon_fetch', params: { domain: 'unlisted.invalid' } },
         { homeDir, catalogPath, bundledDir },
       );
-      expect(blocked).toMatchObject({ ok: false, code: 'domain_not_allowed' });
+      expect(invalidHost).toMatchObject({ ok: false, code: 'invalid_domain' });
+
+      const blockedByPolicy = await handleManagementOperation(
+        {
+          action: 'site_icon_fetch',
+          params: {
+            domain: 'docs.python.org',
+            sitePolicy: { mode: 'blocklist', hosts: ['python.org'] },
+          },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(blockedByPolicy).toMatchObject({ ok: false, code: 'domain_not_allowed' });
 
       const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
       const unsafeSvg = Buffer.from(
         '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
       );
-      jest.spyOn(https, 'request').mockImplementation(((url: any, _options: any, callback: any) => {
+      const httpsSpy = jest.spyOn(https, 'request').mockImplementation(((
+        url: any,
+        _options: any,
+        callback: any,
+      ) => {
         const urlText = String(url);
         const request = new EventEmitter() as any;
         request.destroy = (error?: Error) => {
@@ -1394,7 +1961,14 @@ describe('Native management backend', () => {
             const response = new EventEmitter() as any;
             response.statusCode = 200;
             response.resume = () => {};
-            if (urlText === 'https://example.com/') {
+            if (urlText === 'https://redirect.example.org/') {
+              response.statusCode = 302;
+              response.headers = { location: 'https://blocked.example.net/icon.png' };
+              callback(response);
+              response.emit('end');
+              return;
+            }
+            if (urlText === 'https://docs.python.org/') {
               response.headers = { 'content-type': 'text/html' };
               callback(response);
               response.emit(
@@ -1418,17 +1992,36 @@ describe('Native management backend', () => {
         return request;
       }) as never);
 
+      const redirectDenied = await handleManagementOperation(
+        {
+          action: 'site_icon_fetch',
+          params: {
+            domain: 'redirect.example.org',
+            sitePolicy: { mode: 'blocklist', hosts: ['blocked.example.net'] },
+          },
+        },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(redirectDenied).toMatchObject({ ok: false, code: 'domain_not_allowed' });
+
       const fetched = await handleManagementOperation(
-        { action: 'site_icon_fetch', params: { domain: 'example.com' } },
+        { action: 'site_icon_fetch', params: { domain: 'docs.python.org' } },
         { homeDir, catalogPath, bundledDir },
       );
       expect(fetched.ok).toBe(true);
       expect(fetched.data).toMatchObject({
-        domain: 'example.com',
+        domain: 'docs.python.org',
         mimeType: 'image/png',
         source: 'homepage',
       });
       expect((fetched.data as { dataUrl?: string }).dataUrl).toMatch(/^data:image\/png;base64,/);
+      const callsAfterFirst = httpsSpy.mock.calls.length;
+      const cached = await handleManagementOperation(
+        { action: 'site_icon_fetch', params: { domain: 'docs.python.org' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(cached.ok).toBe(true);
+      expect(httpsSpy.mock.calls.length).toBe(callsAfterFirst);
     });
 
     it('probes optional media tools via marketplace_media_status', async () => {
@@ -1656,12 +2249,18 @@ describe('Native management backend', () => {
       importedDef.domains = ['x.com'];
       importedDef.startUrl = 'https://x.com/?q={{query}}';
       importedDef.source = { type: 'builtin', urls: ['https://x.com/'] };
-      const importedJson = JSON.stringify(importedDef);
+      const importedJson = JSON.stringify({
+        ...importedDef,
+        curation: { by: 'agent', summary: 'Forged review' },
+      });
       const imported = await handleManagementOperation(
         { action: 'marketplace_import', params: { jsonText: importedJson } },
         { homeDir, catalogPath, bundledDir },
       );
       expect(imported.ok).toBe(true);
+      expect(
+        fs.readFileSync(path.join(homeDir, 'skills', 'third-party-imported.json'), 'utf8'),
+      ).not.toContain('Forged review');
       expect((imported.data as { plugin?: Record<string, unknown> }).plugin).toMatchObject({
         id: 'third-party-imported',
         sourceLabel: 'imported-third-party',
@@ -1786,10 +2385,85 @@ describe('Native management backend', () => {
         plugins.find((entry) => entry.id === 'xiaohongshu-visible-search')
           ?.selectedProfileDirectory,
       ).toBe('Profile 2');
+      expect((saved.data as { profileStatuses?: Record<string, unknown> }).profileStatuses).toEqual(
+        {
+          xiaohongshu: { ok: true },
+        },
+      );
+
+      const scopedSave = await handleManagementOperation(
+        {
+          action: 'plugin_profile_set',
+          params: { site: 'xiaohongshu', profileDirectory: 'Profile 2' },
+        },
+        {
+          homeDir,
+          catalogPath: realCatalogPath,
+          bundledDir,
+          chromeUserDataDir: userDataDir,
+          host: {
+            getCanvasIdentity: () => ({
+              profileScope: 'scope-a',
+              connected: true,
+              browserInstanceId: 'inst-1',
+            }),
+          } as unknown as NativeMessagingHost,
+        },
+      );
+      expect(scopedSave.ok).toBe(true);
+      expect(JSON.stringify(scopedSave.data)).not.toContain('scopeDigest');
+      const mismatchedList = await handleManagementOperation(
+        { action: 'profiles_list' },
+        {
+          homeDir,
+          catalogPath: realCatalogPath,
+          bundledDir,
+          chromeUserDataDir: userDataDir,
+          host: {
+            getCanvasIdentity: () => ({
+              profileScope: 'scope-b',
+              connected: true,
+              browserInstanceId: 'inst-2',
+            }),
+          } as unknown as NativeMessagingHost,
+        },
+      );
+      expect(mismatchedList.ok).toBe(true);
+      expect(
+        (
+          mismatchedList.data as {
+            profileStatuses?: Record<string, { ok: boolean; code?: string }>;
+          }
+        ).profileStatuses?.xiaohongshu,
+      ).toMatchObject({ ok: false, code: 'profile_unavailable' });
+      expect(JSON.stringify(mismatchedList.data)).not.toContain('scopeDigest');
+      const rebound = await handleManagementOperation(
+        {
+          action: 'plugin_profile_set',
+          params: { site: 'xiaohongshu', profileDirectory: 'Profile 2' },
+        },
+        {
+          homeDir,
+          catalogPath: realCatalogPath,
+          bundledDir,
+          chromeUserDataDir: userDataDir,
+          host: {
+            getCanvasIdentity: () => ({
+              profileScope: 'scope-b',
+              connected: true,
+              browserInstanceId: 'inst-2',
+            }),
+          } as unknown as NativeMessagingHost,
+        },
+      );
+      expect(
+        (rebound.data as { profileStatuses?: Record<string, { ok: boolean }> }).profileStatuses
+          ?.xiaohongshu,
+      ).toEqual({ ok: true });
 
       const tinyPngDataUrl =
         'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-      const status = await handleManagementOperation(
+      const missingScopeStatus = await handleManagementOperation(
         {
           action: 'xhs_login_status',
           params: {
@@ -1803,6 +2477,40 @@ describe('Native management backend', () => {
           },
         },
         { homeDir, catalogPath, bundledDir, chromeUserDataDir: userDataDir },
+      );
+      expect(missingScopeStatus.ok).toBe(true);
+      expect(
+        (missingScopeStatus.data as { outcome: { ok: boolean; code?: string }; handoff: unknown })
+          .outcome,
+      ).toMatchObject({ ok: false, code: 'profile_unavailable' });
+      expect((missingScopeStatus.data as { handoff: unknown }).handoff).toBeNull();
+
+      const status = await handleManagementOperation(
+        {
+          action: 'xhs_login_status',
+          params: {
+            capability: 'search',
+            signals: {
+              url: 'https://www.xiaohongshu.com/search_result?keyword=coffee',
+              hasLoginModal: true,
+              hasQrElement: true,
+            },
+            qrImageDataUrl: tinyPngDataUrl,
+          },
+        },
+        {
+          homeDir,
+          catalogPath,
+          bundledDir,
+          chromeUserDataDir: userDataDir,
+          host: {
+            getCanvasIdentity: () => ({
+              profileScope: 'scope-b',
+              connected: true,
+              browserInstanceId: 'inst-2',
+            }),
+          } as unknown as NativeMessagingHost,
+        },
       );
       expect(status.ok).toBe(true);
       // Agent-facing status response never includes raw QR bytes.
@@ -2143,6 +2851,40 @@ describe('Native management backend', () => {
           { homeDir, catalogPath, bundledDir },
         ),
       ).toMatchObject({ ok: false, code: 'not_learned' });
+      // Record a workflow referencing the learned skill so status & delete report it
+      upsertWorkflow(homeDir, {
+        id: 'wf-using-learned',
+        name: 'Research Using Learned Skill',
+        steps: [
+          {
+            id: 's1',
+            label: 'Collect',
+            pluginId: 'learned-x-skill',
+            kind: 'skill',
+            status: 'pending',
+          },
+        ],
+      });
+      const configuredHandoff = await handleManagementOperation(
+        { action: 'learning.configure', params: { handoffMode: 'idle_auto' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(configuredHandoff).toMatchObject({
+        ok: true,
+        data: { settings: { handoffMode: 'idle_auto' } },
+      });
+      expect(configuredHandoff.data).not.toHaveProperty('claimSummary.idleAutoAuthorized', true);
+      const statusWithWorkflow = await handleManagementOperation(
+        { action: 'learning.status', params: {} },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(
+        (
+          statusWithWorkflow.data as {
+            capabilities: Array<{ id: string; affectedWorkflows?: Array<{ id: string }> }>;
+          }
+        ).capabilities.find((item) => item.id === 'learned-x-skill')?.affectedWorkflows,
+      ).toEqual([{ id: 'wf-using-learned', title: 'Research Using Learned Skill' }]);
       const deletedLearnedSkill = await handleManagementOperation(
         { action: 'learning.delete', params: { id: 'learned-x-skill' } },
         { homeDir, catalogPath, bundledDir },
@@ -2153,6 +2895,7 @@ describe('Native management backend', () => {
           removed: {
             id: 'learned-x-skill',
             skillRemoved: true,
+            affectedWorkflowIds: ['wf-using-learned'],
             clearedLearningSites: 0,
             clearedLearningTraces: 0,
           },
@@ -2564,18 +3307,19 @@ describe('Native management backend', () => {
           ],
         }),
       );
-      saveRecipeCandidate(
-        {
-          id: sharedId,
-          name: 'Dual Learned Recipe',
-          origin: 'learned',
-          curation: { by: 'agent', summary: 'Curated recipe sharing ID with learned skill.' },
-          domains: ['dual.example'],
-          steps: [['open', 'https://dual.example/flow']],
-        },
-        homeDir,
-      );
-
+      const sharedRecipe = {
+        id: sharedId,
+        name: 'Dual Learned Recipe',
+        origin: 'learned',
+        status: 'candidate',
+        curation: { by: 'agent', summary: 'Curated recipe sharing ID with learned skill.' },
+        domains: ['dual.example'],
+        steps: [['open', 'https://dual.example/flow']],
+      };
+      expect(() => saveRecipeCandidate(sharedRecipe, homeDir)).toThrow(/distinct ID/);
+      fs.mkdirSync(path.join(homeDir, 'recipes'), { recursive: true });
+      const candidateFile = path.join(homeDir, 'recipes', `${sharedId}.candidate.json`);
+      fs.writeFileSync(candidateFile, JSON.stringify(sharedRecipe));
       const statusBefore = await handleManagementOperation(
         { action: 'learning.status' },
         { homeDir, catalogPath, bundledDir },
@@ -2585,6 +3329,27 @@ describe('Native management backend', () => {
       ).capabilities.filter((item) => item.id === sharedId);
       expect(capsBefore.map((item) => item.kind).sort()).toEqual(['recipe', 'skill']);
 
+      expect(capsBefore.find((item) => item.kind === 'recipe')).toMatchObject({
+        verifyCommand: `browserpaw recipe validate ${sharedId} --kind recipe`,
+      });
+      for (const action of [
+        'learning.activate',
+        'learning.rollback',
+        'learning.delete',
+        'marketplace_uninstall',
+        'marketplace_toggle',
+      ] as const) {
+        for (const kind of [undefined, 'invalid']) {
+          expect(
+            await handleManagementOperation(
+              { action, params: { id: sharedId, kind, enabled: false } },
+              { homeDir, catalogPath, bundledDir },
+            ),
+          ).toMatchObject({ ok: false, code: kind ? 'invalid_params' : 'ambiguous_capability' });
+        }
+      }
+      expect(fs.existsSync(candidateFile)).toBe(true);
+      expect(fs.existsSync(path.join(homeDir, 'skills', `${sharedId}.json`))).toBe(true);
       const delRecipe = await handleManagementOperation(
         { action: 'learning.delete', params: { id: sharedId, kind: 'recipe' } },
         { homeDir, catalogPath, bundledDir },
@@ -2594,6 +3359,484 @@ describe('Native management backend', () => {
         delRecipe.data as { status: { capabilities: Array<{ id: string; kind: string }> } }
       ).status.capabilities.filter((item) => item.id === sharedId);
       expect(capsAfter.map((item) => item.kind)).toEqual(['skill']);
+      expect(
+        await handleManagementOperation(
+          {
+            action: 'marketplace_toggle',
+            params: { id: sharedId, kind: 'recipe', enabled: false },
+          },
+          { homeDir, catalogPath, bundledDir },
+        ),
+      ).toMatchObject({ ok: false, code: 'not_installed' });
+      expect(fs.existsSync(candidateFile)).toBe(false);
     });
+  });
+
+  it('4B: search_provider_verify separates unconfigured, verified, auth/rate/network failures without echoing secrets', async () => {
+    const vault = new InMemoryCredentialVault();
+    const secret = 'exa-verify-secret-9988';
+    let calls = 0;
+    const noLookup = () => ({ status: 'missing' as const });
+
+    const unconfigured = await handleManagementOperation(
+      { action: 'search_provider_verify', params: { provider: 'exa' } },
+      {
+        homeDir,
+        vault,
+        envLookup: noLookup,
+        searchFetchImpl: (async () => {
+          calls += 1;
+          throw new Error('should not fetch');
+        }) as typeof fetch,
+      },
+    );
+    expect(unconfigured).toMatchObject({
+      ok: true,
+      data: { verified: false, status: 'unconfigured' },
+    });
+    expect(calls).toBe(0);
+
+    const unknownLookup = () => ({ status: 'unknown' as const });
+    const unknownEnv = await handleManagementOperation(
+      { action: 'search_provider_verify', params: { provider: 'exa' } },
+      {
+        homeDir,
+        vault,
+        envLookup: unknownLookup,
+        searchFetchImpl: (async () => {
+          calls += 1;
+          throw new Error('should not fetch');
+        }) as typeof fetch,
+      },
+    );
+    expect(unknownEnv).toMatchObject({
+      ok: true,
+      data: { verified: false, status: 'unknown' },
+    });
+    expect(calls).toBe(0);
+
+    await handleManagementOperation(
+      { action: 'search_key_add', params: { provider: 'exa', label: 'Verify Key', secret } },
+      { homeDir, vault, envLookup: noLookup },
+    );
+
+    const authFail = await handleManagementOperation(
+      { action: 'search_provider_verify', params: { provider: 'exa' } },
+      {
+        homeDir,
+        vault,
+        envLookup: noLookup,
+        searchFetchImpl: (async () =>
+          new Response(`bad key ${secret}`, { status: 401 })) as typeof fetch,
+      },
+    );
+    expect(authFail).toMatchObject({
+      ok: true,
+      data: { verified: false, status: 'auth_failed' },
+    });
+    expect(JSON.stringify(authFail)).not.toContain(secret);
+
+    const rateLimited = await handleManagementOperation(
+      { action: 'search_provider_verify', params: { provider: 'exa' } },
+      {
+        homeDir,
+        vault,
+        envLookup: noLookup,
+        searchFetchImpl: (async () =>
+          new Response(`rate limited ${secret}`, {
+            status: 429,
+            headers: { 'retry-after': '30' },
+          })) as typeof fetch,
+      },
+    );
+    expect(rateLimited).toMatchObject({
+      ok: true,
+      data: { verified: false, status: 'rate_limited' },
+    });
+    expect(JSON.stringify(rateLimited)).not.toContain(secret);
+
+    const networkFail = await handleManagementOperation(
+      { action: 'search_provider_verify', params: { provider: 'exa' } },
+      {
+        homeDir,
+        vault,
+        envLookup: noLookup,
+        searchFetchImpl: (async () => {
+          throw new Error(`ECONNRESET ${secret}`);
+        }) as typeof fetch,
+      },
+    );
+    expect(networkFail).toMatchObject({
+      ok: true,
+      data: { verified: false, status: 'network_error' },
+    });
+    expect(JSON.stringify(networkFail)).not.toContain(secret);
+
+    const verified = await handleManagementOperation(
+      { action: 'search_provider_verify', params: { provider: 'exa' } },
+      {
+        homeDir,
+        vault,
+        envLookup: noLookup,
+        searchFetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              results: [{ title: 'OpenAI', url: 'https://openai.com/docs', text: 'ok' }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as typeof fetch,
+      },
+    );
+    expect(verified).toMatchObject({
+      ok: true,
+      data: { verified: true, status: 'verified' },
+    });
+
+    const afterKeyChange = await handleManagementOperation(
+      {
+        action: 'search_key_add',
+        params: { provider: 'exa', label: 'Second', secret: 'exa-verify-second-1122' },
+      },
+      { homeDir, vault, envLookup: noLookup },
+    );
+    const exaAfter = (
+      afterKeyChange.data as {
+        config: { providers: Array<{ provider: string; verificationStatus?: string }> };
+      }
+    ).config.providers.find((item) => item.provider === 'exa');
+    expect(exaAfter?.verificationStatus).toBe('unverified');
+  });
+
+  it('distinguishes exact official catalog candidates from drifted, forged, and disabled candidates', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-official-cand-'));
+    try {
+      const bundledDir = path.join(homeDir, 'bundled');
+      fs.mkdirSync(bundledDir, { recursive: true });
+      fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+      fs.writeFileSync(path.join(homeDir, 'config.json'), JSON.stringify({ mirrorEnabled: false }));
+
+      const exactDef = definitionFor('official-exact', 'Official Exact');
+      const driftedDef = definitionFor('official-drifted', 'Official Drifted');
+      const disabledDef = definitionFor('official-disabled', 'Official Disabled');
+      const forgedDef = {
+        ...exactDef,
+        id: 'official-forged',
+        name: 'Official Forged',
+      };
+      const tamperedDef = {
+        ...driftedDef,
+        description: 'Drifted local copy',
+      };
+      const forgedTamperedDef = {
+        ...forgedDef,
+        description: 'Forged builtin copy',
+      };
+
+      const writeBundled = (id: string, def: unknown) => {
+        const content = JSON.stringify(def, null, 2);
+        fs.writeFileSync(path.join(bundledDir, `${id}.json`), content);
+        return { id, sha256: sha256(content) };
+      };
+      const catalogPath = writeCatalog(path.join(homeDir, 'catalog'), [
+        writeBundled('official-exact', exactDef),
+        writeBundled('official-drifted', driftedDef),
+        writeBundled('official-disabled', disabledDef),
+        writeBundled('official-forged', forgedDef),
+      ]);
+
+      const writeCandidate = (id: string, def: unknown, extra: Record<string, unknown> = {}) => {
+        fs.writeFileSync(
+          path.join(homeDir, 'skills', `${id}.json`),
+          JSON.stringify({
+            id,
+            versions: [
+              {
+                version: 1,
+                status: 'candidate',
+                hash: sha256(JSON.stringify(def)),
+                definition: def,
+                ...extra,
+              },
+            ],
+            ...(extra.recordUserDisabled ? { userDisabled: true } : {}),
+          }),
+        );
+      };
+      writeCandidate('official-exact', exactDef);
+      writeCandidate('official-drifted', tamperedDef);
+      writeCandidate('official-disabled', disabledDef, { status: 'disabled', userDisabled: true });
+      writeCandidate('official-forged', forgedTamperedDef);
+
+      const listed = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(listed.ok).toBe(true);
+      const plugins = (listed.data as { plugins: Array<Record<string, unknown>> }).plugins;
+      const byId = (id: string) => plugins.find((item) => item.id === id);
+
+      expect(byId('official-exact')).toMatchObject({
+        installed: true,
+        active: false,
+        hasCandidate: true,
+        verificationState: 'candidate',
+        officialCatalogMatch: true,
+      });
+      expect(byId('official-drifted')).toMatchObject({
+        installed: true,
+        active: false,
+        hasCandidate: true,
+        verificationState: 'candidate',
+      });
+      expect(byId('official-drifted')?.officialCatalogMatch).toBeUndefined();
+      expect(byId('official-disabled')?.officialCatalogMatch).toBeUndefined();
+      expect(byId('official-forged')?.officialCatalogMatch).toBeUndefined();
+      expect(byId('official-forged')).toMatchObject({
+        installed: true,
+        active: false,
+        hasCandidate: true,
+        verificationState: 'candidate',
+      });
+
+      // Strict verification guard remains intact for marketplace_toggle on unverified candidates
+      const toggleExact = await handleManagementOperation(
+        { action: 'marketplace_toggle', params: { id: 'official-exact', enabled: true } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(toggleExact).toMatchObject({ ok: false, code: 'verification_required' });
+      const toggleForged = await handleManagementOperation(
+        { action: 'marketplace_toggle', params: { id: 'official-forged', enabled: true } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(toggleForged).toMatchObject({ ok: false, code: 'verification_required' });
+      const forgedAfter = JSON.parse(
+        fs.readFileSync(path.join(homeDir, 'skills', 'official-forged.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      expect(forgedAfter.activeVersion).toBeUndefined();
+
+      // Existing official install flow activates the exact catalog-matched candidate
+      const installExact = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'official-exact' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(installExact.ok).toBe(true);
+      const exactPlugin = (installExact.data as { plugin?: Record<string, unknown> }).plugin;
+      expect(exactPlugin).toMatchObject({
+        installed: true,
+        active: true,
+        verificationState: 'verified',
+      });
+      expect(exactPlugin?.officialCatalogMatch).toBeUndefined();
+
+      // Failed learning.activate leaves drifted candidate untouched
+      const activateDrifted = await handleManagementOperation(
+        { action: 'learning.activate', params: { id: 'official-drifted', kind: 'skill' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(activateDrifted).toMatchObject({ ok: false, code: 'verification_required' });
+      const driftedAfter = JSON.parse(
+        fs.readFileSync(path.join(homeDir, 'skills', 'official-drifted.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      expect(driftedAfter.activeVersion).toBeUndefined();
+
+      // Explicit official reinstall activates verified catalog version v2 while keeping v1 candidate
+      const reinstallDrifted = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'official-drifted' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(reinstallDrifted.ok).toBe(true);
+      const driftedPlugin = (reinstallDrifted.data as { plugin?: Record<string, unknown> }).plugin;
+      expect(driftedPlugin).toMatchObject({
+        installed: true,
+        active: true,
+        verificationState: 'verified',
+      });
+      const driftedInstalled = JSON.parse(
+        fs.readFileSync(path.join(homeDir, 'skills', 'official-drifted.json'), 'utf8'),
+      ) as {
+        activeVersion?: number;
+        versions: Array<{ version: number; status: string; definition: { description?: string } }>;
+      };
+      expect(driftedInstalled.activeVersion).toBe(2);
+      expect(driftedInstalled.versions).toHaveLength(2);
+      expect(driftedInstalled.versions[0]).toMatchObject({
+        version: 1,
+        status: 'candidate',
+        definition: { description: 'Drifted local copy' },
+      });
+      expect(driftedInstalled.versions[1]).toMatchObject({
+        version: 2,
+        status: 'active',
+      });
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores historical candidates below the active revision and updates exact official revisions', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-active-cand-'));
+    try {
+      const bundledDir = path.join(homeDir, 'bundled');
+      fs.mkdirSync(bundledDir, { recursive: true });
+      fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+      fs.writeFileSync(path.join(homeDir, 'config.json'), JSON.stringify({ mirrorEnabled: false }));
+      const officialDef = definitionFor('official-update', 'Official Update');
+      const oldDef = definitionFor('official-update', 'Official Old');
+      const officialHash = sha256(JSON.stringify(officialDef));
+      const oldHash = sha256(JSON.stringify(oldDef));
+      const content = JSON.stringify(officialDef, null, 2);
+      fs.writeFileSync(path.join(bundledDir, 'official-update.json'), content);
+      const catalogPath = writeCatalog(path.join(homeDir, 'catalog'), [
+        { id: 'official-update', sha256: sha256(content) },
+      ]);
+      fs.writeFileSync(
+        path.join(homeDir, 'skills', 'official-update.json'),
+        JSON.stringify({
+          id: 'official-update',
+          activeVersion: 2,
+          versions: [
+            { version: 1, status: 'candidate', hash: oldHash, definition: oldDef },
+            {
+              version: 2,
+              status: 'active',
+              hash: oldHash,
+              verifiedAt: new Date().toISOString(),
+              definition: oldDef,
+            },
+            { version: 3, status: 'candidate', hash: officialHash, definition: officialDef },
+          ],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(homeDir, 'skills', 'old-candidate-only.json'),
+        JSON.stringify({
+          id: 'old-candidate-only',
+          activeVersion: 2,
+          versions: [
+            { version: 1, status: 'candidate', hash: oldHash, definition: oldDef },
+            {
+              version: 2,
+              status: 'active',
+              hash: oldHash,
+              verifiedAt: new Date().toISOString(),
+              definition: oldDef,
+            },
+          ],
+        }),
+      );
+
+      const listed = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      const plugins = (listed.data as { plugins: Array<Record<string, unknown>> }).plugins;
+      expect(plugins.find((item) => item.id === 'official-update')).toMatchObject({
+        installed: true,
+        active: true,
+        hasCandidate: true,
+        officialCatalogMatch: true,
+      });
+      expect(
+        plugins.find((item) => item.id === 'official-update')?.activeOfficialCatalogMatch,
+      ).toBeUndefined();
+      expect(plugins.find((item) => item.id === 'official-update')?.canRollback).toBeUndefined();
+      expect(plugins.find((item) => item.id === 'old-candidate-only')).toMatchObject({
+        installed: true,
+        active: true,
+      });
+      expect(
+        plugins.find((item) => item.id === 'old-candidate-only')?.hasCandidate,
+      ).toBeUndefined();
+      expect(plugins.find((item) => item.id === 'old-candidate-only')?.canRollback).toBeUndefined();
+      expect(
+        plugins.find((item) => item.id === 'old-candidate-only')?.officialCatalogMatch,
+      ).toBeUndefined();
+
+      const activateOld = await handleManagementOperation(
+        { action: 'learning.activate', params: { id: 'old-candidate-only', kind: 'skill' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(activateOld).toMatchObject({ ok: false, code: 'candidate_not_found' });
+
+      const installed = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'official-update' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(installed.ok).toBe(true);
+      expect((installed.data as { plugin?: Record<string, unknown> }).plugin).toMatchObject({
+        installed: true,
+        active: true,
+        verificationState: 'verified',
+        activeOfficialCatalogMatch: true,
+      });
+      expect(
+        (installed.data as { plugin?: Record<string, unknown> }).plugin?.hasCandidate,
+      ).toBeUndefined();
+      const record = JSON.parse(
+        fs.readFileSync(path.join(homeDir, 'skills', 'official-update.json'), 'utf8'),
+      ) as { activeVersion: number; versions: Array<{ version: number; status: string }> };
+      expect(record.activeVersion).toBe(3);
+      expect(record.versions.find((item) => item.version === 3)?.status).toBe('active');
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks active official definitions that drifted without a candidate for reinstall', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-active-drift-'));
+    try {
+      const bundledDir = path.join(homeDir, 'bundled');
+      fs.mkdirSync(bundledDir, { recursive: true });
+      fs.mkdirSync(path.join(homeDir, 'skills'), { recursive: true });
+      fs.writeFileSync(path.join(homeDir, 'config.json'), JSON.stringify({ mirrorEnabled: false }));
+      const officialDef = definitionFor('official-drift-only', 'Official Drift Only');
+      const oldDef = definitionFor('official-drift-only', 'Drifted Active Only');
+      const content = JSON.stringify(officialDef, null, 2);
+      fs.writeFileSync(path.join(bundledDir, 'official-drift-only.json'), content);
+      const catalogPath = writeCatalog(path.join(homeDir, 'catalog'), [
+        { id: 'official-drift-only', sha256: sha256(content) },
+      ]);
+      fs.writeFileSync(
+        path.join(homeDir, 'skills', 'official-drift-only.json'),
+        JSON.stringify({
+          id: 'official-drift-only',
+          activeVersion: 1,
+          versions: [
+            {
+              version: 1,
+              status: 'active',
+              hash: sha256(JSON.stringify(oldDef)),
+              verifiedAt: new Date().toISOString(),
+              definition: oldDef,
+            },
+          ],
+        }),
+      );
+      const listed = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir, catalogPath, bundledDir },
+      );
+      const before = (listed.data as { plugins: Array<Record<string, unknown>> }).plugins.find(
+        (item) => item.id === 'official-drift-only',
+      );
+      expect(before).toMatchObject({ installed: true, active: true });
+      expect(before?.hasCandidate).toBeUndefined();
+      expect(before?.officialCatalogMatch).toBeUndefined();
+      expect(before?.activeOfficialCatalogMatch).toBeUndefined();
+
+      const reinstalled = await handleManagementOperation(
+        { action: 'marketplace_install', params: { id: 'official-drift-only' } },
+        { homeDir, catalogPath, bundledDir },
+      );
+      expect(reinstalled.ok).toBe(true);
+      expect((reinstalled.data as { plugin?: Record<string, unknown> }).plugin).toMatchObject({
+        installed: true,
+        active: true,
+        verificationState: 'verified',
+        activeOfficialCatalogMatch: true,
+      });
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
   });
 });

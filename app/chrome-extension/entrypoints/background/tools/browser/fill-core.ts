@@ -954,8 +954,7 @@ async function runPhysicalFill(
     assertBudget(deadlineAt, 'before CDP focus click');
     const fillNote = formatAgentCursorAction('fill', coords);
     let cursorArrival: Promise<void> | null = animateAgentCursor(tabId, targetX, targetY, {
-      waitForArrival: true,
-      timeoutMs: 350,
+      waitForArrival: false,
       actionNote: fillNote,
     });
 
@@ -1024,8 +1023,7 @@ async function runPhysicalFill(
           targetX = occX;
           targetY = occY;
           cursorArrival = animateAgentCursor(tabId, occX, occY, {
-            waitForArrival: true,
-            timeoutMs: 350,
+            waitForArrival: false,
             immediate: false,
           });
         }
@@ -1043,8 +1041,7 @@ async function runPhysicalFill(
             targetX = freshLoc.x;
             targetY = freshLoc.y;
             cursorArrival = animateAgentCursor(tabId, targetX, targetY, {
-              waitForArrival: true,
-              timeoutMs: 350,
+              waitForArrival: false,
               immediate: false,
             });
           }

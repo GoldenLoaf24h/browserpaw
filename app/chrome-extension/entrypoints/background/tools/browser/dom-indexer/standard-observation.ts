@@ -1,4 +1,7 @@
 import { renderCompactElementLine } from './compact-renderer';
+import { parseExplicitRole, resolveAriaRole } from './aria-roles';
+import { compileObservationHint } from '@/utils/observation-hint';
+import { getControlGroupName, getLocatorAccessibleName } from './accessible-names';
 import {
   composedClosest,
   composedContains,
@@ -6,6 +9,7 @@ import {
   getShadowRoot,
   isCustomElement,
   withShadowRootCache,
+  isDisabledInComposedTree,
 } from './composed-dom';
 import { getDeepActiveElement } from './composed-focus';
 import { flattenCompositeCards } from './composite-cards';
@@ -21,15 +25,13 @@ import {
   withinObservationFocusScope,
 } from './form-observation';
 import { inPageRenderHighlights } from './highlights';
-import { isSensitiveFieldDescriptor } from './input-value-preview';
 import {
-  adoptReplacedIndex,
-  indexElement,
-  pruneDetachedIndices,
-  safeClickPointWeakMap,
-  setElementSemanticSignature,
-} from './index-state';
-import { computeSemanticSignatures } from './semantic-refs';
+  isSensitiveControl,
+  isSensitiveFieldDescriptor,
+  omitSensitiveEcho,
+} from './input-value-preview';
+import { indexObservedElement, pruneDetachedIndices, safeClickPointWeakMap } from './index-state';
+import { computeSemanticSignatures, createRemountResolver } from './semantic-refs';
 import {
   buildScopedScrollInfo,
   computeInteractionScope,
@@ -114,6 +116,7 @@ export const STANDARD_OBSERVATION_ELEMENT_LIMIT = 500;
 const STANDARD_OBSERVATION_PROBE_LIMIT = STANDARD_OBSERVATION_ELEMENT_LIMIT * 8;
 
 export function inPageDOMPruner(options?: {
+  hint?: string;
   viewportThreshold?: number;
   highlight?: boolean;
   startingIndex?: number;
@@ -139,11 +142,12 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
     options?.activeViewportOnly === true || (options?.activeViewportOnly as any) === 'true';
   const isViewportOnly =
     options?.viewportOnly === true || (options?.viewportOnly as any) === 'true';
+  const match = options?.hint ? compileObservationHint(options.hint) : undefined;
   const threshold = isActiveViewportOnly
     ? 0
     : isViewportOnly
       ? 150
-      : (options?.viewportThreshold ?? 1000);
+      : (options?.viewportThreshold ?? (match ? Infinity : 1000));
   const startingIndex = options?.startingIndex ?? 1;
   const frameId = options?.frameId;
   const tableObservationCache = createTableObservationCache();
@@ -221,7 +225,7 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
 
   const shouldVirtualize =
     options?.virtualizeViewport === true ||
-    (options?.virtualizeViewport !== false && !options?.selector && !options?.scope);
+    (!match && options?.virtualizeViewport !== false && !options?.selector && !options?.scope);
   const focusForVirtualization = getDeepActiveElement();
 
   let roots: Element[] = [];
@@ -323,6 +327,7 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
     assets,
     assetRegistry,
     totalOriginalNodes,
+    scanTruncated,
     selectOptionOmissions,
     virtualizedCount,
     virtualizedSummary,
@@ -331,6 +336,7 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
     winWidth,
     winHeight,
     threshold,
+    ...(match ? { scanBudget: { nodes: 12000, candidates: 4096 } } : {}),
     shouldVirtualize,
     focusForVirtualization,
     isExcluded,
@@ -373,7 +379,7 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
 
   // Phase 2: Decoupled batch hit-testing & indexing pass (eliminates layout thrashing)
   let flattenedCardCount = 0;
-  if (options?.flattenCards !== false) {
+  if (options?.flattenCards ?? !match) {
     flattenedCardCount = flattenCompositeCards(
       candidates,
       maxTextLength,
@@ -389,15 +395,19 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
   );
   // Durable semantic signatures for cross-rerender ref recovery. Computed in
   // candidate (document) order so duplicate role+name pairs get ::0, ::1, ...
+  const ambiguous = new WeakSet<Element>();
+  const resolveRemount = createRemountResolver(domCache);
   const semanticSignatures = computeSemanticSignatures(
     eligible.map((candidate) => candidate.node),
     domCache,
+    ambiguous,
   );
   const totalCandidates = eligible.length;
+  const disabledCache = new WeakMap<Element, boolean>();
   const omittedCandidates = Math.max(0, totalCandidates - maxElements);
   let selectedCandidates: Set<SamplingCandidate> | undefined;
   if (omittedCandidates > 0) {
-    const buckets: Array<SamplingCandidate[] | undefined> = [];
+    const buckets = new Map<number, SamplingCandidate[]>();
     for (const candidate of eligible) {
       const node = candidate.parentSelect ?? candidate.node;
       const { rect } = candidate;
@@ -412,28 +422,52 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
         attributes: { 'aria-live': node.getAttribute('aria-live') ?? undefined },
         withinFocusScope: withinObservationFocusScope(node, focusScope),
       });
-      const rank = priority * 4 + Number(onScreen) * 2 + Number(candidate.isInteractive);
-      const bucket = (buckets[rank] ??= []);
+      let rank = priority * 4 + Number(onScreen) * 2 + Number(candidate.isInteractive);
+      if (match) {
+        const element = candidate.node;
+        const score = match({
+          tagName: candidate.tag,
+          role: resolveAriaRole(element) || undefined,
+          text:
+            (element as HTMLElement).isContentEditable || element.hasAttribute('contenteditable')
+              ? undefined
+              : omitSensitiveEcho(element, candidate.optionLabel || candidate.text || ''),
+          attributes: {
+            label: getLocatorAccessibleName(element, domCache),
+            groupLabel: candidate.isInteractive ? getControlGroupName(element, domCache) : '',
+            placeholder: omitSensitiveEcho(element, element.getAttribute('placeholder') || ''),
+            title: omitSensitiveEcho(element, element.getAttribute('title') || ''),
+            alt: element.getAttribute('alt') || '',
+          },
+        });
+        if (score > 0) {
+          const enabled = candidate.isInteractive && !isDisabledInComposedTree(node, disabledCache);
+          rank += (score + (enabled ? 250 : 0)) * 20;
+        }
+      }
+      const bucket = buckets.get(rank) ?? [];
       bucket.push(candidate);
+      buckets.set(rank, bucket);
     }
     selectedCandidates = new Set(
-      buckets
-        .reverse()
-        .flatMap((bucket) => bucket ?? [])
+      [...buckets]
+        .sort(([left], [right]) => right - left)
+        .flatMap(([, bucket]) => bucket)
         .slice(0, maxElements),
     );
   }
   const selectedNodes = selectedCandidates
     ? new Set(Array.from(selectedCandidates, (candidate) => candidate.node))
     : undefined;
-  const assignCandidateIndex = (node: Element): number => {
-    const semanticSignature = semanticSignatures.get(node) ?? null;
-    const assigned =
-      (semanticSignature ? adoptReplacedIndex(node, semanticSignature, '') : undefined) ??
-      indexElement(node, '', startingIndex);
-    if (semanticSignature) setElementSemanticSignature(assigned, semanticSignature);
-    return assigned;
-  };
+  const assignCandidateIndex = (node: Element): number =>
+    indexObservedElement(
+      node,
+      semanticSignatures.get(node),
+      !scanTruncated && !ambiguous.has(node),
+      resolveRemount,
+      startingIndex,
+      domCache,
+    );
   const indexTableReference = selectedNodes
     ? (node: Element) => (selectedNodes.has(node) ? assignCandidateIndex(node) : undefined)
     : undefined;
@@ -524,6 +558,15 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
     } catch {}
 
     const attributes: Record<string, string> = {};
+    if (
+      match &&
+      (cand.rect.bottom <= 0 ||
+        cand.rect.right <= 0 ||
+        cand.rect.top >= winHeight ||
+        cand.rect.left >= winWidth)
+    ) {
+      attributes['outside-viewport'] = 'true';
+    }
     for (const attr of PRUNER_ATTRS_TO_KEEP) {
       const val = cand.node.getAttribute(attr);
       if (val) {
@@ -570,9 +613,8 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
       attributes['contenteditable'] = 'true';
     }
     if (
-      (cand.node as any).disabled ||
-      cand.node.hasAttribute('disabled') ||
-      cand.node.getAttribute('aria-disabled') === 'true'
+      isDisabledInComposedTree(cand.node, disabledCache) ||
+      (cand.parentSelect && isDisabledInComposedTree(cand.parentSelect, disabledCache))
     ) {
       attributes['disabled'] = 'true';
     }
@@ -693,10 +735,12 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
             ''
           ).toLowerCase();
           const label = (attributes['label'] || '').toLowerCase();
-          const isSensitive = isSensitiveFieldDescriptor(
-            `${name} ${id} ${autocomplete} ${ariaLabel} ${placeholder} ${label}`,
-            type,
-          );
+          const isSensitive =
+            isSensitiveControl(cand.node) ||
+            isSensitiveFieldDescriptor(
+              `${name} ${id} ${autocomplete} ${ariaLabel} ${placeholder} ${label}`,
+              type,
+            );
 
           if (isSensitive) {
             elemValue = '••••••••';
@@ -723,13 +767,46 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
             options?.exclude ? baseIsExcluded : undefined,
           ));
     const editorSemantics = detectEditorSemantics(cand.node);
+    if (
+      cand.isInteractive &&
+      !attributes.label &&
+      !editorSemantics.isEditor &&
+      !editorSemantics.isComposer
+    ) {
+      const name = getLocatorAccessibleName(cand.node, domCache);
+      if (
+        name &&
+        name !== text &&
+        name !== attributes['aria-label'] &&
+        name !== attributes.alt &&
+        name !== attributes.title &&
+        name !== elemValue
+      ) {
+        attributes.label = name.slice(0, 160);
+      }
+    }
+    if (cand.tag === 'input' || cand.tag === 'textarea' || cand.tag === 'label') {
+      text = omitSensitiveEcho(cand.node, text || '');
+      for (const key of [
+        'aria-label',
+        'label',
+        'title',
+        'placeholder',
+        'description',
+        'errormessage',
+        'validationMessage',
+      ]) {
+        if (attributes[key] && !omitSensitiveEcho(cand.node, attributes[key]))
+          delete attributes[key];
+      }
+    }
     const reflectedRole =
       typeof (cand.node as { role?: unknown }).role === 'string'
         ? (cand.node as { role?: string }).role
         : undefined;
     let role =
       tableObservation?.role ||
-      (isCard ? 'card' : cand.node.getAttribute('role') || reflectedRole || undefined);
+      (isCard ? 'card' : parseExplicitRole(cand.node.getAttribute('role') || reflectedRole));
     if (tableObservation) Object.assign(attributes, tableObservation.attributes);
 
     // Task B4: Virtual select option text and role
@@ -748,6 +825,17 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
       }
     }
 
+    if (match && cand.isInteractive) {
+      role ??= resolveAriaRole(cand.node) || undefined;
+      const group = getControlGroupName(cand.node, domCache);
+      if (
+        group &&
+        group !== text &&
+        group !== attributes.label &&
+        group !== attributes['aria-label']
+      )
+        attributes.groupLabel = group;
+    }
     const indexedElem: IndexedElement = {
       index: assignedIndex,
       tagName: cand.tag,
@@ -938,6 +1026,7 @@ function runInPageDOMPruner(options?: Parameters<typeof inPageDOMPruner>[0]): Pr
     elementCount: prunedElementCount,
     totalCandidates,
     ...(omittedCandidates > 0 ? { omittedCandidates } : {}),
+    ...(scanTruncated || (match && selectOptionOmissions.size > 0) ? { scanTruncated: true } : {}),
     ...(pointerBudget.exhausted ? { occlusionBudgetExhausted: true } : {}),
     ...(documentNodeCount > 0 ? { documentNodeCount } : {}),
     // Informational nodes (h1-h6, th, role=alert/status/heading, aria-live) are

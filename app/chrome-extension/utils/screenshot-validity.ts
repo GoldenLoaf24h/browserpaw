@@ -6,7 +6,7 @@ const SCROLL_COMPARISON_TOLERANCE_CSS_PX = 0.25;
 const MAX_TRACKED_SCROLL_CONTAINERS = 200;
 
 export const SCREENSHOT_CAPTURE_VALIDATION_BOUNDARY =
-  'DOM, document, viewport, DPR, page and inner-container scroll, and stylesheet DOM mutations only; canvas-only or pure-CSS animation without DOM mutations and cross-origin frame DOM are not fully observable';
+  'DOM, route, document, viewport, DPR, page and inner-container scroll, and stylesheet mutations; isolated clock text is ignored. Canvas-only changes, CSS animation and cross-origin frame interiors are not fully observable';
 
 export interface ScreenshotRect {
   x: number;
@@ -293,6 +293,7 @@ export function inPageReadScreenshotState(): ScreenshotPageStateProbe {
     typeof state.isRelevantMutation !== 'function'
   ) {
     const isRelevantMutation = (record: MutationRecord): boolean => {
+      if (typeof Node === 'undefined') return false;
       const target = record.target;
       const element =
         target.nodeType === Node.ELEMENT_NODE
@@ -330,6 +331,28 @@ export function inPageReadScreenshotState(): ScreenshotPageStateProbe {
           return false;
         }
       }
+      if (
+        element &&
+        (record.type === 'characterData' ||
+          (record.type === 'childList' &&
+            [...record.removedNodes, ...record.addedNodes].every(
+              (node) => node.nodeType === Node.TEXT_NODE,
+            ))) &&
+        !element.childElementCount &&
+        /^[\d:.\s]{1,24}$/.test(element.textContent || '') &&
+        !element.closest(
+          'button, input, select, option, a, label, summary, [tabindex], [contenteditable], [onclick], [role]:not([role="timer"])',
+        )
+      ) {
+        const style = window.getComputedStyle(element);
+        if (
+          style.contain === 'strict' ||
+          (style.contain.includes('size') &&
+            style.contain.includes('paint') &&
+            style.contain.includes('layout'))
+        )
+          return false;
+      }
       return true;
     };
     state = {
@@ -337,19 +360,33 @@ export function inPageReadScreenshotState(): ScreenshotPageStateProbe {
       revision: 0,
       observer: null,
       isRelevantMutation,
+      frameStates: new WeakMap(),
+      observedRoots: new WeakSet(),
     };
     state.observer = new MutationObserver((records: MutationRecord[]) => {
       state.revision += records.filter(state.isRelevantMutation).length;
     });
-    state.observer.observe(document, {
+    document.addEventListener(
+      'load',
+      (event) => {
+        if ((event.target as Element)?.tagName === 'IFRAME') state.revision++;
+      },
+      true,
+    );
+    g[DOM_REVISION_KEY] = state;
+    observerInitializedNow = true;
+  }
+  const observeRoot = (root: Document | ShadowRoot) => {
+    if (state.observedRoots.has(root)) return;
+    state.observer.observe(root, {
       subtree: true,
       childList: true,
       attributes: true,
       characterData: true,
     });
-    g[DOM_REVISION_KEY] = state;
-    observerInitializedNow = true;
-  }
+    state.observedRoots.add(root);
+  };
+  observeRoot(document);
   const pending = state.observer.takeRecords?.() || [];
   state.revision += pending.filter(state.isRelevantMutation).length;
   const doc = document;
@@ -372,71 +409,110 @@ export function inPageReadScreenshotState(): ScreenshotPageStateProbe {
   try {
     const maxTracked = 200;
     const maxScan = 6000;
-    const elements = doc.querySelectorAll('*');
-    const scanLimit = Math.min(elements.length, maxScan);
-    for (let index = 0; index < scanLimit && scrollContainers.length < maxTracked; index++) {
-      const element = elements[index] as Element;
-      if (!element || element === docEl || element === body) continue;
-      const scrollHeight = Number((element as HTMLElement).scrollHeight) || 0;
-      const clientHeight = Number((element as HTMLElement).clientHeight) || 0;
-      const scrollWidth = Number((element as HTMLElement).scrollWidth) || 0;
-      const clientWidth = Number((element as HTMLElement).clientWidth) || 0;
-      const canScrollY = scrollHeight - clientHeight > 1;
-      const canScrollX = scrollWidth - clientWidth > 1;
-      if (!canScrollY && !canScrollX) continue;
-      let style: CSSStyleDeclaration;
-      try {
-        style = win.getComputedStyle(element);
-      } catch {
-        continue;
-      }
-      const scrollableY =
-        canScrollY &&
-        (style.overflowY === 'auto' ||
-          style.overflowY === 'scroll' ||
-          style.overflowY === 'overlay');
-      const scrollableX =
-        canScrollX &&
-        (style.overflowX === 'auto' ||
-          style.overflowX === 'scroll' ||
-          style.overflowX === 'overlay');
-      if (!scrollableY && !scrollableX) continue;
-
-      const pathParts: string[] = [];
-      let node: Element | null = element;
-      while (node && node !== docEl) {
-        const parent: Element | null = node.parentElement;
-        if (!parent) break;
-        let siblingIndex = 0;
-        let sibling: Element | null = node;
-        while ((sibling = sibling.previousElementSibling)) siblingIndex++;
-        pathParts.push(`${node.tagName}:${siblingIndex}`);
-        node = parent;
-      }
-      pathParts.reverse();
-      const containerState: ScreenshotScrollContainerState = {
-        key: pathParts.join('/'),
-        scrollTop: Number((element as HTMLElement).scrollTop) || 0,
-        scrollLeft: Number((element as HTMLElement).scrollLeft) || 0,
-      };
-      try {
-        const rect = element.getBoundingClientRect();
-        const x = Number(rect.x);
-        const y = Number(rect.y);
-        const width = Number(rect.width);
-        const height = Number(rect.height);
+    const scopes: (Document | ShadowRoot)[] = [doc];
+    let scanned = 0;
+    for (
+      let scopeIndex = 0;
+      scopeIndex < scopes.length && scanned < maxScan && scrollContainers.length < maxTracked;
+      scopeIndex++
+    ) {
+      const scope = scopes[scopeIndex];
+      const walker = (scope.ownerDocument ?? doc).createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+      while (scanned < maxScan && scrollContainers.length < maxTracked && walker.nextNode()) {
+        scanned++;
+        const element = walker.currentNode as Element;
+        if (element === docEl || element === body) continue;
         if (
-          Number.isFinite(x) &&
-          Number.isFinite(y) &&
-          Number.isFinite(width) &&
-          Number.isFinite(height)
+          element.shadowRoot &&
+          element.id !== 'codex-agent-overlay-root' &&
+          element.id !== '__mcp_som_overlay_container__'
         ) {
-          containerState.rect = { x, y, width, height };
+          observeRoot(element.shadowRoot);
+          scopes.push(element.shadowRoot);
         }
-      } catch {
-        // Scroll offsets alone still guard the most common stale-coordinate case.
+        if (element.tagName === 'IFRAME') {
+          const frame = element as HTMLIFrameElement;
+          const child = frame.contentDocument;
+          if (child) {
+            observeRoot(child);
+            scopes.push(child);
+          }
+          const rect = frame.getBoundingClientRect();
+          const signature = JSON.stringify([
+            child?.URL,
+            child?.defaultView?.scrollX,
+            child?.defaultView?.scrollY,
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+          ]);
+          const previous = state.frameStates.get(frame);
+          if (previous && (previous.child !== child || previous.signature !== signature))
+            state.revision++;
+          state.frameStates.set(frame, { child, signature });
+        }
+        const scrollHeight = Number((element as HTMLElement).scrollHeight) || 0;
+        const clientHeight = Number((element as HTMLElement).clientHeight) || 0;
+        const scrollWidth = Number((element as HTMLElement).scrollWidth) || 0;
+        const clientWidth = Number((element as HTMLElement).clientWidth) || 0;
+        const canScrollY = scrollHeight - clientHeight > 1;
+        const canScrollX = scrollWidth - clientWidth > 1;
+        if (!canScrollY && !canScrollX) continue;
+        let style: CSSStyleDeclaration;
+        try {
+          style = (element.ownerDocument.defaultView ?? win).getComputedStyle(element);
+        } catch {
+          continue;
+        }
+        const scrollableY =
+          canScrollY &&
+          (style.overflowY === 'auto' ||
+            style.overflowY === 'scroll' ||
+            style.overflowY === 'overlay');
+        const scrollableX =
+          canScrollX &&
+          (style.overflowX === 'auto' ||
+            style.overflowX === 'scroll' ||
+            style.overflowX === 'overlay');
+        if (!scrollableY && !scrollableX) continue;
+
+        const pathParts: string[] = [];
+        let node: Element | null = element;
+        while (node && node !== docEl) {
+          const parent: Element | null = node.parentElement;
+          if (!parent) break;
+          let siblingIndex = 0;
+          let sibling: Element | null = node;
+          while ((sibling = sibling.previousElementSibling)) siblingIndex++;
+          pathParts.push(`${node.tagName}:${siblingIndex}`);
+          node = parent;
+        }
+        pathParts.reverse();
+        const containerState: ScreenshotScrollContainerState = {
+          key: (scopeIndex ? `scope:${scopeIndex}/` : '') + pathParts.join('/'),
+          scrollTop: Number((element as HTMLElement).scrollTop) || 0,
+          scrollLeft: Number((element as HTMLElement).scrollLeft) || 0,
+        };
+        try {
+          const rect = element.getBoundingClientRect();
+          const x = Number(rect.x);
+          const y = Number(rect.y);
+          const width = Number(rect.width);
+          const height = Number(rect.height);
+          if (
+            Number.isFinite(x) &&
+            Number.isFinite(y) &&
+            Number.isFinite(width) &&
+            Number.isFinite(height)
+          ) {
+            containerState.rect = { x, y, width, height };
+          }
+        } catch {
+          // Scroll offsets alone still guard the most common stale-coordinate case.
+        }
+        scrollContainers.push(containerState);
       }
-      scrollContainers.push(containerState);
     }
   } catch {
     // Keep the page-level scroll guard even when container inspection fails.
@@ -509,6 +585,9 @@ export function assertScreenshotCaptureStable(
     throw new Error(
       `Document changed during screenshot capture: pre="${before.documentId}" post="${after.documentId}"`,
     );
+  }
+  if (before.documentURL && before.documentURL !== after.documentURL) {
+    throw new Error('Document route changed during screenshot capture');
   }
   if (before.width !== after.width || before.height !== after.height) {
     throw new Error(
@@ -625,6 +704,9 @@ export function validateScreenshotCapture(
   }
   if (record.documentId !== current.documentId) {
     return { valid: false, reason: 'Document changed since screenshot capture' };
+  }
+  if (record.documentURL && record.documentURL !== current.documentURL) {
+    return { valid: false, reason: 'Document route changed since screenshot capture' };
   }
   if (record.width !== current.width || record.height !== current.height) {
     return {

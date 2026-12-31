@@ -351,14 +351,18 @@ export function assertSourceHttpSuccess(
         body,
       ));
   if (status === 429 || rateLimit503) {
-    const retryAfterMs = parseRetryAfterMs(retryAfterHeader, context.now(), MAX_BACKOFF_MS);
+    const retryAfterMs = parseRetryAfterMs(retryAfterHeader, context.now(), 86_400_000);
+    const sharedQuota =
+      /account|organization|organisation|workspace|billing|subscription|plan[_ -]?(?:limit|quota)|insufficient[_ -]?(?:funds|credits)|monthly[_ -]?(?:limit|quota)|daily[_ -]?quota/i.test(
+        body,
+      );
     throw new SearchCoreProviderError(
       `Provider ${provider} returned HTTP ${status} (rate limited).`,
       'RATE_LIMITED',
       provider,
       retryAfterMs || undefined,
       context.keyProfileId,
-      status === 429 ? 'key' : 'service',
+      status === 429 && !sharedQuota ? 'key' : 'service',
       status,
     );
   }

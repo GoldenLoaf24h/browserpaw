@@ -55,8 +55,8 @@ export function evaluateXiaohongshuExecutionGate(options: {
   qrBounds?: QrCropBounds;
   qrImageDataUrl?: string;
   homeDir?: string;
+  profileScope?: string;
   userDataDir?: string;
-  manageBaseUrl?: string;
   handoffStore?: XiaohongshuQrHandoffStore;
   nowMs?: number;
 }): XiaohongshuPreflightOutcome {
@@ -65,6 +65,7 @@ export function evaluateXiaohongshuExecutionGate(options: {
   const profileCheck: ProfileVerificationResult = verifySelectedChromeProfile(pluginId, {
     homeDir: options.homeDir,
     userDataDir: options.userDataDir,
+    profileScope: options.profileScope,
   });
 
   if (!profileCheck.ok) {
@@ -113,7 +114,6 @@ export function evaluateXiaohongshuExecutionGate(options: {
     screenshotPng: assessment.qrAvailable ? options.screenshotPng : undefined,
     qrBounds: assessment.qrAvailable ? options.qrBounds : undefined,
     qrImageDataUrl: assessment.qrAvailable ? options.qrImageDataUrl : undefined,
-    manageBaseUrl: options.manageBaseUrl,
     nowMs: options.nowMs,
   });
 

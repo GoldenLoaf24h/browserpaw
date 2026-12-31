@@ -7,6 +7,7 @@ import {
   type ParsedCommand,
   type ProtocolNegotiationSummary,
 } from 'chrome-mcp-shared';
+import { commandDisplayAgent } from './command-tab-reservation';
 import {
   browserPawHome,
   indexedRouteHints,
@@ -23,6 +24,24 @@ import {
   formatAgentTextDiffSummary,
   type PresentationFields,
 } from './result-presentation';
+
+const MAX_ROUTE_HINT_SCOPES = 256;
+const lastRouteHintByScope = new Map<string, string>();
+
+export function resetRouteHintDedupeForTests(): void {
+  lastRouteHintByScope.clear();
+}
+
+function rememberRouteHintSignature(scopeKey: string, signature: string | undefined): void {
+  lastRouteHintByScope.delete(scopeKey);
+  if (!signature) return;
+  lastRouteHintByScope.set(scopeKey, signature);
+  while (lastRouteHintByScope.size > MAX_ROUTE_HINT_SCOPES) {
+    const oldest = lastRouteHintByScope.keys().next().value;
+    if (oldest === undefined) break;
+    lastRouteHintByScope.delete(oldest);
+  }
+}
 
 function isFields(value: unknown): value is PresentationFields {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -214,8 +233,6 @@ export function applyHostResultPresentation(
     const url = next.url ?? next.tabUrl;
     if (
       next.matchedRecipes === undefined &&
-      !command.options.delta &&
-      !command.options['text-diff'] &&
       !command.options.cursor &&
       !result.isError &&
       typeof url === 'string' &&
@@ -223,9 +240,23 @@ export function applyHostResultPresentation(
     ) {
       try {
         const hints = indexedRouteHints(url, homeDir);
-        if (hints.length) {
+        const agentKey = commandDisplayAgent.getStore() ?? 'default';
+        const taskKey = typeof command.options.task === 'string' ? command.options.task : '';
+        const tabKey =
+          typeof next.tabId === 'number'
+            ? String(next.tabId)
+            : typeof command.options.tab === 'string'
+              ? command.options.tab
+              : 'active';
+        const scopeKey = `${homeDir}|${agentKey}|${taskKey}|${tabKey}`;
+        const previous = lastRouteHintByScope.get(scopeKey);
+        const signature = hints.length ? `${url}|${JSON.stringify(hints)}` : undefined;
+        if (!signature) {
+          rememberRouteHintSignature(scopeKey, undefined);
+        } else if (previous !== signature) {
           next.matchedRecipes = hints;
           mutated = true;
+          rememberRouteHintSignature(scopeKey, signature);
         }
       } catch {
         // Keep observation resilient if local routing index is unreadable.

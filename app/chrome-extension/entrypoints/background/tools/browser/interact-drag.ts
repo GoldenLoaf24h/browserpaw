@@ -23,7 +23,7 @@ interface IndexedDragOptions {
   start: { x: number; y: number };
   dragPoints: Array<{ x: number; y: number }>;
   hasPath: boolean;
-  options: Pick<InteractIndexParams, 'dnd' | 'steps' | 'holdMs' | 'humanize'> & {
+  options: Pick<InteractIndexParams, 'dnd' | 'steps' | 'holdMs' | 'humanize' | 'captureId'> & {
     prePressDelayMs?: number;
   };
   assertCaptureBinding: () => Promise<void>;
@@ -110,6 +110,7 @@ export async function dispatchIndexedDrag({
         await new Promise((r) => setTimeout(r, dragPrePress));
       }
 
+      if (args.captureId) await assertCaptureBinding();
       throwIfAborted(signal, 'before drag mousePressed');
       await dragMouseGuard.press({
         type: 'mousePressed',
@@ -124,15 +125,13 @@ export async function dispatchIndexedDrag({
         await waitWithAbort(holdMs, signal, 'during drag hold');
       }
 
-      // Concurrently animate virtual cursor to drag destination during physical drag
-      const dragCursorArrivalPromise = tabActive
-        ? animateAgentCursor(tabId, endPoint.x, endPoint.y, {
-            immediate: false,
-            waitForArrival: true,
-            timeoutMs: 350,
-            actionNote: actNote,
-          })
-        : Promise.resolve();
+      if (tabActive) {
+        await animateAgentCursor(tabId, endPoint.x, endPoint.y, {
+          immediate: false,
+          waitForArrival: false,
+          actionNote: actNote,
+        });
+      }
 
       const dispatchMoveStep = async (
         moveX: number,
@@ -229,8 +228,6 @@ export async function dispatchIndexedDrag({
         });
         dragOutcome.dndDispatched = true;
       }
-      // Wait for concurrent visual cursor drag arrival before releasing
-      await dragCursorArrivalPromise;
       dragOutcome.dragIntercepted = Boolean(dragData);
       dragOutcome.dragSteps = hasPath ? dragPoints.length - 1 : dragSteps;
       // CDP-synthetic pointer drags: deliver one final pointermove to

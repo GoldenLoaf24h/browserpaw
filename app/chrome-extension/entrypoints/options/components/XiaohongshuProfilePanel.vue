@@ -7,6 +7,7 @@ const {
   t,
   chromeProfiles,
   selectedProfiles,
+  selectedProfileStatuses,
   profilesLoading,
   profilesSaving,
   profilesError,
@@ -20,6 +21,7 @@ const {
 
 const draftProfile = ref('');
 const savedSelection = computed(() => selectedProfiles.value.xiaohongshu ?? null);
+const savedStatus = computed(() => selectedProfileStatuses.value.xiaohongshu ?? null);
 
 watch(
   savedSelection,
@@ -47,6 +49,21 @@ const profileChoices = computed(() => {
 const hasChanges = computed(
   () => draftProfile.value !== (savedSelection.value?.profileDirectory ?? ''),
 );
+const draftExists = computed(
+  () =>
+    !draftProfile.value ||
+    profileChoices.value.some((choice) => choice.value === draftProfile.value),
+);
+const selectionNeedsReconfirm = computed(() =>
+  Boolean(
+    savedSelection.value &&
+    savedStatus.value &&
+    !savedStatus.value.ok &&
+    draftProfile.value === savedSelection.value.profileDirectory &&
+    draftExists.value,
+  ),
+);
+const canSave = computed(() => hasChanges.value || selectionNeedsReconfirm.value);
 
 async function refreshAll() {
   await Promise.all([loadChromeProfiles(), loadXhsHandoff()]);
@@ -95,7 +112,7 @@ onMounted(() => {
         <button
           type="button"
           class="primary-button small"
-          :disabled="profilesSaving || !hasChanges"
+          :disabled="profilesSaving || !canSave"
           @click="handleSave"
         >
           {{ t('xhsProfileSave') }}
@@ -114,6 +131,9 @@ onMounted(() => {
 
     <p v-if="!profilesLoading && chromeProfiles.length === 0" class="muted-copy">
       {{ t('xhsProfileEmptyList') }}
+    </p>
+    <p v-if="savedStatus && !savedStatus.ok && !profilesError" class="form-error" role="alert">
+      {{ t('xhsProfileUnavailable') }}
     </p>
     <p v-if="profilesError" class="form-error" role="alert">{{ profilesError }}</p>
 

@@ -1,7 +1,7 @@
 {
   "id": "douban-subject-search",
   "name": "Douban subject search",
-  "description": "Read visible public Douban subject search results for movies and books, including rating and cast metadata.",
+  "description": "Read visible public Douban subject search results with optional category filtering (movie, book, music), returning subject type, nullable rating, rating count, and cast metadata.",
   "source": {
     "type": "builtin",
     "urls": [
@@ -43,6 +43,17 @@
         "maximum": 20,
         "default": 8,
         "description": "Maximum number of public subject results to return."
+      },
+      "category": {
+        "type": "string",
+        "enum": [
+          "all",
+          "movie",
+          "book",
+          "music"
+        ],
+        "default": "all",
+        "description": "Optional Douban subject category filter."
       }
     },
     "required": [
@@ -65,6 +76,20 @@
             "type": "string",
             "minLength": 1
           },
+          "category": {
+            "enum": [
+              "all",
+              "movie",
+              "book",
+              "music"
+            ]
+          },
+          "sourceType": {
+            "enum": [
+              "dom",
+              "fetch"
+            ]
+          },
           "subjects": {
             "type": "array",
             "minItems": 1,
@@ -76,12 +101,25 @@
                   "type": "string",
                   "minLength": 1
                 },
+                "type": {
+                  "type": "string"
+                },
                 "url": {
                   "type": "string",
                   "pattern": "^https://(?:[a-z0-9-]+\\.)?douban\\.com/"
                 },
                 "rating": {
-                  "type": "string"
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ratingCount": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
                 },
                 "meta": {
                   "type": "string"
@@ -89,8 +127,10 @@
               },
               "required": [
                 "title",
+                "type",
                 "url",
                 "rating",
+                "ratingCount",
                 "meta"
               ],
               "additionalProperties": false
@@ -114,6 +154,8 @@
           "success",
           "status",
           "query",
+          "category",
+          "sourceType",
           "subjects",
           "sources"
         ],
@@ -131,6 +173,20 @@
           "query": {
             "type": "string",
             "minLength": 1
+          },
+          "category": {
+            "enum": [
+              "all",
+              "movie",
+              "book",
+              "music"
+            ]
+          },
+          "sourceType": {
+            "enum": [
+              "dom",
+              "fetch"
+            ]
           },
           "subjects": {
             "type": "array",
@@ -155,6 +211,8 @@
           "success",
           "status",
           "query",
+          "category",
+          "sourceType",
           "subjects",
           "sources"
         ],
@@ -166,7 +224,7 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst fallback = 'https://www.douban.com/search?q=' + encodeURIComponent(query);\nif (host !== 'douban.com' && !host.endsWith('.douban.com')) {\n  return { success: false, status: 'page_not_ready', query, limit, message: 'Douban page origin is not ready', source: fallback };\n}\nconst pageSource = typeof location.href === 'string' && /^https:\\/\\/(?:www|search)\\.douban\\.com\\/search/.test(location.href) ? location.href : fallback;\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nif (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst resolve = value => {\n  try {\n    let parsed = new URL(String(value || ''), pageSource);\n    if (parsed.hostname === 'www.douban.com' && parsed.pathname === '/link2/') {\n      const target = parsed.searchParams.get('url');\n      if (target) parsed = new URL(target, pageSource);\n    }\n    if (parsed.protocol === 'https:' && (parsed.hostname === 'douban.com' || parsed.hostname.endsWith('.douban.com'))) return parsed.href;\n  } catch {}\n  return '';\n};\nlet cards = [];\ntry {\n  cards = Array.from(document.querySelectorAll('.result-list .result'));\n} catch {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst seen = new Set();\nconst subjects = [];\nfor (const card of cards) {\n  if (!card || typeof card.querySelector !== 'function') continue;\n  const link = card.querySelector('h3 a');\n  if (!link) continue;\n  const title = clean(link.innerText || link.textContent);\n  const href = typeof link.getAttribute === 'function' ? link.getAttribute('href') : '';\n  const url = resolve(href);\n  if (!title || !url || seen.has(url)) continue;\n  const ratingEl = card.querySelector('.rating_nums');\n  const metaEl = card.querySelector('.subject-cast');\n  seen.add(url);\n  subjects.push({\n    title,\n    url,\n    rating: clean(ratingEl && (ratingEl.innerText || ratingEl.textContent)).slice(0, 20),\n    meta: clean(metaEl && (metaEl.innerText || metaEl.textContent)).slice(0, 500)\n  });\n  if (subjects.length >= limit) break;\n}\nif (subjects.length) {\n  return { success: true, status: 'ok', query, subjects, sources: { page: pageSource } };\n}\nconst bodyText = clean(document.body && (document.body.innerText || document.body.textContent));\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst hasLoginForm = Boolean(\n  document.querySelector('form[action*=\"login\"]') ||\n  document.querySelector('#login-form') ||\n  document.querySelector('.login-form')\n);\nconst hasCaptcha = Boolean(\n  document.querySelector('.captcha') ||\n  document.querySelector('[class*=\"captcha\"]') ||\n  document.querySelector('[id*=\"captcha\"]') ||\n  document.querySelector('#captcha')\n);\nif (hasCaptcha || /访问豆瓣的方式有点问题|检测到有异常请求|请输入验证码|请求过于频繁|rate limit/i.test(bodyText)) {\n  return { success: false, status: 'rate_limited', query, limit, requiresLogin: false, message: 'Douban blocked the request with verification or rate limiting', source: pageSource };\n}\nif (/^\\/(?:accounts\\/)?(?:login|passport)(?:\\/|$)/i.test(pathname) || hasLoginForm || /登录豆瓣|请先登录|sign in/i.test(bodyText)) {\n  return { success: false, status: 'requires_auth', query, limit, requiresLogin: true, message: 'Douban search requires authentication', source: pageSource };\n}\nif (cards.length) {\n  return { success: false, status: 'unreadable', query, limit, message: 'Visible Douban search results did not expose readable titles and links', source: pageSource };\n}\nif (/没有找到|未找到|暂无|无相关|no results/i.test(bodyText)) {\n  return { success: true, status: 'empty', query, subjects: [], sources: { page: pageSource } };\n}\nreturn { success: false, status: 'loading_timeout', query, limit, message: 'Douban public search results did not become visible', source: pageSource };",
+        "code": "const query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst rawCat = String((input && input.category) || 'all').trim().toLowerCase();\nconst category = ['all', 'movie', 'book', 'music'].includes(rawCat) ? rawCat : 'all';\nconst catCodes = { movie: '1002', book: '1001', music: '1003' };\nconst catCode = catCodes[category] || '';\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst fallback = catCode\n  ? 'https://www.douban.com/search?cat=' + catCode + '&q=' + encodeURIComponent(query)\n  : 'https://www.douban.com/search?q=' + encodeURIComponent(query);\nif (host !== 'douban.com' && !host.endsWith('.douban.com')) {\n  return { success: false, status: 'page_not_ready', query, category, limit, message: 'Douban page origin is not ready', source: fallback };\n}\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nlet doc = typeof document !== 'undefined' ? document : null;\nlet pageSource = typeof location.href === 'string' && /^https:\\/\\/(?:www|search)\\.douban\\.com\\/search/.test(location.href) ? location.href : fallback;\nlet sourceType = 'dom';\nlet currentCat = '';\ntry { currentCat = new URL(location.href).searchParams.get('cat') || ''; } catch {}\nif (catCode && currentCat !== catCode && typeof fetch === 'function' && typeof DOMParser === 'function') {\n  let res;\n  try {\n    res = await fetch(fallback, { credentials: 'include', headers: { Accept: 'text/html' } });\n  } catch {\n    return { success: false, status: 'fetch_error', query, category, limit, message: 'Failed to fetch Douban category search page', source: fallback };\n  }\n  const resSource = res.url || fallback;\n  if (res.status === 429) {\n    return { success: false, status: 'rate_limited', query, category, limit, httpStatus: 429, source: resSource };\n  }\n  if (res.status === 403) {\n    return { success: false, status: 'blocked', query, category, limit, httpStatus: 403, source: resSource };\n  }\n  if (!res.ok) {\n    return { success: false, status: 'http_error', query, category, limit, httpStatus: res.status, source: resSource };\n  }\n  try {\n    const html = await res.text();\n    const parsed = new DOMParser().parseFromString(html, 'text/html');\n    if (!parsed || typeof parsed.querySelectorAll !== 'function') {\n      return { success: false, status: 'invalid_page', query, category, limit, source: resSource };\n    }\n    doc = parsed;\n    pageSource = resSource;\n    sourceType = 'fetch';\n  } catch {\n    return { success: false, status: 'fetch_error', query, category, limit, message: 'Failed to parse Douban category search page', source: resSource };\n  }\n}\nif (!doc || typeof doc.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, category, limit, source: pageSource };\n}\nconst resolve = value => {\n  try {\n    let parsed = new URL(String(value || ''), pageSource);\n    if (parsed.hostname === 'www.douban.com' && parsed.pathname === '/link2/') {\n      const target = parsed.searchParams.get('url');\n      if (target) parsed = new URL(target, pageSource);\n    }\n    if (parsed.protocol === 'https:' && (parsed.hostname === 'douban.com' || parsed.hostname.endsWith('.douban.com'))) return parsed.href;\n  } catch {}\n  return '';\n};\nlet cards = [];\ntry {\n  cards = Array.from(doc.querySelectorAll('.result-list .result'));\n} catch {\n  return { success: false, status: 'invalid_page', query, category, limit, source: pageSource };\n}\nconst seen = new Set();\nconst subjects = [];\nfor (const card of cards) {\n  if (!card || typeof card.querySelector !== 'function') continue;\n  const link = card.querySelector('h3 a');\n  if (!link) continue;\n  const title = clean(link.innerText || link.textContent);\n  const href = typeof link.getAttribute === 'function' ? link.getAttribute('href') : '';\n  const url = resolve(href);\n  if (!title || !url || seen.has(url)) continue;\n  const typeEl = card.querySelector('h3 span');\n  const typeText = clean(typeEl && (typeEl.innerText || typeEl.textContent)).replace(/^\\[|\\]$/g, '').trim();\n  const ratingEl = card.querySelector('.rating_nums');\n  const rawRating = clean(ratingEl && (ratingEl.innerText || ratingEl.textContent)).slice(0, 20);\n  const rating = rawRating && /\\d/.test(rawRating) ? rawRating : null;\n  const ratingInfoEl = card.querySelector('.rating-info');\n  const ratingInfoText = clean(ratingInfoEl && (ratingInfoEl.innerText || ratingInfoEl.textContent));\n  const countMatch = ratingInfoText.match(/(\\d+)\\s*人评价/);\n  const ratingCount = countMatch ? Math.floor(Number(countMatch[1])) : null;\n  const metaEl = card.querySelector('.subject-cast');\n  seen.add(url);\n  subjects.push({\n    title,\n    type: typeText,\n    url,\n    rating,\n    ratingCount: Number.isFinite(ratingCount) && ratingCount >= 0 ? ratingCount : null,\n    meta: clean(metaEl && (metaEl.innerText || metaEl.textContent)).slice(0, 500)\n  });\n  if (subjects.length >= limit) break;\n}\nif (subjects.length) {\n  return { success: true, status: 'ok', query, category, sourceType, subjects, sources: { page: pageSource } };\n}\nconst bodyText = clean(doc.body && (doc.body.innerText || doc.body.textContent));\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst hasLoginForm = Boolean(\n  doc.querySelector('form[action*=\"login\"]') ||\n  doc.querySelector('#login-form') ||\n  doc.querySelector('.login-form')\n);\nconst hasCaptcha = Boolean(\n  doc.querySelector('.captcha') ||\n  doc.querySelector('[class*=\"captcha\"]') ||\n  doc.querySelector('[id*=\"captcha\"]') ||\n  doc.querySelector('#captcha')\n);\nif (hasCaptcha || /访问豆瓣的方式有点问题|检测到有异常请求|请输入验证码|请求过于频繁|rate limit/i.test(bodyText)) {\n  return { success: false, status: 'rate_limited', query, category, limit, requiresLogin: true, source: pageSource };\n}\nif (/access to the requested resource was not permitted|访问被拒绝|\\bforbidden\\b/i.test(bodyText)) {\n  return { success: false, status: 'blocked', query, category, limit, httpStatus: 403, source: pageSource };\n}\nif (hasLoginForm || (sourceType === 'dom' && /\\/login/i.test(pathname)) || /登录豆瓣|请先登录/.test(bodyText)) {\n  return { success: false, status: 'requires_auth', query, category, limit, requiresLogin: true, source: pageSource };\n}\nif (/没有找到|无相关结果|未找到/.test(bodyText)) {\n  return { success: true, status: 'empty', query, category, sourceType, subjects: [], sources: { page: pageSource } };\n}\nreturn { success: false, status: 'schema_changed', query, category, limit, source: pageSource };",
         "timeoutMs": 25000
       },
       "resultPath": "/result"

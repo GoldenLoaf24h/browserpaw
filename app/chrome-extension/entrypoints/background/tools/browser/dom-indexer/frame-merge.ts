@@ -90,6 +90,7 @@ export function mergeStandardFrames(
 } {
   const mainData = mainFrame.result!;
   const results = scopedObservationFrames(frames);
+  const scopeMatches = results.map((frame) => frame.result?.selectorMatched);
   const mergedData: PrunedDOMTreeResult = {
     treeString: mainData.treeString,
     elementCount: mainData.elementCount,
@@ -110,7 +111,9 @@ export function mergeStandardFrames(
     virtualizedCount: mainData.virtualizedCount,
     virtualizedSummary: mainData.virtualizedSummary,
     flattenedCardCount: mainData.flattenedCardCount,
-    selectorMatched: results.some((result) => result.result?.selectorMatched === true),
+    ...(scopeMatches.some((match) => match !== undefined)
+      ? { selectorMatched: scopeMatches.includes(true) }
+      : {}),
   };
 
   let currentAssetIndex = (mergedData.assets?.length || 0) + 1;

@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   COMMANDS,
   commandContext,
+  normalizeLearningHost,
   parseCommand,
   pluginMediaToolsFor,
   searchCommands,
@@ -19,11 +20,23 @@ import {
   programHash,
 } from './skill-read-program';
 import { syncInstalledSkillRouting } from './skill-install';
-import { readNativePreferences } from './preferences';
+import {
+  discoverOfficialForUrl,
+  isOfficialCatalogId,
+  isOfficialDiscoveryAllowed,
+  loadTrustedOfficialCatalogEntries,
+  officialRouteInputSpecs,
+} from './official-discovery';
+import {
+  capabilityChoiceKey,
+  readCapabilityChoicesResult,
+  readNativePreferencesResult,
+} from './preferences';
 import { assertNoPersistedSecrets } from './secret-scan';
 import { acquireLock, assertNoLinks, atomicWrite, ensureDirectory, readJson } from './cli-files';
 import { buildCapabilitySummaryFromState } from './result-presentation';
 import { resolveActiveHostSlot } from './host-updater';
+import { parseAgentCuration, type AgentCuration } from './learning-curation';
 
 export type RecipeInputType = 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -40,12 +53,7 @@ export interface RecipeInputSpec {
   enum?: unknown[];
 }
 
-export interface RecipeCuration {
-  by: 'agent';
-  summary: string;
-  suggestionIds?: string[];
-  analyzedAt?: string;
-}
+export type RecipeCuration = AgentCuration;
 
 export interface SavedRecipe {
   id: string;
@@ -107,7 +115,6 @@ const PLACEHOLDER_TOKEN = '__bp_placeholder__';
 const STANDALONE_PLACEHOLDER_PATTERN = /^\{\{[a-zA-Z0-9_-]+\}\}$/;
 const ANY_PLACEHOLDER_PATTERN = /\{\{[a-zA-Z0-9_-]+\}\}/;
 const MAX_INPUT_PATTERN_LENGTH = 256;
-const CURATION_SUGGESTION_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,64}$/;
 const INPUT_TYPES = new Set<RecipeInputType>([
   'string',
   'integer',
@@ -239,6 +246,33 @@ export function candidateRecipeFilePath(id: unknown, homeDir = browserPawHome())
   return recipeFilePath(id, homeDir, '.candidate.json');
 }
 
+export function resolveWorkflowKind(
+  id: string,
+  homeDir: string,
+  requested?: unknown,
+): LearnedWorkflowSummary['kind'] | undefined {
+  const activePath = savedRecipeFilePath(id, homeDir);
+  if (requested === 'recipe' || requested === 'skill') return requested;
+  if (requested !== undefined) {
+    throw new CommandError('Choose kind skill or recipe.', 'invalid_params');
+  }
+  const skill = fs.lstatSync(path.join(skillsDirectory(homeDir), `${id}.json`), {
+    throwIfNoEntry: false,
+  });
+  const recipe = [
+    activePath,
+    candidateRecipeFilePath(id, homeDir),
+    previousRecipeFilePath(id, homeDir),
+  ].some((file) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined);
+  if (skill && recipe) {
+    throw new CommandError(
+      `Both a site reader and a workflow use ${id}. Specify --kind skill or --kind recipe.`,
+      'ambiguous_capability',
+    );
+  }
+  return skill ? 'skill' : recipe ? 'recipe' : undefined;
+}
+
 export const RECIPE_MAX_BYTES = 256 * 1024;
 
 export function withRecipeLock<T>(id: string, homeDir: string, run: () => T): T {
@@ -283,6 +317,17 @@ export function isAgentCuratedRecipe(
   );
 }
 
+export function recipeActivationAllowed(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const raw = input as Record<string, unknown>;
+  if (raw.origin !== 'learned') return true;
+  return (
+    isAgentCuratedRecipe(input) &&
+    typeof input.verifiedAt === 'string' &&
+    Number.isFinite(Date.parse(input.verifiedAt))
+  );
+}
+
 export function saveRecipeCandidate(
   input: unknown,
   homeDir = browserPawHome(),
@@ -291,7 +336,7 @@ export function saveRecipeCandidate(
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('Expected a recipe object with id and steps.');
   }
-  const recipe = validateSavedRecipe({ ...input, status: 'candidate' });
+  const recipe = validateSavedRecipe({ ...input, status: 'candidate', verifiedAt: undefined });
   if (recipe.origin === 'learned' && !isAgentCuratedRecipe(recipe)) {
     throw new CommandError(
       'Learned capabilities must be analyzed and curated by an Agent before saving. Include curation: { by: "agent", summary }.',
@@ -311,9 +356,11 @@ export function saveRecipeCandidate(
     ) {
       throw new CommandError(`Recipe ID ${recipe.id} already exists.`, 'recipe_id_conflict');
     }
-    const skillCollision = loadLearnedWorkflows(homeDir, { includeCandidates: true }).some(
-      (workflow) => workflow.id === recipe.id && workflow.kind === 'skill',
-    );
+    const skillCollision =
+      fs.existsSync(path.join(skillsDirectory(homeDir), `${recipe.id}.json`)) ||
+      loadLearnedWorkflows(homeDir, { includeCandidates: true }).some(
+        (workflow) => workflow.id === recipe.id && workflow.kind === 'skill',
+      );
     if (skillCollision) {
       throw new CommandError(
         `Recipe ID ${recipe.id} is already used by a built-in or active Skill. Choose a distinct ID such as ${recipe.id}-recipe and save again.`,
@@ -332,6 +379,7 @@ function sameRecipe(left: SavedRecipe | undefined, right: SavedRecipe): boolean 
 }
 
 export function activateRecipeCandidate(definition: SavedRecipe, homeDir: string): boolean {
+  if (!recipeActivationAllowed(definition)) return false;
   return withRecipeLock(definition.id, homeDir, () => {
     const candidateFile = candidateRecipeFilePath(definition.id, homeDir);
     const candidate = readJsonSafe(candidateFile, RECIPE_MAX_BYTES);
@@ -367,7 +415,11 @@ export function rollbackSavedRecipe(id: string, homeDir = browserPawHome()) {
       );
     }
     const previous = validateSavedRecipe(readRecipeDefinition(previousFile));
-    if (previous.id !== id || previous.status === 'candidate') {
+    if (
+      previous.id !== id ||
+      previous.status === 'candidate' ||
+      !recipeActivationAllowed(previous)
+    ) {
       throw new Error('Previous recipe file does not contain the expected active revision.');
     }
     atomicWrite(activeFile, serializeSavedRecipe({ ...previous, status: 'active' }));
@@ -991,50 +1043,7 @@ export function validateSavedRecipe(input: unknown): SavedRecipe {
     }
     recipe.origin = raw.origin;
   }
-  if (raw.curation !== undefined) {
-    if (!raw.curation || typeof raw.curation !== 'object' || Array.isArray(raw.curation)) {
-      throw new Error('Recipe curation must be an object with by: "agent" and summary.');
-    }
-    const rawCuration = raw.curation as Record<string, unknown>;
-    if (rawCuration.by !== 'agent') {
-      throw new Error('Recipe curation.by must be "agent".');
-    }
-    if (
-      typeof rawCuration.summary !== 'string' ||
-      !rawCuration.summary.trim() ||
-      rawCuration.summary.trim().length > 500
-    ) {
-      throw new Error('Recipe curation.summary must be a non-empty string up to 500 characters.');
-    }
-    const curation: RecipeCuration = {
-      by: 'agent',
-      summary: rawCuration.summary.trim(),
-    };
-    if (rawCuration.suggestionIds !== undefined) {
-      if (
-        !Array.isArray(rawCuration.suggestionIds) ||
-        rawCuration.suggestionIds.length > 24 ||
-        rawCuration.suggestionIds.some(
-          (entry) => typeof entry !== 'string' || !CURATION_SUGGESTION_ID_PATTERN.test(entry),
-        )
-      ) {
-        throw new Error(
-          'Recipe curation.suggestionIds must be an array of up to 24 suggestion IDs.',
-        );
-      }
-      curation.suggestionIds = [...new Set(rawCuration.suggestionIds)];
-    }
-    if (rawCuration.analyzedAt !== undefined) {
-      if (
-        typeof rawCuration.analyzedAt !== 'string' ||
-        Number.isNaN(Date.parse(rawCuration.analyzedAt))
-      ) {
-        throw new Error('Recipe curation.analyzedAt must be a valid ISO timestamp.');
-      }
-      curation.analyzedAt = rawCuration.analyzedAt;
-    }
-    recipe.curation = curation;
-  }
+  if (raw.curation !== undefined) recipe.curation = parseAgentCuration(raw.curation);
   if (raw.verifiedAt !== undefined) {
     if (typeof raw.verifiedAt !== 'string' || Number.isNaN(Date.parse(raw.verifiedAt))) {
       throw new Error('Recipe verifiedAt must be a valid ISO timestamp.');
@@ -1254,6 +1263,13 @@ function directoryStamp(directory: string | undefined, pattern: RegExp): string 
   return parts.join('|');
 }
 
+function fileStamp(filePath: string): string {
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
+  if (!stat) return 'missing';
+  if (stat.isSymbolicLink() || !stat.isFile()) return `invalid:${stat.ino}`;
+  return `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
+}
+
 function readJsonSafe(filePath: string, maxBytes = 4 * 1024 * 1024): unknown | undefined {
   const stat = fs.lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
   if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > BigInt(maxBytes))
@@ -1407,6 +1423,9 @@ function skillRoutes(
   ]);
 }
 
+const isXiaohongshuHost = (host: string) =>
+  host === 'xiaohongshu.com' || host === 'www.xiaohongshu.com';
+
 function routePathSpecificity(route: WorkflowRoute, pathname: string): number | undefined {
   const target = normalizeRoutePath(pathname).slice(1).split('/');
   const template = route.pathname.slice(1).split('/');
@@ -1427,6 +1446,12 @@ function routePathSpecificity(route: WorkflowRoute, pathname: string): number | 
   for (const [index, segment] of template.entries()) {
     const parts = segment.split(/\{\{[a-zA-Z0-9_-]+\}\}/);
     if (parts.length === 2) {
+      if (
+        isXiaohongshuHost(route.host) &&
+        /^\{\{(?:noteId|userId|authorId)\}\}$/.test(segment) &&
+        !/^[\da-f]{24}$/i.test(target[index])
+      )
+        return undefined;
       const [prefix, suffix] = parts;
       if (
         !target[index].startsWith(prefix) ||
@@ -1445,6 +1470,41 @@ function routePathSpecificity(route: WorkflowRoute, pathname: string): number | 
 
 type RankedRoute = Pick<MatchedWorkflow, 'score' | 'urlMatch' | 'confidence'>;
 
+function selectRouteWithInputs(
+  entry: Pick<LearnedWorkflowSummary, 'id' | 'kind' | 'routes' | 'inputs'>,
+  actual: URL,
+): { route: WorkflowRoute; inputs: Record<string, string> | undefined } | undefined {
+  const best = bestUrlRoute(entry, actual);
+  if (!best) return undefined;
+  if (entry.kind !== 'skill') return { route: best.route, inputs: undefined };
+  let primaryInputs: Record<string, string> | undefined;
+  try {
+    primaryInputs = captureRouteInputs(best.route, actual, entry);
+  } catch {
+    primaryInputs = undefined;
+  }
+  if (
+    primaryInputs &&
+    (missingRouteInputs(entry.inputs, primaryInputs).length === 0 || entry.routes.length === 1)
+  ) {
+    return { route: best.route, inputs: primaryInputs };
+  }
+  for (const candidate of entry.routes) {
+    if (candidate === best.route) continue;
+    const scored = bestUrlRoute({ routes: [candidate] }, actual);
+    if (!scored) continue;
+    try {
+      const captured = captureRouteInputs(candidate, actual, entry);
+      if (captured && missingRouteInputs(entry.inputs, captured).length === 0) {
+        return { route: candidate, inputs: captured };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return primaryInputs ? { route: best.route, inputs: primaryInputs } : undefined;
+}
+
 function bestUrlRoute(entry: Pick<LearnedWorkflowSummary, 'routes'>, actual: URL) {
   let best: { rank: RankedRoute; route: WorkflowRoute } | undefined;
   const targetHost = actual.hostname.toLowerCase().replace(/\.$/, '');
@@ -1452,6 +1512,20 @@ function bestUrlRoute(entry: Pick<LearnedWorkflowSummary, 'routes'>, actual: URL
     if (!domainMatchesHost(targetHost, route.host)) continue;
     const pathScore = routePathSpecificity(route, actual.pathname);
     if (pathScore === undefined) continue;
+    if (isXiaohongshuHost(route.host)) {
+      if (!isXiaohongshuHost(targetHost)) continue;
+      const keyword =
+        route.pathname === '/search_result'
+          ? 'keyword'
+          : route.pathname === '/ai_chat_tab'
+            ? 'searchKeyWord'
+            : undefined;
+      if (keyword) {
+        const values = actual.searchParams.getAll(keyword);
+        if (values.length > 1 || !!values[0]?.trim() !== route.queryKeys.includes(keyword))
+          continue;
+      }
+    }
     if (route.queryKeys.some((key) => !actual.searchParams.get(key))) continue;
     if (
       Object.entries(route.queryValues ?? {}).some(
@@ -1481,52 +1555,251 @@ function scoreUrlRoute(entry: LearnedWorkflowSummary, actual: URL): RankedRoute 
   return bestUrlRoute(entry, actual)?.rank;
 }
 
-export function routableWorkflows(homeDir = browserPawHome()) {
-  return loadLearnedWorkflows(homeDir, {
-    includeBundled: !readNativePreferences(homeDir).pureCore,
+function readOfficialDiscoveryState(homeDir: string) {
+  const prefs = readNativePreferencesResult(homeDir);
+  const choices = readCapabilityChoicesResult(homeDir);
+  const failed = prefs.status === 'error' || choices.status === 'error';
+  const autoDiscover = !failed && prefs.preferences.autoDiscoverOfficialPlugins === true;
+  const hasOfficialChoiceBlock = (id: string) =>
+    choices.status === 'error' || choices.map.has(capabilityChoiceKey('official', id));
+  const isOfficialAllowed = (id: string) =>
+    !failed && autoDiscover && !hasOfficialChoiceBlock(id) && isOfficialCatalogId(id, homeDir);
+  return { prefs, choices, failed, autoDiscover, hasOfficialChoiceBlock, isOfficialAllowed };
+}
+
+function isBuiltinSkillDefinition(definition: { source?: { type?: string } } | undefined): boolean {
+  return !definition?.source?.type || definition.source.type === 'builtin';
+}
+
+function inspectLocalSkillMeta(
+  homeDir: string,
+  id: string,
+): {
+  exists: boolean;
+  hasActive: boolean;
+  activeIsUserOwned: boolean;
+  suppressesBundled: boolean;
+} {
+  if (!RECIPE_ID_PATTERN.test(id)) {
+    return { exists: false, hasActive: false, activeIsUserOwned: false, suppressesBundled: false };
+  }
+  const parsed = readJsonSafe(path.join(skillsDirectory(homeDir), `${id}.json`));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { exists: false, hasActive: false, activeIsUserOwned: false, suppressesBundled: false };
+  }
+  const record = parsed as {
+    activeVersion?: unknown;
+    autoUpdatePolicy?: unknown;
+    userDisabled?: unknown;
+    versions?: unknown[];
+  };
+  if (!Array.isArray(record.versions)) {
+    return { exists: true, hasActive: false, activeIsUserOwned: false, suppressesBundled: false };
+  }
+  const versions = record.versions.filter(
+    (
+      item,
+    ): item is {
+      version?: unknown;
+      status?: unknown;
+      userDisabled?: unknown;
+      degraded?: unknown;
+      lastError?: unknown;
+      definition?: { source?: { type?: string } };
+    } => Boolean(item) && typeof item === 'object' && !Array.isArray(item),
+  );
+  const active =
+    typeof record.activeVersion === 'number'
+      ? versions.find((item) => item.version === record.activeVersion && item.status === 'active')
+      : undefined;
+  const hasUserOwnedVersion = versions.some(
+    (item) => item.definition?.source?.type && item.definition.source.type !== 'builtin',
+  );
+  const isDisabledByUser =
+    record.userDisabled === true ||
+    active?.userDisabled === true ||
+    record.autoUpdatePolicy === 'disabled' ||
+    (!active &&
+      versions.some(
+        (item) =>
+          item.status === 'disabled' &&
+          (item.userDisabled === true || (item.degraded !== true && !item.lastError)),
+      ));
+  const activeIsUserOwned = Boolean(active && !isBuiltinSkillDefinition(active.definition));
+  return {
+    exists: true,
+    hasActive: Boolean(active && active.userDisabled !== true && record.userDisabled !== true),
+    activeIsUserOwned,
+    suppressesBundled: hasUserOwnedVersion || isDisabledByUser,
+  };
+}
+
+function loadSuppressedOfficialSkillIds(homeDir: string): Set<string> {
+  const suppressed = new Set<string>();
+  const skillsDir = skillsDirectory(homeDir);
+  if (!fs.existsSync(skillsDir) || fs.lstatSync(skillsDir).isSymbolicLink()) return suppressed;
+  for (const { parsed } of readJsonDirectory(skillsDir, SKILL_FILE_PATTERN)) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const record = parsed as { id?: unknown };
+    if (typeof record.id !== 'string' || !RECIPE_ID_PATTERN.test(record.id)) continue;
+    if (inspectLocalSkillMeta(homeDir, record.id).suppressesBundled) {
+      suppressed.add(record.id);
+    }
+  }
+  return suppressed;
+}
+
+function officialSummaryFromCatalogEntry(
+  entry: ReturnType<typeof loadTrustedOfficialCatalogEntries>['entries'][number],
+): LearnedWorkflowSummary | undefined {
+  if (!entry.discovery?.readOnly) return undefined;
+  const inputs: Record<string, RecipeInputSpec> = Object.create(null);
+  const inputRules = officialRouteInputSpecs(entry.id);
+  for (const spec of entry.discovery.inputs ?? []) {
+    inputs[spec.name] = {
+      ...(inputRules[spec.name] ?? {}),
+      required: spec.required === true,
+      ...(spec.defaultValue !== undefined ? { default: spec.defaultValue } : {}),
+    };
+  }
+  return {
+    id: entry.id,
+    kind: 'skill',
+    status: 'bundled',
+    name: entry.name || entry.id,
+    description: entry.description || '',
+    domains: [...entry.domains],
+    keywords: [],
+    routes: declaredSkillRoutes(entry.id),
+    inputs,
+    command: routeCommand(entry.id),
+    sourcePath: '',
+  };
+}
+
+function sortLearnedWorkflows(workflows: LearnedWorkflowSummary[]): LearnedWorkflowSummary[] {
+  const statusRank = (status: LearnedWorkflowSummary['status']) =>
+    status === 'active' ? 0 : status === 'bundled' ? 1 : 2;
+  return [...workflows].sort((left, right) => {
+    if (left.status !== right.status) return statusRank(left.status) - statusRank(right.status);
+    return left.id.localeCompare(right.id);
   });
+}
+
+function mergeMetadataOfficialWorkflows(
+  homeDir: string,
+  local: LearnedWorkflowSummary[],
+  state: ReturnType<typeof readOfficialDiscoveryState>,
+): LearnedWorkflowSummary[] {
+  if (!state.autoDiscover) return sortLearnedWorkflows(local);
+  const byId = new Map(local.map((entry) => [entry.id, entry]));
+  const suppressedIds = loadSuppressedOfficialSkillIds(homeDir);
+  for (const entry of loadTrustedOfficialCatalogEntries(homeDir).entries) {
+    if (byId.has(entry.id) || suppressedIds.has(entry.id)) continue;
+    if (state.hasOfficialChoiceBlock(entry.id) || !isOfficialCatalogId(entry.id)) continue;
+    const summary = officialSummaryFromCatalogEntry(entry);
+    if (summary) byId.set(entry.id, summary);
+  }
+  return sortLearnedWorkflows([...byId.values()]);
+}
+
+export function routableWorkflows(homeDir = browserPawHome()) {
+  const state = readOfficialDiscoveryState(homeDir);
+  const local = loadLearnedWorkflows(homeDir, { includeBundled: false });
+  return mergeMetadataOfficialWorkflows(homeDir, local, state);
+}
+
+function enrichIndexedSkillRoutes(
+  entry: LearnedWorkflowSummary,
+  hostname: string,
+): LearnedWorkflowSummary {
+  if (entry.kind !== 'skill' || !BUNDLED_RECIPE_ROUTES[entry.id]) return entry;
+  const needsTemplates = entry.routes.some(
+    (route) =>
+      route.host === hostname &&
+      route.queryKeys.some(
+        (key) =>
+          route.queryValues?.[key] === undefined && route.queryTemplates?.[key] === undefined,
+      ),
+  );
+  return needsTemplates ? { ...entry, routes: declaredSkillRoutes(entry.id) } : entry;
 }
 
 function indexedWorkflows(homeDir: string, hostname: string) {
   const index = readJsonSafe(path.join(homeDir, 'learned-index.json')) as
     { version: number; workflows: LearnedWorkflowSummary[] } | undefined;
   if (index?.version !== 1 || !Array.isArray(index.workflows)) return routableWorkflows(homeDir);
-  const { pureCore } = readNativePreferences(homeDir);
-  return index.workflows
-    .filter(({ status }) => status === 'active' || (!pureCore && status === 'bundled'))
-    .map((entry) => {
-      if (entry.kind !== 'skill' || !BUNDLED_RECIPE_ROUTES[entry.id]) return entry;
-      const needsTemplates = entry.routes.some(
-        (route) =>
-          route.host === hostname &&
-          route.queryKeys.some(
-            (key) =>
-              route.queryValues?.[key] === undefined && route.queryTemplates?.[key] === undefined,
-          ),
-      );
-      return needsTemplates ? { ...entry, routes: declaredSkillRoutes(entry.id) } : entry;
-    });
+  const state = readOfficialDiscoveryState(homeDir);
+  const local = loadLearnedWorkflows(homeDir, { includeBundled: false });
+  const byId = new Map(local.map((entry) => [entry.id, entry]));
+  const suppressedIds = loadSuppressedOfficialSkillIds(homeDir);
+  for (const rawEntry of index.workflows) {
+    if (byId.has(rawEntry.id)) continue;
+    if (rawEntry.status === 'active') {
+      if (rawEntry.kind === 'skill' && isOfficialCatalogId(rawEntry.id)) {
+        if (state.hasOfficialChoiceBlock(rawEntry.id)) continue;
+        const localMeta = inspectLocalSkillMeta(homeDir, rawEntry.id);
+        if (localMeta.exists && !localMeta.hasActive) continue;
+      }
+      byId.set(rawEntry.id, enrichIndexedSkillRoutes(rawEntry, hostname));
+    } else if (rawEntry.status === 'bundled') {
+      if (suppressedIds.has(rawEntry.id) || !state.isOfficialAllowed(rawEntry.id)) continue;
+      byId.set(rawEntry.id, enrichIndexedSkillRoutes(rawEntry, hostname));
+    }
+  }
+  return sortLearnedWorkflows([...byId.values()]);
 }
 
 export function indexedRouteMatches(url: string, homeDir = browserPawHome()) {
   const actual = new URL(url);
   if (!/^https?:$/.test(actual.protocol) || actual.username || actual.password || actual.port)
     return [];
+  const metadataById = new Map(
+    discoverOfficialForUrl(homeDir, url).map((item) => [item.entry.id, item]),
+  );
   return matchLearnedWorkflows(indexedWorkflows(homeDir, actual.hostname), { url })
     .flatMap((entry) => {
       if (!entry.urlMatch || entry.urlMatch.specificity === 'host') return [];
-      const route = bestUrlRoute(entry, actual)?.route;
+      const selectedRoute = selectRouteWithInputs(entry, actual);
+      const route = selectedRoute?.route;
       if (!route || route.host !== actual.hostname) return [];
       if (entry.kind !== 'skill')
         return [{ ...entry, command: formatRunCommand(entry.id, entry.inputs) }];
       try {
-        const inputs = captureRouteInputs(route, actual, entry);
+        const inputs = selectedRoute.inputs;
         if (!inputs) return [];
-        if (!Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, entry.id)) {
-          return [{ ...entry, command: formatRunCommand(entry.id, entry.inputs) }];
+        const missing =
+          metadataById.get(entry.id)?.missingRequiredInputs ??
+          missingRouteInputs(entry.inputs, inputs);
+        const declaredHosts = Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, entry.id)
+          ? BUNDLED_RECIPE_ROUTES[entry.id]!.flatMap((spec) => spec.hosts)
+          : undefined;
+        if (!declaredHosts || !declaredHosts.includes(route.host)) {
+          return [
+            {
+              ...entry,
+              missingRequiredInputs: missing,
+              command: formatRunCommand(entry.id, entry.inputs),
+            },
+          ];
+        }
+        if (entry.id === 'npm-compare' && inputs.left && !inputs.right) {
+          return [
+            {
+              ...entry,
+              missingRequiredInputs: missing,
+              command: routeCommand(entry.id, ['right']),
+            },
+          ];
         }
         coerceWorkflowInputs(inputs, entry.inputs);
-        return [{ ...entry, command: routeCommand(entry.id) }];
+        return [
+          {
+            ...entry,
+            missingRequiredInputs: missing,
+            command: routeCommand(entry.id),
+          },
+        ];
       } catch {
         return [];
       }
@@ -1540,8 +1813,20 @@ export function indexedRouteHints(url: string, homeDir = browserPawHome()) {
     .map(({ id, command }) => ({ id, command }));
 }
 
-function routeCommand(id: string) {
-  return `browserpaw route URL --id ${id} --run`;
+function missingRouteInputs(
+  specs: Record<string, RecipeInputSpec>,
+  inputs: Record<string, string>,
+) {
+  return Object.entries(specs)
+    .filter(
+      ([key, spec]) => spec.required !== false && spec.default === undefined && !(key in inputs),
+    )
+    .map(([key]) => key);
+}
+
+function routeCommand(id: string, missing: string[] = []) {
+  const parameters = missing.map((key) => `${key}=<${key}>`);
+  return ['browserpaw route URL --id', id, ...parameters, '--run'].join(' ');
 }
 
 const LOGIN_REQUIRED_ROUTE_CAPABILITIES = new Set([
@@ -1636,12 +1921,12 @@ function inspectCapabilityInstallState(
   const activeRecipe = readJsonSafe(savedRecipeFilePath(capabilityId, homeDir), RECIPE_MAX_BYTES);
   if (activeRecipe && typeof activeRecipe === 'object' && !Array.isArray(activeRecipe)) {
     const rec = activeRecipe as { status?: unknown; verifiedAt?: unknown };
-    const active = rec.status !== 'candidate';
+    const active = rec.status !== 'candidate' && recipeActivationAllowed(rec);
     return {
       installed: true,
       active,
       disabled: !active,
-      verified: active || typeof rec.verifiedAt === 'string',
+      verified: active || (typeof rec.verifiedAt === 'string' && recipeActivationAllowed(rec)),
       candidateOnly: !active,
       kind: 'recipe',
     };
@@ -1656,7 +1941,7 @@ function inspectCapabilityInstallState(
       installed: true,
       active: false,
       disabled: false,
-      verified: typeof rec.verifiedAt === 'string',
+      verified: typeof rec.verifiedAt === 'string' && recipeActivationAllowed(rec),
       candidateOnly: true,
       kind: 'recipe',
     };
@@ -1718,22 +2003,51 @@ function findUnavailableCapabilityForUrl(
   homeDir: string,
 ): { id: string; bundled: boolean } | undefined {
   const hostname = actual.hostname.toLowerCase();
+  const state = readOfficialDiscoveryState(homeDir);
   const isBundledId = (candidateId: string) =>
     Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, candidateId);
+  const isExplicitlyBlockedOfficial = (candidateId: string): boolean => {
+    if (!isOfficialCatalogId(candidateId)) return false;
+    const localMeta = inspectLocalSkillMeta(homeDir, candidateId);
+    if (localMeta.activeIsUserOwned) return false;
+    return (
+      state.failed ||
+      state.hasOfficialChoiceBlock(candidateId) ||
+      !isOfficialCatalogId(candidateId, homeDir)
+    );
+  };
+  const isBlockedOfficial = (candidateId: string): boolean => {
+    if (!isOfficialCatalogId(candidateId)) return false;
+    const localMeta = inspectLocalSkillMeta(homeDir, candidateId);
+    if (localMeta.activeIsUserOwned) return false;
+    if (localMeta.hasActive && !state.hasOfficialChoiceBlock(candidateId)) return false;
+    return !state.isOfficialAllowed(candidateId);
+  };
   if (requestedId) {
+    if (isBlockedOfficial(requestedId)) return undefined;
+    if (
+      requestedId.startsWith('xiaohongshu-') &&
+      isBundledId(requestedId) &&
+      !bestUrlRoute({ routes: declaredSkillRoutes(requestedId) }, actual)
+    )
+      return undefined;
     const local = inspectCapabilityInstallState(requestedId, homeDir);
-    if (local.installed || isBundledId(requestedId)) {
+    if (local.installed || (isBundledId(requestedId) && state.isOfficialAllowed(requestedId))) {
       return { id: requestedId, bundled: isBundledId(requestedId) };
     }
     return undefined;
   }
 
-  const allKnown = loadLearnedWorkflows(homeDir, {
+  const localKnown = loadLearnedWorkflows(homeDir, {
     includeCandidates: true,
-    includeBundled: true,
+    includeBundled: false,
   });
+  const allKnown = mergeMetadataOfficialWorkflows(homeDir, localKnown, state);
   const matched = matchLearnedWorkflows(allKnown, { url: actual.href }).filter(
-    (entry) => entry.urlMatch && entry.urlMatch.specificity !== 'host',
+    (entry) =>
+      entry.urlMatch &&
+      entry.urlMatch.specificity !== 'host' &&
+      !isExplicitlyBlockedOfficial(entry.id),
   );
   if (matched.length > 0) {
     const chosen = matched[0];
@@ -1758,11 +2072,13 @@ function findUnavailableCapabilityForUrl(
     };
     const scored = bestUrlRoute(synthetic, actual);
     if (scored && scored.rank.urlMatch && scored.rank.urlMatch.specificity !== 'host') {
-      return { id: bundledId, bundled: true };
+      return isExplicitlyBlockedOfficial(bundledId) ? undefined : { id: bundledId, bundled: true };
     }
   }
 
+  if (hostname === 'xiaohongshu.com' || hostname.endsWith('.xiaohongshu.com')) return undefined;
   for (const [bundledId, routeSpecs] of Object.entries(BUNDLED_RECIPE_ROUTES)) {
+    if (isExplicitlyBlockedOfficial(bundledId)) continue;
     if (routeSpecs?.some((spec) => spec.hosts.some((host) => domainMatchesHost(hostname, host)))) {
       return { id: bundledId, bundled: true };
     }
@@ -1788,6 +2104,26 @@ function captureRouteInputs(
     return true;
   };
   const segments = normalizeRoutePath(actual.pathname).split('/');
+  if (entry.id === 'npm-compare' && route.pathname.includes('{{package}}')) {
+    const templates = route.pathname.split('/');
+    const parts = templates.flatMap((segment, index) =>
+      segment === '{{scope}}' || segment === '{{package}}' ? [segments[index]] : [],
+    );
+    let left: string;
+    try {
+      left = parts.map((value) => decodeURIComponent(value)).join('/');
+    } catch {
+      return undefined;
+    }
+    if (!entry.inputs.left || !entry.inputs.right) return undefined;
+    try {
+      coerceWorkflowInputs({ left }, { left: entry.inputs.left });
+    } catch {
+      return undefined;
+    }
+    inputs.left = left;
+    return inputs;
+  }
   for (const [index, template] of route.pathname.split('/').entries()) {
     if (!ANY_PLACEHOLDER_PATTERN.test(template)) continue;
     const segment = decodeURIComponent(segments[index]);
@@ -1799,7 +2135,7 @@ function captureRouteInputs(
     if (values.length !== 1) throw new CommandError(`Ambiguous URL parameter: ${key}.`);
     if (!capture(template, values[0])) return undefined;
   }
-  if (entry.id === 'reddit-subreddit-posts' && /\/(new|hot|top)$/.test(route.pathname)) {
+  if (entry.id === 'reddit-subreddit-posts' && /\/(new|hot|top|rising)$/.test(route.pathname)) {
     inputs.sort = route.pathname.slice(route.pathname.lastIndexOf('/') + 1);
   }
   if (
@@ -1911,15 +2247,21 @@ export function resolvePluginRoute(
     }
     return { preview: { reason: 'no match', choices, fallback } };
   }
-  const route = bestUrlRoute(selected, actual)!.route;
+  const route =
+    selectRouteWithInputs(selected, actual)?.route ?? bestUrlRoute(selected, actual)!.route;
   const localSelected = inspectCapabilityInstallState(selected.id, homeDir);
+  const isMetadataOfficial =
+    selected.status === 'bundled' &&
+    !selected.sourcePath &&
+    isOfficialDiscoveryAllowed(homeDir, selected.id).allowed;
   const trusted =
     selected.kind === 'skill' &&
-    isTrustedBundledReadOnlySkill(
-      readWorkflowDefinition(selected),
-      selected.status === 'active',
-      !!id,
-    ) &&
+    (isMetadataOfficial ||
+      isTrustedBundledReadOnlySkill(
+        readWorkflowDefinition(selected),
+        selected.status === 'active',
+        !!id,
+      )) &&
     route.host === actual.hostname &&
     !actual.port &&
     (Object.prototype.hasOwnProperty.call(BUNDLED_RECIPE_ROUTES, selected.id) ||
@@ -1974,13 +2316,9 @@ export function resolvePluginRoute(
       throw new CommandError(`Unknown input or conflict with URL: ${key}.`);
     inputs[key] = value;
   }
-  const missing = Object.entries(selected.inputs)
-    .filter(
-      ([key, spec]) => spec.required !== false && spec.default === undefined && !(key in inputs),
-    )
-    .map(([key]) => key);
+  const missing = missingRouteInputs(selected.inputs, inputs);
   const profileConfigured = hasConfiguredProfileForCapability(selected.id, homeDir);
-  const suggestedCommand = routeCommand(selected.id);
+  const suggestedCommand = routeCommand(selected.id, missing);
   const preflight = buildCompactPreflightHint({
     site: siteLabel,
     capabilityId: selected.id,
@@ -2027,11 +2365,121 @@ function readJsonDirectory(
     });
 }
 
+export function reviewedPatterns(homeDir: string, patterns: Array<{ id: string; host: string }>) {
+  type Review = { id: string; kind: 'recipe' | 'skill'; status: 'active' | 'candidate' };
+  const links = new Map<string, Review[]>();
+  if (!patterns.length) return links;
+  const sites = new Map(patterns.map(({ id, host }) => [id, host]));
+  const imports = readJsonSafe(path.join(homeDir, 'import-provenance.json'));
+  const imported = (id: string) =>
+    !!imports && typeof imports === 'object' && Object.prototype.hasOwnProperty.call(imports, id);
+  function link(review: Review, domains: unknown, curation: unknown) {
+    if (!Array.isArray(domains) || !curation) return;
+    let references: string[];
+    try {
+      references = parseAgentCuration(curation).suggestionIds ?? [];
+    } catch {
+      return;
+    }
+    for (const id of references) {
+      const host = sites.get(id);
+      if (
+        !host ||
+        !domains.some((domain) => {
+          const site = normalizeLearningHost(domain);
+          return site && (host === site || host.endsWith('.' + site));
+        })
+      )
+        continue;
+      const matches = links.get(id) ?? [];
+      if (
+        matches.length >= 8 ||
+        matches.some(
+          (item) =>
+            item.id === review.id && item.kind === review.kind && item.status === review.status,
+        )
+      )
+        continue;
+      matches.push(review);
+      links.set(id, matches);
+    }
+  }
+  for (const { file, parsed } of readJsonDirectory(
+    recipesDirectory(homeDir),
+    RECIPE_FILE_PATTERN,
+    RECIPE_MAX_BYTES,
+  )) {
+    if (
+      !isAgentCuratedRecipe(parsed) ||
+      typeof parsed.id !== 'string' ||
+      !RECIPE_ID_PATTERN.test(parsed.id) ||
+      (file !== parsed.id + '.json' && file !== parsed.id + '.candidate.json') ||
+      imported(parsed.id)
+    )
+      continue;
+    const active =
+      !file.endsWith('.candidate.json') &&
+      parsed.status !== 'candidate' &&
+      recipeActivationAllowed(parsed);
+    link(
+      { id: parsed.id, kind: 'recipe', status: active ? 'active' : 'candidate' },
+      parsed.domains,
+      parsed.curation,
+    );
+  }
+  for (const { file, parsed } of readJsonDirectory(skillsDirectory(homeDir), SKILL_FILE_PATTERN)) {
+    const id = file.slice(0, -5);
+    if (imported(id) || !parsed || typeof parsed !== 'object') continue;
+    const record = parsed as {
+      id?: unknown;
+      userDisabled?: unknown;
+      activeVersion?: number;
+      versions?: Array<{
+        version?: number;
+        status?: string;
+        verifiedAt?: string;
+        definition?: {
+          id?: string;
+          source?: { type?: string };
+          domains?: unknown;
+          curation?: unknown;
+        };
+      }>;
+    };
+    if (record.id !== id || record.userDisabled || !Array.isArray(record.versions)) continue;
+    const latest = [...record.versions].reverse().find((item) => item?.status === 'candidate');
+    for (const version of record.versions) {
+      const definition = version?.definition;
+      if (definition?.id !== id || definition.source?.type !== 'agent') continue;
+      const active =
+        version.status === 'active' &&
+        typeof version.version === 'number' &&
+        version.version === record.activeVersion &&
+        typeof version.verifiedAt === 'string' &&
+        Number.isFinite(Date.parse(version.verifiedAt));
+      if (!active && version !== latest) continue;
+      link(
+        { id, kind: 'skill', status: active ? 'active' : 'candidate' },
+        definition.domains,
+        definition.curation,
+      );
+    }
+  }
+  return links;
+}
+
 export function loadLearnedWorkflows(
   homeDir = browserPawHome(),
-  options: { includeCandidates?: boolean; includeBundled?: boolean; bundledDir?: string } = {},
+  options: {
+    includeCandidates?: boolean;
+    includeBundled?: boolean;
+    bundledDir?: string;
+    kind?: LearnedWorkflowSummary['kind'];
+  } = {},
 ): LearnedWorkflowSummary[] {
-  const includeBundled = options.includeBundled ?? true;
+  const state = readOfficialDiscoveryState(homeDir);
+  const includeBundled =
+    options.kind !== 'recipe' && (options.includeBundled ?? state.autoDiscover);
   const includeCandidates = Boolean(options.includeCandidates);
   const recipesDir = recipesDirectory(homeDir);
   const skillsDir = skillsDirectory(homeDir);
@@ -2039,13 +2487,17 @@ export function loadLearnedWorkflows(
     includeBundled || includeCandidates
       ? (options.bundledDir ?? resolveBundledRecipesDirectory(homeDir))
       : undefined;
-  const cacheKey = `${homeDir}\0${includeCandidates ? 1 : 0}\0${includeBundled ? 1 : 0}\0${bundledDir ?? ''}`;
+  const effectiveIncludeBundled = includeBundled;
+  const cacheKey = `${homeDir}\0${includeCandidates ? 1 : 0}\0${effectiveIncludeBundled ? 1 : 0}\0${bundledDir ?? ''}\0${options.kind ?? ''}`;
   const signature = [
     directoryStamp(recipesDir, RECIPE_FILE_PATTERN),
     directoryStamp(skillsDir, SKILL_FILE_PATTERN),
-    includeBundled || includeCandidates
+    effectiveIncludeBundled || includeCandidates
       ? directoryStamp(bundledDir, SKILL_FILE_PATTERN)
       : 'bundled:off',
+    fileStamp(path.join(homeDir, 'preferences.json')),
+    fileStamp(path.join(homeDir, 'capability-choices.json')),
+    fileStamp(path.join(homeDir, 'marketplace-cache', 'catalog.json')),
   ].join('\n');
   const cached = learnedWorkflowsCache.get(cacheKey);
   if (cached && cached.signature === signature) {
@@ -2053,11 +2505,9 @@ export function loadLearnedWorkflows(
   }
   const byId = new Map<string, LearnedWorkflowSummary>();
   const suppressedBundledIds = new Set<string>();
-  for (const { file, fullPath, parsed } of readJsonDirectory(
-    recipesDir,
-    RECIPE_FILE_PATTERN,
-    256 * 1024,
-  )) {
+  for (const { file, fullPath, parsed } of options.kind === 'skill'
+    ? []
+    : readJsonDirectory(recipesDir, RECIPE_FILE_PATTERN, 256 * 1024)) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
     const rec = parsed as SavedRecipe;
     if (
@@ -2070,7 +2520,11 @@ export function loadLearnedWorkflows(
     )
       continue;
     const candidateFile = file.endsWith('.candidate.json');
-    const status = candidateFile || rec.status === 'candidate' ? 'candidate' : 'active';
+    if (rec.origin === 'learned' && !isAgentCuratedRecipe(rec)) continue;
+    const status =
+      candidateFile || rec.status === 'candidate' || !recipeActivationAllowed(rec)
+        ? 'candidate'
+        : 'active';
     if (status === 'candidate' && !options.includeCandidates) continue;
     if (byId.has(rec.id)) continue;
     const inputs = savedRecipeInputs(rec);
@@ -2091,7 +2545,11 @@ export function loadLearnedWorkflows(
     });
   }
 
-  if (fs.existsSync(skillsDir) && !fs.lstatSync(skillsDir).isSymbolicLink()) {
+  if (
+    options.kind !== 'recipe' &&
+    fs.existsSync(skillsDir) &&
+    !fs.lstatSync(skillsDir).isSymbolicLink()
+  ) {
     for (const { file, fullPath, parsed } of readJsonDirectory(skillsDir, SKILL_FILE_PATTERN)) {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
       const record = parsed as {
@@ -2126,6 +2584,9 @@ export function loadLearnedWorkflows(
       const hasUserOwnedVersion = versions.some(
         (item) => item.definition?.source?.type && item.definition.source.type !== 'builtin',
       );
+      const activeIsUserOwned = Boolean(active && !isBuiltinSkillDefinition(active.definition));
+      const isOfficial = isOfficialCatalogId(record.id);
+      const officialChoiceBlocked = isOfficial && state.hasOfficialChoiceBlock(record.id);
       const isDisabledByUser =
         record.userDisabled === true ||
         record.autoUpdatePolicy === 'disabled' ||
@@ -2135,18 +2596,29 @@ export function loadLearnedWorkflows(
               item.status === 'disabled' &&
               (item.userDisabled === true || (item.degraded !== true && !item.lastError)),
           ));
-      if (hasUserOwnedVersion || isDisabledByUser) {
+      if (hasUserOwnedVersion || isDisabledByUser || officialChoiceBlocked) {
         suppressedBundledIds.add(record.id);
       }
       if (record.userDisabled || active?.userDisabled) {
         suppressedBundledIds.add(record.id);
         continue;
       }
+      if (officialChoiceBlocked && !activeIsUserOwned) {
+        continue;
+      }
       const latestCandidate = [...versions].reverse().find((item) => item.status === 'candidate');
+      const candidateBlockedByDiscovery =
+        !active &&
+        isOfficial &&
+        isBuiltinSkillDefinition(latestCandidate?.definition) &&
+        (!effectiveIncludeBundled ||
+          officialChoiceBlocked ||
+          !isOfficialCatalogId(record.id, homeDir));
       const autoDiscoverableBundled =
         !active &&
-        includeBundled &&
+        effectiveIncludeBundled &&
         !suppressedBundledIds.has(record.id) &&
+        isOfficialCatalogId(record.id, homeDir) &&
         latestCandidate?.definition &&
         isTrustedBundledReadOnlySkill(latestCandidate.definition)
           ? latestCandidate
@@ -2154,7 +2626,7 @@ export function loadLearnedWorkflows(
       const chosen =
         active ??
         autoDiscoverableBundled ??
-        (options.includeCandidates ? latestCandidate : undefined);
+        (options.includeCandidates && !candidateBlockedByDiscovery ? latestCandidate : undefined);
       if (!chosen?.definition) continue;
       if (byId.has(record.id) && chosen.status !== 'active') continue;
       const def = chosen.definition;
@@ -2176,7 +2648,7 @@ export function loadLearnedWorkflows(
     }
   }
 
-  if (includeBundled || includeCandidates) {
+  if (options.kind !== 'recipe' && (includeBundled || includeCandidates)) {
     if (bundledDir && fs.existsSync(bundledDir) && !fs.lstatSync(bundledDir).isSymbolicLink()) {
       for (const { fullPath, parsed } of readJsonDirectory(
         bundledDir,
@@ -2196,9 +2668,14 @@ export function loadLearnedWorkflows(
         };
         if (typeof def.id !== 'string' || byId.has(def.id)) continue;
         if (suppressedBundledIds.has(def.id)) continue;
+        if (
+          isOfficialCatalogId(def.id) &&
+          (state.hasOfficialChoiceBlock(def.id) || !isOfficialCatalogId(def.id, homeDir))
+        )
+          continue;
         const trustedBundled = isTrustedBundledReadOnlySkill(parsed);
         if (!trustedBundled && !options.includeCandidates) continue;
-        if (trustedBundled && !includeBundled && !options.includeCandidates) continue;
+        if (trustedBundled && !effectiveIncludeBundled) continue;
         const inputs = schemaToInputSpecs(def.inputSchema);
         byId.set(def.id, {
           id: def.id,
@@ -2290,7 +2767,12 @@ export function briefSearchResults(query: string, homeDir = browserPawHome()) {
     );
   });
   const commands = (exact.length ? exact : native).map(({ usage }) => usage);
-  const matches = matchLearnedWorkflows(routableWorkflows(homeDir), { query });
+  const matches = matchLearnedWorkflows(
+    loadLearnedWorkflows(homeDir, {
+      includeBundled: readOfficialDiscoveryState(homeDir).autoDiscover,
+    }),
+    { query },
+  );
   const named = matches.filter((entry) => mentionsSite(entry, tokens));
   const readers = (named.length ? named : matches).map(({ command }) => command);
   if (!commands.length && tokens.has('download')) {
@@ -2437,7 +2919,10 @@ export function findLearnedWorkflows(
   homeDir = browserPawHome(),
   options: { includeCandidates?: boolean; url?: string; query?: string } = {},
 ) {
-  const all = loadLearnedWorkflows(homeDir, { includeCandidates: options.includeCandidates });
+  const all =
+    !options.includeCandidates && options.url
+      ? routableWorkflows(homeDir)
+      : loadLearnedWorkflows(homeDir, { includeCandidates: options.includeCandidates });
   const matches = matchLearnedWorkflows(all, { url: options.url, query: options.query });
   return {
     homeDir,
@@ -2681,6 +3166,7 @@ export function inspectLearnedWorkflow(
   homeDir = browserPawHome(),
   bundledDir?: string,
   preferActive = false,
+  kind?: LearnedWorkflowSummary['kind'],
 ): { summary: LearnedWorkflowSummary; definition: unknown } | undefined {
   if (!RECIPE_ID_PATTERN.test(id)) {
     throw new Error(
@@ -2692,10 +3178,12 @@ export function inspectLearnedWorkflow(
         includeCandidates: false,
         includeBundled: false,
         bundledDir,
+        kind,
       }).find((item) => item.id === id)
     : undefined;
   const candidatePath = candidateRecipeFilePath(id, homeDir);
-  const candidate = active ? undefined : readJsonSafe(candidatePath, 256 * 1024);
+  const candidate =
+    active || kind === 'skill' ? undefined : readJsonSafe(candidatePath, 256 * 1024);
   if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
     const recipe = validateSavedRecipe(candidate);
     const inputs = savedRecipeInputs(recipe);
@@ -2720,7 +3208,7 @@ export function inspectLearnedWorkflow(
   }
   const summary =
     active ??
-    loadLearnedWorkflows(homeDir, { includeCandidates: true, bundledDir }).find(
+    loadLearnedWorkflows(homeDir, { includeCandidates: true, bundledDir, kind }).find(
       (item) => item.id === id,
     );
   if (!summary) return undefined;
@@ -2779,7 +3267,12 @@ export function patchSavedRecipe(
     const steps = recipe.steps.map((step, current) =>
       current === index ? [...(args as string[])] : step,
     );
-    const patched = validateSavedRecipe({ ...recipe, status: 'candidate', steps });
+    const patched = validateSavedRecipe({
+      ...recipe,
+      status: 'candidate',
+      steps,
+      verifiedAt: undefined,
+    });
     const serialized = serializeSavedRecipe(patched);
     ensureDirectory(recipesDirectory(homeDir));
     atomicWrite(candidatePath, serialized);
@@ -2791,8 +3284,9 @@ export function showLearnedWorkflow(
   id: string,
   homeDir = browserPawHome(),
   bundledDir?: string,
+  kind?: LearnedWorkflowSummary['kind'],
 ): { summary: Omit<LearnedWorkflowSummary, 'sourcePath'>; definition: unknown } | undefined {
-  const inspected = inspectLearnedWorkflow(id, homeDir, bundledDir);
+  const inspected = inspectLearnedWorkflow(id, homeDir, bundledDir, false, kind);
   if (!inspected) return undefined;
   const { sourcePath: _ignored, ...summary } = inspected.summary;
   return { summary, definition: inspected.definition };
@@ -2802,16 +3296,12 @@ export function syncLearnedRouting(
   homeDir = browserPawHome(),
   extraSkillPaths: readonly string[] = [],
 ): RoutingSyncResult {
-  const pureCore = readNativePreferences(homeDir).pureCore;
-  const activeWorkflows = loadLearnedWorkflows(homeDir, {
-    includeCandidates: false,
-    includeBundled: !pureCore,
-  });
-  const routableCount = routableWorkflows(homeDir).length;
+  const state = readOfficialDiscoveryState(homeDir);
+  const activeWorkflows = routableWorkflows(homeDir);
   const capabilitySummary = buildCapabilitySummaryFromState({
-    pureCore,
+    pureCore: !state.autoDiscover,
     activeWorkflowCount: activeWorkflows.length,
-    routableWorkflowCount: routableCount,
+    routableWorkflowCount: activeWorkflows.length,
   });
   const indexPath = path.join(homeDir, 'learned-index.json');
   ensureDirectory(homeDir);

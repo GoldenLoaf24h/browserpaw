@@ -26,10 +26,6 @@ const TRACKING_EXACT_PARAMS = new Set([
   'mkt_tok',
   '_hsenc',
   '_hsmi',
-  'source',
-  'share',
-  'si',
-  'feature',
   'ved',
   'ei',
   'sa',
@@ -46,29 +42,6 @@ const TRACKING_EXACT_PARAMS = new Set([
 ]);
 
 const LOCAL_HOST_SUFFIXES = ['.localhost', '.local', '.lan', '.internal', '.home.arpa'];
-
-const TITLE_STOPWORDS = new Set([
-  'the',
-  'a',
-  'an',
-  'and',
-  'or',
-  'of',
-  'to',
-  'in',
-  'for',
-  'on',
-  'with',
-  'by',
-  'at',
-  'is',
-  'are',
-  'how',
-  'what',
-]);
-
-const MULTILINGUAL_WORD_PATTERN =
-  /[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}0-9][\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{M}0-9._+-]*/gu;
 
 export function canonicalizeSearchUrl(rawUrl: string): { url: string; domain: string } | null {
   const trimmed = rawUrl.trim();
@@ -92,7 +65,12 @@ export function canonicalizeSearchUrl(rawUrl: string): { url: string; domain: st
     return null;
   }
 
-  parsed.hash = '';
+  if (
+    parsed.hash === '#top' ||
+    /^#(?:[?&]|[^#]*\b(?:token|password|session|key)=)/i.test(parsed.hash)
+  )
+    parsed.hash = '';
+  else parsed.hash = parsed.hash.split(':~:text=')[0];
   parsed.hostname = parsed.hostname.toLowerCase();
   if (
     (parsed.protocol === 'http:' && parsed.port === '80') ||
@@ -129,43 +107,7 @@ function canonicalUrlKey(canonicalUrl: string): string {
   const parsed = new URL(canonicalUrl);
   const host = parsed.hostname.replace(/^www\./, '');
   const port = parsed.port ? `:${parsed.port}` : '';
-  return `${host}${port}${parsed.pathname}${parsed.search}`;
-}
-
-function normalizeTitleTokens(title: string): Set<string> {
-  const tokens = new Set<string>();
-  const lower = title.normalize('NFKC').toLowerCase();
-  for (const raw of lower.match(MULTILINGUAL_WORD_PATTERN) ?? []) {
-    const word = raw.replace(/[._-]+$/, '');
-    if (word.length < 2 || TITLE_STOPWORDS.has(word)) continue;
-    tokens.add(word);
-  }
-  for (const kana of lower.match(/[\u30a0-\u30ffー]{2,}|[\u3040-\u309f]{2,}/g) ?? []) {
-    tokens.add(kana);
-  }
-  for (const hangul of lower.match(/[\uac00-\ud7af]{2,}/g) ?? []) {
-    tokens.add(hangul);
-  }
-  for (const run of lower.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g) ?? []) {
-    if (run.length === 1) {
-      tokens.add(run);
-      continue;
-    }
-    for (let i = 0; i < run.length - 1; i += 1) {
-      tokens.add(run.slice(i, i + 2));
-    }
-  }
-  return tokens;
-}
-
-function jaccardSimilarity(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
-  if (left.size === 0 || right.size === 0) return 0;
-  let intersection = 0;
-  for (const token of left) {
-    if (right.has(token)) intersection += 1;
-  }
-  const union = left.size + right.size - intersection;
-  return union > 0 ? intersection / union : 0;
+  return `${host}${port}${parsed.pathname}${parsed.search}${parsed.hash}`;
 }
 
 export interface MergedSearchCandidate {
@@ -177,8 +119,6 @@ export interface MergedSearchCandidate {
   publishedAt?: string;
   primaryProvider: string;
   sources: SearchCoreSourceIdentity[];
-  titleTokens: Set<string>;
-  snippetTokens: Set<string>;
   duplicateHitsMerged: number;
 }
 
@@ -192,44 +132,8 @@ function makeSourceIdentity(hit: RawSourceHit): SearchCoreSourceIdentity {
   };
 }
 
-function mergeHitIntoCandidate(
-  existing: MergedSearchCandidate,
-  hit: RawSourceHit,
-  canonical: { url: string; domain: string },
-  title: string,
-  snippet: string,
-): void {
+function mergeHitIntoCandidate(existing: MergedSearchCandidate, hit: RawSourceHit): void {
   existing.duplicateHitsMerged += 1;
-  if (canonical.url.startsWith('https:') && !existing.url.startsWith('https:')) {
-    existing.url = canonical.url;
-    existing.canonicalUrl = canonical.url;
-    existing.domain = canonical.domain;
-  }
-  if (
-    snippet.length > existing.snippet.length ||
-    (snippet.length === existing.snippet.length && snippet.localeCompare(existing.snippet) < 0)
-  ) {
-    existing.snippet = snippet;
-    existing.snippetTokens = normalizeTitleTokens(snippet);
-  }
-  const existingShort = existing.title.length < 18;
-  const incomingShort = title.length < 18;
-  if (
-    (existingShort && !incomingShort) ||
-    (existingShort === incomingShort &&
-      (title.length > existing.title.length ||
-        (title.length === existing.title.length && title.localeCompare(existing.title) < 0)))
-  ) {
-    existing.title = title;
-    existing.titleTokens = normalizeTitleTokens(title);
-  }
-  if (
-    hit.publishedAt &&
-    (!existing.publishedAt || hit.publishedAt.localeCompare(existing.publishedAt) < 0)
-  ) {
-    existing.publishedAt = hit.publishedAt;
-  }
-
   const sourceEntry = makeSourceIdentity(hit);
   const priorSource = existing.sources.find(
     (entry) => entry.kind === sourceEntry.kind && entry.id === sourceEntry.id,
@@ -244,24 +148,6 @@ function mergeHitIntoCandidate(
   }
 }
 
-function isNearDuplicate(
-  existing: MergedSearchCandidate,
-  domain: string,
-  titleTokens: ReadonlySet<string>,
-  snippetTokens: ReadonlySet<string>,
-): boolean {
-  if (titleTokens.size < 3 || existing.titleTokens.size < 3) return false;
-  const titleSim = jaccardSimilarity(existing.titleTokens, titleTokens);
-  if (existing.domain === domain && titleSim >= 0.8) {
-    return true;
-  }
-  if (titleSim >= 0.92 && snippetTokens.size >= 4 && existing.snippetTokens.size >= 4) {
-    const snippetSim = jaccardSimilarity(existing.snippetTokens, snippetTokens);
-    if (snippetSim >= 0.65) return true;
-  }
-  return false;
-}
-
 export function deduplicateAndMergeHits(hits: readonly RawSourceHit[]): {
   candidates: MergedSearchCandidate[];
   dedupedCount: number;
@@ -270,8 +156,6 @@ export function deduplicateAndMergeHits(hits: readonly RawSourceHit[]): {
   const candidates: MergedSearchCandidate[] = [];
   let dedupedCount = 0;
 
-  // Normalize and pre-sort valid hits deterministically so exact & near-duplicate
-  // clustering is 100% invariant to upstream source arrival order.
   const normalizedHits: Array<{
     hit: RawSourceHit;
     canonical: { url: string; domain: string };
@@ -301,11 +185,17 @@ export function deduplicateAndMergeHits(hits: readonly RawSourceHit[]): {
     }
     const urlCmp = left.canonical.url.localeCompare(right.canonical.url);
     if (urlCmp !== 0) return urlCmp;
+    if (Boolean(left.snippet) !== Boolean(right.snippet)) return left.snippet ? -1 : 1;
+    if (Boolean(left.hit.publishedAt) !== Boolean(right.hit.publishedAt))
+      return left.hit.publishedAt ? -1 : 1;
     const providerCmp = left.hit.provider.localeCompare(right.hit.provider);
     if (providerCmp !== 0) return providerCmp;
     const titleCmp = left.title.localeCompare(right.title);
     if (titleCmp !== 0) return titleCmp;
-    return left.snippet.localeCompare(right.snippet);
+    return (
+      left.snippet.localeCompare(right.snippet) ||
+      (left.hit.publishedAt ?? '').localeCompare(right.hit.publishedAt ?? '')
+    );
   });
 
   for (const { hit, canonical, title, snippet } of normalizedHits) {
@@ -313,19 +203,7 @@ export function deduplicateAndMergeHits(hits: readonly RawSourceHit[]): {
     const exact = byCanonicalKey.get(key);
     if (exact) {
       dedupedCount += 1;
-      mergeHitIntoCandidate(exact, hit, canonical, title, snippet);
-      continue;
-    }
-
-    const titleTokens = normalizeTitleTokens(title);
-    const snippetTokens = normalizeTitleTokens(snippet);
-    const near = candidates.find((candidate) =>
-      isNearDuplicate(candidate, canonical.domain, titleTokens, snippetTokens),
-    );
-    if (near) {
-      dedupedCount += 1;
-      mergeHitIntoCandidate(near, hit, canonical, title, snippet);
-      byCanonicalKey.set(key, near);
+      mergeHitIntoCandidate(exact, hit);
       continue;
     }
 
@@ -338,8 +216,6 @@ export function deduplicateAndMergeHits(hits: readonly RawSourceHit[]): {
       ...(hit.publishedAt ? { publishedAt: hit.publishedAt } : {}),
       primaryProvider: hit.provider,
       sources: [makeSourceIdentity(hit)],
-      titleTokens,
-      snippetTokens,
       duplicateHitsMerged: 0,
     };
     byCanonicalKey.set(key, created);
@@ -354,7 +230,6 @@ export function deduplicateAndMergeHits(hits: readonly RawSourceHit[]): {
       if (rankA !== rankB) return rankA - rankB;
       return a.id.localeCompare(b.id);
     });
-    candidate.primaryProvider = candidate.sources[0]?.id ?? candidate.primaryProvider;
   }
 
   return { candidates, dedupedCount };

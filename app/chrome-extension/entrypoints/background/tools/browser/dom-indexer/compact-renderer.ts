@@ -112,15 +112,17 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
     const valDisplay = isSensitive || el.value === '••••••••' ? '•••' : el.value;
     parts.push(`value="${valDisplay}"`);
   }
-  const label = compactValue(el.attributes?.label);
+  const label = compactValue(el.attributes?.label) || compactValue(el.attributes?.['aria-label']);
   if (
     label &&
-    label !== compactValue(el.text) &&
+    label !== compactValue(text) &&
     label !== compactValue(el.value) &&
     label !== '••••••••'
   ) {
-    parts.push(`label="${label}"`);
+    parts.push(`label=${JSON.stringify(label)}`);
   }
+  if (el.attributes?.groupLabel)
+    parts.push(`group=${JSON.stringify(compactValue(el.attributes.groupLabel))}`);
   if (el.attributes?.['visual-shape']) parts.push(`shape="${el.attributes['visual-shape']}"`);
 
   if (el.attributes?.required === 'true' || el.attributes?.required === '') parts.push('required');
@@ -174,6 +176,7 @@ export function renderCompactElementLine(el: IndexedElement, frameId?: string | 
     parts.push(`(action-trigger${el.actionTriggerType ? `: ${el.actionTriggerType}` : ''})`);
   }
 
+  if (el.attributes?.['outside-viewport'] === 'true') parts.push('offscreen');
   if (el.isOccluded) {
     const hint = el.scrollToReveal ? `, scroll ${el.scrollToReveal} to reveal` : '';
     parts.push(`[occluded${el.occludedBy ? ` by ${el.occludedBy}` : ''}${hint}]`);

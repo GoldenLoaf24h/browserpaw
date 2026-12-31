@@ -1000,7 +1000,10 @@ describe('websearch parallel --fetch integration', () => {
     expect(result.fetchFailures).toBe(1);
     expect(result.partial).toBe(true);
     expect(result.aborted).toBeUndefined();
-    expect(result.results[1].fetched).toMatchObject({
+    expect(result.results[0].fetched?.status).toBe('ok');
+    expect(
+      result.results.find((item) => item.url === 'https://bad.example/doc')?.fetched,
+    ).toMatchObject({
       status: 'error',
       code: 'fetch_failed',
     });
@@ -1253,8 +1256,12 @@ describe('websearch dispatch integration and option validation', () => {
           code: 'BROWSER_FALLBACK',
         }),
       ]);
-      expect(cached.results[0].fetched?.escalation?.fromMemory).toBe(true);
-      expect(cached.results[0].fetched?.durationMs).toBe(0);
+      const blocked = cached.results.find(
+        (item) => item.url === 'https://blocked.example.test/doc',
+      );
+      expect(blocked?.fetched?.escalation?.fromMemory).toBe(true);
+      expect(blocked?.fetched?.durationMs).toBe(0);
+      expect(cached.results[0].url).toBe('https://open.example.test/doc');
 
       runWebfetch.mockClear();
       const bypassed = await websearchModule.runWebsearch(

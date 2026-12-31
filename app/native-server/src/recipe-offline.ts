@@ -13,6 +13,7 @@ import {
   formatRunCommand,
   readRecipeDefinition,
   parseRecipeKeyValues,
+  resolveWorkflowKind,
   rollbackSavedRecipe,
   savedRecipeInputs,
   saveRecipeCandidate,
@@ -92,11 +93,23 @@ export function runOfflineRecipeCommand(command: ParsedCommand, stdin?: string) 
       if (first === '-') throw new CommandError('Recipe install expects a local file.');
       const path = resolve(first);
       assertNotSensitivePath(path);
-      const saved = saveRecipeCandidate(readRecipeDefinition(path), homeDir);
+      const definition = readRecipeDefinition(path);
+      const saved = saveRecipeCandidate(
+        definition && typeof definition === 'object' && !Array.isArray(definition)
+          ? {
+              ...definition,
+              origin: 'origin' in definition ? 'custom' : undefined,
+              curation: undefined,
+            }
+          : definition,
+        homeDir,
+      );
       return recipeCandidateReceipt(saved.recipe, saved.file, homeDir);
     }
     const readFile = name === 'recipe lint' && !/^[a-z][a-z0-9-]{0,63}$/.test(first);
-    const inspected = readFile ? undefined : showLearnedWorkflow(first, homeDir);
+    const kind =
+      name === 'recipe validate' ? resolveWorkflowKind(first, homeDir, options.kind) : 'recipe';
+    const inspected = readFile ? undefined : showLearnedWorkflow(first, homeDir, undefined, kind);
     if (!readFile && !inspected) {
       throw new CommandError(`Unknown learned skill or recipe: ${first}.`, 'recipe_not_found');
     }

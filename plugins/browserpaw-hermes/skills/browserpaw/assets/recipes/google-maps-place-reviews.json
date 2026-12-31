@@ -1,0 +1,309 @@
+{
+  "id": "google-maps-place-reviews",
+  "name": "Google Maps place reviews reader",
+  "description": "Read only the requested place’s visible Google Maps review cards. Returns authors, original review IDs, owner replies and observed sort status. A requested sort is not assumed to be active.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.google.com/maps/search/Golden+Gate+Bridge/"
+    ]
+  },
+  "domains": [
+    "maps.google.com",
+    "www.google.com",
+    "google.com"
+  ],
+  "keywords": [
+    "google maps",
+    "reviews",
+    "ratings",
+    "comments",
+    "谷歌地图",
+    "用户评价"
+  ],
+  "startUrl": "https://www.google.com/maps/search/{{query}}/",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "placeId": {
+        "type": "string",
+        "pattern": "^ChIJ[A-Za-z0-9_-]{8,80}$"
+      },
+      "sort": {
+        "type": "string",
+        "enum": [
+          "relevant",
+          "newest",
+          "highest",
+          "lowest"
+        ],
+        "default": "relevant"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30,
+        "default": 10
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": {
+        "const": true
+      },
+      "status": {
+        "enum": [
+          "ok",
+          "empty"
+        ]
+      },
+      "query": {
+        "type": "string",
+        "minLength": 1
+      },
+      "placeName": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "requestedSort": {
+        "enum": [
+          "relevant",
+          "newest",
+          "highest",
+          "lowest"
+        ]
+      },
+      "sortApplied": {
+        "type": "boolean"
+      },
+      "reviews": {
+        "type": "array",
+        "maxItems": 30,
+        "items": {
+          "type": "object",
+          "properties": {
+            "reviewId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "author": {
+              "type": "string"
+            },
+            "rating": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "relativeTime": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "ownerReply": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "reviewId",
+            "author",
+            "rating",
+            "relativeTime",
+            "text",
+            "ownerReply"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "coverage": {
+        "type": "object",
+        "properties": {
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reportedTotalReviews": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "isPartial": {
+            "type": "boolean"
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "scope": {
+            "const": "visible_dom"
+          }
+        },
+        "required": [
+          "returnedCount",
+          "reportedTotalReviews",
+          "isPartial",
+          "hasMore",
+          "scope"
+        ],
+        "additionalProperties": false
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "success",
+      "status",
+      "query",
+      "placeName",
+      "requestedSort",
+      "sortApplied",
+      "reviews",
+      "coverage",
+      "sources"
+    ],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const query = String(input.query || '').trim();\nconst inputPlaceId = String((input && input.placeId) || '').trim();\nconst rawSort = String((input && input.sort) || 'relevant').trim().toLowerCase();\nconst requestedSort = ['relevant', 'newest', 'highest', 'lowest'].includes(rawSort) ? rawSort : 'relevant';\nconst limit = Math.max(1, Math.min(Math.floor(Number((input && input.limit) || 10)), 30));\nconst fallbackUrl = inputPlaceId\n  ? 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(query) + '&query_place_id=' + encodeURIComponent(inputPlaceId)\n  : 'https://www.google.com/maps/search/' + encodeURIComponent(query) + '/';\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst pathname = typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname : '';\nconst clean = v => String(v || '').replace(/\\s+/g, ' ').trim();\nif (/^\\/sorry(?:\\/|$)/i.test(pathname) || host.startsWith('consent.')) {\n  return { success: false, status: host.startsWith('consent.') ? 'consent_required' : 'bot_check', query, source: fallbackUrl };\n}\nif (!(host === 'maps.google.com' || ((host === 'google.com' || host === 'www.google.com') && pathname.startsWith('/maps')))) {\n  return { success: false, status: 'page_not_ready', query, message: 'Google Maps page origin is not ready', source: fallbackUrl };\n}\nlet currentHref = fallbackUrl;\nconst doc = typeof document !== 'undefined' ? document : null;\nif (!doc || typeof doc.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, source: currentHref };\n}\nconst identify = href => {\n  const cid = href.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i)?.[1] || null;\n  const placeId = href.match(/!19s(ChIJ[A-Za-z0-9_-]+)/)?.[1] || null;\n  if (!inputPlaceId) return { cid, placeId };\n  if (placeId) return placeId === inputPlaceId ? { cid, placeId } : null;\n  if (cid && typeof atob === 'function') {\n    try {\n      const bytes = atob(inputPlaceId.replace(/-/g, '+').replace(/_/g, '/'));\n      const field = start => '0x' + Array.from(bytes.slice(start, start + 8)).reverse().map(ch => ch.charCodeAt(0).toString(16).padStart(2, '0')).join('').replace(/^0+(?=.)/, '');\n      if (bytes.length === 20 && bytes.charCodeAt(11) === 17 && cid.toLowerCase() === field(3) + ':' + field(12)) return { cid, placeId: inputPlaceId };\n    } catch {}\n  }\n  return null;\n};\nlet reviewCards = [];\nlet scope = doc;\nlet hasReviewsTab = false;\nlet placeName = '';\nfor (let attempt = 0; attempt < 24; attempt += 1) {\n  currentHref = String(location.href || fallbackUrl).split('#')[0];\n  const heading = doc.querySelector?.('h1.DUwDvf');\n  if (heading && /^\\/maps\\/place\\//.test(location.pathname) && identify(currentHref)) {\n    placeName = clean(heading.innerText || heading.textContent);\n    scope = heading.closest?.('[role=\"main\"]') || doc;\n    reviewCards = Array.from(scope.querySelectorAll('[data-review-id]')).filter(node => node.querySelector?.('.d4r55, .wiI7pd'));\n    const tabs = Array.from(scope.querySelectorAll('[role=\"tab\"]'));\n    hasReviewsTab = tabs.some(tab => /review|评价|评论/i.test(clean(tab.getAttribute?.('aria-label') || tab.innerText || tab.textContent)));\n    if (reviewCards.length || (tabs.length && !hasReviewsTab && attempt > 6)) break;\n  }\n  if (attempt > 6 && doc.querySelector?.('[role=\"feed\"] a[href*=\"/maps/place/\"]')) return { success: false, status: 'choose_place', query, source: fallbackUrl };\n  if (!doc.querySelector) break;\n  if (attempt < 23) await new Promise(resolve => setTimeout(resolve,200));\n}\nif (!placeName && doc.body && (!clean(doc.body.innerText || doc.body.textContent) || doc.querySelector?.('[role=\"progressbar\"], [aria-busy=\"true\"]'))) {\n  return { success: false, status: 'loading_timeout', query, source: currentHref };\n}\nif (inputPlaceId && !placeName) return { success: false, status: 'place_unverified', query, source: fallbackUrl };\nif (!reviewCards.length) {\n  return { success: false, status: hasReviewsTab ? 'reviews_not_loaded' : 'reviews_unavailable', query, message: hasReviewsTab ? 'Open the reviews panel to read visible reviews.' : 'No visible reviews for this place.', source: currentHref };\n}\nconst readRating = block => {\n  const text = clean(block?.innerText || block?.textContent);\n  const labels = [block?.getAttribute?.('aria-label'), ...Array.from(block?.querySelectorAll?.('[aria-label]') || []).map(node => node.getAttribute('aria-label'))];\n  let rating = null;\n  let reviewCount = null;\n  for (const value of [text, ...labels].filter(Boolean)) {\n    const score = value.match(/(?:^|\\s)([0-5](?:[.,]\\d)?)(?=\\s*(?:\\(|stars?\\b|星|$)|\\s+\\d[\\d,. ]*\\s*(?:reviews?\\b|条))/i);\n    if (score && rating === null) rating = Number(score[1].replace(',', '.')) || null;\n    const count = value.match(/\\((\\d[\\d,. ]*)\\)|(?:^|[^\\d.,])(\\d{1,3}(?:[, .]\\d{3})+|\\d+)\\s*(?:Google\\s+reviews?\\b|reviews?\\b|条\\s*(?:Google\\s*)?(?:评价|评论)|则评论)/i);\n    const digits = count && (count[1] || count[2]).trim();\n    if (digits && /^(?:\\d+|\\d{1,3}(?:[, .]\\d{3})+)$/.test(digits)) {\n      const parsed = Number(digits.replace(/\\D/g, ''));\n      if (Number.isSafeInteger(parsed)) reviewCount ??= parsed;\n    }\n  }\n  return {rating, reviewCount};\n};\nconst reportedTotalReviews = readRating(scope.querySelector('.F7nice')).reviewCount;\nconst selected = scope.querySelector('[aria-checked=\"true\"][role=\"menuitemradio\"], [aria-pressed=\"true\"][aria-label*=\"sort\" i], button[data-sort]');\nconst sortText = clean(selected?.getAttribute?.('aria-label') || selected?.textContent);\nconst sortApplied = { relevant: /relevant|相关/i, newest: /newest|最新/i, highest: /highest|最高/i, lowest: /lowest|最低/i }[requestedSort].test(sortText);\nconst seen = new Set();\nconst reviews = [];\nfor (const card of reviewCards) {\n  const reviewId = String((card.getAttribute && card.getAttribute('data-review-id')) || '').trim();\n  if (!reviewId || seen.has(reviewId)) continue;\n  seen.add(reviewId);\n  const authorEl = card.querySelector('.d4r55');\n  const starEl = card.querySelector('[role=\"img\"][aria-label]');\n  const starLabel = clean(starEl && starEl.getAttribute && starEl.getAttribute('aria-label'));\n  const starMatch = starLabel.match(/(\\d(?:\\.\\d)?)/);\n  const timeEl = card.querySelector('.rsqaWe');\n  const textEl = card.querySelector('.wiI7pd');\n  const ownerEl = card.querySelector('.CDe7pd .wiI7pd');\n  reviews.push({\n    reviewId,\n    author: clean(authorEl && (authorEl.innerText || authorEl.textContent)),\n    rating: starMatch && Number.isFinite(Number(starMatch[1])) ? Number(starMatch[1]) : null,\n    relativeTime: clean(timeEl && (timeEl.innerText || timeEl.textContent)) || null,\n    text: clean(textEl && (textEl.innerText || textEl.textContent)).slice(0, 2000),\n    ownerReply: clean(ownerEl && (ownerEl.innerText || ownerEl.textContent)).slice(0, 1000) || null\n  });\n  if (reviews.length >= limit) break;\n}\nconst isPartial = reportedTotalReviews !== null ? reviews.length < reportedTotalReviews : true;\nreturn {\n  success: true,\n  status: reviews.length > 0 ? 'ok' : 'empty',\n  query,\n  placeName,\n  requestedSort,\n  sortApplied,\n  reviews,\n  coverage: {\n    returnedCount: reviews.length,\n    reportedTotalReviews,\n    isPartial,\n    hasMore: reportedTotalReviews !== null && reviews.length < reportedTotalReviews,\n    scope: 'visible_dom'\n  },\n  sources: { page: currentHref.split('#')[0] }\n};",
+        "timeoutMs": 12000
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "main, [role=\"main\"], body",
+      "activeViewportOnly": false,
+      "limit": 80,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "query": "Golden Gate Bridge San Francisco",
+        "limit": 5
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "reviews": {
+            "type": "array",
+            "minItems": 1
+          },
+          "coverage": {
+            "type": "object",
+            "required": [
+              "returnedCount"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "reviews",
+          "coverage",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Golden Gate|Review|review|Maps"
+      }
+    },
+    {
+      "inputs": {
+        "query": "Tokyo Tower Tokyo",
+        "sort": "newest",
+        "limit": 5
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "reviews": {
+            "type": "array",
+            "minItems": 1
+          },
+          "coverage": {
+            "type": "object",
+            "required": [
+              "returnedCount"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "reviews",
+          "coverage",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Tokyo Tower|Review|review|Maps"
+      }
+    }
+  ]
+}

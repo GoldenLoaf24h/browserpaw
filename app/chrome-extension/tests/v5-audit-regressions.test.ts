@@ -225,6 +225,31 @@ describe('native-host port ownership and handshake recovery', () => {
     );
   });
 
+  it('waits once for an acknowledged cold start without marking an unverified Host online', async () => {
+    const port = makeNativePort();
+    vi.stubGlobal('fetch', vi.fn());
+    const chromeStub = stubNativeChrome(vi.fn().mockReturnValue(port));
+    const nativeHost = await import('../entrypoints/background/native-host');
+    expect(nativeHost.connectNativeHost(9014)).toBe(true);
+    await vi.advanceTimersByTimeAsync(3500);
+    const request = port.postMessage.mock.calls
+      .map(([message]) => message)
+      .find((message) => message?.type === 'get_server_info');
+    const warming = {
+      type: 'server_info_response',
+      responseToRequestId: request.requestId,
+      payload: { isRunning: false, port: 9014 },
+    };
+    await port.messageListeners[0](warming);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(port.disconnect).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(storedServerStatuses(chromeStub).some((status) => status.isRunning)).toBe(false);
+    await port.messageListeners[0](warming);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(port.disconnect).toHaveBeenCalledTimes(1);
+  });
+
   it('recovers a missing SERVER_STARTED by learning the instanceId from server_info_response', async () => {
     const port = makeNativePort();
     const connectNative = vi.fn().mockReturnValue(port);

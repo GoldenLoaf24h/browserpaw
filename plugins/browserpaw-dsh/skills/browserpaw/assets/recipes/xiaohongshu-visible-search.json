@@ -1,16 +1,23 @@
 {
   "id": "xiaohongshu-visible-search",
   "name": "Xiaohongshu visible notes",
-  "description": "Read source-linked notes from the current Xiaohongshu search, deduplicated by note ID, with optional author, likes, cover URL, and login/captcha detection.",
-  "source": { "type": "builtin", "urls": ["https://www.xiaohongshu.com/search_result?keyword=coffee", "https://www.xiaohongshu.com/search_result?keyword=travel"] },
+  "description": "Read up to 50 distinct notes from a Xiaohongshu search. Filter unrelated titles, return clean source links, author identities and engagement counts, and explain short results.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.xiaohongshu.com/search_result?keyword=%E6%89%8B%E5%86%B2%E5%92%96%E5%95%A1",
+      "https://www.xiaohongshu.com/search_result?keyword=%E6%9D%AD%E5%B7%9E%E5%BE%92%E6%AD%A5"
+    ]
+  },
   "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
   "keywords": ["rednote", "xiaohongshu", "小红书", "小红书笔记", "笔记搜索"],
   "startUrl": "https://www.xiaohongshu.com/search_result?keyword={{query}}",
   "inputSchema": {
     "type": "object",
     "properties": {
-      "query": { "type": "string", "minLength": 1, "maxLength": 100 },
-      "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 }
+      "query": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "\\S" },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 15 },
+      "match": { "enum": ["related", "exact", "site"], "type": "string", "default": "related" }
     },
     "required": ["query"],
     "additionalProperties": false
@@ -19,42 +26,85 @@
     "type": "object",
     "properties": {
       "success": { "const": true },
-      "coverage": { "enum": ["visible_only", "authenticated_page"] },
+      "coverage": { "enum": ["visible_only", "authenticated_page", "partial_due_to_loading"] },
       "query": { "type": "string" },
       "notes": {
         "type": "array",
-        "minItems": 1,
-        "maxItems": 20,
+        "maxItems": 50,
         "items": {
           "type": "object",
           "properties": {
+            "noteId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
             "title": { "type": "string", "minLength": 1 },
             "url": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$" },
             "author": { "type": "string", "minLength": 1 },
             "likes": { "type": "string", "minLength": 1 },
-            "coverUrl": { "type": "string", "pattern": "^https://" }
+            "coverUrl": { "type": "string", "pattern": "^https://" },
+            "type": { "enum": ["normal", "video"] },
+            "authorId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
+            "collects": { "type": "string" },
+            "comments": { "type": "string" },
+            "shares": { "type": "string" }
           },
-          "required": ["title", "url"],
+          "required": ["noteId", "title", "url"],
           "additionalProperties": false
         }
       },
-      "sources": { "type": "object", "properties": { "page": { "type": "string" } }, "required": ["page"] }
+      "sources": { "type": "object", "properties": { "page": { "type": "string" } }, "required": ["page"] },
+      "requestedCount": { "type": "integer", "minimum": 1, "maximum": 50 },
+      "returnedCount": { "type": "integer", "minimum": 0, "maximum": 50 },
+      "stopReason": { "enum": ["limit", "end_of_results", "loading_stalled", "relevance_limit"] },
+      "match": { "enum": ["related", "exact", "site"] },
+      "filteredCount": { "type": "integer", "minimum": 0 }
     },
-    "required": ["success", "coverage", "query", "notes", "sources"],
+    "required": [
+      "success",
+      "coverage",
+      "query",
+      "notes",
+      "sources",
+      "requestedCount",
+      "returnedCount",
+      "stopReason",
+      "match",
+      "filteredCount"
+    ],
     "additionalProperties": false
   },
   "steps": [
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const { query, limit = 8 } = input;\nconst hasVisible = sel => Boolean(document.querySelector(sel)?.getClientRects?.().length);\nfor (let attempt = 0; attempt < 20; attempt++) {\n  const page = new URL(location.href);\n  if (hasVisible('.captcha-container, [class*=captcha], #red-captcha')) return { success: false, status: 'captcha_required' };\n  if (hasVisible('.login-container, .login-modal')) {\n    if (hasVisible('.qrcode-img, [class*=qrcode]')) return { success: false, status: 'qr_login_available' };\n    if (hasVisible('input[type=tel], .sms-login')) return { success: false, status: 'sms_login_available' };\n    return { success: false, status: 'requires_auth' };\n  }\n  if (page.pathname !== '/search_result' || page.searchParams.get('keyword') !== query) return { success: false, status: 'wrong_search' };\n  const notes = [];\n  const seen = new Set();\n  for (const card of document.querySelectorAll('section.note-item, [data-testid=note-item]')) {\n    if (!card.getClientRects().length) continue;\n    const title = card.querySelector('.title, [data-testid=note-title]')?.innerText?.trim();\n    const link = card.querySelector('a[href*=\"/explore/\"], a[href*=\"/search_result/\"]');\n    const id = link?.pathname.match(/^\\/(?:explore|search_result)\\/([a-f0-9]{24})\\/?$/i)?.[1];\n    if (!id || !title || seen.has(id) || link.origin !== page.origin) continue;\n    seen.add(id);\n    const author = card.querySelector('.author .name, .author-wrapper .name, [data-testid=note-author]')?.innerText?.trim();\n    const likesRaw = card.querySelector('.like-wrapper .count, .count, [data-testid=note-likes]')?.innerText?.trim();\n    const likes = likesRaw && /^\\d[\\d.,]*[万wWkK+]?$/.test(likesRaw) ? likesRaw : '';\n    const coverRaw = card.querySelector('img[src]')?.getAttribute?.('src') || card.querySelector('img')?.src || '';\n    const coverUrl = typeof coverRaw === 'string' && /^https:\\/\\//i.test(coverRaw) ? coverRaw : '';\n    const entry = { title, url: 'https://www.xiaohongshu.com/explore/' + id };\n    if (author && author !== title) entry.author = author;\n    if (likes) entry.likes = likes;\n    if (coverUrl) entry.coverUrl = coverUrl;\n    notes.push(entry);\n    if (notes.length >= limit) break;\n  }\n  const authed = hasVisible('.user-side-nav, [data-testid=user-avatar], a[href*=\"/user/profile/\"].side-bar-link');\n  if (notes.length) return { success: true, coverage: authed ? 'authenticated_page' : 'visible_only', query, notes, sources: { page: page.origin + '/search_result?keyword=' + encodeURIComponent(query) } };\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
+        "timeoutMs": 16000,
+        "maxOutputBytes": 196608,
+        "code": "return (async function readList(input, tools, author) {\n  const {\n    page,\n    wait,\n    unwrap,\n    state,\n    clean,\n    line,\n    text,\n    single,\n    many,\n    visible,\n    id,\n    count,\n    noteUrl,\n    userUrl,\n    cdn,\n    failed,\n    coverage,\n    gate,\n    root,\n  } = tools;\n  const query = line(input.query);\n  const userId = id(input.userId);\n  const limit = input.limit ?? 15;\n  if (!Number.isInteger(limit) || limit < 1 || limit > 50) return failed('invalid_limit');\n  if (author ? !userId : !query) return failed(author ? 'invalid_user' : 'invalid_query');\n  const normalize = (value) => line(value).normalize('NFKC').toLowerCase();\n  const matchMode = input.match ?? 'related';\n  const termPattern = /[a-z0-9]+(?:[.][a-z0-9]+)*|[\\p{Script=Han}]+|[\\p{L}\\p{N}]+/gu;\n  const tokens = normalize(query).match(termPattern) || [];\n  const terms = new Set();\n  for (const part of tokens) {\n    if (/^\\p{Script=Han}{3,}$/u.test(part)) {\n      const chars = Array.from(part);\n      for (let index = 1; index < chars.length; index++) terms.add(chars[index - 1] + chars[index]);\n    } else terms.add(part);\n  }\n  const versions = tokens.filter((term) => /[0-9]/.test(term));\n  const compact = (value) => normalize(value).replace(/[\\s.-]+/g, '');\n  function relevant(title) {\n    if (author || matchMode === 'site') return true;\n    const normalized = normalize(title);\n    if (!tokens.length) return normalized.includes(normalize(query));\n    const parts = normalized.match(termPattern) || [];\n    const exactPart = (term) => parts.includes(term);\n    const hasShortWord = tokens.some((term) => /^[a-z0-9]{1,3}$/.test(term));\n    if (versions.length) {\n      const values = normalized.match(/\\d+(?:\\.\\d+)*/g) || [];\n      if (\n        versions.some((term) =>\n          (term.match(/\\d+(?:\\.\\d+)*/g) || []).some((value) => !values.includes(value)),\n        )\n      )\n        return false;\n    }\n    const full =\n      compact(title).includes(compact(query)) &&\n      (!hasShortWord || tokens.every((term) => !/^[a-z0-9]{1,3}$/.test(term) || exactPart(term)));\n    if (matchMode === 'exact' || full) return full;\n    if (versions.some((term) => !exactPart(term) && !compact(title).includes(compact(term))))\n      return false;\n    let matches = 0;\n    for (const term of terms) {\n      const hit = /^[a-z0-9.+-]+$/i.test(term)\n        ? exactPart(term) ||\n          (term.length > 3 && compact(title).includes(compact(term))) ||\n          (/\\d/.test(term) && compact(title).includes(compact(term)))\n        : normalized.includes(term);\n      if (hit) matches++;\n    }\n    return matches >= Math.max(1, Math.ceil(terms.size * 0.3));\n  }\n  const scanned = new Set();\n  let filtered = 0;\n  const found = new Map();\n  function collect(noteId, card, node) {\n    if (!noteId || found.has(noteId) || found.size >= limit) return;\n    const child = (sel) => node?.querySelector?.(sel);\n    const title = line(\n      card?.displayTitle ||\n        card?.title ||\n        card?.desc?.split?.('\\n')?.[0]?.slice(0, 120) ||\n        text(child('.title, [data-testid=note-title]')),\n    );\n    if (!title || scanned.has(noteId)) return;\n    scanned.add(noteId);\n    if (!relevant(title)) {\n      filtered++;\n      return;\n    }\n    const user = card?.user;\n    const link = child(\n      '.author[href*=\"/user/profile/\"], .author-wrapper a[href*=\"/user/profile/\"]',\n    );\n    const authorId =\n      id(user?.userId) || id(link?.pathname?.match(/^\\/user\\/profile\\/([\\da-f]{24})\\/?$/i)?.[1]);\n    if (author && authorId && authorId !== userId) return;\n    const entry = { noteId, title, url: noteUrl(noteId) };\n    if (card?.type === 'normal' || card?.type === 'video') entry.type = card.type;\n    const name = line(\n      user?.nickname ||\n        user?.nickName ||\n        text(child('.author .name, .author-wrapper .name, [data-testid=note-author]')),\n    );\n    if (!author && name && name !== title) entry.author = name;\n    if (authorId || author) entry.authorId = authorId || userId;\n    const stats = card?.interactInfo;\n    for (const [key, raw] of Object.entries({\n      likes:\n        stats?.likedCount ?? text(child('.like-wrapper .count, .count, [data-testid=note-likes]')),\n      collects: stats?.collectedCount,\n      comments: stats?.commentCount,\n      shares: stats?.sharedCount ?? stats?.shareCount,\n    })) {\n      if (count(raw)) entry[key] = count(raw);\n    }\n    const cover = cdn(\n      card?.cover?.urlDefault ||\n        card?.cover?.urlPre ||\n        child('img[src]')?.getAttribute?.('src') ||\n        child('img')?.src,\n    );\n    if (cover) entry.coverUrl = cover;\n    found.set(noteId, entry);\n  }\n  function profileData(user) {\n    const data = unwrap(user?.userPageData);\n    const info = data?.basicInfo;\n    const nickname = line(\n      info?.nickname || text(single('.user-name, [data-testid=author-nickname]')),\n    );\n    if (!nickname) return null;\n    const redId = line(\n      info?.redId || text(single('.user-redId, [data-testid=author-red-id]')),\n    ).replace(/^小红书号[：:]\\s*/, '');\n    const bio = clean(info?.desc ?? text(single('.user-desc, [data-testid=author-bio]')));\n    const stats = {};\n    const keys = ['follows', 'fans', 'likesAndCollects'];\n    if (Array.isArray(data?.interactions)) {\n      for (const item of data.interactions) {\n        const key = item?.type === 'interaction' ? 'likesAndCollects' : item?.type;\n        if (item?.show !== false && keys.includes(key) && count(item.count))\n          stats[key] = count(item.count);\n      }\n    } else {\n      many('.user-interactions .count, [data-testid=author-stat]')\n        .slice(0, 3)\n        .forEach((node, index) => {\n          const value = count(text(node));\n          if (value) stats[keys[index]] = value;\n        });\n    }\n    return { userId, nickname, redId, bio, stats };\n  }\n  let lastSize = 0,\n    stable = 0,\n    scrolls = 0;\n  for (let attempt = 0; attempt < 40; attempt++) {\n    const problem = gate();\n    if (problem) return problem;\n    const url = page();\n    const { user, search } = state();\n    const view = unwrap(search?.searchContext);\n    if (author) {\n      if (id(url.pathname.match(/^\\/user\\/profile\\/([\\da-f]{24})\\/?$/i)?.[1]) !== userId)\n        return failed('wrong_author');\n      const displayedId = id(unwrap(user?.userPageData)?.basicInfo?.userId);\n      if (displayedId && displayedId !== userId) return failed('wrong_author');\n      if (unwrap(user?.bannedInfo)?.serverBanned) return failed('account_restricted');\n      if (unwrap(user?.userFetchingStatus) === 'rejected')\n        return failed(\n          /不存在|已注销/.test(text(single('.error, .user-error')))\n            ? 'not_found'\n            : 'profile_load_failed',\n        );\n    } else {\n      if (url.pathname !== '/search_result' || line(url.searchParams.get('keyword')) !== query)\n        return failed('wrong_search');\n      if (line(view?.keyword) && line(view.keyword) !== query) {\n        if (attempt >= 10) return failed('wrong_search');\n        await wait();\n        continue;\n      }\n    }\n    const profile = author ? profileData(user) : null;\n    const feed = author ? unwrap(user?.notes)?.[0] : unwrap(search?.feeds);\n    const cards = new Map();\n    for (const card of many('section.note-item, [data-testid=note-item]')) {\n      if (\n        !card.getClientRects?.().length ||\n        card.closest?.('.recommend-feed, .related-notes, [data-ad]')\n      )\n        continue;\n      const link = card.querySelector?.('a[href*=\"/explore/\"], a[href*=\"/search_result/\"]');\n      const noteId = id(\n        link?.pathname?.match(/^\\/(?:explore|search_result)\\/([\\da-f]{24})\\/?$/i)?.[1],\n      );\n      if (noteId && link.origin === url.origin) cards.set(noteId, card);\n    }\n    if (Array.isArray(feed) && feed.length) {\n      for (const item of feed) {\n        if (\n          (item?.modelType && item.modelType !== 'note') ||\n          !item?.noteCard ||\n          item.adsInfo ||\n          item.adInfo ||\n          item.noteCard.adsInfo ||\n          item.noteCard.isAd\n        )\n          continue;\n        const noteId = id(item.id);\n        collect(noteId, item.noteCard, cards.get(noteId));\n      }\n    } else if (!Array.isArray(feed)) {\n      for (const [noteId, card] of cards) collect(noteId, null, card);\n    }\n    const available = author ? unwrap(user?.noteQueries)?.[0]?.hasMore : unwrap(search?.hasMore);\n    const explicitEmpty =\n      !found.size && visible('.no-results, .empty-result, .no-data, [data-testid=empty-results]');\n    const settled = author\n      ? unwrap(user?.userFetchingStatus) === 'fulfilled' &&\n        unwrap(user?.noteQueries)?.[0]?.loading === false\n      : unwrap(search?.loading) === false && line(view?.keyword) === query;\n    const atEnd =\n      available === false && Array.isArray(feed) && (feed.length > 0 || (settled && attempt >= 5));\n    stable = lastSize === scanned.size ? stable + 1 : 0;\n    lastSize = scanned.size;\n    const reached = found.size >= limit;\n    const done = explicitEmpty || atEnd;\n    const examined =\n      !author &&\n      matchMode !== 'site' &&\n      !done &&\n      (scanned.size >= Math.max(28, limit * 4) ||\n        (scanned.size >= 15 && found.size === 0 && filtered === scanned.size));\n    const timedOut = examined || attempt === 39 || (stable >= 9 && scanned.size > 0 && scrolls > 0);\n    if (\n      (!author || profile) &&\n      (reached || done || timedOut || (!document.scrollingElement && found.size))\n    ) {\n      if (!found.size && !done && !filtered) return failed('loading_timeout');\n      if (!found.size && !filtered && feed?.some?.((item) => item?.noteCard) && !explicitEmpty)\n        return failed('unreadable');\n      const notes = [...found.values()];\n      const source = author\n        ? userUrl(userId)\n        : root + '/search_result?keyword=' + encodeURIComponent(query);\n      return {\n        success: true,\n        coverage:\n          document.scrollingElement && !reached && !done && !examined\n            ? 'partial_due_to_loading'\n            : coverage(),\n        ...(profile || { query, match: matchMode, filteredCount: filtered }),\n        notes,\n        requestedCount: limit,\n        returnedCount: notes.length,\n        stopReason: reached\n          ? 'limit'\n          : examined\n            ? 'relevance_limit'\n            : done\n              ? 'end_of_results'\n              : 'loading_stalled',\n        sources: { page: source },\n      };\n    }\n    if (\n      attempt >= 1 &&\n      !done &&\n      scrolls < 6 &&\n      stable % 3 === 1 &&\n      document.scrollingElement &&\n      (feed?.length || found.size)\n    ) {\n      document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;\n      scrolls++;\n    }\n    await wait();\n  }\n  return failed('loading_timeout');\n})(input, (function pageTools() {\n  const root = 'https://www.xiaohongshu.com';\n  const page = () => new URL(location.href);\n  const wait = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));\n  const unwrap = (value) => value?._rawValue ?? value?.value ?? value;\n  const state = () => globalThis.window?.__INITIAL_STATE__ ?? {};\n  const clean = (raw) =>\n    typeof raw === 'string' || typeof raw === 'number'\n      ? String(raw)\n          .replace(/[\\u200b\\ufeff]/g, '')\n          .replace(\n            /([?&])(?:xsec_token|xsec_source|session_?id|conversation_?id|access_token|auth_token|signature)=[^&\\s<>\"'，。；）)]+/gi,\n            '',\n          )\n          .replace(/\\r\\n?/g, '\\n')\n          .trim()\n      : '';\n  const line = (raw) => clean(raw).replace(/\\s+/g, ' ');\n  const text = (node) => clean(node?.innerText || node?.textContent);\n  const single = (sel) => document.querySelector(sel);\n  const many = (sel) => [...(document.querySelectorAll?.(sel) || [])];\n  const visible = (sel) => Boolean(single(sel)?.getClientRects?.().length);\n  const id = (raw) =>\n    typeof raw === 'string' && /^[\\da-f]{24}$/i.test(raw) ? raw.toLowerCase() : '';\n  const count = (raw) => {\n    const value = line(raw);\n    return /^\\d[\\d,]*(?:\\.\\d+)?(?:[万亿wWkKmM])?\\+?$/.test(value) ? value : '';\n  };\n  const noteUrl = (key) => root + '/explore/' + key;\n  const userUrl = (key) => root + '/user/profile/' + key;\n  function cdn(raw) {\n    if (typeof raw !== 'string' || !raw) return '';\n    try {\n      const url = new URL(raw, root);\n      if (\n        !/^https?:$/.test(url.protocol) ||\n        !/(^|\\.)xhscdn\\.com$/i.test(url.hostname) ||\n        url.username ||\n        url.password ||\n        url.port ||\n        url.pathname === '/'\n      )\n        return '';\n      return 'https://' + url.hostname + url.pathname;\n    } catch {\n      return '';\n    }\n  }\n  const failed = (status, extra) => ({ success: false, status, ...extra });\n  const coverage = () =>\n    unwrap(state().user?.loggedIn) === true ||\n    visible(\n      '.user-side-nav, [data-testid=user-avatar], a[href*=\"/user/profile/\"].side-bar-link, a.link-wrapper[href*=\"/user/profile/\"], a.bottom-channel[href*=\"/user/profile/\"]',\n    )\n      ? 'authenticated_page'\n      : 'visible_only';\n  function gate() {\n    const url = page();\n    if (url.origin !== root && url.origin !== 'https://xiaohongshu.com')\n      return failed('wrong_site');\n    if (\n      /^\\/(?:captcha|verify)(?:\\/|$)/i.test(url.pathname) ||\n      visible('.captcha-container, [class*=captcha], #red-captcha')\n    )\n      return failed('captcha_required');\n    if (/^\\/(?:website-)?login(?:\\/|$)/i.test(url.pathname)) {\n      return failed(\n        /安全限制|访问受限|环境异常|risk|security/i.test(text(document.body))\n          ? 'blocked'\n          : 'requires_auth',\n        { requiresLogin: true, source: url.origin + url.pathname },\n      );\n    }\n    if (visible('.login-container, .login-modal, .login-modal-container')) {\n      if (visible('.qrcode-img, [class*=qrcode]')) return failed('qr_login_available');\n      if (visible('input[type=tel], .sms-login')) return failed('sms_login_available');\n      return failed('requires_auth');\n    }\n    if (url.pathname === '/404' || url.pathname === '/404/') {\n      return url.searchParams.get('error_code') === '300031' ||\n        /暂时无法浏览/.test(text(document.body))\n        ? failed('note_unavailable', {\n            recovery:\n              'Read the note from a current search or profile result, then retry using its noteId and authorId.',\n          })\n        : failed('not_found');\n    }\n    const message = text(\n      single(\n        '.error-container, .error-page, .error-reason, .access-limit, [data-testid=page-error]',\n      ),\n    );\n    if (/访问受限|网络环境存在安全限制|操作频繁|访问频繁/.test(message)) return failed('blocked');\n    if (/用户不存在|笔记不存在|笔记已删除|该账号已注销/.test(message)) return failed('not_found');\n    if (/未连接到服务器|网络异常|网络开小差/.test(message)) return failed('network_error');\n  }\n  return {\n    root,\n    page,\n    wait,\n    unwrap,\n    state,\n    clean,\n    line,\n    text,\n    single,\n    many,\n    visible,\n    id,\n    count,\n    noteUrl,\n    userUrl,\n    cdn,\n    failed,\n    coverage,\n    gate,\n  };\n})(), false);"
       },
       "resultPath": "/result"
     }
   ],
-  "verification": { "tool": "chrome_read_dom", "args": { "format": "compact", "activeViewportOnly": false }, "resultPath": "/treeString" },
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": { "format": "compact", "activeViewportOnly": false },
+    "resultPath": "/treeString"
+  },
   "tests": [
-    { "inputs": { "query": "coffee" }, "expect": { "type": "object", "properties": { "notes": { "type": "array", "minItems": 1 }, "query": { "const": "coffee" } }, "required": ["notes", "query"] }, "observe": { "type": "string", "pattern": "coffee|咖啡" } },
-    { "inputs": { "query": "travel", "limit": 3 }, "expect": { "type": "object", "properties": { "notes": { "type": "array", "minItems": 1, "maxItems": 3 }, "query": { "const": "travel" } }, "required": ["notes", "query"] }, "observe": { "type": "string", "pattern": "travel|旅行" } }
+    {
+      "inputs": { "query": "手冲咖啡", "limit": 5 },
+      "expect": {
+        "type": "object",
+        "properties": { "query": { "const": "手冲咖啡" }, "notes": { "type": "array", "minItems": 1, "maxItems": 5 } },
+        "required": ["query", "notes"]
+      },
+      "observe": { "type": "string", "pattern": "手冲|咖啡" }
+    },
+    {
+      "inputs": { "query": "杭州徒步", "limit": 3 },
+      "expect": {
+        "type": "object",
+        "properties": { "query": { "const": "杭州徒步" }, "notes": { "type": "array", "minItems": 1, "maxItems": 3 } },
+        "required": ["query", "notes"]
+      },
+      "observe": { "type": "string", "pattern": "杭州|徒步" }
+    }
   ]
 }

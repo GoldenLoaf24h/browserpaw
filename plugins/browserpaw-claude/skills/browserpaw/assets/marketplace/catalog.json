@@ -26,7 +26,10 @@
       "descriptionZh": "按作者和帖子 ID 定位原文，读取已加载的长文、发布时间和媒体描述，不混入引用或推荐。",
       "category": "social",
       "iconKey": "cat-social",
-      "domains": ["x.com", "twitter.com"],
+      "domains": [
+        "x.com",
+        "twitter.com"
+      ],
       "version": "5.2.0",
       "sha256": "8ed81024f85a30e759995a51567ba4a6cd60d954fb3232cd531d860f22ba12f6",
       "recipePath": "skills/browserpaw/assets/recipes/x-post-detail.json"
@@ -67,65 +70,80 @@
       "id": "xiaohongshu-visible-search",
       "name": "Xiaohongshu visible notes",
       "nameZh": "小红书笔记搜索",
-      "description": "Read source-linked notes from the current Xiaohongshu search, deduplicated by note ID, with optional author, likes, cover URL, and login/captcha detection.",
-      "descriptionZh": "按笔记 ID 去重，返回当前搜索页已加载的笔记标题、作者、点赞和来源链接，并识别登录与验证码。",
+      "description": "Read up to 50 distinct notes from a Xiaohongshu search. Filter unrelated titles, return clean source links, author identities and engagement counts, and explain short results.",
+      "descriptionZh": "按笔记 ID 去重，默认返回 15 条，最多 50 条。过滤不相关的标题，保留作者、互动数和来源。",
       "category": "social",
       "iconKey": "cat-social",
-      "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+      "domains": [
+        "www.xiaohongshu.com",
+        "xiaohongshu.com"
+      ],
       "version": "5.2.0",
-      "sha256": "ed01c5033b55df9812bcbb964c6218ea92d201fedad5f5ea1fb68e0238f40eab",
+      "sha256": "68c711d6c887f1d66db9902c8063c392413db14d384d2df5574fe52d3acbaf2f",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-visible-search.json"
     },
     {
       "id": "xiaohongshu-dots-search",
       "name": "Xiaohongshu Dots AI search",
       "nameZh": "小红书点点 AI 搜索",
-      "description": "Ask Xiaohongshu Dots AI for a summarized answer with cited note and web source links, inline citation numbers, and login/captcha detection.",
-      "descriptionZh": "调用小红书内置「点点」AI 综合总结问题，解析引用标号与关联笔记/网页来源，并识别登录与验证码。",
+      "description": "Read the matching Xiaohongshu Dots answer, distinguish finished and partial output, and separate verified links, source cards and illustrations.",
+      "descriptionZh": "读取「点点」对本次问题的回答，区分生成中和已完成，分别列出引用链接、参考卡片和配图。",
       "category": "social",
       "iconKey": "cat-social",
-      "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+      "domains": [
+        "www.xiaohongshu.com",
+        "xiaohongshu.com"
+      ],
       "version": "5.2.0",
-      "sha256": "f08504a4696071dc737d14919f8d35c918e2b6fb28f25c4a2ceffa36c90544a3",
+      "sha256": "a565c00e0b931b56453ba53d8c7ed408811c1278fa2e384943e4650e790fc9e4",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-dots-search.json"
     },
     {
       "id": "xiaohongshu-note-detail",
       "name": "Xiaohongshu note detail",
       "nameZh": "小红书笔记详情",
-      "description": "Read a mounted Xiaohongshu note's title, body text, author, tags, engagement counts, visible comments, and bounded media URLs with source links and login/captcha detection.",
-      "descriptionZh": "读取小红书笔记正文、作者、标签、互动数据、可见评论与配图链接，并识别登录与验证码。",
+      "description": "Read the complete Xiaohongshu note from a matching source card, including author, publication time, tags, statistics and up to 30 comments.",
+      "descriptionZh": "从搜索或主页定位原笔记，提取正文、图集、标签、作者、时间、互动统计及最多 30 条评论。",
       "category": "social",
       "iconKey": "cat-social",
-      "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+      "domains": [
+        "www.xiaohongshu.com",
+        "xiaohongshu.com"
+      ],
       "version": "5.2.0",
-      "sha256": "476733cbcc67bebf245dd52e6cf0af15e083fe094abc55030700d004aafcc085",
+      "sha256": "49f42f608ce5743d2e6ffd1b3086346a94758eca9ab0a94a89e620f2b2960389",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-note-detail.json"
     },
     {
       "id": "xiaohongshu-author-summary",
       "name": "Xiaohongshu author summary",
       "nameZh": "小红书博主主页",
-      "description": "Read a mounted Xiaohongshu author profile's nickname, bio, public counters, and visible notes with source links and login/captcha detection.",
-      "descriptionZh": "读取小红书博主昵称、简介、粉丝互动计数与可见笔记列表，附带来源链接。",
+      "description": "Read a public Xiaohongshu profile, engagement totals and up to 50 distinct notes, with pagination and explicit stop reasons.",
+      "descriptionZh": "读取博主简介、关注和互动统计，按需翻页，默认返回 15 条笔记，最多 50 条。",
       "category": "social",
       "iconKey": "cat-social",
-      "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+      "domains": [
+        "www.xiaohongshu.com",
+        "xiaohongshu.com"
+      ],
       "version": "5.2.0",
-      "sha256": "b82a21cde60baa2806b17810ff6840ae63acea9141c01236b403f2afb5c1e186",
+      "sha256": "4daa49680b7cccdd5c879543c16257036cc14cb336b8f737e9b408a8665877bf",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-author-summary.json"
     },
     {
       "id": "xiaohongshu-media-discovery",
       "name": "Xiaohongshu media discovery",
       "nameZh": "小红书图文/视频资源发现",
-      "description": "Discover bounded image and video media resources from a mounted Xiaohongshu note page, returning source-linked URLs and optional gallery-dl/yt-dlp export recommendations.",
-      "descriptionZh": "发现小红书笔记中的配图与视频资源链接，并按需给出 gallery-dl / yt-dlp 导出建议。",
+      "description": "Find images, Live Photo motion streams and videos with dimensions, duration and size when available. Download helpers are optional.",
+      "descriptionZh": "发现图集、实况照片和视频资源，保留可用尺寸、时长、文件大小。无需下载工具即可读取。",
       "category": "social",
       "iconKey": "cat-social",
-      "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
+      "domains": [
+        "www.xiaohongshu.com",
+        "xiaohongshu.com"
+      ],
       "version": "5.2.0",
-      "sha256": "b919cd0d7442c85d7654fbf3e6bda79333c04436d814a12d3d687fd51527a42d",
+      "sha256": "69aacafa3af0c0f7a3b683ec79ffc851c14d3c066f83d193f90df85f4d716b46",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-media-discovery.json"
     },
     {
@@ -149,7 +167,7 @@
       "name": "GitHub repository search",
       "nameZh": "GitHub 仓库搜索",
       "description": "Search public GitHub repositories via the official GitHub Search API and return source-linked repository metadata.",
-      "descriptionZh": "通过 GitHub Search API 搜索公开仓库并返回来源链接。",
+      "descriptionZh": "通过 GitHub Search API 搜索公开仓库（支持分页），并返回来源链接与不完整结果标记。",
       "category": "code",
       "iconKey": "cat-code",
       "domains": [
@@ -157,7 +175,7 @@
         "api.github.com"
       ],
       "version": "5.2.0",
-      "sha256": "3889bcfed6ce2091eb05d2f01e210cdb4bed492267b01ca57ca0bc6db99d62da",
+      "sha256": "b5e71a1488e46a457de631cc7c85d30440244a1b68cf6f76661fd6ed4a353544",
       "recipePath": "skills/browserpaw/assets/recipes/github-repo-search.json"
     },
     {
@@ -180,15 +198,15 @@
       "id": "github-releases",
       "name": "GitHub releases reader",
       "nameZh": "GitHub Releases 读取",
-      "description": "Read a repository's public release Atom feed and return source-linked release entries.",
-      "descriptionZh": "读取仓库公开 Releases Atom 源并返回来源链接。",
+      "description": "Read a repository's public releases via GitHub REST API with Atom feed fallback, preserving prerelease/draft flags as null when falling back to Atom.",
+      "descriptionZh": "通过 GitHub REST API 读取仓库公开 Releases（失败时回退 Atom 源），回退时预发布/草稿标记置空。",
       "category": "code",
       "iconKey": "cat-code",
       "domains": [
         "github.com"
       ],
       "version": "5.2.0",
-      "sha256": "d487f175252a9932b74616268e9fb59abebbe5d9248442ae9d12c674d7c43acb",
+      "sha256": "f8ff3c49d1ae4f661e3901b9b63994f5cc388c5398b7874fa5c46eb7e11cd072",
       "recipePath": "skills/browserpaw/assets/recipes/github-releases.json"
     },
     {
@@ -211,8 +229,8 @@
       "id": "npm-compare",
       "name": "npm package comparison",
       "nameZh": "npm 包对比",
-      "description": "Compare two npm packages using official registry metadata and last-week download metrics.",
-      "descriptionZh": "对比两个 npm 包的最新版本元数据与周下载量。",
+      "description": "Compare two npm packages using official registry metadata and last-week download metrics, issuing all requests without retries and distinguishing 404 from API failures.",
+      "descriptionZh": "对比两个 npm 包的官方元数据与周下载量，并发无重试且区分 404 与接口故障。",
       "category": "code",
       "iconKey": "cat-code",
       "domains": [
@@ -220,7 +238,7 @@
         "api.npmjs.org"
       ],
       "version": "5.2.0",
-      "sha256": "3f7728a910a4158b0a3d793f6563e921a19e6986cc8f4ecff6afa120e35e596c",
+      "sha256": "14e07d1b0c3c5f542247a37dc71696bc22a26683366515d4efb3256e5014d9ac",
       "recipePath": "skills/browserpaw/assets/recipes/npm-compare.json"
     },
     {
@@ -273,15 +291,15 @@
         "youtube.com"
       ],
       "version": "5.2.0",
-      "sha256": "221bf4343cac245905a8373a460bce40c4031e14a702b512dfc022882d6f65f8",
+      "sha256": "22e7084c223a5bf88b0a664893987c18de3dba05174ab163899693cfc053c0d5",
       "recipePath": "skills/browserpaw/assets/recipes/youtube-search-videos.json"
     },
     {
       "id": "youtube-video-read",
       "name": "YouTube video metadata and subtitles reader",
       "nameZh": "YouTube 视频元数据与字幕读取",
-      "description": "Read a YouTube video's metadata and optional caption transcript directly from the watch page's player data and same-origin timedtext endpoint.",
-      "descriptionZh": "读取 YouTube 视频元数据与可选字幕文本。",
+      "description": "Read a YouTube video metadata, timestamped subtitle segments (with origin+pathname sanitized source URL), and optional visible comments and replies.",
+      "descriptionZh": "读取 YouTube 视频元数据、分段时间戳字幕（来源链接去除签名参数）及可选可见评论。",
       "category": "video",
       "iconKey": "cat-video",
       "domains": [
@@ -291,15 +309,15 @@
         "youtu.be"
       ],
       "version": "5.2.0",
-      "sha256": "951da16013615b027686b8f2b93bc5e2f9e6bb347d92b1b4647700fb0e4a0ce1",
+      "sha256": "1ef3b17d4962d1545117564c11309eb86b9040e0d0b5256cc7f36ceb2e73d180",
       "recipePath": "skills/browserpaw/assets/recipes/youtube-video-read.json"
     },
     {
       "id": "douban-subject-search",
       "name": "Douban subject search",
       "nameZh": "豆瓣条目搜索",
-      "description": "Read visible public Douban subject search results for movies and books, including rating and cast metadata.",
-      "descriptionZh": "读取豆瓣公开条目搜索结果，包含评分与主演/作者等元信息。",
+      "description": "Read visible public Douban subject search results with optional category filtering (movie, book, music), returning subject type, nullable rating, rating count, and cast metadata.",
+      "descriptionZh": "读取豆瓣公开条目搜索结果，支持电影/图书/音乐筛选、条目类型、可空评分和演职员信息。",
       "category": "community",
       "iconKey": "cat-community",
       "domains": [
@@ -310,15 +328,15 @@
         "book.douban.com"
       ],
       "version": "5.2.0",
-      "sha256": "d11666e68622fe4a574071e6cd8f554c901eb0ef506956f2faf00c9e146b6520",
+      "sha256": "353cdbcf89921d0c4c3dd74550a1af04d4cb6ee6d95a9641d84ae787bf2b50de",
       "recipePath": "skills/browserpaw/assets/recipes/douban-subject-search.json"
     },
     {
       "id": "reddit-subreddit-posts",
       "name": "Reddit subreddit posts reader",
       "nameZh": "Reddit 版块帖子读取",
-      "description": "Read posts in a Reddit subreddit using Chrome's session via same-origin JSON with visible shreddit-post DOM fallback.",
-      "descriptionZh": "读取 Reddit 版块帖子，并提供页面 DOM 兜底。",
+      "description": "Read posts in a Reddit subreddit using Chrome session via same-origin JSON (with time window and after cursor pagination) and visible DOM fallback.",
+      "descriptionZh": "读取 Reddit 版块帖子（支持时间窗口与 after 游标分页），并提供页面 DOM 兜底。",
       "category": "community",
       "iconKey": "cat-community",
       "domains": [
@@ -327,15 +345,15 @@
         "old.reddit.com"
       ],
       "version": "5.2.0",
-      "sha256": "c19aa761f8d67a6ea20c69458db8857da0bdc4c399b1aa0f0d134a139c4464f5",
+      "sha256": "99a0bb11026acc4c1dd5aa7a3477bd48b0a1dba0cb2dc59ea1bc7fa304145c48",
       "recipePath": "skills/browserpaw/assets/recipes/reddit-subreddit-posts.json"
     },
     {
       "id": "reddit-post-read",
       "name": "Reddit post and comments reader",
       "nameZh": "Reddit 帖子与评论读取",
-      "description": "Read a Reddit post and its top comments using Chrome's session via same-origin JSON with visible DOM fallback.",
-      "descriptionZh": "读取 Reddit 帖子及高赞评论，并提供页面 DOM 兜底。",
+      "description": "Read a Reddit post, flat top-level comments, nested comment tree, and unloaded branch counts via same-origin JSON with visible DOM fallback.",
+      "descriptionZh": "读取 Reddit 帖子、扁平评论、嵌套评论树及未展开分支统计，并提供页面 DOM 兜底。",
       "category": "community",
       "iconKey": "cat-community",
       "domains": [
@@ -344,7 +362,7 @@
         "old.reddit.com"
       ],
       "version": "5.2.0",
-      "sha256": "5fc580e59a49b1e5e8b6b2a644df32730de62a1ddf9a4670ebe920ef01538b66",
+      "sha256": "5aa3b580bbd463f479517c26dc2cf058ab65471a785c9deba9c2026b6b30d0ad",
       "recipePath": "skills/browserpaw/assets/recipes/reddit-post-read.json"
     },
     {
@@ -392,30 +410,30 @@
         "hacker-news.firebaseio.com"
       ],
       "version": "5.2.0",
-      "sha256": "bd58bf6134609f9a2d1e6a7a4d503b8e0ce3ed89f0d03c6364a80ba291085741",
+      "sha256": "aca4e6736080d4efa1d13a480c2f3594753a15c65041779b12eb696a7e6c04e4",
       "recipePath": "skills/browserpaw/assets/recipes/hackernews-top-stories.json"
     },
     {
       "id": "mdn-search",
       "name": "MDN documentation search",
       "nameZh": "MDN 文档搜索",
-      "description": "Search MDN's public documentation API and return source-linked documentation results.",
-      "descriptionZh": "搜索 MDN 公开文档 API 并返回来源链接。",
+      "description": "Search MDN documentation by language and section, linking matched translations and verified heading anchors.",
+      "descriptionZh": "搜索 MDN 公开文档 API（支持语言、分区和译文去重）并返回来源链接。",
       "category": "research",
       "iconKey": "cat-research",
       "domains": [
         "developer.mozilla.org"
       ],
       "version": "5.2.0",
-      "sha256": "2731c64b48a9898762584d878804b3264fd7ad05c1192e744d68913ba38aa0c2",
+      "sha256": "9b1ac84fedf86f53a7a76c786efa519e02052650696ab3ba91a94d41aba82477",
       "recipePath": "skills/browserpaw/assets/recipes/mdn-search.json"
     },
     {
       "id": "arxiv-paper-search",
       "name": "arXiv paper search",
       "nameZh": "arXiv 论文搜索",
-      "description": "Search arXiv through its public Atom API and return source-linked paper metadata with an explicit empty-result state.",
-      "descriptionZh": "通过 arXiv 公开 Atom API 搜索论文并返回带来源链接的论文元数据，明确区分空结果。",
+      "description": "Search arXiv through its public Atom API with DOM fallback on search pages, returning source-linked paper metadata including version, PDF link, and categories.",
+      "descriptionZh": "通过 arXiv 公开 Atom API 搜索论文（失败时回退搜索页 DOM），含版本、PDF 链接和分类。",
       "category": "research",
       "iconKey": "cat-research",
       "domains": [
@@ -423,8 +441,140 @@
         "export.arxiv.org"
       ],
       "version": "5.2.0",
-      "sha256": "23ad4e6ed5b0a1449262a557816f98ad33449baa96cc9ee460c4e1fbcc1c57dc",
+      "sha256": "6eb766ebc21b281e6647567429ee78c1be792cf23b73aed8487cc9209b5b23ab",
       "recipePath": "skills/browserpaw/assets/recipes/arxiv-paper-search.json"
+    },
+    {
+      "id": "reddit-search",
+      "name": "Reddit site and subreddit search",
+      "nameZh": "Reddit 站内搜索",
+      "description": "Search Reddit globally or inside a subreddit using Chrome session JSON API with sort, time window, pagination cursor, and DOM fallback.",
+      "descriptionZh": "在 Reddit 全站或指定版块搜索帖子，支持排序、时间范围、分页游标与 DOM 兜底。",
+      "category": "community",
+      "iconKey": "cat-community",
+      "domains": [
+        "www.reddit.com",
+        "reddit.com",
+        "old.reddit.com"
+      ],
+      "version": "5.2.0",
+      "sha256": "213097cf28d303ebe381333fc46bc55e7ba60b1b015ded133363ca886cc10ea8",
+      "recipePath": "skills/browserpaw/assets/recipes/reddit-search.json"
+    },
+    {
+      "id": "linkedin-profile-read",
+      "name": "LinkedIn profile reader",
+      "nameZh": "LinkedIn 个人资料读取",
+      "description": "Read visible public fields of a LinkedIn member profile only when explicit user authorization (authorized: true) is provided.",
+      "descriptionZh": "仅在显式授权（authorized: true）后读取 LinkedIn 公开资料可见字段，并识别登录墙。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": [
+        "www.linkedin.com",
+        "linkedin.com"
+      ],
+      "version": "5.2.0",
+      "sha256": "61436839b4f3c65762bdb85d2d4c79dd5d7b66e57b8cba4707c381c1e4940c39",
+      "recipePath": "skills/browserpaw/assets/recipes/linkedin-profile-read.json"
+    },
+    {
+      "id": "linkedin-company-read",
+      "name": "LinkedIn company reader",
+      "nameZh": "LinkedIn 公司主页读取",
+      "description": "Read a public LinkedIn company page using visible DOM and JSON-LD Organization metadata, detecting authwall and disambiguation states explicitly.",
+      "descriptionZh": "读取 LinkedIn 公开公司主页与 JSON-LD 组织信息，显式识别登录墙与同名歧义。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": [
+        "www.linkedin.com",
+        "linkedin.com"
+      ],
+      "version": "5.2.0",
+      "sha256": "94746c250122d26cbe842f78b27f1aa74c74b1260aa4cd983e36b26910cb7cda",
+      "recipePath": "skills/browserpaw/assets/recipes/linkedin-company-read.json"
+    },
+    {
+      "id": "linkedin-job-search",
+      "name": "LinkedIn job search",
+      "nameZh": "LinkedIn 职位搜索",
+      "description": "Read visible LinkedIn job cards with location, date and start filters. Quoted phrases must appear on the visible cards. An empty visible page is not proof of no jobs elsewhere.",
+      "descriptionZh": "搜索 LinkedIn 公开职位列表，支持地点、时间窗口和偏移分页，优先可见 DOM 与访客接口。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": [
+        "www.linkedin.com",
+        "linkedin.com"
+      ],
+      "version": "5.2.0",
+      "sha256": "c21fb2f41a0fcd54acd45568b5d51223ade33fd1aeedc976a205556f71facc7b",
+      "recipePath": "skills/browserpaw/assets/recipes/linkedin-job-search.json"
+    },
+    {
+      "id": "linkedin-job-detail",
+      "name": "LinkedIn job detail reader",
+      "nameZh": "LinkedIn 职位详情读取",
+      "description": "Read a public LinkedIn job posting detail page including company, location, employment criteria, description, and open/closed status.",
+      "descriptionZh": "读取 LinkedIn 公开职位详情、公司地点、任职要求与开放或关闭状态。",
+      "category": "social",
+      "iconKey": "cat-social",
+      "domains": [
+        "www.linkedin.com",
+        "linkedin.com"
+      ],
+      "version": "5.2.0",
+      "sha256": "24ccd68b9d460b8755b8e9980d8f2c24f3bc49c9add31a0c328e34e578b54c68",
+      "recipePath": "skills/browserpaw/assets/recipes/linkedin-job-detail.json"
+    },
+    {
+      "id": "google-maps-place-search",
+      "name": "Google Maps place search",
+      "nameZh": "Google Maps 地点搜索",
+      "description": "Search visible Google Maps results by city and name or category. Distinguish branches by address, Place ID, and canonical link.",
+      "descriptionZh": "读取 Google Maps 可见地点搜索结果，返回规范链接、Place ID/CID、坐标、评分和同名数量。",
+      "category": "research",
+      "iconKey": "cat-research",
+      "domains": [
+        "maps.google.com",
+        "www.google.com",
+        "google.com"
+      ],
+      "version": "5.2.0",
+      "sha256": "4eeb13f411f97ccd256486bbbbf5aa9a04c02821d498923af2fb41a819ae30b9",
+      "recipePath": "skills/browserpaw/assets/recipes/google-maps-place-search.json"
+    },
+    {
+      "id": "google-maps-place-detail",
+      "name": "Google Maps place detail reader",
+      "nameZh": "Google Maps 地点详情读取",
+      "description": "Read a verified Google Maps place panel, its address, point coordinates, hours, visible rating and review count. Time zones are offline coordinate estimates. Use a place ID for ambiguous names.",
+      "descriptionZh": "读取 Google Maps 地点地址、坐标、评分、评价数与明确营业状态，不猜测缺失时段。",
+      "category": "research",
+      "iconKey": "cat-research",
+      "domains": [
+        "maps.google.com",
+        "www.google.com",
+        "google.com"
+      ],
+      "version": "5.2.0",
+      "sha256": "028fcfa29c29147fb792de5ff0c76549c8f858bfd4cea953b5a7af14672169da",
+      "recipePath": "skills/browserpaw/assets/recipes/google-maps-place-detail.json"
+    },
+    {
+      "id": "google-maps-place-reviews",
+      "name": "Google Maps place reviews reader",
+      "nameZh": "Google Maps 地点评价读取",
+      "description": "Read only the requested place’s visible Google Maps review cards. Returns authors, original review IDs, owner replies and observed sort status. A requested sort is not assumed to be active.",
+      "descriptionZh": "读取 Google Maps 可见评价、作者、评分和相对时间，并标注可见范围覆盖度。",
+      "category": "research",
+      "iconKey": "cat-research",
+      "domains": [
+        "maps.google.com",
+        "www.google.com",
+        "google.com"
+      ],
+      "version": "5.2.0",
+      "sha256": "fc2c5174b3ce6ae57d5946e2f4cb0c487a11e8537e16b6e9492dfbe8085e21a5",
+      "recipePath": "skills/browserpaw/assets/recipes/google-maps-place-reviews.json"
     }
   ]
 }

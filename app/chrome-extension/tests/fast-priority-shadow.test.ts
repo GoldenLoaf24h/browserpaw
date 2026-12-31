@@ -177,6 +177,18 @@ describe('fast snapshot priority and shadow', () => {
     expect(blob).not.toContain('shadow-pass');
   });
 
+  it('suppresses field echoes from labels, accessible names, text, and semantic selectors', () => {
+    document.body.innerHTML =
+      '<form><label for="code">Code abc-991</label><input autocomplete="one-time-code" id="code" aria-label="Code abc-991" placeholder="abc-991" value="abc-991"><button id="confirm">Confirm</button></form>';
+    Object.defineProperty(document.querySelector('form')!, 'innerText', {
+      value: 'Code abc-991 Confirm',
+    });
+    const snapshot = fastSnapshot()!;
+    expect(snapshot).toBeTruthy();
+    expect(JSON.stringify(snapshot)).not.toContain('abc-991');
+    expect(interactive(snapshot).some((action) => action.domId === 'confirm')).toBe(true);
+  });
+
   it('applies scope and exclude across shadow hosts, and hides inert or aria-hidden hosts', () => {
     document.body.innerHTML =
       '<div id="panel">' +

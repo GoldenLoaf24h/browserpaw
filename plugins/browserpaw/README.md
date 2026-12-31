@@ -7,6 +7,12 @@ Portable Agent Plugins v1.0.0 package for **ChatGPT**, **Codex**, and Agent Plug
 - **Base Skill only (by OpenAI spec)**: OpenAI's universal ChatGPT and Codex Plugin Directory does not auto-install npm runtime dependencies (npm marketplace sources download without lifecycle scripts and without `bin/` `PATH` injection), and public directory listings cannot bundle lifecycle hooks. Keeping this package pure (`plugin.json` + `assets/` icons + canonical `skills/browserpaw/`) satisfies the Agent Plugins v1.0.0 schema and Codex interface requirements.
 - **Zero conflict with self-learned workflows**: The read-only base skill lives inside this plugin package, while evolving site skills and CLI recipes live under `~/.browserpaw` and are discovered via `browserpaw recipe find` / `browserpaw recipe run`.
 
+## Optional cursor activity
+
+The universal listing does not contain hooks. For a separate **manual Codex desktop** installation, build `pnpm pack:codex:desktop` from the repository root. Follow the generated plugin README and review the local manifest and hook scripts before trusting them. The desktop variant uses `browserpaw@browserpaw-desktop` to avoid replacing this portable package. Enable only one variant at a time. Do not submit the desktop build to the public directory.
+
+Set `BROWSERPAW_AGENT_PHASES=0` before launching the client to disable these optional activity signals. The browser must already be under recent BrowserPaw control. Status labels are hints, not a trace of the model's reasoning or confirmation of a successful action.
+
 ## Installation
 
 > **Quick Start alternative:** The root [README](../../README.md) explains how to install the Chrome Web Store extension plus the global CLI and Skill (`npm install -g browserpaw@latest && browserpaw setup`).

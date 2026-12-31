@@ -120,16 +120,12 @@ describe('Mouse trajectory and drag cursor coordination', () => {
       tabId: targetTabId,
     });
 
-    // Cursor calls:
-    // 1. Initial cursor positioning to start point (100, 150) before interaction
-    // 2. Concurrent arrival promise cursor call during drag: (400, 450) with immediate: false, waitForArrival: true
-    // 3. Final cursor snap triggered after mouseReleased: (400, 450) with immediate: true, waitForArrival: false
     const glideCall = cursorCalls.find(
       (c) =>
         c.x === 400 &&
         c.y === 450 &&
         c.options?.immediate === false &&
-        c.options?.waitForArrival === true,
+        c.options?.waitForArrival === false,
     );
     expect(glideCall).toBeDefined();
 

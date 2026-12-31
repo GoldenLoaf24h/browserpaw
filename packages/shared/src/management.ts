@@ -52,10 +52,6 @@ export const MEDIA_CAPABLE_PLUGINS: Record<string, readonly MediaDependencyTool[
   'bilibili-video-detail': ['yt-dlp', 'ffmpeg'],
   'bilibili-popular-videos': ['yt-dlp', 'ffmpeg'],
   'x-post-detail': ['yt-dlp', 'gallery-dl'],
-  'xiaohongshu-visible-search': ['gallery-dl', 'yt-dlp'],
-  'xiaohongshu-dots-search': ['gallery-dl', 'yt-dlp'],
-  'xiaohongshu-note-detail': ['gallery-dl', 'yt-dlp'],
-  'xiaohongshu-author-summary': ['gallery-dl', 'yt-dlp'],
   'xiaohongshu-media-discovery': ['gallery-dl', 'yt-dlp'],
 };
 
@@ -76,6 +72,31 @@ export type MarketplaceSourceLabel =
 
 export type MarketplaceCategory = 'social' | 'code' | 'video' | 'community' | 'research' | 'custom';
 
+export type CapabilityStableSource =
+  'official' | 'reviewed-third-party' | 'imported-third-party' | 'learned' | 'custom';
+
+export type CapabilityUserChoiceState = 'disabled' | 'uninstalled';
+
+export interface CapabilityChoiceRecord {
+  source: CapabilityStableSource;
+  capabilityId: string;
+  state: CapabilityUserChoiceState;
+  updatedAt: string;
+}
+
+export interface OfficialDiscoveryInputSpec {
+  name: string;
+  required?: boolean;
+  fromUrl?: boolean;
+  defaultValue?: string | number | boolean;
+}
+
+export interface OfficialDiscoveryMetadata {
+  urlPatterns: string[];
+  inputs?: OfficialDiscoveryInputSpec[];
+  readOnly: boolean;
+}
+
 export interface MarketplaceCatalogEntry {
   id: string;
   name: string;
@@ -88,6 +109,7 @@ export interface MarketplaceCatalogEntry {
   version: string;
   sha256: string;
   recipePath: string;
+  discovery?: OfficialDiscoveryMetadata;
 }
 
 export interface MarketplacePluginView {
@@ -108,6 +130,10 @@ export interface MarketplacePluginView {
   installSource?: 'mirror' | 'github' | 'bundled' | 'custom';
   trustTier?: MarketplaceTrustTier;
   sourceLabel?: MarketplaceSourceLabel;
+  stableSource?: CapabilityStableSource;
+  userChoice?: CapabilityUserChoiceState;
+  discoverable?: boolean;
+  discovery?: OfficialDiscoveryMetadata;
   author?: string;
   sourceUrl?: string;
   featured?: boolean;
@@ -120,6 +146,8 @@ export interface MarketplacePluginView {
   verificationState?: 'verified' | 'candidate' | 'unverified';
   learnedId?: string;
   hasCandidate?: boolean;
+  officialCatalogMatch?: boolean;
+  activeOfficialCatalogMatch?: boolean;
   canRollback?: boolean;
   activeVersionNumber?: number;
   candidateVersionNumber?: number;
@@ -141,6 +169,7 @@ export function resolveMarketplaceSourceLabel(
 }
 
 export interface NativePreferences {
+  autoDiscoverOfficialPlugins?: boolean;
   pureCore: boolean;
   mirrorEnabled: boolean;
   customMirrorBase?: string;
@@ -176,6 +205,8 @@ export interface AchievementBadgeView {
 export interface InsightsPayload {
   firstSeenAt: string;
   companionDays: number;
+  usageDays?: number;
+  estimatedTokensSaved?: number;
   totalCommands: number;
   successfulCommands: number;
   totalTasks: number;
@@ -191,6 +222,7 @@ export interface InsightsPayload {
 }
 
 export interface MarketplaceCapabilitySummary {
+  autoDiscoverOfficialPlugins?: boolean;
   pureCore: boolean;
   bundledEnabled: boolean;
   nativeFallback: string;
@@ -207,6 +239,8 @@ export interface MarketplaceStatePayload {
   mirrorChain: string[];
   catalogUpdatedAt?: number;
   capabilitySummary?: MarketplaceCapabilitySummary;
+  preferencesError?: string;
+  choicesError?: string;
 }
 
 export interface RemovedCapabilitySummary {
@@ -215,6 +249,7 @@ export interface RemovedCapabilitySummary {
   recipeFilesRemoved: Array<'active' | 'candidate' | 'previous'>;
   provenanceRemoved: boolean;
   researchCandidateRemoved: boolean;
+  affectedWorkflowIds?: string[];
   clearedLearningSites: number;
   clearedLearningTraces: number;
   clearedLearningSuggestions: number;
@@ -273,13 +308,32 @@ export interface SiteIconFetchPayload {
   source?: 'homepage' | 'favicon' | 'none';
 }
 
+export type DiagnosticNodeStatus = 'ok' | 'degraded' | 'failed' | 'unchecked';
+
+export interface DiagnosticNodeProbe {
+  id: 'extension' | 'nativeHost' | 'cli';
+  status: DiagnosticNodeStatus;
+  evidenceSource: 'measured' | 'fallback' | 'unchecked';
+  checkedAt?: string;
+  summary?: string;
+  code?: string;
+}
+
 export interface DiagnosticsDoctorPayload {
   doctor: Record<string, unknown>;
   diagnostics: DiagnosticsSummaryPayload;
   connectionOk: boolean;
   healthy: boolean;
+  checksPassed?: boolean;
+  failedChecks?: string[];
+  buildComparison?: 'match' | 'mismatch' | 'store' | 'unavailable';
+  expectedBuildId?: string;
+  buildMismatch?: boolean;
   latencyMs?: number;
   serverStatus?: 'connected' | 'unreachable' | 'offline' | 'unknown';
+  serverStatusMeasured?: boolean;
+  nodes?: DiagnosticNodeProbe[];
+  checkedAt?: string;
 }
 
 export interface ExtensionSettingsBackup {
@@ -294,9 +348,17 @@ export interface ExtensionSettingsBackup {
   };
 }
 
+export interface BackupConflictItem {
+  source: CapabilityStableSource;
+  capabilityId: string;
+  localChoice: CapabilityUserChoiceState;
+  backupAction: 'install' | 'enable' | 'restore_custom' | 'apply_choice';
+  reason: string;
+}
+
 export interface BrowserPawBackupBundle {
   format: 'browserpaw-backup';
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   appVersion: string;
   exportedAt: string;
   extensionSettings: ExtensionSettingsBackup;
@@ -304,10 +366,12 @@ export interface BrowserPawBackupBundle {
   installedSkillIds: string[];
   customSkills: Array<{ id: string; record: unknown }>;
   customRecipes: Array<{ id: string; recipe: unknown }>;
+  userChoices?: CapabilityChoiceRecord[];
 }
 
 export interface BackupPreviewPayload {
   valid: boolean;
+  schemaVersion?: 1 | 2;
   appVersion: string;
   exportedAt: string;
   settingsCount: number;
@@ -316,6 +380,11 @@ export interface BackupPreviewPayload {
   customRecipeIds: string[];
   hasSitePolicy: boolean;
   mirrorEnabled?: boolean;
+  userChoicesCount?: number;
+  conflicts?: BackupConflictItem[];
+  willRestoreBuiltins?: string[];
+  willRestoreCustomSkills?: string[];
+  willRestoreCustomRecipes?: string[];
 }
 
 export interface BackupImportResult {
@@ -324,6 +393,8 @@ export interface BackupImportResult {
   restoredCustomSkills: string[];
   restoredCustomRecipes: string[];
   warnings: string[];
+  skippedConflicts?: BackupConflictItem[];
+  appliedChoices?: number;
 }
 
 export interface DiagnosticEventEntry {
@@ -338,6 +409,88 @@ export interface DiagnosticEventEntry {
   domain?: string;
 }
 
+export type RebuildableCacheCategoryId = 'site_icons' | 'marketplace_catalog';
+
+export interface CacheCategoryPreviewItem {
+  id: RebuildableCacheCategoryId;
+  count: number;
+  countUnit: 'entries' | 'files';
+  diskBytes: number;
+  clearable: boolean;
+  reason?: string;
+  scope: 'profile' | 'global';
+}
+
+export interface DiagnosticsCachePreviewPayload {
+  profileScope: string;
+  generatedAt: string;
+  totalDiskBytes: number;
+  categories: CacheCategoryPreviewItem[];
+  memoryCache: {
+    entries: number;
+    excludedFromDisk: true;
+  };
+}
+
+export interface CacheCategoryClearOutcome {
+  id: RebuildableCacheCategoryId;
+  freedBytes: number;
+  removedFiles: number;
+  clearedEntries?: number;
+  skippedReason?: string;
+  error?: string;
+}
+
+export interface DiagnosticsCacheClearPayload {
+  freedBytes: number;
+  removedFiles: number;
+  categories: CacheCategoryClearOutcome[];
+  preview: DiagnosticsCachePreviewPayload;
+}
+
+export interface TaskFilesPreviewItem {
+  opaqueId: string;
+  taskId?: string;
+  status: string;
+  createdAt?: string;
+  updatedAt?: string;
+  fileTypes: string[];
+  fileCount: number;
+  bytes: number;
+  deletable: boolean;
+  protectedReason?: string;
+}
+
+export interface DiagnosticsTaskFilesPreviewPayload {
+  previewId: string;
+  profileScope: string;
+  generatedAt: string;
+  totalDiskBytes: number;
+  deletableBytes: number;
+  protectedBytes: number;
+  items: TaskFilesPreviewItem[];
+  ledgerUnavailable?: boolean;
+  scanIncomplete?: boolean;
+}
+
+export interface TaskFilesDeleteItemOutcome {
+  opaqueId: string;
+  taskId?: string;
+  freedBytes: number;
+  removedFiles: number;
+  reason?: string;
+  error?: string;
+}
+
+export interface DiagnosticsTaskFilesDeletePayload {
+  freedBytes: number;
+  removedFiles: number;
+  deleted: TaskFilesDeleteItemOutcome[];
+  skipped: TaskFilesDeleteItemOutcome[];
+  failed: TaskFilesDeleteItemOutcome[];
+  preview: DiagnosticsTaskFilesPreviewPayload;
+}
+
 export interface DiagnosticsSummaryPayload {
   cliVersion: string;
   port: number;
@@ -347,8 +500,17 @@ export interface DiagnosticsSummaryPayload {
   extensionConnected: boolean;
   extensionVersion?: string;
   extensionBuildId?: string;
+  expectedBuildId?: string;
+  buildComparison?: 'match' | 'mismatch' | 'store' | 'unavailable';
+  buildMismatch?: boolean;
+  hostFingerprint?: string;
+  protocol?: string;
+  doctorHealthy?: boolean;
+  serverStatusMeasured?: boolean;
+  checkedAt?: string;
+  nodes?: DiagnosticNodeProbe[];
   events: DiagnosticEventEntry[];
-  outCache: {
+  outCache?: {
     directory: string;
     totalBytes: number;
     bucketCount: number;
@@ -362,7 +524,7 @@ export interface CleanOutResultPayload {
   removedFiles: number;
   freedBytes: number;
   skippedActiveBuckets: number;
-  outCache: DiagnosticsSummaryPayload['outCache'];
+  outCache?: DiagnosticsSummaryPayload['outCache'];
 }
 
 export const LEARNING_CLICK_ROLES = ['button', 'link', 'tab', 'menuitem', 'summary'] as const;
@@ -379,6 +541,8 @@ export function normalizeLearningHost(value: unknown): string | undefined {
 
 export type LearningClickRole = (typeof LEARNING_CLICK_ROLES)[number];
 
+export type LearningHandoffMode = 'confirm' | 'manual' | 'idle_auto';
+
 export interface LearningSettings {
   cliEnabled: boolean;
   clicksEnabled: boolean;
@@ -386,6 +550,7 @@ export interface LearningSettings {
   excludedHosts?: string[];
   schedule: 'off' | 'nightly' | 'custom';
   customTime: string;
+  handoffMode?: LearningHandoffMode;
   retention: 'day' | 'week' | 'month' | 'year' | 'forever';
 }
 
@@ -414,13 +579,71 @@ export interface LearnedCapabilityView {
   candidateVersion?: number;
   previousVersion?: number;
   verifyCommand?: string;
+  affectedWorkflows?: Array<{ id: string; title: string }>;
+}
+
+export interface LearningEvidence {
+  id: string;
+  revision: string;
+  stage: 'evidence';
+  executable: false;
+  host: string;
+  sites: string[];
+  source: 'agent-cli';
+  navigationOnly: boolean;
+  distinctTasks: number;
+  finishedTasks: number;
+  observedEnds: number;
+  outcomes: { successful: number; failed: number; unknown: number };
+  failures: Array<{ step: number; command: string; tasks: number }>;
+  continuations: Array<{ command: string; tasks: number }>;
+  verification: Array<{ step: number; verifiedTasks: number }>;
+  risk: 'interactive' | 'read-only';
+  gaps: string[];
+  steps: Array<{
+    command: string;
+    site: string;
+    dependsOn: number[];
+    flags?: string[];
+    slots?: string[];
+    targetKind?: string;
+    targetRole?: string;
+    result?: string;
+    requiresConfirmation?: boolean;
+  }>;
+  sameSite: Array<{ id: string; kind: string; status: string }>;
+  review: string[];
+}
+
+export interface LearningClaimSummary {
+  activeCount: number;
+  idleAutoAuthorized: boolean;
+  claimedBatchIds: string[];
+  autoScope?: { agentId: string; sites: string[] };
 }
 
 export interface LearningStatus {
   settings: LearningSettings;
   eventCount: number;
   suggestionCount: number;
-  suggestions?: Array<{ id: string; host: string; count: number; commands: string[] }>;
+  coverage?: { eligibleTasks: number; interruptedTraces: number; minimumTasks: number };
+  claimSummary?: LearningClaimSummary;
+  suggestions?: Array<{
+    id: string;
+    host: string;
+    count: number;
+    commands: string[];
+    sites?: string[];
+    handoff?: 'authorized' | 'claimed' | 'completed';
+    automatic?: boolean;
+    outcomes?: LearningEvidence['outcomes'];
+    failures?: LearningEvidence['failures'];
+    risk?: 'interactive' | 'read-only';
+    observedEnds?: number;
+    finishedTasks?: number;
+    navigationOnly?: boolean;
+    reviews?: Array<{ id: string; kind?: 'skill' | 'recipe'; status: 'active' | 'candidate' }>;
+  }>;
   capabilities?: LearnedCapabilityView[];
   lastRunAt?: string;
   sites: Array<{
@@ -429,6 +652,280 @@ export interface LearningStatus {
     cliCount: number;
     topClicks: Array<{ role: string; count: number }>;
   }>;
+}
+
+export type CanvasTabVisualState =
+  'collaborating' | 'loading' | 'no_preview' | 'login' | 'error' | 'idle';
+
+export type WorkflowStepStatus =
+  'pending' | 'running' | 'completed' | 'blocked' | 'skipped' | 'failed';
+
+export type WorkflowStepExecutionState =
+  | 'pending'
+  | 'running'
+  | 'waiting_user'
+  | 'blocked_by_dependency'
+  | 'needs_agent_judgment'
+  | 'verified'
+  | 'failed'
+  | 'cancelled'
+  | 'unknown_outcome';
+
+export interface WorkflowEvidenceItem {
+  id: string;
+  url?: string;
+  title?: string;
+  source?: string;
+  capturedAt?: string;
+}
+
+export interface WorkflowStepReceipt {
+  receiptId: string;
+  runId: string;
+  stepId: string;
+  attempt: number;
+  startedAt: string;
+  finishedAt?: string;
+  outcome: 'running' | 'verified' | 'failed' | 'cancelled' | 'waiting_user' | 'unknown_outcome';
+  postConditionVerified: boolean;
+  resultFingerprint?: string;
+  itemCount?: number;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface WorkflowHandoffGroup {
+  reason: string;
+  stepIds: string[];
+  sites: string[];
+}
+
+export interface WorkflowCheckpoint {
+  checkpointId: string;
+  runId: string;
+  stepId: string;
+  state: WorkflowStepExecutionState;
+  at: string;
+  receiptId?: string;
+}
+
+export interface WorkflowInputSpec {
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'url';
+  required?: boolean;
+  description?: string;
+  defaultValue?: string | number | boolean;
+}
+
+export interface WorkflowStepView {
+  id: string;
+  label: string;
+  site?: string;
+  pluginId?: string;
+  kind?: 'skill' | 'recipe';
+  pluginVersion?: string;
+  tabId?: number;
+  exclusiveKey?: string;
+  dependsOn?: string[];
+  status: WorkflowStepStatus;
+  executionState?: WorkflowStepExecutionState;
+  blockedReason?: string;
+  errorCode?: string;
+  handoffRequired?: boolean;
+  siteRestricted?: boolean;
+  retryable?: boolean;
+  requiredScopes?: GatewayPermissionScope[];
+  billingRequired?: boolean;
+  verifyCondition?: string;
+  outputKey?: string;
+  itemCount?: number;
+  attempts?: number;
+  receipt?: WorkflowStepReceipt;
+  evidenceItems?: WorkflowEvidenceItem[];
+  accountFingerprint?: string;
+  summary?: string;
+  updatedAt?: string;
+}
+
+export interface CrossSiteWorkflowView {
+  id: string;
+  name: string;
+  description?: string;
+  definitionVersion?: number;
+  runId?: string;
+  executionPolicy?: 'continue_independent_auto_resume';
+  inputs?: Record<string, WorkflowInputSpec>;
+  inputValues?: Record<string, string | number | boolean>;
+  outputs?: string[];
+  grantedScopes?: GatewayPermissionScope[];
+  billingApproved?: boolean;
+  accountFingerprint?: string;
+  pluginVersions?: Record<string, string>;
+  status: 'needs_handoff' | 'blocked' | 'running' | 'completed' | 'idle';
+  actorIds: string[];
+  steps: WorkflowStepView[];
+  collectedCount?: number;
+  restrictedStepCount?: number;
+  handoffGroups?: WorkflowHandoffGroup[];
+  checkpoints?: WorkflowCheckpoint[];
+  stopReason?: string;
+  cancelledAt?: string;
+  origin: 'agent_learned' | 'custom' | 'official';
+  pinned?: boolean;
+  lastSummary?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const WORKFLOW_PRIORITY: Record<CrossSiteWorkflowView['status'], number> = {
+  needs_handoff: 5,
+  blocked: 4,
+  running: 3,
+  completed: 2,
+  idle: 1,
+};
+
+export function selectHeroWorkflow(
+  workflows: readonly CrossSiteWorkflowView[],
+  pinnedWorkflowId?: string | null,
+): CrossSiteWorkflowView | null {
+  const pinned = workflows.find((item) =>
+    pinnedWorkflowId === undefined ? item.pinned : item.id === pinnedWorkflowId,
+  );
+  if (pinned) return pinned;
+  const candidates = workflows.filter((item) => item.status !== 'idle');
+  candidates.sort((left, right) => {
+    const priority = WORKFLOW_PRIORITY[right.status] - WORKFLOW_PRIORITY[left.status];
+    const recent = Date.parse(right.updatedAt) - Date.parse(left.updatedAt);
+    return priority || recent || left.id.localeCompare(right.id);
+  });
+  return candidates[0] ?? null;
+}
+
+export interface OverviewCanvasActorView {
+  agentId: string;
+  label: string;
+  color: string;
+  role: 'primary' | 'secondary';
+  phase: 'reading' | 'acting' | 'thinking' | 'waiting' | 'question' | 'retrying' | 'done' | 'error';
+  note?: string;
+  tabId?: number;
+  x?: number;
+  y?: number;
+  updatedAt: string;
+}
+
+export interface OverviewCanvasTabView {
+  tabId: number;
+  windowId?: number;
+  title: string;
+  url: string;
+  domain: string;
+  favIconUrl?: string;
+  previewDataUrl?: string;
+  state: CanvasTabVisualState;
+  actors: OverviewCanvasActorView[];
+  active: boolean;
+  updatedAt: string;
+}
+
+export type CanvasTaskCategory =
+  'note' | 'social' | 'code' | 'doc' | 'search' | 'extract' | 'general';
+
+export type CanvasSlotStatus =
+  'needs_handoff' | 'blocked' | 'running' | 'completed' | 'failed' | 'cancelled' | 'idle' | 'empty';
+
+export interface OverviewCanvasSlotView {
+  slotIndex: 0 | 1 | 2;
+  kind: 'task' | 'empty';
+  taskId?: string;
+  rootKind?: 'workflow' | 'task' | 'local';
+  title?: string;
+  domain?: string;
+  url?: string;
+  favIconUrl?: string;
+  category?: CanvasTaskCategory;
+  status: CanvasSlotStatus;
+  isLive: boolean;
+  actionLabel?: string;
+  summary?: string;
+  endReason?: string;
+  relativeTimeAt?: string;
+  finishedAt?: string;
+  updatedAt?: string;
+  tabId?: number;
+  windowId?: number;
+  documentId?: string;
+  workflowId?: string;
+  actorId?: string;
+  actorLabel?: string;
+  actorColor?: string;
+  actorPhase?: OverviewCanvasActorView['phase'];
+  collaboratorCount?: number;
+  actors?: OverviewCanvasActorView[];
+  handoffReason?: string;
+  previewDataUrl?: string;
+  emptyHint?: boolean;
+  resultCount?: number;
+  stackedResults?: Array<{ taskId: string; finishedAt: string; resultCount?: number }>;
+  stackedTasks?: Array<Omit<OverviewCanvasSlotView, 'stackedTasks' | 'stackedResults'>>;
+}
+
+export interface OverviewCanvasSnapshot {
+  updatedAt: string;
+  connected: boolean;
+  tabs: OverviewCanvasTabView[];
+  actors: OverviewCanvasActorView[];
+  workflows: CrossSiteWorkflowView[];
+  pinnedWorkflowId?: string | null;
+  slots?: OverviewCanvasSlotView[];
+  extraTasks?: OverviewCanvasSlotView[];
+  extraTaskCount?: number;
+  extraHandoffCount?: number;
+  insightsRevision?: number;
+  lastSyncedAt?: string;
+  profileScope?: string;
+  historyUnavailable?: boolean;
+  restrictionsApplied?: boolean;
+}
+
+export const GATEWAY_PERMISSION_SCOPES = [
+  'observe',
+  'interact',
+  'search',
+  'webfetch',
+  'plugins',
+  'workflows',
+  'learning',
+  'mcp',
+] as const;
+export type GatewayPermissionScope = (typeof GATEWAY_PERMISSION_SCOPES)[number];
+
+export interface GatewayClientView {
+  id: string;
+  name: string;
+  scopes: GatewayPermissionScope[];
+  mcpEnabled: boolean;
+  allowedDomains?: string[];
+  allowedProfileScopes?: string[];
+  allowedWorkflowIds?: string[];
+  allowedTaskIds?: string[];
+  tokenHint: string;
+  createdAt: string;
+  lastUsedAt?: string;
+  revokedAt?: string;
+}
+
+export interface GatewayStatusPayload {
+  listenHost: '127.0.0.1';
+  port: number;
+  externalEnabled?: boolean;
+  currentProfileScope?: string;
+  running: boolean;
+  apiBaseUrl: string;
+  mcpEndpointUrl: string;
+  remoteTransportEnabled: false;
+  remoteTransportInterface: 'reserved_v1';
+  clients: GatewayClientView[];
 }
 
 export type ManagementAction =
@@ -451,8 +948,15 @@ export type ManagementAction =
   | 'backup_import'
   | 'diagnostics_summary'
   | 'diagnostics_clean_out'
+  | 'diagnostics_cache_preview'
+  | 'diagnostics_cache_clear'
+  | 'diagnostics_task_files_preview'
+  | 'diagnostics_task_files_delete'
   | 'diagnostics_doctor'
   | 'learning.status'
+  | 'learning.preview'
+  | 'learning.authorize'
+  | 'learning.revoke'
   | 'learning.configure'
   | 'learning.run'
   | 'learning.clear'
@@ -468,6 +972,7 @@ export type ManagementAction =
   | 'search_key_toggle'
   | 'search_key_remove'
   | 'search_provider_reset'
+  | 'search_provider_verify'
   | 'search_execute'
   | 'search_cancel'
   | 'webfetch_execute'
@@ -476,7 +981,18 @@ export type ManagementAction =
   | 'xhs_login_status'
   | 'xhs_qr_handoff_get'
   | 'xhs_qr_handoff_dismiss'
-  | 'local_management_status';
+  | 'local_management_status'
+  | 'overview_canvas_snapshot'
+  | 'workflow_list'
+  | 'workflow_pin'
+  | 'workflow_resume'
+  | 'workflow_cancel'
+  | 'workflow_delete'
+  | 'gateway_status'
+  | 'gateway_configure'
+  | 'gateway_client_create'
+  | 'gateway_client_update'
+  | 'gateway_client_revoke';
 
 export interface ManagementRequestPayload {
   action: ManagementAction;

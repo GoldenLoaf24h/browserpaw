@@ -1,3 +1,4 @@
+import { requireGatewayTarget } from '../gateway-policy';
 import { setTimeout as delay } from 'node:timers/promises';
 import robotsParser from 'robots-parser';
 import { canonicalizeSearchUrl } from '../search-core/dedupe';
@@ -8,7 +9,6 @@ import type {
 import { parseHTML, resolveDocumentBase } from './extract';
 import { assertStaticSafeUrl, fetchWebPage, WebfetchError } from './fetch';
 import { runWebfetch, type WebfetchDeps, type WebfetchResult } from './index';
-import { runThrottledForHost } from './throttle-registry';
 
 const AGENT = 'BrowserPaw';
 const HEADERS = {
@@ -16,6 +16,8 @@ const HEADERS = {
   Accept: 'text/html, application/xhtml+xml, text/plain',
 };
 const MAX_QUEUE = 128;
+const MAX_PAGE_LINKS = 1_500;
+const MAX_PAGE_NODES = 18_000;
 const MAX_CRAWL_CHARS = 64_000;
 const DEFAULT_PAGE_MAX_CHARS = 12_000;
 const ACTION_PATH =
@@ -34,6 +36,7 @@ export interface CrawlReport {
   failures: (CrawlTarget & { code: string; status?: number })[];
   skipped: { duplicate: number; outOfScope: number; robots: number; nofollow: number };
   fetchedCount: number;
+  frontierTruncated?: boolean;
   partial: boolean;
   stopReason: string;
 }
@@ -69,7 +72,12 @@ function publicTarget(url: URL, scope: URL): boolean {
   } catch {
     return false;
   }
-  if (ACTION_PATH.test(path) || BINARY_PATH.test(path) || /%[a-f0-9]{2}/i.test(path)) return false;
+  if (
+    ACTION_PATH.test(path) ||
+    BINARY_PATH.test(path) ||
+    /%[a-f0-9]{2}|[;\\?#\p{Cc}\p{Zl}\p{Zp}]/iu.test(path)
+  )
+    return false;
   for (const [key, value] of url.searchParams) {
     if (
       !/^(?:p|page|start|offset|limit|lang|language|version|v|id|section|category|sort|order)$/i.test(
@@ -85,7 +93,12 @@ function publicTarget(url: URL, scope: URL): boolean {
 function stripTracking(url: URL): void {
   url.hash = '';
   for (const key of [...url.searchParams.keys()]) {
-    if (/^(?:utm_.+|fbclid|gclid|msclkid|spm)$/i.test(key)) url.searchParams.delete(key);
+    if (
+      /^(?:utm_.+|fbclid|gclid|dclid|msclkid|spm|spm_id_from|from_spmid|srsltid|igshid|ref_src|mc_cid|mc_eid)$/i.test(
+        key,
+      )
+    )
+      url.searchParams.delete(key);
   }
 }
 
@@ -94,14 +107,17 @@ function collectLinks(
   finalUrl: string,
   headers: Record<string, string>,
   skipped: CrawlReport['skipped'],
-): URL[] {
+  known: ReadonlySet<string>,
+  visited: ReadonlySet<string>,
+  allowed: (url: URL) => boolean,
+): { links: URL[]; truncated: boolean } {
   const { document } = parseHTML(html);
   const directives = Array.from(document.querySelectorAll('meta[name][content]'))
     .filter((meta) => /^(robots|browserpaw)$/i.test(meta.getAttribute('name') ?? ''))
     .map((meta) => meta.getAttribute('content'));
   if (/\b(?:nofollow|none)\b/i.test([headers['x-robots-tag'], ...directives].join(' '))) {
     skipped.nofollow++;
-    return [];
+    return { links: [], truncated: false };
   }
   const base = resolveDocumentBase(document, finalUrl);
   const root =
@@ -109,39 +125,90 @@ function collectLinks(
     document.querySelector('article') ??
     document.body ??
     document.documentElement;
-  const nextLinks = new Set(
-    Array.from(document.querySelectorAll('link[rel~="next"][href], a[rel~="next"][href]')),
-  );
-  const links = new Set([...nextLinks, ...Array.from(root.querySelectorAll('a[href]'))]);
   const directory = new URL('.', finalUrl);
-  const next: URL[] = [];
-  const nearby: URL[] = [];
-  const other: URL[] = [];
+  const candidates = new Map<string, { url: URL; rank: number }>();
   let inspected = 0;
-  for (const link of links) {
-    if (++inspected > 1000 || next.length + nearby.length >= MAX_QUEUE) break;
+  let walked = 0;
+  let truncated = false;
+  const consider = (link: Element, next: boolean) => {
     if (
       /\b(nofollow|sponsored|ugc)\b/i.test(link.getAttribute('rel') ?? '') ||
       link.hasAttribute('download') ||
-      link.closest('form, [hidden], [aria-hidden="true"]')
+      link.closest('form, [inert], [hidden], [aria-hidden="true" i], template, noscript')
     ) {
       skipped.nofollow++;
-      continue;
+      return;
     }
     const href = link.getAttribute('href')?.trim();
-    if (!href || href.startsWith('#')) continue;
+    if (!href || href.startsWith('#') || href.length > 2048) return;
     const url = URL.parse(href, base);
-    if (!url) continue;
+    if (!url) return;
     stripTracking(url);
-    if (!sameCrawlScope(url, directory)) {
+    if (!publicTarget(url, directory)) {
       skipped.outOfScope++;
-      continue;
+      return;
     }
-    if (nextLinks.has(link)) next.push(url);
-    else if (url.pathname.startsWith(directory.pathname)) nearby.push(url);
-    else if (other.length < MAX_QUEUE) other.push(url);
+    const canonical = crawlCanonicalKey(url.href);
+    if (known.has(canonical) || visited.has(canonical)) {
+      skipped.duplicate++;
+      return;
+    }
+    if (!allowed(url)) {
+      skipped.robots++;
+      return;
+    }
+    const boilerplate = link.closest(
+      'header, footer, aside, nav, [role="navigation"], [role="contentinfo"]',
+    );
+    const rank = next
+      ? 0
+      : (url.pathname.startsWith(directory.pathname) ? 1 : 2) + (boilerplate ? 2 : 0);
+    const previous = candidates.get(canonical);
+    if (previous) {
+      skipped.duplicate++;
+      if (previous.rank <= rank) return;
+    }
+    candidates.set(canonical, { url, rank });
+  };
+  for (const link of Array.from(document.querySelectorAll('link[rel][href]'))) {
+    if (!/\bnext\b/i.test(link.getAttribute('rel') ?? '')) continue;
+    if (++inspected > MAX_PAGE_LINKS) {
+      truncated = true;
+      break;
+    }
+    consider(link, true);
   }
-  return [...next, ...nearby, ...other];
+  let node: Element | null = document.documentElement;
+  while (node) {
+    if (++walked > MAX_PAGE_NODES || inspected > MAX_PAGE_LINKS) {
+      truncated = true;
+      break;
+    }
+    const tag = node.localName;
+    if (tag === 'a' && node.hasAttribute('href')) {
+      const next = /\bnext\b/i.test(node.getAttribute('rel') ?? '');
+      if (next || root.contains(node)) {
+        if (++inspected > MAX_PAGE_LINKS) {
+          truncated = true;
+          break;
+        }
+        consider(node, next);
+      }
+    }
+    if (
+      node.firstElementChild &&
+      !['template', 'script', 'style', 'noscript', 'svg'].includes(tag)
+    ) {
+      node = node.firstElementChild;
+    } else {
+      while (node && !node.nextElementSibling) node = node.parentElement;
+      node = node?.nextElementSibling ?? null;
+    }
+  }
+  const links = Array.from(candidates.values())
+    .sort((left, right) => left.rank - right.rank)
+    .map((candidate) => candidate.url);
+  return { links, truncated };
 }
 
 export async function runWebCrawl(
@@ -187,6 +254,7 @@ export async function runWebCrawl(
   const queue: CrawlTarget[] = [{ url: seed.href, depth: 0 }];
   const known = new Set([crawlCanonicalKey(seed.href)]);
   const visited = new Set<string>();
+  let frontierTruncated = false;
   let first: WebfetchResult | undefined;
   const finish = (reason: string): WebfetchCapabilityResponse => {
     const stopReason = signal.aborted
@@ -218,13 +286,16 @@ export async function runWebCrawl(
       skipped,
       fetchedCount: pages.length,
       stopReason,
-      partial: pages.length > 0 && (!complete || failures.length > 0),
+      ...(frontierTruncated ? { frontierTruncated: true } : {}),
+      partial:
+        pages.length > 0 &&
+        (!complete || failures.length > 0 || (frontierTruncated && stopReason === 'EXHAUSTED')),
       citations: pages.map((page, index) => ({
         index: index + 1,
         title: page.title ?? page.finalUrl,
         url: page.finalUrl,
         canonicalUrl: canonicalizeSearchUrl(page.finalUrl)!.url,
-        domain: seed.hostname,
+        domain: new URL(page.finalUrl).hostname,
         sources: ['native_http'],
         fetched: true,
         coverage: 'public_http',
@@ -239,55 +310,55 @@ export async function runWebCrawl(
     };
   };
   if (combined.aborted) return finish('ABORTED');
-  const robotsUrl = new URL('/robots.txt', seed);
-  let policy: ReturnType<typeof robotsParser>;
-  try {
-    const robots = await runThrottledForHost(
-      seed.hostname,
-      () =>
-        fetchWebPage(
-          robotsUrl.href,
-          {
-            headers: HEADERS,
-            timeoutMs: Math.min(remaining(), 8_000),
-            maxBytes: 512_000,
-            signal: combined,
+  const policies = new Map<string, ReturnType<typeof robotsParser> | null>();
+  let nextRequest = now();
+  const ensurePolicy = async (origin: string, checkSignal: AbortSignal) => {
+    requireGatewayTarget(new URL(origin).hostname, 'webfetch');
+    if (policies.has(origin)) return policies.get(origin);
+    policies.set(origin, null);
+    const robotsUrl = new URL('/robots.txt', origin);
+    try {
+      const robots = await fetchWebPage(
+        robotsUrl.href,
+        {
+          headers: HEADERS,
+          timeoutMs: Math.min(remaining(), 8_000),
+          maxBytes: 512_000,
+          signal: checkSignal,
+          throttleHops: true,
+        },
+        {
+          ...deps,
+          validateUrl(target, validationSignal) {
+            requireGatewayTarget(target.hostname, 'webfetch');
+            if (!publicTarget(target, seed) || target.pathname !== '/robots.txt' || target.search)
+              throw new WebfetchError('Unsafe robots redirect.', 'RESTRICTED_URL');
+            return deps.validateUrl?.(target, validationSignal);
           },
-          {
-            ...deps,
-            validateUrl(target, checkSignal) {
-              if (
-                !publicTarget(target, seed) ||
-                !target.pathname.endsWith('/robots.txt') ||
-                target.search
-              )
-                throw new WebfetchError('Unsafe robots redirect.', 'RESTRICTED_URL');
-              return deps.validateUrl?.(target, checkSignal);
-            },
-          },
-        ),
-      { signal: combined },
-    );
-    const absent = [404, 410].includes(robots.status);
-    const text = absent ? '' : Buffer.from(robots.body).toString('utf8');
-    if (
-      !absent &&
-      (robots.status !== 200 ||
-        /<(?:!doctype|html|body|script)\b/i.test(text) ||
-        (text.trim() && !/^\s*(?:user-agent\s*:|sitemap\s*:|#)/im.test(text)))
-    )
-      return finish('ROBOTS_UNAVAILABLE');
-    policy = robotsParser(robotsUrl.href, text);
-  } catch {
-    return finish('ROBOTS_UNAVAILABLE');
-  }
-  const isAllowedByRobots = (rawTargetUrl: string): boolean => {
-    const projected = new URL(rawTargetUrl);
-    projected.hostname = robotsUrl.hostname;
-    return policy.isAllowed(projected.href, AGENT) !== false;
+        },
+      );
+      const absent = [404, 410].includes(robots.status);
+      const text = absent ? '' : Buffer.from(robots.body).toString('utf8');
+      if (
+        !absent &&
+        (robots.status !== 200 ||
+          /<(?:!doctype|html|body|script)\b/i.test(text) ||
+          (text.trim() && !/^\s*(?:user-agent\s*:|sitemap\s*:|#)/im.test(text)))
+      )
+        return null;
+      const policy = robotsParser(robotsUrl.href, text);
+      policies.set(origin, policy);
+      nextRequest = Math.max(nextRequest, now() + crawlDelay(policy));
+      return policy;
+    } catch {
+      return null;
+    }
   };
-  const waitMs = Math.max(250, Math.ceil((policy.getCrawlDelay(AGENT) ?? 0) * 1000));
-  let nextRequest = now() + waitMs;
+  const crawlDelay = (policy: ReturnType<typeof robotsParser>) =>
+    Math.max(250, Math.ceil((policy.getCrawlDelay(AGENT) ?? 0) * 1000));
+  const allowed = (url: URL) =>
+    !policies.has(url.origin) || policies.get(url.origin)?.isAllowed(url.href, AGENT) === true;
+
   while (queue.length && pages.length + failures.length < limit) {
     if (combined.aborted || !remaining()) return finish('TIMEOUT');
     const remainingPool = MAX_CRAWL_CHARS - usedChars;
@@ -308,7 +379,14 @@ export async function runWebCrawl(
       skipped.duplicate++;
       continue;
     }
-    if (!isAllowedByRobots(target.url)) {
+    const targetUrl = new URL(target.url);
+    const policy = await ensurePolicy(targetUrl.origin, combined);
+    if (!policy) {
+      if (!target.depth) return finish('ROBOTS_UNAVAILABLE');
+      failures.push({ ...target, code: 'ROBOTS_UNAVAILABLE' });
+      continue;
+    }
+    if (!allowed(targetUrl)) {
       skipped.robots++;
       if (!target.depth) return finish('ROBOTS_DISALLOWED');
       continue;
@@ -322,15 +400,20 @@ export async function runWebCrawl(
           format,
           maxChars: pageMaxChars,
           noMemory: request.noMemory,
-          noThrottle: true,
           timeoutMs: remaining(),
         },
         combined,
         {
           ...deps,
           async validateUrl(url, checkSignal) {
-            if (!publicTarget(url, seed) || !isAllowedByRobots(url.href))
+            requireGatewayTarget(url.hostname, 'webfetch');
+            if (!publicTarget(url, seed))
               throw new WebfetchError('Crawl redirect is out of scope.', 'RESTRICTED_URL');
+            const redirectPolicy = await ensurePolicy(url.origin, checkSignal);
+            if (!redirectPolicy || !allowed(url)) {
+              skipped.robots++;
+              throw new WebfetchError('Crawl redirect blocked by robots policy.', 'RESTRICTED_URL');
+            }
             const canonical = crawlCanonicalKey(url.href);
             if (visited.has(canonical) && canonical !== key)
               throw new WebfetchError('Crawl redirect already visited.', 'RESTRICTED_URL');
@@ -340,11 +423,14 @@ export async function runWebCrawl(
               throw new WebfetchError('Crawl delay exceeds remaining time.', 'TIMEOUT');
             if (wait > 0) await delay(wait, undefined, { signal: checkSignal });
             await deps.validateUrl?.(url, checkSignal);
-            nextRequest = now() + waitMs;
+            nextRequest = now() + crawlDelay(redirectPolicy);
           },
           onHtml(html, url, headers) {
-            if (target.depth < depth && pages.length + failures.length + 1 < limit)
-              links = collectLinks(html, url, headers, skipped);
+            if (target.depth < depth && pages.length + failures.length + 1 < limit) {
+              const frontier = collectLinks(html, url, headers, skipped, known, visited, allowed);
+              links = frontier.links;
+              frontierTruncated ||= frontier.truncated;
+            }
           },
         },
       );
@@ -360,21 +446,11 @@ export async function runWebCrawl(
       pages.push({ ...target, ...page });
       usedChars += page.chars ?? page.content.length;
       for (const link of links) {
-        if (queue.length >= MAX_QUEUE) break;
-        if (!publicTarget(link, seed)) {
-          skipped.outOfScope++;
-          continue;
+        if (queue.length >= MAX_QUEUE) {
+          frontierTruncated = true;
+          break;
         }
-        const canonical = crawlCanonicalKey(link.href);
-        if (known.has(canonical) || visited.has(canonical)) {
-          skipped.duplicate++;
-          continue;
-        }
-        known.add(canonical);
-        if (!isAllowedByRobots(link.href)) {
-          skipped.robots++;
-          continue;
-        }
+        known.add(crawlCanonicalKey(link.href));
         queue.push({ url: link.href, depth: target.depth + 1, parent: page.finalUrl });
       }
     } catch (error) {

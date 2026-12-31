@@ -13,6 +13,7 @@ import { dispatchTask } from './commands-tasks';
 import { dispatchWait } from './commands-wait';
 import { dispatchContext, dispatchContextClear, dispatchContextMemory } from './commands-context';
 import { runLearningCommand } from './commands-learning';
+import { commandDisplayAgent } from './command-tab-reservation';
 import { dispatchWebfetch } from './commands-webfetch';
 import { dispatchWebsearch } from './commands-websearch';
 import { runOfflineRecipeCommand } from './recipe-offline';
@@ -40,9 +41,18 @@ export async function dispatchCommand(
   signal: AbortSignal,
   input?: unknown,
   preparedBatch?: ParsedCommand[],
+  idleForLearning = false,
 ): Promise<CallToolResult> {
-  const result = ensureTextContentFallback(await dispatch(command, signal, input, preparedBatch));
-  if (!command.options.task || command.name.startsWith('recipe ')) return result;
+  const result = ensureTextContentFallback(
+    await dispatch(command, signal, input, preparedBatch, idleForLearning),
+  );
+  if (
+    !command.options.task ||
+    command.name === 'webfetch' ||
+    command.name === 'websearch' ||
+    command.name.startsWith('recipe ')
+  )
+    return result;
   return ensureTextContentFallback(await recordCompletedRecipeStep(command, result));
 }
 
@@ -51,6 +61,7 @@ async function dispatch(
   signal: AbortSignal,
   input?: unknown,
   preparedBatch?: ParsedCommand[],
+  idleForLearning = false,
 ): Promise<CallToolResult> {
   if (isOfflineRecipeCommand(command)) {
     return {
@@ -69,7 +80,12 @@ async function dispatch(
   if (name.startsWith('context learn ')) {
     return {
       content: [],
-      structuredContent: runLearningCommand(command) as unknown as Record<string, unknown>,
+      structuredContent: runLearningCommand(
+        command,
+        undefined,
+        commandDisplayAgent.getStore(),
+        idleForLearning,
+      ) as unknown as Record<string, unknown>,
     };
   }
   const context = createCommandContext(command, signal);
@@ -103,7 +119,7 @@ async function dispatch(
   const browserCommand =
     dispatchNavigation(command, context) ??
     dispatchActions(command, context, input) ??
-    dispatchAdvanced(command, context, input) ??
+    dispatchAdvanced(command, context, input, signal) ??
     dispatchTask(command, context);
   if (browserCommand) return browserCommand;
   throw new CommandError(`Unsupported browser command ${name}.`);

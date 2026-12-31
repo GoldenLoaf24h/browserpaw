@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NativeMessageType } from 'chrome-mcp-shared';
+import { NATIVE_CAPABILITIES, NATIVE_PROTOCOL_RANGE, NativeMessageType } from 'chrome-mcp-shared';
 import { formatDuration, resolveUiLanguage, translateMessage } from '../common/i18n';
 import { callManagement } from '../common/management-client';
 
@@ -160,7 +160,9 @@ describe('Options and onboarding source contracts', () => {
     expect(optionsSource).toContain('i-lucide-activity');
     expect(optionsSource).not.toMatch(/<select(?:\s|>)/);
     expect(optionsSource.match(/<SettingsSelect\b/g)).toHaveLength(3);
-    expect(optionsSource).toContain('InsightCharts');
+    expect(optionsSource).toContain('metricUsageDays');
+    expect(optionsSource).toContain('metricTokens');
+    expect(optionsSource).not.toContain('<InsightCharts');
     expect(optionsSource).toContain('WelcomeModal');
     expect(optionsSource).toContain('marketplace_install');
     expect(optionsSource).toContain('marketplace_preview_import');
@@ -169,7 +171,18 @@ describe('Options and onboarding source contracts', () => {
     expect(optionsSource).toContain('backup_export');
     expect(optionsSource).toContain('backup_import');
     expect(optionsSource).toContain('diagnostics_doctor');
-    expect(optionsSource).toContain('diagnostics_clean_out');
+    expect(optionsSource).not.toContain('diagnostics_clean_out');
+    expect(optionsSource).toContain('diagnostics_cache_preview');
+    expect(optionsSource).toContain('diagnostics_cache_clear');
+    expect(optionsSource).toContain('diagnostics_task_files_preview');
+    expect(optionsSource).toContain('diagnostics_task_files_delete');
+    const controlSource = fs.readFileSync(
+      path.join(optionsRoot, 'components/ControlPolicyTab.vue'),
+      'utf8',
+    );
+    expect(controlSource).not.toContain('pureCore');
+    expect(controlSource).not.toContain('autoDiscoverOfficialPlugins');
+    expect(controlSource).toContain('id="site-policy-drawer"');
     expect(optionsSource).toContain("query.get('welcome') === '1'");
     expect(optionsSource).toContain('welcomeCompleted');
   });
@@ -220,6 +233,7 @@ describe('Options and onboarding source contracts', () => {
 describe('background management bridge', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     delete (chrome.runtime as any).connectNative;
     delete (chrome.runtime as any).lastError;
@@ -265,6 +279,173 @@ describe('background management bridge', () => {
     await vi.waitFor(() => {
       expect(sendResponse).toHaveBeenCalledWith({ ok: true, data: { totalCommands: 3 } });
     });
+  });
+
+  it('forwards canvas metadata from Options without trusting client identity or capturing other tabs', async () => {
+    (chrome.storage.local.get as ReturnType<typeof vi.fn>).mockResolvedValue({
+      agentSitePolicy: { mode: 'blocklist', hosts: ['private.example'] },
+    });
+    (chrome.storage.session.get as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const listener = await loadListener(nativeHost, port, true);
+    const response = vi.fn();
+    const message = {
+      type: NativeMessageType.MANAGEMENT_OPERATION,
+      payload: {
+        action: 'overview_canvas_snapshot',
+        params: {
+          profileScope: 'spoofed',
+          protectedTaskIds: ['task:1'],
+          sitePolicy: { mode: 'allowlist', hosts: ['spoofed'] },
+          liveDocuments: [{ tabId: 1 }],
+        },
+      },
+    };
+    const query = vi.mocked(chrome.tabs.query);
+    const capture = vi.mocked(chrome.tabs.captureVisibleTab);
+    query.mockClear();
+    capture.mockClear();
+    expect(
+      listener(message, { ...optionsSender(), tab: { id: 1, incognito: true } }, response),
+    ).toBe(false);
+    expect(response).toHaveBeenCalledWith({ ok: false, code: 'canvas_access_denied' });
+    expect(listener(message, optionsSender(), response)).toBe(true);
+    const outbound = () =>
+      port.postMessage.mock.calls.find(
+        ([item]: [any]) => item.type === NativeMessageType.MANAGEMENT_OPERATION,
+      )?.[0];
+    await vi.waitFor(() => expect(outbound()).toBeTruthy());
+    expect(outbound().payload).toEqual({
+      action: 'overview_canvas_snapshot',
+      params: {
+        groupLocalHistory: true,
+        groupSiteTasks: true,
+        protectedTaskIds: ['task:1'],
+        liveDocuments: [],
+        sitePolicy: { mode: 'blocklist', hosts: ['private.example'] },
+      },
+    });
+    expect(query).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+    await port.onMessage.addListener.mock.calls[0][0]({
+      type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+      responseToRequestId: outbound().requestId,
+      payload: { ok: true, data: { slots: [] } },
+    });
+    expect(response).toHaveBeenCalledWith({ ok: true, data: { slots: [] } });
+  });
+
+  it('retains newly denied sites until the Host acknowledges cleanup, even with Options closed', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const saved: Record<string, unknown> = {};
+    vi.mocked(chrome.storage.local.get).mockResolvedValue(saved);
+    vi.mocked(chrome.storage.session.get).mockResolvedValue({});
+    vi.mocked(chrome.storage.local.set).mockImplementation(async (changes) => {
+      Object.assign(saved, changes);
+    });
+    const remove = vi.mocked(chrome.storage.local.remove).mockResolvedValue(undefined);
+    const listener = await loadListener(nativeHost, port, true);
+    const changed = vi.mocked(chrome.storage.onChanged.addListener).mock.calls.at(-1)![0];
+    const apply = (newValue: unknown) => changed({ agentSitePolicy: { newValue } }, 'local');
+    const policy = { mode: 'blocklist', hosts: ['private.example'] };
+    apply(policy);
+    apply(undefined);
+    const request = () =>
+      listener(
+        {
+          type: NativeMessageType.MANAGEMENT_OPERATION,
+          payload: { action: 'overview_canvas_snapshot' },
+        },
+        optionsSender(),
+        vi.fn(),
+      );
+    const nextRequest = async () => {
+      port.postMessage.mockClear();
+      request();
+      const find = () =>
+        port.postMessage.mock.calls.find(
+          ([item]: [any]) => item.payload?.action === 'overview_canvas_snapshot',
+        )?.[0];
+      await vi.waitFor(() => expect(find()).toBeTruthy());
+      return find();
+    };
+    const respond = (message: any) =>
+      port.onMessage.addListener.mock.calls[0][0]({
+        type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+        responseToRequestId: message.requestId,
+        payload: { ok: true, data: { restrictionsApplied: true } },
+      });
+    const first = await nextRequest();
+    expect(first.payload.params.restrictions).toEqual([{ at: expect.any(Number), policy }]);
+    apply('malformed');
+    await respond(first);
+    expect(remove).not.toHaveBeenCalledWith('pendingCanvasRestrictions');
+    const second = await nextRequest();
+    expect(second.payload.params.restrictions).toHaveLength(2);
+    expect(second.payload.params.restrictions[1].policy).toEqual({ mode: 'allowlist', hosts: [] });
+    await respond(second);
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledWith('pendingCanvasRestrictions'));
+  });
+
+  it('pushes policy restrictions immediately while connected without capturing tabs', async () => {
+    const nativeHost = await importNativeHost();
+    const port = makePort();
+    const saved: Record<string, unknown> = {};
+    vi.mocked(chrome.storage.local.get).mockResolvedValue(saved);
+    vi.mocked(chrome.storage.session.get).mockResolvedValue({});
+    vi.mocked(chrome.storage.local.set).mockImplementation(async (changes) => {
+      Object.assign(saved, changes);
+    });
+    const remove = vi.mocked(chrome.storage.local.remove).mockResolvedValue(undefined);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'ok',
+          service: 'browserpaw-native-host',
+          instanceId: 'inst-policy-sync',
+          protocol: 1,
+        }),
+      })),
+    );
+    const query = vi.mocked(chrome.tabs.query);
+    query.mockClear();
+    await loadListener(nativeHost, port, true);
+    await port.onMessage.addListener.mock.calls[0][0]({
+      type: NativeMessageType.SERVER_STARTED,
+      payload: {
+        port: 12345,
+        instanceId: 'inst-policy-sync',
+        token: 'tok-test',
+        protocolRange: { ...NATIVE_PROTOCOL_RANGE },
+        capabilities: [NATIVE_CAPABILITIES.OVERVIEW_CANVAS_V1],
+      },
+    });
+    port.postMessage.mockClear();
+    const changed = vi.mocked(chrome.storage.onChanged.addListener).mock.calls.at(-1)![0];
+    const policy = { mode: 'allowlist', hosts: ['docs.example'] };
+    changed({ agentSitePolicy: { newValue: policy } }, 'local');
+    const pushed = () =>
+      port.postMessage.mock.calls.find(
+        ([item]: [any]) => item.payload?.action === 'overview_canvas_snapshot',
+      )?.[0];
+    await vi.waitFor(() => expect(pushed()).toBeTruthy());
+    expect(pushed().payload.params).toMatchObject({
+      sitePolicy: policy,
+      liveDocuments: [],
+      restrictions: [{ at: expect.any(Number), policy }],
+    });
+    expect(query).not.toHaveBeenCalled();
+    await port.onMessage.addListener.mock.calls[0][0]({
+      type: NativeMessageType.MANAGEMENT_OPERATION_RESPONSE,
+      responseToRequestId: pushed().requestId,
+      payload: { ok: true, data: { restrictionsApplied: true } },
+    });
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledWith('pendingCanvasRestrictions'));
   });
 
   it('relays live install progress without resolving the final response or accepting late updates', async () => {

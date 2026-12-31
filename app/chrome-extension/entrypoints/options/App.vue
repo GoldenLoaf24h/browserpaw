@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue';
 import { GITHUB_REPO_URL } from 'chrome-mcp-shared';
 import SettingsSelect from './components/SettingsSelect.vue';
 import AnimatedNumber from './components/AnimatedNumber.vue';
@@ -20,7 +21,6 @@ const {
   welcomeOpen,
   navItems,
   navGroups,
-  navIconTone,
   appIconUrl,
   version,
   language,
@@ -31,7 +31,6 @@ const {
   setLanguage,
   setTheme,
   installGuide,
-  currentGroup,
   currentSection,
   connectionStatus,
   connectionLabel,
@@ -47,22 +46,91 @@ const {
   toggleMarketplaceNav,
   marketplaceView,
   marketplaceNavExpanded,
+  marketDetailOpen,
   installedPluginCount,
   insights,
 } = useOptionsCenter();
+const railOpen = ref(false);
+const railButton = ref<HTMLButtonElement>();
+watch([activeTab, welcomeOpen], () => {
+  railOpen.value = false;
+});
+function dismissRail(event: KeyboardEvent) {
+  if (!railOpen.value || event.defaultPrevented) return;
+  event.stopPropagation();
+  railOpen.value = false;
+  railButton.value?.focus({ preventScroll: true });
+}
+
+// Measure actual clientWidth delta when the Marketplace detail overlay locks
+// root overflow, compensating Windows classic scrollbar collapse without
+// double-compensating browsers that retain scrollbar-gutter: stable.
+let preOverlayClientWidth: number | null = null;
+watch(
+  marketDetailOpen,
+  (open) => {
+    if (typeof document === 'undefined') return;
+    if (
+      open &&
+      preOverlayClientWidth === null &&
+      !document.querySelector('.market-overlay-portal')
+    ) {
+      document.documentElement.style.removeProperty('--bp-scroll-comp');
+      preOverlayClientWidth = document.documentElement.clientWidth;
+    }
+  },
+  { flush: 'sync' },
+);
+watch(
+  marketDetailOpen,
+  (open, _prev, onCleanup) => {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    if (!open) {
+      preOverlayClientWidth = null;
+      root.style.removeProperty('--bp-scroll-comp');
+      return;
+    }
+    const delta =
+      preOverlayClientWidth !== null ? Math.max(0, root.clientWidth - preOverlayClientWidth) : 0;
+    if (delta > 0) root.style.setProperty('--bp-scroll-comp', `${delta}px`);
+    else root.style.removeProperty('--bp-scroll-comp');
+    onCleanup(() => {
+      preOverlayClientWidth = null;
+      root.style.removeProperty('--bp-scroll-comp');
+    });
+  },
+  { flush: 'post' },
+);
 </script>
 
 <template>
-  <div class="options-app">
-    <aside class="sidebar" :inert="welcomeOpen">
+  <div class="options-app" :class="{ 'is-overview': activeTab === 'overview' }">
+    <aside
+      class="sidebar"
+      :class="{ 'rail-open': railOpen }"
+      @keydown.esc="dismissRail"
+      :inert="welcomeOpen || marketDetailOpen"
+    >
       <div class="sidebar-brand">
         <div class="brand-lockup">
           <img class="brand-glyph" :src="appIconUrl" alt="" />
           <strong>{{ t('appName') }}</strong>
         </div>
         <small>v{{ version }}</small>
+        <button
+          v-if="activeTab === 'overview'"
+          type="button"
+          ref="railButton"
+          class="rail-toggle"
+          aria-controls="settings-navigation"
+          :aria-label="t('settings')"
+          :aria-expanded="railOpen"
+          @click="railOpen = !railOpen"
+          ><i-lucide-x v-if="railOpen" /><i-lucide-menu v-else
+        /></button>
       </div>
-      <nav class="sidebar-nav" :aria-label="t('settings')">
+      <nav id="settings-navigation" class="sidebar-nav" :aria-label="t('settings')">
         <div v-for="group in navGroups" :key="group.id" class="nav-group">
           <span class="nav-group-label">{{ group.label }}</span>
           <div class="nav-items">
@@ -86,7 +154,7 @@ const {
                 :aria-expanded="itemId === 'marketplace' ? marketplaceNavExpanded : undefined"
                 @click="itemId === 'marketplace' ? toggleMarketplaceNav() : selectTab(itemId)"
               >
-                <span class="icon-tile" :class="navIconTone[itemId]" aria-hidden="true">
+                <span class="icon-tile" aria-hidden="true">
                   <i-lucide-layout-dashboard v-if="itemId === 'overview'" />
                   <i-lucide-shield-check v-else-if="itemId === 'control'" />
                   <i-lucide-layers v-else-if="itemId === 'learning'" />
@@ -212,7 +280,12 @@ const {
       </div>
     </aside>
 
-    <main class="main-content" :inert="welcomeOpen">
+    <main
+      class="main-content"
+      @pointerdown="railOpen = false"
+      @focusin="railOpen = false"
+      :inert="welcomeOpen || marketDetailOpen"
+    >
       <header class="page-header">
         <ViewStack
           id="options-title"
@@ -223,9 +296,10 @@ const {
           :scroll-offset="outgoingScroll"
         >
           <div :key="activeTab">
-            <p class="page-kicker">{{ currentGroup?.label }}</p>
             <h1>{{ currentSection.title }}</h1>
-            <p>{{ currentSection.subtitle }}</p>
+            <p class="page-summary" :title="currentSection.subtitle">{{
+              currentSection.subtitle
+            }}</p>
           </div>
         </ViewStack>
         <div class="header-actions">

@@ -52,11 +52,17 @@ export class SearchCircuitBreaker {
     code: SearchCoreErrorCode,
     nowMs: number,
     retryAfterMs?: number,
+    serviceWide = false,
   ): void {
     if (!CIRCUITABLE_CODES.has(code)) return;
     const state = this.states.get(provider) ?? { failures: 0 };
     state.failures += 1;
-    if (state.failures >= CIRCUIT_FAILURE_THRESHOLD) {
+    if (serviceWide && code === 'RATE_LIMITED') {
+      state.openUntil = Math.max(
+        state.openUntil ?? 0,
+        nowMs + (retryAfterMs ?? CIRCUIT_BASE_OPEN_MS),
+      );
+    } else if (state.failures >= CIRCUIT_FAILURE_THRESHOLD) {
       const requested = retryAfterMs ?? CIRCUIT_BASE_OPEN_MS;
       const openMs = Math.max(CIRCUIT_BASE_OPEN_MS, Math.min(CIRCUIT_MAX_OPEN_MS, requested));
       state.openUntil = nowMs + openMs;

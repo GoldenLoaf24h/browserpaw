@@ -1,4 +1,10 @@
-import { composedClosest, composedContains, composedParent, isCustomElement } from './composed-dom';
+import {
+  composedClosest,
+  composedContains,
+  composedParent,
+  isCustomElement,
+  isDisabledInComposedTree,
+} from './composed-dom';
 import { getDeepActiveElement } from './composed-focus';
 import { querySelectorAllDeep } from './deep-query';
 import {
@@ -14,6 +20,7 @@ import {
   getElementSemanticSignature,
   getIsolatedIndexMap,
   indexElement,
+  matchesObservedIdentity,
   parseElementIndex,
   resolveIndexedElementWithSemanticRecovery,
   safeClickPointWeakMap,
@@ -95,8 +102,7 @@ export function inPageGetElementCoordinates(refOrIndex: number | string): {
   }
   const index = parsed.numericIndex;
 
-  const el =
-    findIndexedElement(refOrIndex) ?? resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
+  const el = resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
   if (!el || !(el instanceof Element)) {
     return {
       success: false,
@@ -164,7 +170,8 @@ function getActionableBlockReason(
   for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
     const curState = elementStateProbe(cur);
     if (curState.inert === true || cur.hasAttribute('inert')) return 'inert';
-    if (!isHover && cur.getAttribute('aria-disabled') === 'true') return 'aria-disabled';
+    if (!isHover && cur.getAttribute('aria-disabled')?.trim().toLowerCase() === 'true')
+      return 'aria-disabled';
     if (curState.hidden === true || cur.hasAttribute('hidden')) return 'hidden';
     if (typeof win.getComputedStyle === 'function') {
       try {
@@ -220,6 +227,15 @@ export function inPageWaitForActionable(
     });
   }
 
+  if (el.isConnected && !matchesObservedIdentity(index, el)) {
+    return Promise.resolve({
+      success: false,
+      actionable: false,
+      notFound: false,
+      reason: 'stale_ref',
+      error: 'The observed control changed in place. ' + DIAGNOSTIC_REFRESH_GUIDANCE,
+    });
+  }
   let blockReason = getActionableBlockReason(el, action, { checkClipping: false });
   if (blockReason) {
     return Promise.resolve({
@@ -350,6 +366,7 @@ export function inPageWaitForActionable(
         if (stableFrames >= 2) {
           // Final check before success return
           blockReason = getActionableBlockReason(el, action);
+          if (!blockReason && !matchesObservedIdentity(index, el)) blockReason = 'stale_ref';
           if (blockReason) {
             return finish({
               ...initialCoords,
@@ -922,6 +939,14 @@ export function inPagePointerDragMove(
     if (!el) {
       return { success: false, error: `No element at point (${fromX}, ${fromY})` };
     }
+    if (
+      !el.closest(
+        'input[type="range"], [role="slider"], [role="separator"], [data-resize-handle], [data-panel-resize-handle-id]',
+      ) &&
+      !/resize$/.test(getComputedStyle(el).cursor)
+    ) {
+      return { success: false, error: 'No supplemental move needed for a native drag' };
+    }
     el.dispatchEvent(
       new PointerEvent('pointermove', {
         bubbles: true,
@@ -1167,8 +1192,7 @@ export function inPagePrepareAppend(refOrIndex: number | string): {
   const parsed = parseElementIndex(refOrIndex);
   if (!parsed) return { success: false, currentValue: '', error: 'Invalid index or ref format' };
   const index = parsed.numericIndex;
-  const el =
-    findIndexedElement(refOrIndex) ?? resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
+  const el = resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
   if (!el || !(el instanceof Element)) {
     return { success: false, currentValue: '', error: `Element with index [${index}] not found` };
   }
@@ -1199,6 +1223,19 @@ export function inPagePrepareAppend(refOrIndex: number | string): {
     } catch {}
   }
 
+  if (
+    !editTarget.isConnected ||
+    !el.isConnected ||
+    isDisabledInComposedTree(editTarget) ||
+    editTarget.hasAttribute('readonly') ||
+    !matchesObservedIdentity(index, el)
+  ) {
+    return {
+      success: false,
+      currentValue: '',
+      error: 'The append target changed or is not editable. ' + DIAGNOSTIC_REFRESH_GUIDANCE,
+    };
+  }
   if (editTarget instanceof HTMLInputElement || editTarget instanceof HTMLTextAreaElement) {
     try {
       editTarget.setSelectionRange(editTarget.value.length, editTarget.value.length);
@@ -1309,8 +1346,7 @@ export function inPageFillIndex(
   }
   const index = parsed.numericIndex;
 
-  const el =
-    findIndexedElement(refOrIndex) ?? resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
+  const el = resolveIndexedElementWithSemanticRecovery(refOrIndex).element;
   if (!el || !(el instanceof Element)) {
     return {
       success: false,
@@ -1319,6 +1355,9 @@ export function inPageFillIndex(
     };
   }
 
+  if (isDisabledInComposedTree(el) || el.hasAttribute('readonly')) {
+    return { success: false, index, error: 'The fill target is disabled or read-only.' };
+  }
   if (selectValues) {
     if (!(el instanceof HTMLSelectElement) || !el.multiple || el.disabled || !selectValues.length) {
       return { success: false, index, error: 'Target must be an enabled multiple select.' };
@@ -1370,7 +1409,13 @@ export function inPageFillIndex(
       });
     } catch {}
     if (typeof (el as HTMLElement).focus === 'function') (el as HTMLElement).focus();
-    if (!el.isConnected || el.ownerDocument !== document) {
+    if (
+      !el.isConnected ||
+      el.ownerDocument !== document ||
+      !matchesObservedIdentity(index, el) ||
+      isDisabledInComposedTree(el) ||
+      el.hasAttribute('readonly')
+    ) {
       return { success: false, index, error: 'The target was replaced before fill.' };
     }
   }

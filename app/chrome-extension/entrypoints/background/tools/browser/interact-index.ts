@@ -205,7 +205,8 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         !isNaN((args.coordinate as any).y)) ||
       (args?.coordinate && parseUnifiedCoordinate(args.coordinate)),
     );
-    if (args.captureId && !hasCoord && !hasPoints && !hasPath) {
+    const hasDragDestination = action === 'drag' && hasIndex && Boolean(args.end?.coordinate);
+    if (args.captureId && !hasCoord && !hasPoints && !hasPath && !hasDragDestination) {
       return blockedError(
         'captureId only supports screenshot coordinate actions (coordinate, points, or drag path); index/selector-only actions do not use screenshot coordinates.',
         'invalid_capture_target',
@@ -337,15 +338,29 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         const projectCoord = (
           c: any,
         ): { x: number; y: number; isDocumentSpace?: boolean } | null => {
+          lastCoordinateError = undefined;
           if (!c) return null;
           if (isScreenshotSpace && screenshotCtx) {
+            const pixelPair = Array.isArray(c)
+              ? c.length === 2 && c.every(Number.isInteger)
+              : Number.isInteger(c.x) && Number.isInteger(c.y);
             const rawParsed = parseUnifiedCoordinate(c, {
+              ...(pixelPair ? { scale: 'pixel' as const, pointFormat: 'xy' as const } : {}),
               viewportWidth: screenshotCtx.screenshotWidth,
               viewportHeight: screenshotCtx.screenshotHeight,
               originX: 0,
               originY: 0,
             });
             if (!rawParsed) return null;
+            if (
+              rawParsed.x < 0 ||
+              rawParsed.y < 0 ||
+              rawParsed.x >= screenshotCtx.screenshotWidth ||
+              rawParsed.y >= screenshotCtx.screenshotHeight
+            ) {
+              lastCoordinateError = `Screenshot coordinate (${rawParsed.x}, ${rawParsed.y}) is outside screenshot bounds (${screenshotCtx.screenshotWidth}x${screenshotCtx.screenshotHeight}). Capture a fresh screenshot or pass coordinates within the image.`;
+              return null;
+            }
             const scaled = scaleCoordinates(rawParsed.x, rawParsed.y, screenshotCtx);
             return { x: scaled.x, y: scaled.y, isDocumentSpace: scaled.isDocumentSpace };
           }
@@ -361,16 +376,23 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           return { x: Math.round(c?.x ?? 0), y: Math.round(c?.y ?? 0) };
         };
 
-        const alignVisualCoordinate = async (coord: {
-          x: number;
-          y: number;
-          isDocumentSpace?: boolean;
-        }): Promise<{ x: number; y: number }> => {
+        const alignVisualCoordinate = async (
+          coord: {
+            x: number;
+            y: number;
+            isDocumentSpace?: boolean;
+          },
+          frameId?: number,
+        ): Promise<{ x: number; y: number }> => {
           let cx = coord.x;
           let cy = coord.y;
+          const scrollTarget =
+            frameId && frameId > 0 && !isScreenshotSpace
+              ? { tabId, frameIds: [frameId] }
+              : { tabId };
 
           const scrollState = (
-            await executeInPage({ tabId }, 'inPageGetScrollState', []).catch(() => null)
+            await executeInPage(scrollTarget, 'inPageGetScrollState', []).catch(() => null)
           )?.[0]?.result ?? {
             scrollX: 0,
             scrollY: 0,
@@ -402,19 +424,36 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
           if (isOutsideVp) {
             const targetY = Math.max(0, Math.round(docY - vh / 2));
             const targetX = Math.max(0, Math.round(docX - vw / 2));
-            await executeInPage({ tabId }, 'inPageInstantScrollTo', [targetX, targetY]).catch(
-              () => null,
-            );
-            scrollState.scrollX = targetX;
-            scrollState.scrollY = targetY;
+            const outcome = (
+              await executeInPage(scrollTarget, 'inPageInstantScrollTo', [targetX, targetY]).catch(
+                () => null,
+              )
+            )?.[0]?.result;
+            if (
+              outcome &&
+              typeof outcome === 'object' &&
+              outcome.success &&
+              Number.isFinite(outcome.scrollX) &&
+              Number.isFinite(outcome.scrollY)
+            ) {
+              scrollState.scrollX = outcome.scrollX;
+              scrollState.scrollY = outcome.scrollY;
+            } else {
+              throw new Error('Failed to verify page scroll for visual targeting');
+            }
           }
 
           cx = docX - scrollState.scrollX;
           cy = docY - scrollState.scrollY;
 
-          // Clamp to active viewport boundary
-          cx = Math.max(0, Math.min(scrollState.viewportWidth - 1, cx));
-          cy = Math.max(0, Math.min(scrollState.viewportHeight - 1, cy));
+          if (
+            cx < 0 ||
+            cy < 0 ||
+            cx >= scrollState.viewportWidth ||
+            cy >= scrollState.viewportHeight
+          ) {
+            throw new Error('Visual target is outside the viewport after alignment');
+          }
           return { x: cx, y: cy };
         };
 
@@ -551,7 +590,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                 ? { deliveryVerified: true }
                 : { deliveryVerified: false, deliveryHits: probe?.hits ?? [] };
             } catch {
-              burstDelivery = {};
+              burstDelivery = { deliveryVerified: false };
             }
           }
           const tabHandover = handoverTracker ? await handoverTracker.waitForHandover(800) : null;
@@ -574,6 +613,15 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                     ...(tabHandover ? { tabHandover } : {}),
                     ...(affinityWarning ? { affinityWarning } : {}),
                     ...burstDelivery,
+                    ...(burstDelivery.deliveryVerified === false
+                      ? {
+                          status: 'unknown',
+                          retry: false,
+                          requestDispatched: true,
+                          deliveryWarning:
+                            'Dispatch acknowledged. Verify the page before any further action.',
+                        }
+                      : {}),
                   },
                   null,
                   2,
@@ -603,20 +651,27 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
         } = {};
 
         if (hasPath || (hasCoord && !hasIndex)) {
+          const visualFrameId =
+            !isScreenshotSpace && typeof args.frameId === 'number' && args.frameId > 0
+              ? args.frameId
+              : 0;
           const projected = projectCoord(hasPath ? args.path![0] : args.coordinate!);
           if (!projected) {
             return createErrorResponse(lastCoordinateError || 'Failed to parse coordinate');
           }
           if (action === 'drag') dragStartProjection = projected;
-          const aligned = action === 'drag' ? projected : await alignVisualCoordinate(projected);
+          const aligned =
+            action === 'drag' ? projected : await alignVisualCoordinate(projected, visualFrameId);
           x = aligned.x;
           y = aligned.y;
           tagName = 'visual_target';
           text = undefined;
-          targetFrameId = 0;
+          targetFrameId = visualFrameId;
           if (args.autoSnap !== false && action !== 'drag') {
             try {
-              const snap = (await executeInPage({ tabId }, 'inPageSnapCoordinate', [x, y, 24]))?.[0]
+              const snapScope =
+                visualFrameId > 0 ? { tabId, frameIds: [visualFrameId] } : { tabId };
+              const snap = (await executeInPage(snapScope, 'inPageSnapCoordinate', [x, y, 24]))?.[0]
                 ?.result;
               if (snap?.snapped) {
                 x = snap.x;
@@ -845,6 +900,10 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             return state;
           };
           let state = await readScrollState();
+          const visualDragFrameId =
+            !isScreenshotSpace && typeof args.frameId === 'number' && args.frameId > 0
+              ? args.frameId
+              : 0;
           const toDocument = (
             point: { x: number; y: number; isDocumentSpace?: boolean },
             fromScreenshot: boolean,
@@ -858,19 +917,36 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               : point.y +
                 (fromScreenshot ? (screenshotCtx?.scrollY ?? state.scrollY) : state.scrollY),
           });
-          const documentPoints = hasPath
-            ? args.path!.map((point) => {
-                const projected = projectCoord(point);
-                if (!projected && lastCoordinateError) throw new Error(lastCoordinateError);
-                if (!projected) throw new Error('Failed to parse drag path coordinate');
-                return toDocument(projected, isScreenshotSpace);
-              })
-            : [
-                toDocument(
-                  dragStartProjection ?? { x, y },
-                  Boolean(dragStartProjection) && isScreenshotSpace,
-                ),
-              ];
+          const projectDragVisualPoint = async (point: {
+            x: number;
+            y: number;
+            isDocumentSpace?: boolean;
+          }) => {
+            if (visualDragFrameId > 0 && !point.isDocumentSpace) {
+              const frameProjected = await projectFramePoint(tabId, visualDragFrameId, point);
+              state = await readScrollState();
+              return frameProjected;
+            }
+            return point;
+          };
+          const documentPoints: Array<{ x: number; y: number }> = [];
+          if (hasPath) {
+            for (const point of args.path!) {
+              const projected = projectCoord(point);
+              if (!projected && lastCoordinateError) throw new Error(lastCoordinateError);
+              if (!projected) throw new Error('Failed to parse drag path coordinate');
+              const topLevelPoint = await projectDragVisualPoint(projected);
+              documentPoints.push(toDocument(topLevelPoint, isScreenshotSpace));
+            }
+          } else {
+            const startTopLevel =
+              dragStartProjection && visualDragFrameId > 0
+                ? await projectDragVisualPoint(dragStartProjection)
+                : (dragStartProjection ?? { x, y });
+            documentPoints.push(
+              toDocument(startTopLevel, Boolean(dragStartProjection) && isScreenshotSpace),
+            );
+          }
           if (!hasPath) {
             const indexedEnd = typeof args.end?.index === 'number' && args.end.index > 0;
             const end = indexedEnd
@@ -885,7 +961,9 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
               );
             // Resolving a live DOM index can scroll the page; its viewport origin is current.
             if (indexedEnd) state = await readScrollState();
-            documentPoints.push(toDocument(end, !indexedEnd && isScreenshotSpace));
+            const topLevelEnd =
+              !indexedEnd && visualDragFrameId > 0 ? await projectDragVisualPoint(end) : end;
+            documentPoints.push(toDocument(topLevelEnd, !indexedEnd && isScreenshotSpace));
           }
           if (
             documentPoints.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))
@@ -981,8 +1059,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             attributes: coordResult?.attributes,
           });
         const cursorArrival = animateAgentCursor(tabId, x, y, {
-          waitForArrival: true,
-          timeoutMs: 350,
+          waitForArrival: false,
           actionNote: actNote,
         });
 
@@ -1343,6 +1420,7 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
             }
           } catch {
             deliveryVerified = undefined;
+            deliveryWarning = 'Delivery probe unavailable. Check page state before retrying.';
           }
         })();
 
@@ -1484,6 +1562,13 @@ export class InteractIndexTool extends BaseBrowserToolExecutor {
                   action,
                   tagName,
                   text,
+                  ...(deliveryWarning &&
+                  ['click', 'double_click', 'right_click'].includes(action) &&
+                  choiceCommitted === undefined &&
+                  !tabHandover &&
+                  navigation?.status !== 'committed'
+                    ? { status: 'unknown', retry: false, requestDispatched: true }
+                    : {}),
                   ...(coordWarning || deliveryWarning
                     ? { warning: [coordWarning, deliveryWarning].filter(Boolean).join('; ') }
                     : {}),

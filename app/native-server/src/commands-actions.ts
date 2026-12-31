@@ -134,12 +134,35 @@ export function dispatchActions(
           ? undefined
           : integer(options['max-chars'], 'Character limit');
       const negotiation = nativeMessagingHost.getProtocolNegotiation();
+      const hint = options.hint;
+      if (hint !== undefined) {
+        if (typeof hint !== 'string' || hint.length > 160 || !/[\p{L}\p{N}]/u.test(hint)) {
+          throw new CommandError(
+            '--hint requires a label containing letters or numbers (1-160 characters).',
+          );
+        }
+        if (options.delta || options['text-diff'] || deltaFormat !== undefined) {
+          throw new CommandError(
+            '--hint requires a full observation. Omit delta and text diff flags.',
+          );
+        }
+        if (
+          negotiation?.ok &&
+          !nativeMessagingHost.hasExtensionCapability(NATIVE_CAPABILITIES.OBSERVE_HINT_V1)
+        ) {
+          throw new CommandError(
+            'The connected extension does not support --hint. Reload the updated extension or omit --hint.',
+            'capability_unsupported',
+          );
+        }
+      }
       const textDiffDegraded =
         wantsTextDiff &&
         negotiation?.ok === true &&
         !nativeMessagingHost.hasExtensionCapability(NATIVE_CAPABILITIES.OBSERVE_TEXT_DIFF_V1);
       const requestTextDiff = wantsTextDiff && !textDiffDegraded;
       const readResult = run('chrome_read_dom', {
+        ...(hint ? { hint: String(hint).trim() } : {}),
         ...(options.scope ? { selector: String(options.scope).replace(/^css:/, '') } : {}),
         ...(options.selector
           ? {
@@ -308,7 +331,9 @@ export function dispatchActions(
         end,
         action: 'drag',
         ...intermediateDeltaOpt,
-        ...(options.capture ? { captureId: options.capture, coordinateSpace: 'screenshot' } : {}),
+        ...(options.capture
+          ? { captureId: options.capture, coordinateSpace: 'screenshot', autoSnap: false }
+          : {}),
       });
     }
     case 'upload': {

@@ -1,31 +1,36 @@
 import type { IndexedElement, ScrollInfo } from 'chrome-mcp-shared';
 import { observationPriority } from '@/utils/observation-priority';
-import { resolveAriaRole } from './dom-indexer/aria-roles';
+import { parseExplicitRole, resolveAriaRole } from './dom-indexer/aria-roles';
+import { getLocatorAccessibleName } from './dom-indexer/accessible-names';
+import { INTERACTIVE_ROLES } from './dom-indexer/observation-node-classification';
 import {
-  composedClosest,
   composedContains,
+  extractComposedVisibleText,
   composedParent,
   getShadowRoot,
   isElementHiddenInComposedTree,
+  isDisabledInComposedTree,
 } from './dom-indexer/composed-dom';
 import { getDeepActiveElement } from './dom-indexer/composed-focus';
 import { querySelectorAllDeep } from './dom-indexer/deep-query';
-import { getSameRootReference } from './dom-indexer/element-references';
 import {
   observationFocusScope,
   readFormObservationMetadata,
   withinObservationFocusScope,
 } from './dom-indexer/form-observation';
-import { isSensitiveFieldDescriptor } from './dom-indexer/input-value-preview';
 import {
-  adoptReplacedIndex,
+  isSensitiveControl,
+  isSensitiveFieldDescriptor,
+  omitSensitiveEcho,
+} from './dom-indexer/input-value-preview';
+import {
+  indexObservedElement,
   findIndexedElement,
   indexElement,
   pruneDetachedIndices,
   safeClickPointWeakMap,
-  setElementSemanticSignature,
 } from './dom-indexer/index-state';
-import { computeSemanticSignatures } from './dom-indexer/semantic-refs';
+import { computeSemanticSignatures, createRemountResolver } from './dom-indexer/semantic-refs';
 import { isDismissIcon } from './dom-indexer/observation-node-classification';
 import {
   buildScopedScrollInfo,
@@ -281,7 +286,21 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       ? (interactionScope.modalElement ?? observationFocusScope(fastActiveElement))
       : observationFocusScope(fastActiveElement);
 
-    const safe = (e: any): boolean => !['password', 'file', 'hidden'].includes(e.type);
+    const safe = (element: Element): boolean => {
+      if (element.localName !== 'input' && element.localName !== 'textarea') return true;
+      if (isSensitiveControl(element)) return false;
+      return !isSensitiveFieldDescriptor(
+        [
+          element.id,
+          element.getAttribute('name'),
+          element.getAttribute('autocomplete'),
+          element.getAttribute('placeholder'),
+          getLocatorAccessibleName(element),
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+    };
 
     const hiddenByAncestor = (element: Element, memo?: WeakMap<Element, boolean>): boolean => {
       const path: Element[] = [];
@@ -334,63 +353,9 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       return result;
     };
 
-    const name = (e: Element | null, seen = new Set<Element>()): string => {
-      if (!e || seen.has(e)) return '';
-      seen.add(e);
-      const referenced = (e.getAttribute('aria-labelledby') || '')
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((id) => name(getSameRootReference(e, id), seen))
-        .filter(Boolean)
-        .join(' ');
-      if (referenced) return referenced;
-      const ariaLabel = e.getAttribute('aria-label');
-      if (ariaLabel) return ariaLabel;
-      const labels = [...((e as any).labels || [])]
-        .map((l: Element) => name(l, seen))
-        .filter(Boolean)
-        .join(' ');
-      if (labels) return labels;
-      if (['button', 'submit', 'reset'].includes((e as any).type)) {
-        const v = (e as HTMLInputElement).value;
-        if (v) return v;
-      }
-      const alt = e.getAttribute('alt');
-      if (alt) return alt;
-      if (e.tagName !== 'INPUT') {
-        const textChildren = [...e.childNodes]
-          .map((n) => {
-            if (n.nodeType === 3) return n.textContent || '';
-            if (n.nodeType === 1 && (n as Element).getAttribute('aria-hidden') !== 'true') {
-              return name(n as Element, seen);
-            }
-            return '';
-          })
-          .join(' ')
-          .trim();
-        if (textChildren) return textChildren;
-      }
-      return e.getAttribute('title') || e.getAttribute('placeholder') || '';
-    };
-
-    const roles = [
-      'button',
-      'link',
-      'checkbox',
-      'radio',
-      'switch',
-      'tab',
-      'menuitem',
-      'menuitemradio',
-      'option',
-      'gridcell',
-      'combobox',
-      'textbox',
-      'searchbox',
-      'spinbutton',
-      'slider',
-      'listbox',
-    ];
+    const name = (element: Element, currentCache?: typeof scopeDomCache): string =>
+      getLocatorAccessibleName(element, currentCache) ||
+      omitSensitiveEcho(element, element.getAttribute('placeholder')?.trim() || '');
 
     const candidateTagSet = new Set([
       'BUTTON',
@@ -413,14 +378,15 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       'columnheader',
       'rowheader',
     ]);
-    const actionRoleSet = new Set([...roles, ...tableStructuralRoleSet]);
+    const actionRoleSet = new Set([...INTERACTIVE_ROLES, ...tableStructuralRoleSet]);
     const isActionElement = (el: Element): boolean => {
       const tag = el.tagName;
       if (candidateTagSet.has(tag)) return true;
       if (tag === 'A' && el.hasAttribute('href')) return true;
-      if (el.getAttribute('contenteditable') === 'true') return true;
-      const role = el.getAttribute('role');
-      return (role !== null && actionRoleSet.has(role)) || isDismissIcon(el);
+      const editable = el.getAttribute('contenteditable');
+      if (editable === 'true' || editable === '' || editable === 'plaintext-only') return true;
+      const role = parseExplicitRole(el.getAttribute('role'));
+      return Boolean(role && actionRoleSet.has(role)) || isDismissIcon(el);
     };
     const isCandidateElement = (el: Element): boolean => {
       if (isActionElement(el)) return true;
@@ -528,7 +494,14 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     };
     const scopeText = (scope: Element | null): string => {
       if (!scope || scope === document.body || scope === document.documentElement) return '';
-      return (scope as HTMLElement).innerText?.slice(0, 100) ?? '';
+      const context = (scope as HTMLElement).innerText;
+      if (!context) return '';
+      for (const control of scope.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+        'input,textarea',
+      )) {
+        if (control.value && context.includes(control.value) && !safe(control)) return '';
+      }
+      return context.slice(0, 100);
     };
     const buildGuard = (
       element: Element,
@@ -558,7 +531,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       element?.isConnected &&
       safe(element) &&
       checkVisible(element) &&
-      !composedClosest(element, '[aria-disabled="true"]')
+      !isDisabledInComposedTree(element)
         ? buildGuard(element, getRole(element), name(element), scopeText(guardScope(element)))
         : null;
 
@@ -659,32 +632,6 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
     };
 
     const ariaDisabledMemo = new WeakMap<Element, boolean>();
-    const ariaDisabled = (element: Element): boolean => {
-      const cached = ariaDisabledMemo.get(element);
-      if (cached !== undefined) return cached;
-      const path: Element[] = [];
-      const seen = new Set<Element>();
-      let disabled = false;
-      for (
-        let node: Element | null = element;
-        node && !seen.has(node);
-        node = composedParent(node)
-      ) {
-        const nodeCached = ariaDisabledMemo.get(node);
-        if (nodeCached !== undefined) {
-          disabled = nodeCached;
-          break;
-        }
-        seen.add(node);
-        path.push(node);
-        if (node.getAttribute('aria-disabled') === 'true') {
-          disabled = true;
-          break;
-        }
-      }
-      for (const node of path) ariaDisabledMemo.set(node, disabled);
-      return disabled;
-    };
 
     let roots: Element[] = [];
     let selectorMatched: boolean | undefined = undefined;
@@ -846,7 +793,9 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
 
     // Durable semantic signatures for cross-rerender ref recovery (document order).
     const visibleElements = rawElements.filter((e) => !isExcluded(e) && visible(e));
-    const semanticSignatures = computeSemanticSignatures(visibleElements, scopeDomCache);
+    const ambiguous = new WeakSet<Element>();
+    const resolveRemount = createRemountResolver(scopeDomCache);
+    const semanticSignatures = computeSemanticSignatures(visibleElements, scopeDomCache, ambiguous);
 
     let structuralElements: IndexedElement[] = [];
     const rank = new Map<number, number>();
@@ -861,10 +810,14 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       let masterId: number | null = null;
       const ensureId = (): number => {
         if (masterId === null) {
-          const signature = semanticSignatures.get(e);
-          masterId =
-            (signature ? adoptReplacedIndex(e, signature, '') : undefined) ?? indexElement(e, '');
-          if (signature) setElementSemanticSignature(masterId, signature);
+          masterId = indexObservedElement(
+            e,
+            semanticSignatures.get(e),
+            !ambiguous.has(e),
+            resolveRemount,
+            1,
+            scopeDomCache,
+          );
         }
         return masterId as number;
       };
@@ -875,7 +828,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
         height: Math.round(rect.height),
       };
 
-      if (isActionElement(e) && safe(e) && !isDisabledElement(e) && !ariaDisabled(e)) {
+      if (isActionElement(e) && safe(e) && !isDisabledInComposedTree(e, ariaDisabledMemo)) {
         const rname = getRole(e);
         const blockedTable = !!getTableObservationRole(e) && !hasDirectTableAction(e);
         const blockedGrid = rname === 'gridcell' && !!e.querySelector('button,[role="button"]');
@@ -883,7 +836,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
           const id = ensureId();
           const semanticRef = e.id ? undefined : semanticSignatures.get(e);
           const formMeta = readFormObservationMetadata(e, scopeDomCache);
-          const accessibleName = name(e);
+          const accessibleName = name(e, scopeDomCache);
           actionNames.set(e, { role: rname, label: accessibleName });
           remember(
             id,
@@ -929,7 +882,8 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
           }
           if (formMeta?.valid !== undefined) base.valid = formMeta.valid;
           if (formMeta?.required) base.required = true;
-          if (formMeta?.validationMessage) base.validationMessage = formMeta.validationMessage;
+          if (formMeta?.validationMessage)
+            base.validationMessage = omitSensitiveEcho(e, formMeta.validationMessage);
           if (formMeta?.invalidRaw) base.ariaInvalid = formMeta.invalidRaw;
           if (formMeta?.errormessage) base.errormessage = formMeta.errormessage;
           if (formMeta?.description) base.description = formMeta.description;
@@ -990,7 +944,9 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
               .filter(Boolean)
               .join(' ');
             const value =
-              rawValue && isSensitiveFieldDescriptor(descriptor, e.getAttribute('type') || '')
+              rawValue &&
+              (isSensitiveControl(e) ||
+                isSensitiveFieldDescriptor(descriptor, e.getAttribute('type') || ''))
                 ? '••••••••'
                 : rawValue;
             actions.push({
@@ -1007,7 +963,9 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       }
 
       if (isLiveRegion(e)) {
-        const full = (e.textContent || '').replace(/\s+/g, ' ').trim();
+        const full = extractComposedVisibleText(e, { cache: scopeDomCache })
+          .replace(/\s+/g, ' ')
+          .trim();
         if (!full) continue;
         const id = ensureId();
         const role = (e.getAttribute('role') || '').trim().toLowerCase();
@@ -1127,6 +1085,7 @@ export function fastSnapshot(options?: FastSnapshotOptions): FastSnapshotResult 
       if (!rawVal || !parent || !isTextParentEligible(parent)) {
         return;
       }
+      if (!omitSensitiveEcho(parent.closest('label') || parent, rawVal)) return;
       if (bodyTextLength >= BODY_TEXT_BUDGET) {
         hasTextTruncated = true;
         omittedTextChars += rawVal.length;
@@ -1410,7 +1369,7 @@ function reserveCoordinatePoint(x: number, y: number): PointerTargetPoint | Poin
       detail: 'hit testing returned no DOM element at the exact coordinate',
     };
   }
-  if (hit.matches(':disabled') || composedClosest(hit, '[aria-disabled="true"],[inert]')) {
+  if (isDisabledInComposedTree(hit)) {
     return { reason: 'disabled' };
   }
   const view = hit.ownerDocument.defaultView || window;
@@ -1504,7 +1463,7 @@ function resolvePointerTarget(
   ) {
     return { reason: 'out_of_scope' };
   }
-  if (target.matches(':disabled') || composedClosest(target, '[aria-disabled="true"],[inert]')) {
+  if (isDisabledInComposedTree(target)) {
     return { reason: 'disabled' };
   }
   if (

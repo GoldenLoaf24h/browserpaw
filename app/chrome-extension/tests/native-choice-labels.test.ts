@@ -57,14 +57,12 @@ afterEach(() => {
   }
   document.body.innerHTML = '';
   getIsolatedIndexMap().clear();
+  Reflect.deleteProperty(globalThis, Symbol.for('__browser_use_index_identity__'));
 });
 
 describe('transparent native checkable controls', () => {
   it.each([
-    [
-      'radio',
-      '<label><input type="radio" style="opacity:0"><span>Daily</span></label>',
-    ],
+    ['radio', '<label><input type="radio" style="opacity:0"><span>Daily</span></label>'],
     [
       'checkbox',
       '<input id="daily" type="checkbox" style="opacity:0"><label for="daily"><span>Daily</span></label>',
@@ -87,13 +85,21 @@ describe('transparent native checkable controls', () => {
       attributes: { type },
       safeClickPoint: { x: 100, y: 32 },
     });
-    expect(inPageCheckOcclusion({ node: observed.index, kind: 'click', detailed: true })).toMatchObject({
+    expect(
+      inPageCheckOcclusion({ node: observed.index, kind: 'click', detailed: true }),
+    ).toMatchObject({
       x: 100,
       y: 32,
       nativeChoice: { type, expectedChecked: true },
     });
-    expect(inPageFillIndex(observed.index, 'true')).toMatchObject({ success: true, committed: true });
-    expect(inPageFillIndex(observed.index, 'true')).toMatchObject({ success: true, committed: true });
+    expect(inPageFillIndex(observed.index, 'true')).toMatchObject({
+      success: true,
+      committed: true,
+    });
+    expect(inPageFillIndex(observed.index, 'true')).toMatchObject({
+      success: true,
+      committed: true,
+    });
     expect(input.checked).toBe(true);
     expect(labelActivation).toHaveBeenCalledTimes(1);
     expect(inputEvents).toHaveBeenCalledTimes(1);
@@ -167,8 +173,6 @@ it('indexes Vuetify-style activity rows as semantic options', () => {
 
   const snapshot = inPageDOMPruner(true, undefined, undefined, 'compact');
   expect(snapshot.indexedElements).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ role: 'option', text: 'Activity details' }),
-    ]),
+    expect.arrayContaining([expect.objectContaining({ role: 'option', text: 'Activity details' })]),
   );
 });

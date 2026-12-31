@@ -42,6 +42,7 @@ export async function executeAdapterWithKeyRotation(options: {
   deps: FetchDeps;
   now: () => number;
   note?: string;
+  ignoreCooldown?: boolean;
 }): Promise<AdapterExecutionOutcome> {
   const { adapter, now, homeDir, env } = options;
   const { provider, kind: sourceKind, envVar } = adapter.capability;
@@ -97,14 +98,24 @@ export async function executeAdapterWithKeyRotation(options: {
           nowMs: now(),
           excludeIds,
           firstOnly: true,
+          ignoreCooldown: options.ignoreCooldown,
         })
       : undefined;
     if (selection && !selection.candidates.length) {
       if (lastError) return failure(lastError);
+      if (selection.hasUnavailableKeys) {
+        return failure(
+          new SearchCoreProviderError(
+            'Saved credential could not be read. Check the local credential store.',
+            'CREDENTIAL_UNAVAILABLE',
+            provider,
+          ),
+        );
+      }
       if (selection.hasAuthFailedKeys) {
         return failure(
           new SearchCoreProviderError(
-            `API keys for ${provider} failed authentication and are cooling down.`,
+            `API keys for ${provider} failed authentication. Check the configured credentials.`,
             'AUTH_FAILED',
             provider,
           ),
@@ -156,7 +167,16 @@ export async function executeAdapterWithKeyRotation(options: {
           now,
         });
         if (signal.aborted) return interrupted();
-        if (candidate) recordApiKeySuccess({ keyId: candidate.id, homeDir, nowMs: now() });
+        if (candidate)
+          recordApiKeySuccess({
+            keyId: candidate.id,
+            homeDir,
+            nowMs: now(),
+            envIdentity:
+              candidate.secret === env[PROVIDER_ENV_VARS[candidate.provider]]?.trim()
+                ? envProfileIdentity(candidate.provider, env, homeDir)
+                : undefined,
+          });
         if (!hits.length)
           return failure(
             new SearchCoreProviderError(`${provider} returned no results.`, 'NO_RESULTS', provider),

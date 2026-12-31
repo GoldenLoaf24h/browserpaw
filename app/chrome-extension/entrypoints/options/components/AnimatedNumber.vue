@@ -7,6 +7,7 @@ const props = withDefaults(
     locale?: string;
     suffix?: string;
     prefix?: string;
+    maximumFractionDigits?: number;
     ariaLabel?: string;
   }>(),
   { locale: undefined, suffix: '', prefix: '', ariaLabel: undefined },
@@ -16,7 +17,9 @@ const direction = ref<'up' | 'down' | 'same'>('same');
 
 const formatted = computed(() => {
   if (typeof props.value !== 'number') return String(props.value);
-  return new Intl.NumberFormat(props.locale).format(props.value);
+  return new Intl.NumberFormat(props.locale, {
+    maximumFractionDigits: props.maximumFractionDigits,
+  }).format(props.value);
 });
 const fullText = computed(() => `${props.prefix}${formatted.value}${props.suffix}`);
 const reservedWidth = computed(() => `${Math.max(1, fullText.value.length)}ch`);

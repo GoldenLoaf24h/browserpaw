@@ -10,7 +10,7 @@ import {
   isRestrictedChromeUrl,
   parseRetryAfterMs,
 } from 'chrome-mcp-shared';
-import { notifyHostBackoff, normalizeThrottleHost } from './throttle-registry';
+import { notifyHostBackoff, normalizeThrottleHost, runThrottledForHost } from './throttle-registry';
 
 export const WEBFETCH_MAX_BYTES = 5 * 1024 * 1024;
 export const WEBFETCH_MAX_REDIRECTS = 5;
@@ -93,6 +93,7 @@ export interface FetchWebPageOptions {
   signal?: AbortSignal;
   allowPrivateNetwork?: boolean;
   perKeyRateLimit?: boolean;
+  throttleHops?: boolean;
 }
 
 export interface FetchWebPageResult {
@@ -578,132 +579,87 @@ export async function fetchWebPage(
       }
       await deps.validateUrl?.(currentUrl, timeout.signal);
       if (timeout.signal.aborted) throw new WebfetchError('Request cancelled.', 'FETCH_FAILED');
-      const validatedAddresses = await assertSafeUrl(
-        currentUrl,
-        lookupImpl,
-        allowPrivateNetwork,
-        timeout.signal,
-      );
-      let status: number;
-      let headers: Record<string, string>;
-      let body: Uint8Array;
-
-      if (fetchImpl) {
-        let response: Response;
+      const readHop = async (): Promise<NativeFetchResponse> => {
+        const validatedAddresses = await assertSafeUrl(
+          currentUrl,
+          lookupImpl,
+          allowPrivateNetwork,
+          timeout.signal,
+        );
+        let result: NativeFetchResponse;
+        let readingBody = false;
         try {
-          response = await fetchImpl(currentUrl.href, {
-            method: 'GET',
-            redirect: 'manual',
-            headers: requestHeaders,
-            signal: timeout.signal,
-          });
-        } catch (error) {
-          if (timeout.timedOut() && !options.signal?.aborted) {
-            throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
+          if (fetchImpl) {
+            const response = await fetchImpl(currentUrl.href, {
+              method: 'GET',
+              redirect: 'manual',
+              headers: requestHeaders,
+              signal: timeout.signal,
+            });
+            const headers = responseHeaders(response);
+            const status = response.status;
+            const redirect = REDIRECT_STATUSES.has(status) && headerValue(headers, 'location');
+            readingBody = true;
+            if (redirect) await response.body?.cancel().catch(() => {});
+            const body = redirect
+              ? new Uint8Array()
+              : await readBodyWithLimit(response, headers, maxBytes);
+            result = { status, headers, body };
+          } else {
+            result = await pinnedHttpFetch(
+              currentUrl,
+              validatedAddresses,
+              requestHeaders,
+              maxBytes,
+              timeout.signal,
+            );
           }
+        } catch (error) {
           if (error instanceof WebfetchError) throw error;
+          const detail = error instanceof Error ? error.message : String(error);
           throw new WebfetchError(
-            `Fetch failed: ${error instanceof Error ? error.message : String(error)}`,
+            readingBody ? 'Failed reading response body: ' + detail : 'Fetch failed: ' + detail,
             'FETCH_FAILED',
             error,
           );
         }
-
-        status = response.status;
-        headers = responseHeaders(response);
-        const location = headerValue(headers, 'location');
-        if (REDIRECT_STATUSES.has(status) && location) {
-          await response.body?.cancel().catch(() => {});
-          if (redirects >= WEBFETCH_MAX_REDIRECTS) {
-            throw new WebfetchError(
-              `Too many redirects (maximum ${WEBFETCH_MAX_REDIRECTS}).`,
-              'TOO_MANY_REDIRECTS',
-            );
-          }
-          let nextUrl: URL;
-          try {
-            nextUrl = new URL(location, currentUrl);
-          } catch {
-            throw new WebfetchError('Invalid redirect target.', 'INVALID_URL');
-          }
-          if (nextUrl.origin !== currentUrl.origin) {
-            requestHeaders = crossOriginSafeHeaders(requestHeaders);
-          }
-          currentUrl = nextUrl;
-          redirects++;
-          continue;
+        const { status, headers } = result;
+        if ((status === 429 && !options.perKeyRateLimit) || status === 503) {
+          const parsed = parseRetryAfterMs(
+            headerValue(headers, 'retry-after'),
+            Date.now(),
+            MAX_BACKOFF_MS,
+          );
+          notifyHostBackoff(
+            normalizeThrottleHost(currentUrl.hostname),
+            parsed > 0 ? parsed : DEFAULT_BACKOFF_MS,
+          );
         }
-
-        try {
-          body = await readBodyWithLimit(response, headers, maxBytes);
-        } catch (error) {
-          if (timeout.timedOut() && !options.signal?.aborted) {
-            throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
-          }
-          if (error instanceof WebfetchError) throw error;
+        return result;
+      };
+      const { status, headers, body } = await runThrottledForHost(currentUrl.hostname, readHop, {
+        signal: timeout.signal,
+        disabled: !options.throttleHops,
+      });
+      const location = headerValue(headers, 'location');
+      if (REDIRECT_STATUSES.has(status) && location) {
+        if (redirects >= WEBFETCH_MAX_REDIRECTS) {
           throw new WebfetchError(
-            `Failed reading response body: ${error instanceof Error ? error.message : String(error)}`,
-            'FETCH_FAILED',
+            `Too many redirects (maximum ${WEBFETCH_MAX_REDIRECTS}).`,
+            'TOO_MANY_REDIRECTS',
           );
         }
-      } else {
-        let nativeResponse: NativeFetchResponse;
+        let nextUrl: URL;
         try {
-          nativeResponse = await pinnedHttpFetch(
-            currentUrl,
-            validatedAddresses,
-            requestHeaders,
-            maxBytes,
-            timeout.signal,
-          );
-        } catch (error) {
-          if (timeout.timedOut() && !options.signal?.aborted) {
-            throw new WebfetchError(`Request timed out after ${timeoutMs}ms.`, 'TIMEOUT');
-          }
-          if (error instanceof WebfetchError) throw error;
-          throw new WebfetchError(
-            `Fetch failed: ${error instanceof Error ? error.message : String(error)}`,
-            'FETCH_FAILED',
-            error,
-          );
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          throw new WebfetchError('Invalid redirect target.', 'INVALID_URL');
         }
-
-        status = nativeResponse.status;
-        headers = nativeResponse.headers;
-        const location = headerValue(headers, 'location');
-        if (REDIRECT_STATUSES.has(status) && location) {
-          if (redirects >= WEBFETCH_MAX_REDIRECTS) {
-            throw new WebfetchError(
-              `Too many redirects (maximum ${WEBFETCH_MAX_REDIRECTS}).`,
-              'TOO_MANY_REDIRECTS',
-            );
-          }
-          let nextUrl: URL;
-          try {
-            nextUrl = new URL(location, currentUrl);
-          } catch {
-            throw new WebfetchError('Invalid redirect target.', 'INVALID_URL');
-          }
-          if (nextUrl.origin !== currentUrl.origin) {
-            requestHeaders = crossOriginSafeHeaders(requestHeaders);
-          }
-          currentUrl = nextUrl;
-          redirects++;
-          continue;
-        }
-        body = nativeResponse.body;
-      }
-
-      if ((status === 429 && !options.perKeyRateLimit) || status === 503) {
-        const parsed = parseRetryAfterMs(
-          headerValue(headers, 'retry-after'),
-          Date.now(),
-          MAX_BACKOFF_MS,
-        );
-        notifyHostBackoff(
-          normalizeThrottleHost(currentUrl.hostname),
-          parsed > 0 ? parsed : DEFAULT_BACKOFF_MS,
-        );
+        if (nextUrl.origin !== currentUrl.origin)
+          requestHeaders = crossOriginSafeHeaders(requestHeaders);
+        currentUrl = nextUrl;
+        redirects++;
+        continue;
       }
 
       return {

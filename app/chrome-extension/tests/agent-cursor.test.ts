@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { localizeCursorNote } from '../utils/agent-cursor-copy';
 import {
   animateAgentCursor,
   formatAgentCursorAction,
@@ -70,6 +71,25 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     expect(formatAgentCursorAction('click', { tagName: 'button', text: '2' })).toBe(
       'Clicking button "2"',
     );
+  });
+
+  it('translates built-in cursor captions without changing target text or echoing private fields', () => {
+    const note = formatAgentCursorAction('click', { tagName: 'button', text: 'Save draft' });
+    expect(localizeCursorNote(note, true)).toBe('点击「Save draft」');
+    expect(localizeCursorNote(note, false)).toBe('Clicking button "Save draft"');
+    expect(localizeCursorNote('Scrolling back up', true)).toBe('向上滚动');
+    expect(localizeCursorNote('Clicking through an explanation', true)).toBe(
+      'Clicking through an explanation',
+    );
+    for (const attributes of [
+      { type: 'password' },
+      { autocomplete: 'section-cart cc-number' },
+      { autocomplete: 'one-time-code' },
+    ]) {
+      expect(
+        formatAgentCursorAction('fill', { tagName: 'input', text: 'do-not-echo', attributes }),
+      ).not.toContain('do-not-echo');
+    }
   });
 
   it('verifies cursor asset cursor-chat.png exists and has valid PNG header', () => {
@@ -163,12 +183,14 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     const contentScriptPath = path.resolve(__dirname, '../entrypoints/agent-cursor.content.ts');
     const source = fs.readFileSync(contentScriptPath, 'utf-8');
 
-    // Enter guard for inputs/textareas/contenteditable
-    expect(source).toContain("tagName === 'input'");
-    expect(source).toContain("tagName === 'textarea'");
-    expect(source).toContain('Boolean(target?.isContentEditable)');
-
-    // Active intervention cleanup tracking on cancel
+    const banner = source.slice(
+      source.indexOf("if (message.type === 'HUMAN_INTERVENTION_REQUEST')"),
+      source.indexOf("if (message.type === 'HUMAN_INTERVENTION_CANCEL')"),
+    );
+    expect(banner).not.toContain("'Enter'");
+    expect(banner).toContain('if (!event.isTrusted) return');
+    expect(banner).toContain("continueBtn.addEventListener('click', onDone)");
+    expect(banner).toContain("window.removeEventListener('pagehide', onPageHide)");
     expect(source).toContain('activeInterventionCleanup');
     expect(source).toContain('window.removeEventListener');
   });
@@ -234,14 +256,14 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     expect(sentNoteMessage.durationMs).toBe(3000);
   });
 
-  it('verifies content script contains actionTooltip pill badge, typewriter effect and zero-teleportation mechanics', () => {
+  it('verifies content script contains actionTooltip badge, smooth width morph without blinking caret, and zero-teleportation mechanics', () => {
     const contentScriptPath = path.resolve(__dirname, '../entrypoints/agent-cursor.content.ts');
     const source = fs.readFileSync(contentScriptPath, 'utf-8');
 
-    // Tooltip badge element and styling (1:1 with reference video pCfdTz2KS1i7qtOM.mp4)
+    // Tooltip badge element with smooth non-linear width transition and no blinking caret
     expect(source).toContain('codex-agent-tooltip');
-    expect(source).toContain("actionTooltip.style.borderRadius = '8px'");
-    expect(source).toContain('codex-agent-caret');
+    expect(source).toContain('bp-bubble-resize');
+    expect(source).not.toContain('codex-agent-caret');
     expect(source).toContain('showActionNote');
     expect(source).toContain('hideActionNote');
     expect(source).toContain('updateTooltipPosition');
@@ -255,10 +277,9 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     // Strictly prohibited mouse teleportation: natural entry gliding instead of instant snapping
     expect(source).toContain('hasInteracted = true');
 
-    // Auto mode intelligence: attentive standby, idle auto-fade timer (3.5s) and user takeover filter with wheel
-    expect(source).toContain('autoIdleTimer');
-    expect(source).toContain('resetAutoIdleTimer');
-    expect(source).toContain('userMoveAccumulatedDist > 18');
+    expect(source).not.toContain('autoIdleTimer');
+    expect(source).not.toContain("window.addEventListener('mousemove'");
+    expect(source).toContain('scrollIntent.reached(');
     expect(source).toContain("window.addEventListener('wheel'");
     expect(source).toContain('AGENT_CURSOR_SET_NOTE');
   });
@@ -285,19 +306,10 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     const contentScriptPath = path.resolve(__dirname, '../entrypoints/agent-cursor.content.ts');
     const source = fs.readFileSync(contentScriptPath, 'utf-8');
 
-    // Agent active window tracking
-    expect(source).toContain('let agentActiveUntil = 0;');
-    expect(source).toContain('agentActiveUntil = Math.max(agentActiveUntil, Date.now() + 2500);');
-
-    // CDP mouseMoved proximity filter (<= 60px)
-    expect(source).toContain('dToCursor < 60 || dToTarget < 60');
-
-    // CDP click & wheel proximity filter
-    expect(source).toContain('d < 50) return; // CDP click at agent cursor location');
-    expect(source).toContain('d < 120) return; // CDP wheel scroll around target container');
-
-    // Keydown protection during agent execution
-    expect(source).toContain("if (e.type === 'keydown')");
+    expect(source).toContain('matchesInput(event, expectedClick)');
+    expect(source).toContain('matchesInput(event, expectedWheel)');
+    expect(source).toContain('event instanceof KeyboardEvent');
+    expect(source).toContain('!event.isTrusted');
 
     // cursorMode === 'off' sends arrival callback to prevent stalling
     expect(source).toContain("if (cursorMode === 'off')");
@@ -309,7 +321,7 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     );
   });
 
-  it('verifies strict synchronization between click ripple and physical CDP mousePressed across tools', () => {
+  it('signals the visual press before physical input without waiting for motion to finish', () => {
     // 1. interact-index.ts
     const interactPath = path.resolve(
       __dirname,
@@ -318,14 +330,14 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     const interactSrc = fs.readFileSync(interactPath, 'utf-8');
     expect(interactSrc).toContain('await animateAgentCursorClick(tabId, x, y, actNote);');
     expect(interactSrc).not.toMatch(/void animateAgentCursorClick\(/);
-    // Drag launches concurrent virtual cursor glide and strictly awaits arrival before mouseReleased
+    expect(interactSrc).not.toContain('waitForArrival: true,');
     const dragSrc = fs.readFileSync(
       path.resolve(__dirname, '../entrypoints/background/tools/browser/interact-drag.ts'),
       'utf-8',
     );
     expect(dragSrc).toContain('animateAgentCursor(tabId, endPoint.x, endPoint.y,');
-    expect(dragSrc).toContain('waitForArrival: true,');
-    expect(dragSrc).toContain('await dragCursorArrivalPromise;');
+    expect(dragSrc).not.toContain('waitForArrival: true,');
+    expect(dragSrc).not.toContain('await dragCursorArrivalPromise;');
 
     // 2. fill-core.ts
     const fillCorePath = path.resolve(
@@ -333,11 +345,10 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
       '../entrypoints/background/tools/browser/fill-core.ts',
     );
     const fillCoreSrc = fs.readFileSync(fillCorePath, 'utf-8');
-    // Click ripple must NOT be fired before occlusion/trajectory
+    expect(fillCoreSrc).not.toContain('waitForArrival: true,');
     expect(fillCoreSrc).not.toMatch(
       /await animateAgentCursor\([\s\S]*?\);\s*void animateAgentCursorClick\(/,
     );
-    // Click ripple is awaited right before mouse click to focus
     expect(fillCoreSrc).toContain(
       'await animateAgentCursorClick(tabId, targetX, targetY, fillNote);',
     );
@@ -348,10 +359,99 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
       '../entrypoints/background/tools/browser/batch-actions.ts',
     );
     const batchSrc = fs.readFileSync(batchPath, 'utf-8');
+    expect(batchSrc).not.toContain('waitForArrival: true,');
     expect(batchSrc).not.toMatch(/void animateAgentCursorClick\(/);
     expect(batchSrc).toContain(
       'await animateAgentCursorClick(tabId, targetX, targetY, batchActNote);',
     );
+  });
+
+  it('ignores failed and late phase deliveries and clears a previous handoff on retry', async () => {
+    const {
+      beginTabAgentActivity,
+      endTabAgentActivity,
+      relayAgentPhase,
+      getLiveSwarmSnapshot,
+      cleanupTabCursorState,
+    } = await import('../entrypoints/background/tools/browser/agent-cursor');
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal('chrome', { tabs: { sendMessage } });
+    const allowed = async () => true;
+    const event = { tabId: 222, phase: 'question', handoffReason: 'choose', agentId: 'codex-a' };
+    const current = () =>
+      getLiveSwarmSnapshot()
+        .find((tab) => tab.tabId === 222)
+        ?.agents.find((item) => item.agentId === 'codex-a');
+    try {
+      beginTabAgentActivity(222);
+      endTabAgentActivity(222);
+      sendMessage.mockRejectedValueOnce(new Error('closed'));
+      expect(await relayAgentPhase(event, allowed)).toBe(false);
+      expect(current()).toBeUndefined();
+      expect(await relayAgentPhase(event, allowed)).toBe(true);
+      expect(current()?.handoffReason).toBe('choose');
+      expect(
+        await relayAgentPhase(
+          { tabId: 222, agentId: 'codex-a', phase: 'retrying', retryKey: 'other-path' },
+          allowed,
+        ),
+      ).toBe(true);
+      expect(current()?.handoffReason).toBeUndefined();
+      sendMessage.mockImplementationOnce(async () => cleanupTabCursorState(222, true));
+      expect(await relayAgentPhase(event, allowed)).toBe(false);
+      expect(current()).toBeUndefined();
+    } finally {
+      cleanupTabCursorState(222, true);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('relays allowlisted hooks only to recent quiet tabs without forwarding arbitrary hook fields', async () => {
+    const { beginTabAgentActivity, endTabAgentActivity, relayAgentPhase, cleanupTabCursorState } =
+      await import('../entrypoints/background/tools/browser/agent-cursor');
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    const allowed = vi.fn(async () => true);
+    const event = { tabId: 42, phase: 'thinking', documentId: 'document-A', prompt: 'untrusted' };
+    vi.stubGlobal('chrome', { tabs: { sendMessage } });
+    vi.useFakeTimers();
+    try {
+      expect(await relayAgentPhase(event, allowed)).toBe(false);
+      beginTabAgentActivity(42, 'reading');
+      expect(await relayAgentPhase(event, allowed)).toBe(false);
+      endTabAgentActivity(42);
+      sendMessage.mockClear();
+      expect(await relayAgentPhase({ ...event, phase: 'free text' }, allowed)).toBe(false);
+      expect(await relayAgentPhase(event, async () => false)).toBe(false);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(await relayAgentPhase(event, allowed)).toBe(true);
+      expect(await relayAgentPhase(event, allowed)).toBe(false);
+      expect(sendMessage.mock.calls).toEqual([
+        [
+          42,
+          {
+            type: 'AGENT_PHASE',
+            phase: 'thinking',
+            agentId: 'primary',
+            agentLabel: 'BrowserPaw',
+            agentColor: '#F24E1E',
+            role: 'primary',
+          },
+          { documentId: 'document-A' },
+        ],
+      ]);
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(await relayAgentPhase(event, allowed)).toBe(false);
+      beginTabAgentActivity(42);
+      endTabAgentActivity(42);
+      const pending = relayAgentPhase(event, allowed);
+      cleanupTabCursorState(42, true);
+      expect(await pending).toBe(false);
+      expect(await relayAgentPhase(event, allowed)).toBe(false);
+    } finally {
+      cleanupTabCursorState(42);
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('verifies background agent-cursor lifecycle cleanup on tab removal and reload', async () => {
@@ -444,12 +544,25 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
     expect(batchSrc).not.toContain('timeoutMs: 250');
   });
 
-  it('verifies content script supports dynamic multi-ripple clone and silences notes and ripples when cursor is off', () => {
+  it('verifies content script uses 3D depth press, bare expression badges, smooth bubble resize, and silences when cursor is off', () => {
     const contentScriptPath = path.resolve(__dirname, '../entrypoints/agent-cursor.content.ts');
     const source = fs.readFileSync(contentScriptPath, 'utf-8').replace(/\r\n/g, '\n');
 
-    // Multi-ripple clone for concurrent concentric ripples
-    expect(source).toContain('clickRipple.cloneNode(true)');
+    // 3D depth press replaces flat click ripples
+    expect(source).toContain('bp-press-3d');
+    expect(source).not.toContain('clickRipple');
+
+    // Bare shoulder expressions replace corner .agent-phase dock
+    expect(source).toContain('bp-pose-think');
+    expect(source).toContain('bp-pose-ask');
+    expect(source).toContain('bp-pose-snag');
+    expect(source).toContain('bp-pose-fail');
+    expect(source).not.toContain('.agent-phase');
+
+    // Non-linear bubble resize replaces blinking typewriter caret
+    expect(source).toContain('bp-bubble-resize');
+    expect(source).not.toContain('caretRemoveTimer');
+    expect(source).not.toContain('typewriterTimer');
 
     // cursorMode === 'off' guard in showActionNote and triggerClickAnimation
     expect(source).toContain("if (cursorMode === 'off') {\n      hideActionNote();\n      return;");
@@ -457,9 +570,137 @@ describe('Agent Cursor (Virtual Mouse) Tests', () => {
       "const triggerClickAnimation = (clickX?: number, clickY?: number, note?: string) => {\n    if (cursorMode === 'off') return;",
     );
 
-    // Trajectory corridor protection with distToSegment & caret timer cleanup
-    expect(source).toContain('distToSegment');
-    expect(source).toContain('caretRemoveTimer');
+    expect(source).toContain("setPhase('idle')");
+  });
+
+  it('keeps a unique palette and unique names across tabs without stealing primary state on peer exit', async () => {
+    const {
+      beginTabAgentActivity,
+      endTabAgentActivity,
+      getLiveSwarmSnapshot,
+      cleanupTabCursorState,
+      relayAgentPhase,
+    } = await import('../entrypoints/background/tools/browser/agent-cursor');
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal('chrome', { tabs: { sendMessage } });
+    const actors = (tabId: number) =>
+      getLiveSwarmSnapshot().find((item) => item.tabId === tabId)?.agents ?? [];
+    try {
+      for (let index = 1; index <= 12; index++) {
+        const identity = { agentId: 'codex-research-' + index, color: '#1ABCFE' as const };
+        beginTabAgentActivity(300, 'reading', identity);
+        endTabAgentActivity(300, 100, false, identity);
+      }
+      expect(new Set(actors(300).map((agent) => agent.color)).size).toBe(12);
+      expect(new Set(actors(300).map((agent) => agent.label)).size).toBe(12);
+      const last = actors(300)[0];
+      for (const tabId of [301, 302]) {
+        beginTabAgentActivity(tabId, 'reading', last);
+        endTabAgentActivity(tabId, 100, false, last);
+        expect(actors(tabId)[0]).toMatchObject({ color: last.color, label: last.label });
+      }
+      const peer = actors(300)[1];
+      await relayAgentPhase(
+        { tabId: 300, agentId: peer.agentId, phase: 'thinking', role: 'secondary' },
+        async () => true,
+      );
+      expect(actors(300)[0].agentId).toBe(last.agentId);
+      await relayAgentPhase({ tabId: 300, agentId: peer.agentId, phase: 'done' }, async () => true);
+      expect(actors(300)[0].agentId).toBe(last.agentId);
+      expect(actors(300).some((agent) => agent.agentId === peer.agentId)).toBe(false);
+      expect(actors(301)).toHaveLength(1);
+    } finally {
+      for (const tabId of [300, 301, 302]) cleanupTabCursorState(tabId);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('assigns deterministic swarm cursor colors, tracks primary/peer agents, and relays question/retrying phases', async () => {
+    const {
+      resolveAgentIdentity,
+      beginTabAgentActivity,
+      endTabAgentActivity,
+      relayAgentPhase,
+      getLiveSwarmSnapshot,
+      cleanupTabCursorState,
+    } = await import('../entrypoints/background/tools/browser/agent-cursor');
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    const allowed = vi.fn(async () => true);
+    vi.stubGlobal('chrome', { tabs: { sendMessage } });
+    try {
+      const alpha = resolveAgentIdentity({ agentId: 'research-alpha' });
+      const alphaAgain = resolveAgentIdentity({ agentId: 'research-alpha' });
+      const beta = resolveAgentIdentity({ agentId: 'checkout-beta' });
+      expect(alpha.color).toBe(alphaAgain.color);
+      expect(alpha.color).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(beta.color).toMatch(/^#[0-9a-f]{6}$/i);
+
+      beginTabAgentActivity(77, 'acting', { agentId: 'research-alpha' });
+      beginTabAgentActivity(77, 'reading', { agentId: 'checkout-beta' });
+      const snapshot = getLiveSwarmSnapshot();
+      const tabEntry = snapshot.find((item) => item.tabId === 77);
+      expect(tabEntry).toBeTruthy();
+      expect(tabEntry!.primaryAgentId).toBe('checkout-beta');
+      expect(tabEntry!.agents.map((item) => item.agentId)).toEqual(
+        expect.arrayContaining(['research-alpha', 'checkout-beta']),
+      );
+      endTabAgentActivity(77, 100, false, { agentId: 'research-alpha' });
+      endTabAgentActivity(77, 100, false, { agentId: 'checkout-beta' });
+      sendMessage.mockClear();
+
+      expect(
+        await relayAgentPhase(
+          {
+            tabId: 77,
+            phase: 'question',
+            agentId: 'research-alpha',
+            handoffReason: 'choose',
+          },
+          allowed,
+        ),
+      ).toBe(true);
+      expect(
+        await relayAgentPhase(
+          {
+            tabId: 77,
+            phase: 'retrying',
+            agentId: 'research-alpha',
+            retryKey: 'retry-1',
+          },
+          allowed,
+        ),
+      ).toBe(true);
+      expect(sendMessage).toHaveBeenCalledWith(
+        77,
+        expect.objectContaining({
+          type: 'AGENT_PHASE',
+          phase: 'question',
+          agentId: 'research-alpha',
+          handoffReason: 'choose',
+          peers: expect.arrayContaining([
+            expect.objectContaining({
+              agentId: 'checkout-beta',
+              role: 'primary',
+              phase: 'done',
+            }),
+          ]),
+        }),
+        { frameId: 0 },
+      );
+      expect(sendMessage).toHaveBeenCalledWith(
+        77,
+        expect.objectContaining({
+          type: 'AGENT_PHASE',
+          phase: 'retrying',
+          agentId: 'research-alpha',
+          retryKey: 'retry-1',
+        }),
+        { frameId: 0 },
+      );
+    } finally {
+      cleanupTabCursorState(77);
+      vi.unstubAllGlobals();
+    }
   });
 
   it('verifies 90% cursor scaling and cross-tab seamless physical Bezier trajectory', async () => {

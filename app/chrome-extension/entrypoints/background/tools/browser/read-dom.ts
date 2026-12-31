@@ -12,6 +12,7 @@ import { readStandardDOM } from './read-dom-standard';
 export { fuseAccessibilityTreeIntoElements } from './read-dom-ax';
 
 export interface ReadDOMParams {
+  hint?: string;
   viewportThreshold?: number;
   tabId?: number;
   windowId?: number;
@@ -86,6 +87,20 @@ export class ReadDOMTool extends BaseBrowserToolExecutor {
 
   async execute(args: ReadDOMParams = {}): Promise<ToolResult> {
     try {
+      if (args.hint !== undefined) {
+        if (
+          typeof args.hint !== 'string' ||
+          args.hint.length > 160 ||
+          !/[\p{L}\p{N}]/u.test(args.hint)
+        ) {
+          return createErrorResponse(
+            'Use a label hint containing letters or numbers (1-160 characters).',
+          );
+        }
+        if (args.deltaOnly || args.textDiff || args.diffFormat) {
+          return createErrorResponse('A label hint requires a full observation, not a delta.');
+        }
+      }
       const tab = await this.resolveAffinityTab({
         tabId: args.tabId,
         windowId: args.windowId,
@@ -112,7 +127,12 @@ export class ReadDOMTool extends BaseBrowserToolExecutor {
 
       // Fast Snapshot Engine branch (bounded actions/text with WeakMap caching)
       const hasNonZeroCursor = typeof args.cursor === 'number' && args.cursor > 0;
-      if ((args.fast || args.format === 'fast') && !args.deltaOnly && !hasNonZeroCursor) {
+      if (
+        (args.fast || args.format === 'fast') &&
+        !args.deltaOnly &&
+        !args.hint &&
+        !hasNonZeroCursor
+      ) {
         return await readFastDOM({ ...tab, id: tab.id }, args);
       }
 

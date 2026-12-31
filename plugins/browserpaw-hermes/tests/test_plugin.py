@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import sys
@@ -82,6 +83,84 @@ def test_generated_policy_parses_current_switches_and_three_word_commands(monkey
     ):
         assert not json.loads(handler({"args": args}))["ok"]
     assert len(called) == 8
+
+
+def test_phase_observers_strip_input_scope_and_tool_output(monkeypatch):
+    monkeypatch.delenv("BROWSERPAW_AGENT_PHASES", raising=False)
+    ctx = MagicMock()
+    events = {}
+    ctx.register_hook.side_effect = lambda name, observer: events.update({name: observer})
+    calls = []
+    monkeypatch.setattr(plugin, "_resolve_cli", lambda _: str(PLUGIN_INIT))
+    monkeypatch.setattr(plugin, "_cli_command", lambda _: (("node", "cli.cjs"), None))
+    monkeypatch.setattr(plugin, "Thread", lambda target, daemon: SimpleNamespace(start=target))
+    monkeypatch.setattr(plugin.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
+    plugin.register(ctx)
+    start, end = events["on_tool_start"], events["post_tool_call"]
+    args = {"args": ["observe", "--hint", "not for display", "--tab", "6"]}
+    start(tool_name="browserpaw", args=args)
+    end(tool_name="browserpaw", args=args, result={"ok": True, "content": "not for display"})
+    end(tool_name="browserpaw", args=args, result={"ok": False})
+    end(tool_name="browserpaw", args=args, result='{"ok": false, "stderr": "not for display"}')
+    end(tool_name="browserpaw", args=args, status="blocked", result="not for display")
+    end(tool_name="browserpaw", args=args, status="success", result='{"ok": true, "nested": {"ok": false}}')
+    start(tool_name="browserpaw", args={"args": ["select", "19", "red", "--tab", "6"]})
+    phases = ["reading", "done", "error", "error", "error", "done", "acting"]
+    for phase, (cmd, kwargs) in zip(phases, calls, strict=True):
+        assert cmd == ["node", "cli.cjs", "agent", "state", phase, "--tab", "6", "--json"]
+        assert kwargs["shell"] is False and kwargs["timeout"] < 2
+        assert kwargs["stdout"] == kwargs["stderr"] == plugin.subprocess.DEVNULL
+    start(tool_name="other", args=args)
+    for words in [["observe"], ["observe", "--tab", "0"], ["agent", "state", "done", "--tab", "5"],
+                  ["observe", "--tab", "7", "--tab", "3"], ["observe", "--task", "broken"]]:
+        start(tool_name="browserpaw", args={"args": words})
+    monkeypatch.setenv("BROWSERPAW_AGENT_PHASES", "0")
+    start(tool_name="browserpaw", args=args)
+    assert len(calls) == len(phases)
+
+    monkeypatch.delenv("BROWSERPAW_AGENT_PHASES", raising=False)
+    calls.clear()
+    start(tool_name="browserpaw", args=args, agent_id="hermes-1")
+    end(
+        tool_name="browserpaw",
+        args=args,
+        agent_id="hermes-1",
+        result={"ok": False, "retryable": True, "retryKey": "try-3", "stderr": "secret"},
+    )
+    end(
+        tool_name="browserpaw",
+        args=args,
+        agent_id="hermes-1",
+        result={"ok": True, "needsUserChoice": True, "handoff": "choose", "content": "secret"},
+    )
+    end(
+        tool_name="browserpaw",
+        args=args,
+        agent_id="bad agent",
+        result={"ok": True, "needsUserChoice": True, "handoff": "free-text"},
+    )
+    assert [cmd for cmd, _ in calls] == [
+        ["node", "cli.cjs", "agent", "state", "reading", "--tab", "6", "--agent", "hermes-1", "--json"],
+        ["node", "cli.cjs", "agent", "state", "retrying", "--tab", "6", "--agent", "hermes-1", "--retry-key", "try-3", "--json"],
+        ["node", "cli.cjs", "agent", "state", "question", "--tab", "6", "--agent", "hermes-1", "--handoff", "choose", "--json"],
+        ["node", "cli.cjs", "agent", "state", "question", "--tab", "6", "--json"],
+    ]
+
+    calls.clear()
+    session_end = events["on_session_end"]
+    sess_a_id = f"hermes-{hashlib.sha256(b'sess-a').hexdigest()[:16]}"
+    sess_b_id = f"hermes-{hashlib.sha256(b'sess-b').hexdigest()[:16]}"
+    start(tool_name="browserpaw", args={"args": ["observe", "--tab", "6"]}, session_id="sess-a")
+    start(tool_name="browserpaw", args={"args": ["observe", "--tab", "6"]}, session_id="sess-b")
+    session_end(session_id="sess-a")
+    assert [cmd for cmd, _ in calls] == [
+        ["node", "cli.cjs", "agent", "state", "reading", "--tab", "6", "--agent", sess_a_id, "--json"],
+        ["node", "cli.cjs", "agent", "state", "reading", "--tab", "6", "--agent", sess_b_id, "--json"],
+        ["node", "cli.cjs", "agent", "state", "done", "--tab", "6", "--agent", sess_a_id, "--json"],
+    ]
+    calls.clear()
+    session_end(session_id="sess-a")
+    assert calls == []
 
 
 def test_register_binds_skill_and_single_cli_tool():
@@ -379,6 +458,7 @@ def test_checks_read_paths_across_flags_upload_and_recipe_save(monkeypatch, tmp_
         ["recipe", "save", str(auth_json)],
         ["recipe", "install", str(auth_json)],
         ["recipe", "lint", str(auth_json)],
+        ["workflow", "save", str(auth_json)],
         ["batch", str(auth_json)],
         ["upload", "--unknown-flag", "12", str(auth_json)],
     ):

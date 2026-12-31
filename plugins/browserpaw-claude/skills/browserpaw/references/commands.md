@@ -17,6 +17,7 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 - `host activate [--slot SLOT_ID] [--wait-idle MS] [--timeout MS] [--force]` — Activate a staged Native Host slot when idle, verify reconnect and read-only probe, or roll back automatically.
 - `host rollback [--slot SLOT_ID] [--timeout MS] [--force]` — Roll back the active Native Host to the last known good slot and verify reconnection.
 - `host upgrade-launcher` — Explicitly migrate the Native Host wrapper to the side-by-side slot launcher without changing extension ID or permissions.
+- `profile list` — List discovered local Chrome profiles and per-site profile bindings through the connected Native Host.
 - `uninstall [--purge]` — Remove the managed installation. Purge also removes its user data.
 
 ## page
@@ -39,10 +40,10 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 
 ## read
 
-- `observe [--scope CSS|--selector CSS] [--exclude CSS]... [--viewport] [--main] [--delta] [--text-diff] [--delta-format json|unified] [--max N] [--max-chars N] [--cursor N]` — Read page structure, frame IDs, and actionable refs. Use --main/--viewport/--exclude to cut page chrome noise.
+- `observe [--scope CSS|--selector CSS] [--hint TEXT] [--exclude CSS]... [--viewport] [--main] [--delta] [--text-diff] [--delta-format json|unified] [--max N] [--max-chars N] [--cursor N]` — Read page structure, frame IDs and refs. Rank by visible label with --hint (16 refs by default, no delta). Narrow with --main/--viewport/--exclude.
 - `find PATTERN [--regex] [--scroll]` — Find matching elements in the page.
-- `webfetch TARGET... [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--crawl N] [--depth N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-cache] [--no-throttle] [--no-memory]` — Fetch content, crawl up to 8 public same-origin pages (--crawl N, --depth 0..3), or route research through Search Core and validated site plugins.
-- `websearch QUERY... [--limit N] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-cache] [--no-throttle] [--no-memory]` — Aggregate multi-source web search locally with deduplication, rank fusion, API key rotation, and optional parallel webfetch extraction.
+- `webfetch TARGET... [--task ID] [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--crawl N] [--depth N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-cache] [--no-throttle] [--no-memory]` — Fetch content, crawl up to 8 public same-origin pages (--crawl N, --depth 0..3), or route research through Search Core and validated site plugins.
+- `websearch QUERY... [--task ID] [--limit N] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-cache] [--no-throttle] [--no-memory]` — Aggregate multi-source web search locally with deduplication, rank fusion, API key rotation, and optional parallel webfetch extraction.
 - `context [--limit N] [--no-browser]` — Inspect active browser context, related tabs, local tasks, frequent domains, recent actions, matching recipes, and site memory in one call.
 - `context memory [--domain HOST] [--verdict browser_required|http_ok] [--limit N]` — Inspect local site memory used by webfetch and websearch for automatic browser escalation.
 - `screenshot [TARGET] [--full] [--resolution PRESET] [--format png|jpeg] [--quality N] [--max-width N] [--max-dimension N] [--max-pixels N] [--high-clarity] [--out FILE] [--overwrite]` — Save an image locally and return its capture ID.
@@ -59,7 +60,7 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 - `upload TARGET FILE... [--click]` — Choose local files for a file input or trigger button.
 - `dialog accept|dismiss [--id ID] [--text TEXT]` — Handle a dialog from the selected page.
 - `download [TARGET] [--url URL] [--out DIR] [--timeout MS]` — Trigger and wait for a verified download from this page. --out FILE only applies with --url URL; a <ref> download returns its receipt without a destination path.
-- `ask-human MESSAGE [--timeout MS]` — Pause at a page and ask the user to intervene.
+- `ask-human MESSAGE [--text TEXT|--url URL] [--timeout MS]` — Request user help and verify the result. Without an expected text or URL, check the page before resuming.
 - `batch [FILE|-] [--steps JSON]` — Run JSON argument arrays from a file, stdin (-), or inline --steps JSON in order, stopping at the first failure.
 - `select TARGET [VALUE...]` — List available choices or select by value.
 - `scroll [TARGET] [--up|--down|--top|--bottom] [--by PX] [--until TEXT|--selector CSS] [--max N] [--step PX] [--timeout MS] [--regex]` — Scroll the page or a scroll container, optionally until text or a selector is found.
@@ -110,6 +111,15 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 
 ## task
 
+- `agent state PHASE (--task ID | --tab ID) [--agent ID] [--role primary|secondary] [--handoff login|verify|choose|confirm] [--retry-key KEY] | agent state done --agent ID` — Send a short-lived display signal (reading, acting, thinking, waiting, question, retrying, done or error) for a recently used --task or --tab. End a named instance across its recently controlled tabs with done --agent ID. No page action.
+- `workflow save FILE|-` — Save a versioned read workflow definition in the connected profile. Validate dependencies before running.
+- `workflow list` — List saved definitions and current workflow runs in this profile.
+- `workflow run ID [KEY=VALUE...] [--new-run] [--approve-billing] [--approve-changes]` — Start a workflow using typed inputs. Reuse the current checkpoint unless an explicit new run is requested after completion or cancellation.
+- `workflow status ID` — Read the current workflow checkpoint, step receipts and verified evidence.
+- `workflow resume ID [--approve-changes]` — Recheck access, versions and unresolved steps without replaying successful actions.
+- `workflow cancel ID` — Stop a workflow and prevent late callbacks from resuming it.
+- `workflow rollback ID` — Restore the previous definition for future runs without changing the current checkpoint.
+- `workflow rm ID` — Remove a stopped workflow and its saved definitions in this profile.
 - `task start NAME [--goal TEXT] [--max-pages N] [--allow-domain HOST]... [--deny-domain HOST]...` — Start a durable task and return its ID.
 - `task list` — List local tasks.
 - `task status [ID]` — Inspect task pages, page budget, domain policy, and known and uncertain outcomes.
@@ -124,18 +134,18 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 
 - `route URL [--id ID] [KEY=VALUE...] [--run]` — Match a site plugin offline and infer inputs. --run dispatches one unambiguous trusted reader; use --id to choose. Native commands never require plugins.
 - `plugin install ID [--yes]` — Install an available site plugin through the connected Native Host.
-- `plugin uninstall ID [--yes]` — Uninstall a site plugin and remove its local learned recipe.
+- `plugin uninstall ID [--kind skill|recipe] [--yes]` — Uninstall one site reader or workflow. Specify --kind when both use the same ID.
 - `plugin media status` — Show optional media exporter availability for the local machine.
 - `plugin media check ID [--intent read|download] [--task ID]` — Check a plugin media dependency and decide whether the agent should prompt.
 - `plugin media install ID --tool TOOL [--yes]` — Install one optional media exporter for a site plugin.
 - `plugin media uninstall ID --tool TOOL [--yes]` — Uninstall one optional media exporter for a site plugin.
 - `recipe list [--url URL] [--query TEXT] [--all]` — List learned skills and saved workflows under ~/.browserpaw.
 - `recipe find [QUERY...] [--url URL] [--all]` — Match learned skills and workflows by intent or URL.
-- `recipe show ID [--definition]` — Inspect a learned skill or saved workflow and its inputs.
-- `recipe run ID [KEY=VALUE...]` — Run a learned skill or saved workflow with typed inputs. --tab applies to saved workflows.
+- `recipe show ID [--kind skill|recipe] [--definition]` — Inspect a site reader or saved workflow and its inputs.
+- `recipe run ID [KEY=VALUE...] [--kind skill|recipe]` — Run a site reader or workflow with typed inputs. --tab applies to saved workflows.
 - `recipe save FILE|-` — Save a candidate learned workflow or propose a verified skill.
 - `recipe patch ID --step INDEX -- ARGS...` — Replace one candidate recipe step after static validation.
-- `recipe validate ID [KEY=VALUE...] [--dry-run]` — Validate and activate a read-only candidate. Skills validate in fresh tasks.
+- `recipe validate ID [KEY=VALUE...] [--kind skill|recipe] [--dry-run]` — Verify a read-only candidate. Learned workflows need a postcondition after navigation. Skills validate in fresh tasks.
 - `recipe lint FILE|-|ID` — Check a recipe definition locally without executing it.
 - `recipe record start --task ID` — Start recording verified workflow steps for a task.
 - `recipe record stop --task ID` — Discard the current task recording.
@@ -143,7 +153,7 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 - `recipe export ID --out FILE [--force]` — Export a locally stored recipe definition.
 - `recipe install FILE` — Check and install a local recipe definition as a candidate.
 - `recipe rollback ID` — Restore the previous active workflow revision.
-- `recipe rm ID` — Remove a saved workflow or disable a learned skill.
+- `recipe rm ID [--kind skill|recipe]` — Remove one saved workflow or disable one site reader.
 
 ## learn
 
@@ -152,7 +162,10 @@ Targets: 12 (observed ref), css:SELECTOR, text:TEXT, role:ROLE[:NAME], label:LAB
 - `context learn stop` — Stop CLI step learning without deleting the data or changing click capture.
 - `context learn status` — Show local learning consent, schedule, retention, and per-site activity counts.
 - `context learn run` — Analyze retained activity locally now without running or activating recipes.
-- `context learn suggest` — List parameterized suggestions found by the last local analysis.
+- `context learn suggest [--domain HOST] [--brief] [--limit N] [--id SUGGESTION_ID]` — Triage redacted patterns. After approval and claim, use --id to read the same non-executable evidence packet shown in Options.
+- `context learn claim SUGGESTION_ID` — Claim one approved redacted evidence packet as the current Agent. Claims require a connected Host.
+- `context learn release BATCH_ID` — Release an unfinished evidence packet for a later attempt by its authorized Agent.
+- `context learn complete BATCH_ID` — Close the current Agent review without creating or activating a capability.
 - `context learn promote SUGGESTION_ID --id NAME` — Disabled: raw suggestions must be analyzed and curated by an Agent before saving as a learned recipe.
 - `context learn clear --yes` — Delete local learning activity and suggestions without changing saved recipes.
 

@@ -16,6 +16,13 @@ jest.mock('node:os', () => ({
 
 import { DEFAULT_LOCAL_ONLY_TRANSPORT, Server, getBridgeToken } from './index';
 import { TOKEN_DIR } from './token';
+import {
+  createGatewayClientRecord,
+  configureGatewayAccess,
+  revokeGatewayClientRecord,
+  updateGatewayClientRecord,
+} from '../gateway-clients';
+import { browserPawHome } from '../learned-recipes';
 import type { NativeMessagingHost } from '../native-messaging-host';
 import { dispatchCommand } from '../command-dispatch';
 import { BrowserTaskManager, type BrowserCall } from '../browser-tasks';
@@ -50,7 +57,185 @@ describe('CLI host transport', () => {
   });
   afterEach(() => extensionCall.mockReset());
 
-  it('requires the local token and exposes no MCP transport', async () => {
+  it('associates research only with active CLI tasks from the connected profile', async () => {
+    const id = randomUUID();
+    const file = join(TOKEN_DIR, 'tasks.json');
+    const setTask = (overrides: Record<string, unknown>) =>
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: 1,
+          tasks: {
+            [id]: {
+              id,
+              name: 'Research',
+              status: 'active',
+              ownerSessionId: 'browserpaw-cli:' + id,
+              profileScope: 'local',
+              maxPages: 1,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              pages: [],
+              pendingCreations: [],
+              ...overrides,
+            },
+          },
+        }),
+      );
+    const search = ['websearch', 'test', '--task', id];
+    const calls = dispatch.mock.calls.length;
+    server.setNativeHost({
+      ...host,
+      getCanvasIdentity: () => ({ profileScope: 'local', browserInstanceId: 'local-browser' }),
+    } as unknown as NativeMessagingHost);
+    try {
+      for (const state of [
+        { profileScope: 'other' },
+        { status: 'finished' },
+        { ownerSessionId: 'another' },
+      ]) {
+        setTask(state);
+        expect((await post(search)).status).toBe(409);
+      }
+      setTask({ policy: { allowDomains: ['example.org'], denyDomains: [] } });
+      expect((await post(['webfetch', 'https://example.org/', '--task', id])).status).toBe(403);
+      expect(dispatch.mock.calls).toHaveLength(calls);
+      setTask({});
+      dispatch.mockResolvedValueOnce({ content: [] });
+      expect((await post(search)).status).toBe(200);
+      expect(dispatch.mock.calls[calls][0].options.task).toBe(id);
+    } finally {
+      dispatch.mockClear();
+      server.setNativeHost(host);
+      rmSync(file, { force: true });
+    }
+  });
+
+  it('accepts only explicit, negotiated phase signals and never enters the action or learning pipeline', async () => {
+    const sendMessage = jest.fn();
+    const active = {
+      isConnected: true,
+      getProtocolNegotiation: () => ({ ok: true }),
+      hasExtensionCapability: (capability: string) => capability === 'agent.phase.v1',
+      sendMessage,
+    } as unknown as NativeMessagingHost;
+    const signals = (...argv: string[]) => post(['agent', 'state', ...argv]);
+    const count = dispatch.mock.calls.length;
+    expect(await (await signals('thinking', '--tab', '8')).json()).toMatchObject({
+      result: { content: [{ text: JSON.stringify({ forwarded: false }) }] },
+    });
+    server.setNativeHost(active);
+    try {
+      for (const args of [
+        ['text', '--tab', '8'],
+        ['thinking', 'surplus', '--tab', '8'],
+        ['reading'],
+        ['done', '--tab', '0'],
+      ]) {
+        expect((await signals(...args)).status).toBe(400);
+      }
+      expect((await signals('done', '--task', randomUUID())).status).toBe(200);
+      expect((await signals('thinking', '--tab', '8')).status).toBe(200);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(sendMessage).toHaveBeenCalledWith({
+        type: 'agent_phase',
+        payload: { tabId: 8, phase: 'thinking' },
+      });
+      expect(dispatch.mock.calls.length).toBe(count);
+
+      // Legacy extension (agent.phase.v1 only) downgrades question/retrying and strips swarm fields.
+      sendMessage.mockClear();
+      expect(
+        (await signals('question', '--tab', '8', '--agent', 'alpha', '--handoff', 'choose')).status,
+      ).toBe(200);
+      expect(
+        (await signals('retrying', '--tab', '8', '--agent', 'alpha', '--retry-key', 'try-1'))
+          .status,
+      ).toBe(200);
+      expect(sendMessage).toHaveBeenNthCalledWith(1, {
+        type: 'agent_phase',
+        payload: { tabId: 8, phase: 'waiting' },
+      });
+      expect(sendMessage).toHaveBeenNthCalledWith(2, {
+        type: 'agent_phase',
+        payload: { tabId: 8, phase: 'acting' },
+      });
+
+      // Invalid swarm flags are rejected cleanly.
+      for (const bad of [
+        ['thinking', '--tab', '8', '--agent', 'bad space'],
+        ['thinking', '--tab', '8', '--role', 'owner'],
+        ['question', '--tab', '8', '--handoff', 'free-text'],
+        ['done', '--agent', 'primary'],
+        ['done', '--agent', 'sample', '--handoff', 'choose'],
+        ['acting', '--agent', 'sample'],
+        ['retrying', '--tab', '8', '--retry-key', 'bad key'],
+      ]) {
+        expect((await signals(...bad)).status).toBe(400);
+      }
+
+      // Swarm-capable extension receives full question/retrying + agent color metadata.
+      const swarmHost = {
+        isConnected: true,
+        getProtocolNegotiation: () => ({ ok: true }),
+        hasExtensionCapability: (capability: string) =>
+          capability === 'agent.phase.v1' || capability === 'agent.swarm.v1',
+        sendMessage,
+      } as unknown as NativeMessagingHost;
+      server.setNativeHost(swarmHost);
+      sendMessage.mockClear();
+      expect(
+        (
+          await signals(
+            'question',
+            '--tab',
+            '8',
+            '--agent',
+            'alpha-1',
+            '--role',
+            'primary',
+            '--handoff',
+            'choose',
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (await signals('retrying', '--tab', '8', '--agent', 'alpha-1', '--retry-key', 'step-2'))
+          .status,
+      ).toBe(200);
+      expect(sendMessage).toHaveBeenNthCalledWith(1, {
+        type: 'agent_phase',
+        payload: expect.objectContaining({
+          tabId: 8,
+          phase: 'question',
+          agentId: 'alpha-1',
+          role: 'primary',
+          handoffReason: 'choose',
+          agentColor: expect.stringMatching(/^#[0-9a-f]{6}$/i),
+        }),
+      });
+      expect(sendMessage).toHaveBeenNthCalledWith(2, {
+        type: 'agent_phase',
+        payload: expect.objectContaining({
+          tabId: 8,
+          phase: 'retrying',
+          agentId: 'alpha-1',
+          retryKey: 'step-2',
+          agentColor: expect.stringMatching(/^#[0-9a-f]{6}$/i),
+        }),
+      });
+      expect((await signals('done', '--agent', 'codex-e04')).status).toBe(200);
+      expect(sendMessage).toHaveBeenLastCalledWith({
+        type: 'agent_phase',
+        payload: { agentId: 'codex-e04', phase: 'done', scope: 'agent' },
+      });
+      expect(dispatch).toHaveBeenCalledTimes(count);
+    } finally {
+      server.setNativeHost(host);
+    }
+  });
+
+  it('requires the local token and rejects internal tokens on opt-in MCP transport', async () => {
     const base = `http://127.0.0.1:${server.port}`;
     const ping = await fetch(base + '/ping');
     expect(ping.status).toBe(200);
@@ -62,7 +247,10 @@ describe('CLI host transport', () => {
       instanceId: expect.any(String),
     });
     expect((await fetch(base + '/v1/status')).status).toBe(401);
-    for (const route of ['/mcp', '/sse', '/messages', '/eval', '/call-tool']) {
+    expect(
+      (await fetch(base + '/mcp', { headers: { 'x-browserpaw-token': getBridgeToken() } })).status,
+    ).toBe(401);
+    for (const route of ['/sse', '/messages', '/eval', '/call-tool']) {
       expect(
         (await fetch(base + route, { headers: { 'x-browserpaw-token': getBridgeToken() } })).status,
       ).toBe(404);
@@ -1403,6 +1591,76 @@ describe('CLI host transport', () => {
     }
   });
 
+  it('treats pages retained by cancelled tasks as preserved user pages, not active leases', async () => {
+    const isolatedServer = new Server();
+    const isolatedHost = { isConnected: true } as NativeMessagingHost;
+    await isolatedServer.start(0, isolatedHost);
+    const base = `http://127.0.0.1:${isolatedServer.port}`;
+    const headers = {
+      'content-type': 'application/json',
+      'x-browserpaw-token': getBridgeToken(),
+    };
+    const tasksFile = join(TOKEN_DIR, 'tasks.json');
+    const hadTasks = (() => {
+      try {
+        readFileSync(tasksFile);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    const originalTasks = hadTasks ? readFileSync(tasksFile) : undefined;
+    const writeTask = (status: 'active' | 'cancelled') =>
+      writeFileSync(
+        tasksFile,
+        JSON.stringify({
+          version: 1,
+          tasks: {
+            'task-lease': {
+              id: 'task-lease',
+              name: 'Lease task',
+              status,
+              maxPages: 3,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              ...(status === 'cancelled' ? { cancelledAt: Date.now() } : {}),
+              pages: [{ tabId: 11, ownership: 'owned', state: 'active' }],
+              pendingCreations: [],
+              downloads: [],
+              actions: [],
+            },
+          },
+        }),
+      );
+
+    try {
+      rmSync(tasksFile, { force: true });
+      writeTask('cancelled');
+      const cancelledSnap = (await (
+        await fetch(`${base}/v1/updater/idle`, { headers })
+      ).json()) as { idle: boolean; reasons: string[]; details: { activeTaskLeases: number } };
+      expect(cancelledSnap.idle).toBe(true);
+      expect(cancelledSnap.reasons).toEqual([]);
+      expect(cancelledSnap.details.activeTaskLeases).toBe(0);
+
+      writeTask('active');
+      const activeSnap = (await (await fetch(`${base}/v1/updater/idle`, { headers })).json()) as {
+        idle: boolean;
+        reasons: string[];
+        details: { activeTaskLeases: number };
+      };
+      expect(activeSnap.idle).toBe(false);
+      expect(activeSnap.reasons).toEqual(
+        expect.arrayContaining(['active_tasks', 'active_task_leases']),
+      );
+      expect(activeSnap.details.activeTaskLeases).toBe(1);
+    } finally {
+      if (hadTasks && originalTasks) writeFileSync(tasksFile, originalTasks);
+      else rmSync(tasksFile, { force: true });
+      await isolatedServer.stop();
+    }
+  });
+
   it('rejects a /v1/run request whose body completes after /v1/updater/handoff enters draining mode', async () => {
     const isolatedServer = new Server();
     const isolatedHost = { isConnected: true } as NativeMessagingHost;
@@ -1684,4 +1942,340 @@ describe('CLI host transport', () => {
       expect(rejected.status).toBe(400);
     }
   });
+
+  it('checks research subactions, target aliases, disabled clients and scoped tasks before dispatch', async () => {
+    const homeDir = browserPawHome();
+    const base = `http://127.0.0.1:${server.port}`;
+    const issued = createGatewayClientRecord(
+      homeDir,
+      {
+        name: 'Limited',
+        scopes: ['search', 'observe'],
+        mcpEnabled: true,
+        allowedDomains: ['example.org'],
+        allowedTaskIds: ['own-task'],
+      },
+      server.port!,
+      true,
+    );
+    const headers = { authorization: `Bearer ${issued.token}`, 'content-type': 'application/json' };
+    const post = async (path: string, payload: Record<string, unknown>) =>
+      (await fetch(base + path, { method: 'POST', headers, body: JSON.stringify(payload) })).status;
+    const tool = (name: string, args: Record<string, unknown>) =>
+      post('/mcp', {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'browserpaw_' + name, arguments: args },
+      });
+    const run = (...argv: string[]) => post('/v1/run', { requestId: randomUUID(), argv });
+    try {
+      const search = { query: 'manual', fetchCount: 1 };
+      expect(await post('/v1/search', search)).toBe(403);
+      expect(await tool('websearch', search)).toBe(403);
+      expect(await run('websearch', 'manual', '--fetch', '1')).toBe(403);
+      expect(await run('observe', '--task', 'other-task')).toBe(403);
+      expect(await run('tabs')).toBe(403);
+      updateGatewayClientRecord(
+        homeDir,
+        issued.client.id,
+        { scopes: ['webfetch'] },
+        server.port!,
+        true,
+      );
+      for (const input of ['https://other.test/', 'site:other.test manuals', 'unscoped query']) {
+        expect(await post('/v1/webfetch', { input })).toBe(403);
+        expect(await tool('webfetch', { input })).toBe(403);
+      }
+      expect(await tool('webfetch', { url: 'https://example.org/', pluginId: 'sample' })).toBe(403);
+      configureGatewayAccess(homeDir, false);
+      expect((await fetch(base + '/v1/status', { headers })).status).toBe(403);
+      expect(
+        (await fetch(base + '/v1/status', { headers: { 'x-browserpaw-token': getBridgeToken() } }))
+          .status,
+      ).toBe(200);
+      configureGatewayAccess(homeDir, true);
+      expect((await fetch(base + '/v1/status', { headers })).status).toBe(200);
+    } finally {
+      configureGatewayAccess(homeDir, true);
+      revokeGatewayClientRecord(homeDir, issued.client.id, server.port!, true);
+    }
+  });
+
+  it('4D: enforces per-client gateway scopes, domain/workflow bounds, MCP discovery/call re-checks, and revocation isolation', async () => {
+    const base = `http://127.0.0.1:${server.port}`;
+    const homeDir = browserPawHome();
+    const internalToken = getBridgeToken();
+
+    const createdA = createGatewayClientRecord(
+      homeDir,
+      { name: 'Client A Public Research', scopes: ['search', 'webfetch'], mcpEnabled: false },
+      server.port!,
+      true,
+    );
+    const createdB = createGatewayClientRecord(
+      homeDir,
+      {
+        name: 'Client B Scoped MCP',
+        scopes: ['observe', 'plugins', 'workflows', 'mcp'],
+        mcpEnabled: true,
+        allowedDomains: ['docs.python.org', 'github.com', 'developer.mozilla.org'],
+        allowedWorkflowIds: ['wf-allowed'],
+      },
+      server.port!,
+      true,
+    );
+
+    // Client A: status hides internal handshake identity and extension details without observe.
+    const statusA = await fetch(`${base}/v1/status`, {
+      headers: { authorization: `Bearer ${createdA.token}` },
+    });
+    expect(statusA.status).toBe(200);
+    const statusABody = (await statusA.json()) as Record<string, unknown>;
+    expect(statusABody.extensionHandshakeIdentity).toBeUndefined();
+    expect(statusABody.extension).toBeUndefined();
+
+    // Client A: blocked from admin, updater, restart, MCP, plugin pivot, and interact/cookies.
+    for (const [route, body] of [
+      ['/v1/management', { action: 'gateway_status' }],
+      ['/v1/restart', {}],
+      ['/v1/updater/handoff', {}],
+      ['/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }],
+      ['/v1/webfetch', { url: 'https://docs.python.org/3/', pluginId: 'x-post-detail' }],
+      ['/v1/webfetch', { url: 'https://docs.python.org/3/', sourcePolicy: 'plugin_only' }],
+      ['/v1/run', { requestId: randomUUID(), argv: ['click', '@1'] }],
+      ['/v1/run', { requestId: randomUUID(), argv: ['cookies', 'list'] }],
+      ['/v1/run', { requestId: randomUUID(), argv: ['host', 'status'] }],
+      [
+        '/v1/run',
+        {
+          requestId: randomUUID(),
+          argv: ['webfetch', 'https://x.com/OpenAI', '--plugin', 'x-profile-posts'],
+        },
+      ],
+    ] as const) {
+      const res = await fetch(`${base}${route}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${createdA.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(403);
+    }
+    expect(
+      (
+        await fetch(`${base}/v1/updater/idle`, {
+          headers: { authorization: `Bearer ${createdA.token}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Client B: foreign Origin rejected on /mcp; internal bridge token also refused on /mcp.
+    const foreignOrigin = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdB.token}`,
+        origin: 'https://evil.example',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    expect(foreignOrigin.status).toBe(403);
+    const internalMcp = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'x-browserpaw-token': internalToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    expect(internalMcp.status).toBe(401);
+
+    // Client B: MCP discovery lists only authorized tools (no click/open).
+    const listB = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdB.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    });
+    expect(listB.status).toBe(200);
+    const toolsB = (
+      (await listB.json()) as { result: { tools: Array<{ name: string }> } }
+    ).result.tools.map((tool) => tool.name);
+    expect(toolsB).toEqual(
+      expect.arrayContaining(['browserpaw_route', 'browserpaw_tabs', 'browserpaw_workflow_resume']),
+    );
+    expect(toolsB).not.toContain('browserpaw_click');
+    expect(toolsB).not.toContain('browserpaw_open');
+
+    // Client B: route allowed for allowlisted domain, denied outside allowlist.
+    const okRoute = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdB.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'browserpaw_route',
+          arguments: { url: 'https://docs.python.org/3/tutorial/' },
+        },
+      }),
+    });
+    expect(okRoute.status).toBe(200);
+    const deniedRoute = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdB.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'browserpaw_route', arguments: { url: 'https://evil.example/secret' } },
+      }),
+    });
+    expect(deniedRoute.status).toBe(403);
+    const deniedClick = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdB.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: { name: 'browserpaw_click', arguments: { tabId: 1, target: '@1' } },
+      }),
+    });
+    expect(deniedClick.status).toBe(403);
+
+    // Narrowing Client B removes github.com immediately and revoking plugins drops tool immediately.
+    updateGatewayClientRecord(
+      homeDir,
+      createdB.client.id,
+      {
+        scopes: ['observe', 'workflows', 'mcp'],
+        mcpEnabled: true,
+        allowedDomains: ['docs.python.org'],
+      },
+      server.port!,
+      true,
+    );
+    const staleListCall = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdB.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: { name: 'browserpaw_route', arguments: { url: 'https://github.com/openai/codex' } },
+      }),
+    });
+    expect(staleListCall.status).toBe(403);
+
+    // Revoking Client B rejects B immediately while Client A and internal CLI remain unaffected.
+    revokeGatewayClientRecord(homeDir, createdB.client.id, server.port!, true);
+    expect(
+      (
+        await fetch(`${base}/mcp`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${createdB.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' }),
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await fetch(`${base}/v1/status`, {
+          headers: { authorization: `Bearer ${createdA.token}` },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${base}/v1/status`, {
+          headers: { 'x-browserpaw-token': internalToken },
+        })
+      ).status,
+    ).toBe(200);
+
+    // Client A: batch containing unauthorized interact command is rejected before execution.
+    const deniedBatch = await fetch(`${base}/v1/run`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdA.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        requestId: randomUUID(),
+        argv: ['batch', '--steps', '[["tabs"]]'],
+      }),
+    });
+    expect(deniedBatch.status).toBe(403);
+
+    // Invalid MCP arguments return JSON-RPC -32602 instead of an unhandled server error.
+    const createdC = createGatewayClientRecord(
+      homeDir,
+      { name: 'Client C Invalid Params', scopes: ['search', 'webfetch', 'mcp'], mcpEnabled: true },
+      server.port!,
+      true,
+    );
+    const badMcpSearch = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdC.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'browserpaw_websearch', arguments: { query: '' } },
+      }),
+    });
+    expect(badMcpSearch.status).toBe(400);
+    expect((await badMcpSearch.json()) as { error?: { code?: number } }).toMatchObject({
+      error: { code: -32602 },
+    });
+    const badMcpFetch = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${createdC.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'browserpaw_webfetch',
+          arguments: { url: 'https://example.org', crawl: 3, headers: { 'X-A': '1' } },
+        },
+      }),
+    });
+    expect(badMcpFetch.status).toBe(400);
+    expect((await badMcpFetch.json()) as { error?: { code?: number } }).toMatchObject({
+      error: { code: -32602 },
+    });
+    revokeGatewayClientRecord(homeDir, createdC.client.id, server.port!, true);
+
+    // Revoking a client cancels its in-flight requests cleanly via abortGatewayClientRequests.
+    expect(server.abortGatewayClientRequests('nonexistent-client')).toBe(0);
+  }, 30_000);
 });

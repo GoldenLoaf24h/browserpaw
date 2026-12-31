@@ -106,6 +106,43 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     expect(() => resolvePluginRoute('file:///example', [])).toThrow('HTTP');
   });
 
+  it.each([
+    ['https://www.npmjs.com/package/react', 'react'],
+    ['https://npmjs.com/package/@types/node', '@types/node'],
+    ['https://registry.npmjs.org/react/latest', 'react'],
+    ['https://registry.npmjs.org/@types%2fnode/latest', '@types/node'],
+    ['https://api.npmjs.org/downloads/point/last-week/@types/node', '@types/node'],
+  ])('only requests the missing comparison package for %s', (url, name) => {
+    const result = resolvePluginRoute(url, []);
+    expect(result.args).toBeUndefined();
+    expect(result.preview).toMatchObject({
+      id: 'npm-compare',
+      inputs: ['left'],
+      missing: ['right'],
+    });
+    expect(resolvePluginRoute(url, ['right=vue']).args).toEqual([
+      'npm-compare',
+      'left=' + name,
+      'right=vue',
+    ]);
+    expect(() => resolvePluginRoute(url, ['left=other'])).toThrow('conflict');
+    syncLearnedRouting(homeDir);
+    expect(indexedRouteHints(url)[0]?.command).toContain('right=<right>');
+  });
+
+  it('does not turn arbitrary path segments into scoped npm packages', () => {
+    for (const suffix of [
+      'foo/bar',
+      '@types/node/other',
+      '@types%2Fnode%2Fother',
+      '%40bad%5Cpath',
+    ]) {
+      expect(
+        resolvePluginRoute('https://npmjs.com/package/' + suffix, ['right=vue']).args,
+      ).toBeUndefined();
+    }
+  });
+
   it('requires an explicit choice for tied readers and never auto-runs a partial or untrusted match', () => {
     const url = 'https://x.com/example/status/123';
     expect(resolvePluginRoute(url, []).args).toBeUndefined();
@@ -508,6 +545,25 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     ).rejects.toThrow(/already used by a built-in or active Skill.*distinct ID/);
   });
 
+  it('requires explicit kinds for ambiguous mutations and only changes the chosen capability', async () => {
+    const id = 'shared-legacy';
+    writeActiveSkill(homeDir, id, { id, name: 'Old reader', domains: ['legacy.test'] });
+    writeSavedRecipe(homeDir, id, [['text', 'css:.legacy']]);
+    expect(showLearnedWorkflow(id, homeDir, undefined, 'recipe')?.summary.kind).toBe('recipe');
+    expect(showLearnedWorkflow(id, homeDir, undefined, 'skill')?.summary.kind).toBe('skill');
+    const signal = new AbortController().signal;
+    for (const action of ['validate', 'rm']) {
+      await expect(
+        dispatchCommand(parseCommand(['recipe', action, id]), signal),
+      ).rejects.toMatchObject({ code: 'ambiguous_capability' });
+      expect(() => parseCommand(['recipe', action, id, '--kind', 'invalid'])).toThrow(/--kind/);
+    }
+    await dispatchCommand(parseCommand(['recipe', 'rm', id, '--kind', 'recipe']), signal);
+    expect(mockedBrowserCall).not.toHaveBeenCalled();
+    expect(showLearnedWorkflow(id, homeDir, undefined, 'recipe')).toBeUndefined();
+    expect(showLearnedWorkflow(id, homeDir)?.summary.kind).toBe('skill');
+  });
+
   it.each(['run', 'validate'])(
     'rejects --tab before dispatching verified skill %s',
     async (action) => {
@@ -526,6 +582,35 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
       expect(mockedBrowserCall).not.toHaveBeenCalled();
     },
   );
+
+  it('supports typed replay without violating legacy reader precedence and rejects cross-kind overwrites', async () => {
+    const id = 'shared-replay';
+    writeSavedRecipe(homeDir, id, [['click', 'css:#go']]);
+    const signal = new AbortController().signal;
+    await expect(
+      dispatchCommand(parseCommand(['recipe', 'save', 'reader.json']), signal, {
+        id,
+        startUrl: 'https://example.com/',
+        inputSchema: {},
+        outputSchema: {},
+        tests: [],
+      }),
+    ).rejects.toMatchObject({ code: 'recipe_id_conflict' });
+    expect(mockedBrowserCall).not.toHaveBeenCalled();
+    writeActiveSkill(homeDir, id, { id, name: 'Old reader', domains: ['example.com'] });
+    expect(() => parseCommand(['recipe', 'run', id, '--kind', 'wrong'])).toThrow(/--kind/);
+    mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
+    await dispatchCommand(
+      parseCommand(['recipe', 'run', id, '--kind', 'recipe', '--tab', '7']),
+      signal,
+    );
+    expect(mockedBrowserCall).toHaveBeenCalledWith(
+      'chrome_batch_actions',
+      { actions: [{ type: 'click', selector: '#go' }], tabId: 7 },
+      'cli-tab:7',
+      expect.any(AbortSignal),
+    );
+  });
 
   it('keeps caller context authoritative over legacy recipe step options', async () => {
     writeSavedRecipe(homeDir, 'legacy-context', [['click', 'css:#go', '--tab', '99']]);
@@ -896,7 +981,7 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     mockedBrowserCall.mockImplementationOnce(async (_, fields) => {
       expect(fields).toMatchObject({ query: 'actual input' });
       fs.writeFileSync(candidatePath, JSON.stringify({ ...candidate, name: 'New draft' }));
-      return result({ success: true });
+      return result({ success: true, totalMatches: 1, matches: [{ text: 'actual input' }] });
     });
     const validateCommand = parseCommand(['recipe', 'validate', 'lookup', 'query=actual input']);
     validateCommand.options.tab = '7';
@@ -1316,6 +1401,56 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
     );
   });
 
+  it('routes Xiaohongshu detail links without mistaking invalid paths or missing queries for ready searches', () => {
+    const route = (part: string, id?: string, values: string[] = []) =>
+      resolvePluginRoute('https://www.xiaohongshu.com' + part, values, id, homeDir);
+    const noteId = 'a'.repeat(24);
+    const authorId = 'b'.repeat(24);
+    for (const path of ['/search_result', '/search_result?keyword=%20', '/ai_chat_tab']) {
+      const found = route(path);
+      expect(found.preview).toMatchObject({
+        missing: ['query'],
+        reason: 'supply missing KEY=VALUE inputs',
+      });
+      expect(found.args).toBeUndefined();
+    }
+    expect(route('/search_result', undefined, ['query=coffee', 'limit=36']).args).toEqual([
+      'xiaohongshu-visible-search',
+      'query=coffee',
+      'limit=36',
+    ]);
+    for (const part of [
+      '/website-login',
+      '/explore/bad',
+      '/user/profile/comment',
+      '/search_result?keyword=coffee&keyword=tea',
+    ]) {
+      expect(route(part).preview).toEqual({
+        reason: 'no match',
+        choices: [],
+        fallback: 'browserpaw open URL --observe',
+      });
+    }
+    expect(route('/explore/bad', 'xiaohongshu-note-detail').preview).not.toHaveProperty(
+      'preflight',
+    );
+    for (const part of [
+      '/explore/',
+      '/discovery/item/',
+      '/search_result/',
+      '/user/profile/' + authorId + '/',
+    ]) {
+      const rawPath = part + noteId + '?xsec_token=PRIVATE';
+      expect(route(rawPath).preview).toMatchObject({ reason: 'choose --id' });
+      for (const name of ['xiaohongshu-note-detail', 'xiaohongshu-media-discovery']) {
+        const found = route(rawPath, name);
+        expect(found.args).toContain('noteId=' + noteId);
+        if (part.includes('profile')) expect(found.args).toContain('authorId=' + authorId);
+        expect(JSON.stringify(found)).not.toContain('PRIVATE');
+      }
+    }
+  });
+
   it('FX-15: emits concise <= 1 KB preflight hints for X and Xiaohongshu without fabricating unavailable routes', () => {
     // 1. Installed active X capability wins over bundled tie and includes concise preflight
     const xSkillDef = JSON.parse(
@@ -1405,8 +1540,8 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
       verified: true,
       loginRequired: true,
       profileConfigured: false,
-      mediaToolsRequired: ['gallery-dl', 'yt-dlp'],
     });
+    expect(xhsHintBefore).not.toHaveProperty('mediaToolsRequired');
     expect(Buffer.byteLength(JSON.stringify(xhsHintBefore), 'utf8')).toBeLessThanOrEqual(1024);
 
     fs.writeFileSync(

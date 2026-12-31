@@ -33,6 +33,7 @@ export type SearchCoreErrorCode =
   | 'INVALID_QUERY'
   | 'INVALID_INPUT'
   | 'MISSING_API_KEY'
+  | 'CREDENTIAL_UNAVAILABLE'
   | 'AUTH_FAILED'
   | 'ANTI_BOT'
   | 'RATE_LIMITED'
@@ -50,7 +51,8 @@ export type SearchCoreErrorCode =
   | 'REQUIRES_AUTH'
   | 'ALL_PROVIDERS_FAILED';
 
-export type SearchKeyHealthState = 'healthy' | 'cooldown' | 'auth_failed' | 'disabled';
+export type SearchKeyHealthState =
+  'healthy' | 'cooldown' | 'auth_failed' | 'unavailable' | 'disabled';
 export type SearchKeyStorageKind = 'os_credential_store' | 'env_fallback';
 
 export interface SearchKeyProfileView {
@@ -76,6 +78,11 @@ export interface SearchProviderConfigView {
   timeoutMs: number;
   envVar?: string;
   hasEnvFallback?: boolean;
+  envVarStatus?: 'present' | 'missing' | 'unknown';
+  effectiveKeySource?: 'keyless' | 'saved_key' | 'env_var' | 'both' | 'none' | 'unknown';
+  verificationStatus?: 'unverified' | 'verified' | 'failed';
+  lastVerifiedAt?: string;
+  lastVerificationError?: string;
   keys: SearchKeyProfileView[];
   circuitState: 'closed' | 'open';
   circuitOpenUntil?: string;
@@ -212,6 +219,8 @@ export interface SearchCoreResponse {
   staleAgeMs?: number;
   dedupedCount: number;
   fetchFailures?: number;
+  depthTier?: 'fast' | 'adaptive_deep';
+  gaps?: string[];
   error?: string;
   code?: SearchCoreErrorCode;
   escalation?: {

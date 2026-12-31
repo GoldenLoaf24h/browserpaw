@@ -624,7 +624,7 @@ export class DocumentObservationCache {
       mode,
       Object.entries(effective).sort(([a], [b]) => a.localeCompare(b)),
     ]);
-    const cacheableRequest = !highlight && !/:state\(/i.test(key);
+    const cacheableRequest = !highlight && !('hint' in provided) && !/:state\(/i.test(key);
     const registry = (globalThis as any)[Symbol.for('__browser_use_isolated_index_map__')];
     const lastMode = (globalThis as any)[Symbol.for('__browser_use_last_snapshot_type__')];
     const canReuse =

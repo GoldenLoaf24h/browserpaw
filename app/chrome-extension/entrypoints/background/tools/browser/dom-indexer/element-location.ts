@@ -390,7 +390,8 @@ export function extractElementLocationDetails(
     (typeof state.hasAttribute === 'function' && el.hasAttribute('disabled')),
   );
   const ariaDisabled =
-    typeof state.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true';
+    typeof state.getAttribute === 'function' &&
+    el.getAttribute('aria-disabled')?.trim().toLowerCase() === 'true';
   const isAriaInvalid =
     typeof state.getAttribute === 'function' && el.getAttribute('aria-invalid') === 'true';
   const valObj =

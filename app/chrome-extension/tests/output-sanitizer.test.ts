@@ -43,6 +43,15 @@ describe('Output Sanitizer Regression & False-Positive Tests', () => {
       expect(res.redacted).toBe(false);
     });
 
+    it('removes Xiaohongshu session fields while preserving navigation keys', () => {
+      const safe = sanitizeText(
+        'https://www.xiaohongshu.com/search_result?keyword=coffee&xsec_token=PRIVATE&xsec_source=PRIVATE&conversationId=PRIVATE&session_id=PRIVATE',
+      );
+      expect(safe.text).toContain('keyword=coffee');
+      expect(safe.text).not.toContain('PRIVATE');
+      expect(safe.redacted).toBe(true);
+    });
+
     it('still redacts sensitive query params after preserving a complete URL', () => {
       const url = 'https://example.com/path?token=SECRET&lang=en';
       const res = sanitizeText(url);

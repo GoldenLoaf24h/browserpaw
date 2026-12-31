@@ -27,6 +27,8 @@ import {
 } from '../entrypoints/background/tools/browser/dom-indexer/inpage-interactions';
 import { inPageDetectPerceptiveSignature } from '../entrypoints/background/tools/browser/dom-indexer/perceptive-signature';
 import { fastSnapshot } from '../entrypoints/background/tools/browser/fast-snapshot';
+import { inPageDOMPruner } from '../entrypoints/background/tools/browser/dom-indexer/standard-observation';
+import { inPageDispatchSyntheticClick } from '../entrypoints/background/tools/browser/dom-indexer/inpage-probes';
 
 function resetIndexState(): void {
   const g = globalThis as any;
@@ -111,6 +113,66 @@ describe('semantic stable refs', () => {
   });
 
   describe('inPageResolveSemanticRef', () => {
+    it('reads mixed content and reflected references without transient form text or duplicate icons', () => {
+      document.body.innerHTML = `
+        <button>Save<img alt="invoice"> <svg aria-label="as PDF"><title>duplicate</title></svg>
+          <span aria-hidden="TRUE">other</span><span role="TEXTBOX">private</span>
+          <textarea>draft</textarea><span contenteditable>typed</span></button>
+        <button>Publish</button><span hidden>Final review</span>
+      `;
+      const [save, publish] = document.querySelectorAll('button');
+      expect(resolveSemanticName(save)).toBe('Save invoice as PDF');
+      Object.defineProperty(publish, 'ariaLabelledByElements', {
+        value: [document.querySelector('span[hidden]')],
+      });
+      expect(resolveSemanticName(publish)).toBe('Final review');
+    });
+
+    it('avoids unbounded descendant scans when a nested tree has no role or useful name', () => {
+      const root = document.createElement('div');
+      root.innerHTML = '<span></span>'.repeat(600) + '<img alt="unrelated">';
+      const scan = vi.spyOn(root, 'querySelectorAll');
+      expect(buildSemanticSignatureKey(root)).toBeNull();
+      root.setAttribute('role', 'button');
+      expect(resolveSemanticName(root)).toBe('');
+      expect(scan).not.toHaveBeenCalled();
+    });
+
+    it('keeps referenced names local, ordered and free of hidden descendants and embedded values', () => {
+      document.body.innerHTML = `
+        <span id="caption">Save <b hidden>private</b><input value="not-a-label" /></span>
+        <span id="icon" hidden>as draft</span>
+        <button aria-labelledby="caption icon caption">Unrelated</button>
+        <span id="other" aria-label="Send"></span>
+        <div role="invalid-token switch" aria-labelledby="other"></div>
+      `;
+      const names = fastSnapshot()!.actions.map((action) => action.label);
+      expect(names).toContain('Save as draft');
+      expect(names).toContain('Send');
+      expect(names.join(' ')).not.toContain('private');
+      expect(names.join(' ')).not.toContain('not-a-label');
+      expect(inPageResolveSemanticRef('button::Save as draft::0')).toBe(
+        document.querySelector('button'),
+      );
+      const host = document.createElement('div');
+      document.body.append(host);
+      const shadow = host.attachShadow({ mode: 'open' });
+      shadow.innerHTML = '<button aria-labelledby="other">Local only</button>';
+      expect(resolveSemanticName(shadow.querySelector('button')!)).toBe('Local only');
+    });
+
+    it('inherits fieldset and mixed-case ARIA disabled state in the composed tree', () => {
+      document.body.innerHTML = `
+        <fieldset disabled><legend><button>Allowed</button></legend><button>Blocked</button></fieldset>
+        <div aria-disabled="TRUE"><button>Unavailable</button></div>
+      `;
+      expect(
+        fastSnapshot()!
+          .actions.filter((action) => action.kind === 'click')
+          .map((action) => action.label),
+      ).toEqual(['Allowed']);
+    });
+
     it('resolves across light DOM and open shadow roots', () => {
       document.body.innerHTML = '<div id="host"></div><button>Light Action</button>';
       const host = document.getElementById('host')!;
@@ -139,6 +201,134 @@ describe('semantic stable refs', () => {
   });
 
   describe('index state adoption and recovery', () => {
+    it('fails closed when a list recycles the same live node for a different action', async () => {
+      document.body.innerHTML = '<button>Archive</button>';
+      const ref = Number(fastSnapshot()!.actions[0].id.slice(1));
+      const button = document.querySelector('button')!;
+      expect(
+        resolveIndexedElementWithSemanticRecovery(ref, 'button::Delete::0').element,
+      ).toBeNull();
+      button.textContent = 'Delete';
+      expect(findIndexedElement(ref)).toBeNull();
+      expect(inPageGetElementCoordinates(ref).success).toBe(false);
+      expect(await inPageWaitForActionable(ref)).toMatchObject({
+        reason: 'stale_ref',
+        notFound: false,
+      });
+      const fresh = Number(fastSnapshot()!.actions[0].id.slice(1));
+      expect(fresh).not.toBe(ref);
+      expect(inPageGetElementCoordinates(ref).success).toBe(false);
+      expect(inPageGetElementCoordinates(fresh).success).toBe(true);
+    });
+
+    it('never silently retargets an issued control during automatic baseline refresh or coordinate fallback', () => {
+      document.body.innerHTML =
+        '<button aria-label="Save draft">Original</button><button>Edit</button><button>Edit</button>';
+      const [save, edit] = document.querySelectorAll('button');
+      const first = inPageDOMPruner({ hint: 'Save draft' }).indexedElements!;
+      const saveRef = first[0].index;
+      const editRef = first[1].index;
+      save.setAttribute('aria-label', 'Discard');
+      edit.textContent = 'Remove';
+      const click = vi.fn();
+      save.addEventListener('click', click);
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: () => [save],
+      });
+      try {
+        expect(inPageDispatchSyntheticClick(saveRef, 10, 10)).toBe(false);
+        expect(click).not.toHaveBeenCalled();
+        const after = inPageDOMPruner().indexedElements!;
+        for (const ref of [saveRef, editRef]) {
+          expect(after.some((item) => item.index === ref)).toBe(false);
+          expect(resolveIndexedElementWithSemanticRecovery(ref).element).toBeNull();
+        }
+        expect(findIndexedElement(after[0].index)).toBe(save);
+        expect(findIndexedElement(after[1].index)).toBe(edit);
+      } finally {
+        Reflect.deleteProperty(document, 'elementsFromPoint');
+      }
+    });
+
+    it('shows a named control group only for hints and refuses a recycled group or form destination', () => {
+      document.body.innerHTML =
+        '<fieldset><legend>Home <input value="private"></legend><button>Edit</button></fieldset><section aria-label="Work"><button>Edit</button></section><form action="/draft"><button>Send</button></form>';
+      const initial = inPageDOMPruner().indexedElements!;
+      expect(initial.every((entry) => !entry.attributes?.groupLabel)).toBe(true);
+      const hinted = inPageDOMPruner({ hint: 'Edit work' });
+      const buttons = hinted.indexedElements!.filter((entry) => entry.tagName === 'button');
+      expect(buttons.map((button) => button.attributes?.groupLabel)).toEqual([
+        'Home',
+        'Work',
+        undefined,
+      ]);
+      expect(hinted.treeString).toContain('group="Work"');
+      document.querySelector('section')!.setAttribute('aria-label', 'Office');
+      document.querySelector('form')!.setAttribute('action', '/publish');
+      expect(findIndexedElement(buttons[0].index)).toBe(document.querySelector('fieldset button'));
+      for (const old of buttons.slice(1))
+        expect(resolveIndexedElementWithSemanticRecovery(old.index).element).toBeNull();
+    });
+
+    it('refuses a changed destination even when the accessible name is unchanged across a remount', () => {
+      document.body.innerHTML = '<a href="/orders/1">Order</a>';
+      const link = document.querySelector('a')!;
+      const old = Number(fastSnapshot()!.actions[0].id.slice(1));
+      link.href = '/orders/2';
+      expect(findIndexedElement(old)).toBeNull();
+      document.body.innerHTML = '<a href="/orders/3">Order</a>';
+      expect(resolveIndexedElementWithSemanticRecovery(old).element).toBeNull();
+      const fresh = Number(fastSnapshot()!.actions[0].id.slice(1));
+      expect(fresh).not.toEqual(old);
+      expect(findIndexedElement(fresh)).toBe(document.querySelector('a'));
+    });
+
+    it('does not fill an observed input repurposed or disabled during focus', () => {
+      document.body.innerHTML = '<div><input aria-label="Order ID"></div>';
+      const input = document.querySelector('input')!;
+      const ref = indexElement(input);
+      setElementSemanticSignature(ref, 'textbox::Order ID::0');
+      input.addEventListener('focus', () => input.setAttribute('aria-label', 'New password'));
+      expect(inPageFillIndex(ref, 'private').success).toBe(false);
+      input.setAttribute('aria-label', 'Order ID');
+      input.parentElement!.setAttribute('aria-disabled', 'TRUE');
+      expect(inPageFillIndex(ref, 'private').success).toBe(false);
+      expect(input.value).toBe('');
+    });
+
+    it('never rebinds an observed duplicate after both rows remount, even when only one survives', () => {
+      document.body.innerHTML = '<button>Delete</button><button>DELETE</button>';
+      const old = fastSnapshot()!
+        .actions.filter((action) => action.kind === 'click')
+        .map((action) => Number(action.id.slice(1)));
+      expect(old).toHaveLength(2);
+      expect(inPageResolveSemanticRef('button::Delete::1')).toBe(
+        document.querySelectorAll('button')[1],
+      );
+      document.body.innerHTML = '<button>Delete</button>';
+      for (const ref of old)
+        expect(resolveIndexedElementWithSemanticRecovery(ref).element).toBeNull();
+      expect(old).not.toContain(Number(fastSnapshot()!.actions[0].id.slice(1)));
+    });
+
+    it('rejects a unique-to-duplicate remount including scoped adoption and incomplete scans', () => {
+      document.body.innerHTML = '<button>Delete</button>';
+      const original = Number(fastSnapshot()!.actions[0].id.slice(1));
+      document.body.innerHTML =
+        '<main><button>Delete</button></main><footer><button>Delete</button></footer>';
+      expect(resolveIndexedElementWithSemanticRecovery(original).recovered).toBe(false);
+      expect(adoptDetachedIndexForElement(document.querySelector('button')!)).toBeUndefined();
+      expect(
+        inPageResolveSemanticRef('button::Delete::0', { requireUnique: true, maxNodes: 5 }),
+      ).toBeNull();
+      const next = fastSnapshot({ scope: 'main' })!.actions[0];
+      expect(Number(next.id.slice(1))).not.toBe(original);
+      expect(
+        resolveIndexedElementWithSemanticRecovery(999, 'button::Delete::0').element,
+      ).toBeNull();
+    });
+
     it('adopts the exact numeric index across a remount while next stays monotonic', () => {
       document.body.innerHTML = '<button>Save</button>';
       const original = document.querySelector('button')!;

@@ -322,6 +322,7 @@ describe('interact-index click delivery safety (D1)', () => {
     expect(dispatchedEvents.filter((e) => e.type === 'mousePressed')).toHaveLength(1);
     expect(syntheticClicks).toBe(0);
     expect(parsed.deliveryVerified).toBeUndefined();
+    expect(parsed).toMatchObject({ status: 'unknown', retry: false, requestDispatched: true });
     expect(parsed.isTrusted).toBe(true);
   });
 

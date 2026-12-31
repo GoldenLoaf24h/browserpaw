@@ -227,6 +227,7 @@ export abstract class BaseBrowserToolExecutor implements ToolExecutor {
     message: any,
     frameId?: number,
     timeoutMs = 5000,
+    options?: { throwOnResponseError?: boolean },
   ): Promise<any> {
     let timerHandle: ReturnType<typeof setTimeout> | undefined;
     const effectiveTimeout = Math.min(Math.max(Number(timeoutMs) || 5000, 1), 300000);
@@ -255,7 +256,7 @@ export abstract class BaseBrowserToolExecutor implements ToolExecutor {
         }),
       ]);
 
-      if (response && response.error) {
+      if (options?.throwOnResponseError !== false && response && response.error) {
         throw new Error(String(response.error));
       }
 

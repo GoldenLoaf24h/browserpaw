@@ -2,6 +2,12 @@
 
 Changes included in the current local candidate are recorded in [v5.2.0](./v5.2.0.md).
 
+## Agent control candidate
+
+- **Observation:** focused, paginated control discovery with tie and partial-scan reporting, composed accessible names and identity checks for recycled controls. Text and URL waits consume typed browser receipts; text waits also check open shadow content. Bounded crawl scheduling prioritizes useful links and rechecks robots rules for each allowed origin.
+- **Learning:** opt-in multi-task evidence briefs, independent action verification counts, typed readers and workflows in a common site group, and guarded lifecycle actions for legacy name collisions. See [Agent control](../development/AGENT_CONTROL.md).
+- **Experience:** intentional cursor handoff, curved standby docking, subtle edge lighting, a connection instrument with read-only success, neutral navigation and client-specific optional activity observers. Public portable plugin packaging remains hook-free.
+
 ## Queued Changes
 
 Product version remains at `5.2.0` until final release preparation. The following Ultimate Edition candidate work is staged locally on `main` (not pushed or tagged):

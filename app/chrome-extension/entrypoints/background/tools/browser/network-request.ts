@@ -219,6 +219,7 @@ class NetworkRequestTool extends BaseBrowserToolExecutor {
         },
         undefined,
         networkIpcTimeout,
+        { throwOnResponseError: false },
       );
 
       console.log(`NetworkRequestTool: Response from content script:`, resultFromContentScript);

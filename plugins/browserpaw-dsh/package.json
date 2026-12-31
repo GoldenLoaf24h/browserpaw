@@ -32,6 +32,7 @@
   "files": [
     "index.js",
     "learned-index.mjs",
+    "agent-phase.mjs",
     "cordis.patch.yml",
     "assets/icon.png",
     "skills",

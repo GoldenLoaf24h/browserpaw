@@ -1,7 +1,7 @@
 {
   "id": "github-releases",
   "name": "GitHub releases reader",
-  "description": "Read a repository's public release Atom feed and return source-linked release entries.",
+  "description": "Read a repository's public releases via GitHub REST API with Atom feed fallback, preserving prerelease/draft flags as null when falling back to Atom.",
   "source": {
     "type": "builtin",
     "urls": [
@@ -10,8 +10,18 @@
       "https://docs.github.com/en/repositories/releasing-projects-on-github/viewing-your-repositorys-releases-and-tags"
     ]
   },
-  "domains": ["github.com"],
-  "keywords": ["github", "releases", "changelog", "versions", "GitHub发布", "版本发布", "更新日志"],
+  "domains": [
+    "github.com"
+  ],
+  "keywords": [
+    "github",
+    "releases",
+    "changelog",
+    "versions",
+    "GitHub发布",
+    "版本发布",
+    "更新日志"
+  ],
   "startUrl": "https://github.com/{{owner}}/{{repo}}/releases",
   "inputSchema": {
     "type": "object",
@@ -31,7 +41,10 @@
         "default": 5
       }
     },
-    "required": ["owner", "repo"],
+    "required": [
+      "owner",
+      "repo"
+    ],
     "additionalProperties": false
   },
   "outputSchema": {
@@ -45,9 +58,15 @@
           "status": {
             "const": "ok"
           },
+          "sourceType": {
+            "enum": [
+              "api",
+              "atom"
+            ]
+          },
           "repository": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+            "minLength": 3
           },
           "releases": {
             "type": "array",
@@ -60,6 +79,9 @@
                   "type": "string",
                   "minLength": 1
                 },
+                "tagName": {
+                  "type": "string"
+                },
                 "url": {
                   "type": "string",
                   "pattern": "^https://github\\.com/.+/releases/tag/"
@@ -67,9 +89,28 @@
                 "updated": {
                   "type": "string",
                   "minLength": 1
+                },
+                "prerelease": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "draft": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
                 }
               },
-              "required": ["title", "url", "updated"],
+              "required": [
+                "title",
+                "tagName",
+                "url",
+                "updated",
+                "prerelease",
+                "draft"
+              ],
               "additionalProperties": false
             }
           },
@@ -77,19 +118,38 @@
             "type": "object",
             "properties": {
               "atom": {
-                "type": "string",
-                "pattern": "^https://github\\.com/.+/releases\\.atom$"
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "api": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "page": {
                 "type": "string",
-                "pattern": "^https://github\\.com/.+/releases(?:\\?.*)?$"
+                "pattern": "^https://github\\.com/"
               }
             },
-            "required": ["atom", "page"],
+            "required": [
+              "atom",
+              "api",
+              "page"
+            ],
             "additionalProperties": false
           }
         },
-        "required": ["success", "status", "repository", "releases", "sources"],
+        "required": [
+          "success",
+          "status",
+          "sourceType",
+          "repository",
+          "releases",
+          "sources"
+        ],
         "additionalProperties": false
       },
       {
@@ -101,9 +161,15 @@
           "status": {
             "const": "empty"
           },
+          "sourceType": {
+            "enum": [
+              "api",
+              "atom"
+            ]
+          },
           "repository": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+            "minLength": 3
           },
           "releases": {
             "type": "array",
@@ -114,19 +180,38 @@
             "type": "object",
             "properties": {
               "atom": {
-                "type": "string",
-                "pattern": "^https://github\\.com/.+/releases\\.atom$"
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "api": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "page": {
                 "type": "string",
-                "pattern": "^https://github\\.com/.+/releases(?:\\?.*)?$"
+                "pattern": "^https://github\\.com/"
               }
             },
-            "required": ["atom", "page"],
+            "required": [
+              "atom",
+              "api",
+              "page"
+            ],
             "additionalProperties": false
           }
         },
-        "required": ["success", "status", "repository", "releases", "sources"],
+        "required": [
+          "success",
+          "status",
+          "sourceType",
+          "repository",
+          "releases",
+          "sources"
+        ],
         "additionalProperties": false
       }
     ]
@@ -135,7 +220,7 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const owner = String(input.owner || '').trim();\nconst repo = String(input.repo || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 5, 10));\nconst baseRepo = owner + '/' + repo;\nconst fallbackPage = 'https://github.com/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/releases';\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/github\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', repository: baseRepo, message: 'GitHub page origin is not ready', source: fallbackPage };\n}\nconst feed = new URL('/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/releases.atom', origin);\nlet response;\ntry {\n  response = await fetch(feed.href, { credentials: 'include' });\n} catch (error) {\n  return { success: false, status: 'fetch_error', repository: baseRepo, message: String(error && error.message || error), source: feed.href };\n}\nif (response.status === 404) {\n  return { success: false, status: 'not_found', repository: baseRepo, httpStatus: 404, source: response.url || feed.href };\n}\nif (response.status === 401) {\n  return { success: false, status: 'requires_auth', repository: baseRepo, requiresLogin: true, httpStatus: 401, source: response.url || feed.href };\n}\nif (response.status === 403 || response.status === 429) {\n  const remaining = response.headers && typeof response.headers.get === 'function' ? response.headers.get('x-ratelimit-remaining') : null;\n  const reset = response.headers && typeof response.headers.get === 'function' ? response.headers.get('x-ratelimit-reset') : null;\n  const retryAfter = response.headers && typeof response.headers.get === 'function' ? response.headers.get('retry-after') : null;\n  const isRateLimited = response.status === 429 || remaining === '0' || Boolean(retryAfter);\n  if (isRateLimited) {\n    return {\n      success: false,\n      status: 'rate_limited',\n      repository: baseRepo,\n      httpStatus: response.status,\n      ...(reset ? { rateLimitReset: reset } : {}),\n      source: response.url || feed.href\n    };\n  }\n  return { success: false, status: 'requires_auth', repository: baseRepo, requiresLogin: true, httpStatus: 403, source: response.url || feed.href };\n}\nif (!response.ok) return { success: false, status: 'http_error', repository: baseRepo, httpStatus: response.status, source: response.url || feed.href };\nconst atomUrl = response.url || feed.href;\nconst finalPath = new URL(atomUrl).pathname.split('/').filter(Boolean);\nconst repository = finalPath.length === 3 && finalPath[2] === 'releases.atom' ? decodeURIComponent(finalPath[0]) + '/' + decodeURIComponent(finalPath[1]) : baseRepo;\nconst pageUrl = new URL('/' + encodeURIComponent(repository.split('/')[0]) + '/' + encodeURIComponent(repository.split('/')[1]) + '/releases', origin).href;\nconst xml = new DOMParser().parseFromString(await response.text(), 'application/xml');\nif (xml.querySelector('parsererror')) return { success: false, status: 'invalid_feed', repository, source: atomUrl };\nconst entries = Array.from(xml.querySelectorAll('entry'));\nif (!entries.length) {\n  return {\n    success: true,\n    status: 'empty',\n    repository,\n    releases: [],\n    sources: { atom: atomUrl, page: pageUrl }\n  };\n}\nconst releases = entries\n  .map(entry => ({\n    title: String(entry.querySelector('title') && entry.querySelector('title').textContent || '').trim(),\n    url: String(entry.querySelector('link') && entry.querySelector('link').getAttribute('href') || ''),\n    updated: String(entry.querySelector('updated') && entry.querySelector('updated').textContent || '').trim()\n  }))\n  .filter(item => item.title && /^https:\\/\\/github\\.com\\/.+\\/releases\\/tag\\//.test(item.url) && item.updated)\n  .slice(0, limit);\nif (!releases.length) return { success: false, status: 'schema_changed', repository, source: atomUrl };\nreturn {\n  success: true,\n  status: 'ok',\n  repository,\n  releases,\n  sources: { atom: atomUrl, page: pageUrl }\n};"
+        "code": "const owner = String(input.owner || '').trim();\nconst repo = String(input.repo || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 5, 10));\nconst baseRepo = owner + '/' + repo;\nconst fallbackPage = 'https://github.com/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/releases';\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/github\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', repository: baseRepo, message: 'GitHub page origin is not ready', source: fallbackPage };\n}\nconst tagFromUrl = url => {\n  const m = String(url || '').match(/\\/releases\\/tag\\/([^/?#]+)/);\n  if (!m) return '';\n  try { return decodeURIComponent(m[1]); } catch { return m[1]; }\n};\nconst repoFromReleaseUrl = url => {\n  try {\n    const parts = new URL(url).pathname.split('/').filter(Boolean);\n    if (parts.length >= 5 && parts[2] === 'releases' && parts[3] === 'tag') {\n      return decodeURIComponent(parts[0]) + '/' + decodeURIComponent(parts[1]);\n    }\n  } catch {}\n  return baseRepo;\n};\nconst apiEndpoint = new URL('/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/releases', 'https://api.github.com');\napiEndpoint.searchParams.set('per_page', String(limit));\ntry {\n  const apiRes = await fetch(apiEndpoint.href, {\n    credentials: 'omit',\n    headers: { Accept: 'application/vnd.github+json' }\n  });\n  if (apiRes.ok) {\n    let apiData = null;\n    try { apiData = await apiRes.json(); } catch {}\n    if (Array.isArray(apiData)) {\n      if (apiData.length === 0) {\n        return {\n          success: true,\n          status: 'empty',\n          sourceType: 'api',\n          repository: baseRepo,\n          releases: [],\n          sources: { atom: null, api: apiRes.url || apiEndpoint.href, page: fallbackPage }\n        };\n      }\n      const apiReleases = apiData\n        .map(item => {\n          const htmlUrl = String((item && item.html_url) || '').trim();\n          const tagName = String((item && item.tag_name) || tagFromUrl(htmlUrl)).trim();\n          const title = String((item && (item.name || item.tag_name)) || '').trim();\n          const updated = String((item && (item.published_at || item.created_at)) || '').trim();\n          return {\n            title,\n            tagName,\n            url: htmlUrl,\n            updated,\n            prerelease: item && typeof item.prerelease === 'boolean' ? item.prerelease : null,\n            draft: item && typeof item.draft === 'boolean' ? item.draft : null\n          };\n        })\n        .filter(item => item.title && /^https:\\/\\/github\\.com\\/.+\\/releases\\/tag\\//.test(item.url) && item.updated)\n        .slice(0, limit);\n      if (apiReleases.length > 0) {\n        const repository = repoFromReleaseUrl(apiReleases[0].url);\n        const [canonOwner, canonRepo] = repository.split('/');\n        const pageUrl = new URL('/' + encodeURIComponent(canonOwner) + '/' + encodeURIComponent(canonRepo) + '/releases', origin).href;\n        return {\n          success: true,\n          status: 'ok',\n          sourceType: 'api',\n          repository,\n          releases: apiReleases,\n          sources: { atom: null, api: apiRes.url || apiEndpoint.href, page: pageUrl }\n        };\n      }\n    }\n  }\n} catch {}\nconst feed = new URL('/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/releases.atom', origin);\nlet response;\ntry {\n  response = await fetch(feed.href, { credentials: 'include' });\n} catch (error) {\n  return { success: false, status: 'fetch_error', repository: baseRepo, message: String(error && error.message || error), source: feed.href };\n}\nif (response.status === 404) {\n  return { success: false, status: 'not_found', repository: baseRepo, httpStatus: 404, source: response.url || feed.href };\n}\nif (response.status === 401) {\n  return { success: false, status: 'requires_auth', repository: baseRepo, requiresLogin: true, httpStatus: 401, source: response.url || feed.href };\n}\nif (response.status === 403 || response.status === 429) {\n  const remaining = response.headers && typeof response.headers.get === 'function' ? response.headers.get('x-ratelimit-remaining') : null;\n  const reset = response.headers && typeof response.headers.get === 'function' ? response.headers.get('x-ratelimit-reset') : null;\n  const retryAfter = response.headers && typeof response.headers.get === 'function' ? response.headers.get('retry-after') : null;\n  const isRateLimited = response.status === 429 || remaining === '0' || Boolean(retryAfter);\n  if (isRateLimited) {\n    return {\n      success: false,\n      status: 'rate_limited',\n      repository: baseRepo,\n      httpStatus: response.status,\n      ...(reset ? { rateLimitReset: reset } : {}),\n      source: response.url || feed.href\n    };\n  }\n  return { success: false, status: 'requires_auth', repository: baseRepo, requiresLogin: true, httpStatus: 403, source: response.url || feed.href };\n}\nif (!response.ok) return { success: false, status: 'http_error', repository: baseRepo, httpStatus: response.status, source: response.url || feed.href };\nconst atomUrl = response.url || feed.href;\nconst finalPath = new URL(atomUrl).pathname.split('/').filter(Boolean);\nconst repository = finalPath.length === 3 && finalPath[2] === 'releases.atom' ? decodeURIComponent(finalPath[0]) + '/' + decodeURIComponent(finalPath[1]) : baseRepo;\nconst pageUrl = new URL('/' + encodeURIComponent(repository.split('/')[0]) + '/' + encodeURIComponent(repository.split('/')[1]) + '/releases', origin).href;\nconst xml = new DOMParser().parseFromString(await response.text(), 'application/xml');\nif (xml.querySelector('parsererror')) return { success: false, status: 'invalid_feed', repository, source: atomUrl };\nconst entries = Array.from(xml.querySelectorAll('entry'));\nif (!entries.length) {\n  return {\n    success: true,\n    status: 'empty',\n    sourceType: 'atom',\n    repository,\n    releases: [],\n    sources: { atom: atomUrl, api: null, page: pageUrl }\n  };\n}\nconst releases = entries\n  .map(entry => {\n    const url = String(entry.querySelector('link') && entry.querySelector('link').getAttribute('href') || '');\n    return {\n      title: String(entry.querySelector('title') && entry.querySelector('title').textContent || '').trim(),\n      tagName: tagFromUrl(url),\n      url,\n      updated: String(entry.querySelector('updated') && entry.querySelector('updated').textContent || '').trim(),\n      prerelease: null,\n      draft: null\n    };\n  })\n  .filter(item => item.title && /^https:\\/\\/github\\.com\\/.+\\/releases\\/tag\\//.test(item.url) && item.updated)\n  .slice(0, limit);\nif (!releases.length) return { success: false, status: 'schema_changed', repository, source: atomUrl };\nreturn {\n  success: true,\n  status: 'ok',\n  sourceType: 'atom',\n  repository,\n  releases,\n  sources: { atom: atomUrl, api: null, page: pageUrl }\n};"
       },
       "resultPath": "/result"
     }
@@ -153,9 +238,9 @@
   },
   "tests": [
     {
-        "inputs": {
-          "owner": "react",
-          "repo": "react",
+      "inputs": {
+        "owner": "react",
+        "repo": "react",
         "limit": 3
       },
       "expect": {
@@ -173,10 +258,18 @@
           },
           "sources": {
             "type": "object",
-            "required": ["atom", "page"]
+            "required": [
+              "atom",
+              "page"
+            ]
           }
         },
-        "required": ["success", "repository", "releases", "sources"]
+        "required": [
+          "success",
+          "repository",
+          "releases",
+          "sources"
+        ]
       },
       "observe": {
         "type": "string",
@@ -204,10 +297,18 @@
           },
           "sources": {
             "type": "object",
-            "required": ["atom", "page"]
+            "required": [
+              "atom",
+              "page"
+            ]
           }
         },
-        "required": ["success", "repository", "releases", "sources"]
+        "required": [
+          "success",
+          "repository",
+          "releases",
+          "sources"
+        ]
       },
       "observe": {
         "type": "string",

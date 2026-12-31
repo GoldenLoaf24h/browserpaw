@@ -50,7 +50,17 @@ class WindowTool extends BaseBrowserToolExecutor {
       const uniqueRequestedTabIds = directTabLookup ? [...new Set(requestedTabIds)] : [];
       const sitePolicy = context?.agentSitePolicy;
 
-      const documentIds = new Map<number, string>();
+      const documents = new Map<number, { documentId: string; navigationError?: true }>();
+      const trackDocument = (
+        tabId: number,
+        frame: chrome.webNavigation.GetFrameResultDetails | null | undefined,
+      ) => {
+        if (!frame?.documentId) return;
+        documents.set(tabId, {
+          documentId: frame.documentId,
+          ...(frame.errorOccurred === true ? { navigationError: true } : {}),
+        });
+      };
       const [, , browserInstanceId, windowsOrDirectTabs] = await Promise.all([
         tabGroupManager.ensureStorageLoaded(),
         downloadsWatchdog
@@ -73,9 +83,7 @@ class WindowTool extends BaseBrowserToolExecutor {
                       )
                     : Promise.resolve(null),
                 ]);
-                if (tab && isTabAllowed(sitePolicy, tab) && frame?.documentId) {
-                  documentIds.set(tabId, frame.documentId);
-                }
+                if (tab && isTabAllowed(sitePolicy, tab)) trackDocument(tabId, frame);
                 return tab;
               }),
             )
@@ -158,7 +166,7 @@ class WindowTool extends BaseBrowserToolExecutor {
               if (typeof tab.id !== 'number') return;
               try {
                 const frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 });
-                if (frame?.documentId) documentIds.set(tab.id, frame.documentId);
+                trackDocument(tab.id, frame);
               } catch {
                 // Restricted or closing pages have no verifiable document identity.
               }
@@ -174,7 +182,7 @@ class WindowTool extends BaseBrowserToolExecutor {
             tabCount++;
             return {
               tabId: tab.id || 0,
-              documentId: documentIds.get(tab.id || 0),
+              ...documents.get(tab.id || 0),
               openerTabId: tab.openerTabId,
               url: scrubUrl(tab.url || ''),
               pendingUrl: tab.pendingUrl ? scrubUrl(tab.pendingUrl) : null,

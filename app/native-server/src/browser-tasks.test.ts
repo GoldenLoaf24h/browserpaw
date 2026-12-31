@@ -5492,6 +5492,77 @@ describe('BrowserTaskManager', () => {
     expect(call.mock.calls.filter(([name]) => name === 'chrome_close_tabs')).toHaveLength(0);
   });
 
+  it('retains the created page for cleanup when Chrome commits a navigation error', async () => {
+    const url = 'https://unavailable.example/';
+    const call = jest.fn<BrowserCall>(async (name: string) => {
+      if (name === 'get_windows_and_tabs')
+        return live([{ ...tab(77, url), navigationError: true }]);
+      if (name === 'chrome_navigate') return opened(77, url);
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir: testDir('open-error-page') });
+    const { task } = await manager.execute({ action: 'start', name: 'Failed navigation' });
+    const openedPage = await manager.execute({ action: 'open', taskId: task!.id, url });
+    expect(openedPage).toMatchObject({
+      ok: false,
+      status: 'navigation_error',
+      code: 'navigation_error',
+      retry: false,
+      dispatched: true,
+      created: { tabId: 77, documentId: 'doc-77', ownership: 'owned' },
+    });
+    const status = await manager.execute({ action: 'status', taskId: task!.id });
+    expect(status.task?.pages).toHaveLength(1);
+    expect(call.mock.calls.filter(([name]) => name === 'chrome_navigate')).toHaveLength(1);
+  });
+
+  it.each<[boolean, string]>([
+    [true, 'navigation_timeout'],
+    [false, 'navigation_unverified'],
+  ])(
+    'keeps an unverified creation receipt and prevents a repeat after %s (%s)',
+    async (pending, code) => {
+      const url = 'https://pending.example/';
+      let clock = Date.now();
+      const clockSpy = jest.spyOn(Date, 'now').mockImplementation(() => (clock += 5_000));
+      try {
+        const observed = {
+          ...tab(77, pending ? 'about:blank' : url),
+          documentId: undefined,
+          ...(pending ? { pendingUrl: url, status: 'loading' } : {}),
+        };
+        const call = jest.fn<BrowserCall>(async (name: string) => {
+          if (name === 'get_windows_and_tabs') return live([observed]);
+          if (name === 'chrome_navigate') return opened(77, url);
+          throw new Error('unexpected ' + name);
+        });
+        const manager = new BrowserTaskManager({ call, storageDir: testDir(code) });
+        const { task } = await manager.execute({ action: 'start', name: 'Unverified navigation' });
+        const request = { action: 'open', taskId: task!.id, url } as const;
+        const report = await manager.execute(request);
+        expect(report).toMatchObject({
+          ok: false,
+          code,
+          status: code,
+          retry: false,
+          dispatched: true,
+          committed: false,
+          pendingCreation: { tabId: 77 },
+          ledgerPersisted: true,
+        });
+        expect(report.task?.pages).toHaveLength(0);
+        expect(await manager.execute(request)).toMatchObject({
+          ok: false,
+          retry: false,
+          dispatched: false,
+        });
+        expect(call.mock.calls.filter(([name]) => name === 'chrome_navigate')).toHaveLength(1);
+      } finally {
+        clockSpy.mockRestore();
+      }
+    },
+  );
+
   it('reports a created tab as navigation_pending until the target document commits', async () => {
     let clock = Date.now();
     const clockSpy = jest.spyOn(Date, 'now').mockImplementation(() => (clock += 5_000));
@@ -5774,6 +5845,21 @@ describe('BrowserTaskManager', () => {
     } finally {
       stderr.mockRestore();
     }
+  });
+
+  it('persists only public Xiaohongshu navigation keys without altering open tabs', async () => {
+    const ledgerFile = path.join(testDir('xhs-ledger'), 'tasks.json');
+    const privateUrl =
+      'https://www.xiaohongshu.com/search_result?keyword=coffee&xsec_token=PRIVATE&conversationId=PRIVATE#PRIVATE';
+    const page = { url: privateUrl };
+    await writeTaskLedger(ledgerFile, {
+      version: 1,
+      tasks: { example: { id: 'example', status: 'active', pages: [page] } },
+    } as never);
+    const body = fs.readFileSync(ledgerFile, 'utf8');
+    expect(body).toContain('keyword=coffee');
+    expect(body).not.toContain('PRIVATE');
+    expect(page.url).toBe(privateUrl);
   });
 
   it('refuses to write a ledger that exceeds MAX_LEDGER_BYTES', async () => {

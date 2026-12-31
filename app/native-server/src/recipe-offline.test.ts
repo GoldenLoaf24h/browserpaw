@@ -60,6 +60,28 @@ describe('offline recipe lifecycle', () => {
     );
   });
 
+  it('imports external evidence as an unverified custom candidate, never as an Agent result', () => {
+    const id = 'external-workflow';
+    const file = path.join(home, 'external.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        id,
+        steps: [['observe']],
+        origin: 'learned',
+        curation: { by: 'agent', summary: 'An imported claim.' },
+        verifiedAt: '2026-12-24T00:00:00.000Z',
+      }),
+    );
+    runOfflineRecipeCommand(parseCommand(['recipe', 'install', file]));
+    const record = JSON.parse(
+      fs.readFileSync(path.join(home, 'recipes', `${id}.candidate.json`), 'utf8'),
+    );
+    expect(record).toMatchObject({ origin: 'custom', status: 'candidate' });
+    expect(record).not.toHaveProperty('verifiedAt');
+    expect(record).not.toHaveProperty('curation');
+  });
+
   it('exports without modifying an existing file and restores the previous active revision', () => {
     const id = 'offline-fixture';
     const file = path.join(home, 'import.json');

@@ -729,11 +729,47 @@ describe('content extraction', () => {
       format: 'markdown',
     });
     expect(extracted.tier).toBe('readability');
+    const limited = extractWebContent({
+      html: article,
+      url: 'https://example.com/article',
+      contentType: 'text/html; charset=utf-8',
+      format: 'markdown',
+      maxChars: 24,
+    });
+    expect(limited.truncated).toBe(true);
+    expect(limited.extractedBytes).toBe(extracted.outputBytes);
+    expect(limited.extractedBytes).toBeGreaterThan(limited.outputBytes);
     expect(extracted.content).toContain('## Security boundaries');
     expect(extracted.content).toContain('https://example.com/guide');
     expect(extracted.content).toContain('```');
     expect(extracted.content).not.toContain('Advertisement navigation');
     expect(extracted.content).not.toContain('window.ads');
+  });
+
+  it('preserves documentation tables, escaped pipes and highlighted pre blocks in Markdown', () => {
+    const article =
+      '<html><body><main><h1>文档</h1><p>' +
+      '说明文字'.repeat(60) +
+      '</p>' +
+      '<table><caption>Options</caption><thead><tr><th>Name</th><th>Default</th></tr></thead>' +
+      '<tbody><tr><td><a href="./flags">A|B</a></td><td><code>1</code></td></tr>' +
+      '<tr><td>Optional</td><td></td></tr></tbody></table>' +
+      '<pre><span>if valid:</span>\n    print(&quot;```&quot;)\n\n\n    return value</pre>' +
+      '<p>After sample</p></main></body></html>';
+    const extracted = extractWebContent({
+      html: article,
+      url: 'https://example.com/reference/article',
+      contentType: 'text/html',
+      format: 'markdown',
+    });
+    expect(extracted.content).toContain('Options');
+    expect(extracted.content).toContain('| Name | Default |\n| --- | --- |');
+    expect(extracted.content).toContain('| [A\\|B](https://example.com/reference/flags) | `1` |');
+    expect(extracted.content).toContain('| Optional |  |');
+    expect(extracted.content).toContain(
+      '````\nif valid:\n    print("```")\n\n\n    return value\n````',
+    );
+    expect(extracted.content).toContain('After sample');
   });
 
   it('falls back to semantic extraction when Readability declines a non-article page', () => {

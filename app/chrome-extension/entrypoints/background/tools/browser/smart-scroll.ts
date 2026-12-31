@@ -238,8 +238,8 @@ export class SmartScrollTool extends BaseBrowserToolExecutor {
         if (!isBackground) {
           try {
             await animateAgentCursor(tabId, target.x, target.y, {
-              waitForArrival: true,
-              timeoutMs: 350,
+              waitForArrival: false,
+              wheel: true,
               actionNote: scrollLabel,
             });
           } catch {}

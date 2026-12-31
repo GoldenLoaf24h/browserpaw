@@ -36,6 +36,7 @@ async function executeRecipeCode(
   input: Record<string, unknown>,
   href: string,
   document: Record<string, unknown>,
+  state: Record<string, unknown> = {},
 ): Promise<Record<string, unknown>> {
   const parsed = new URL(href);
   const location = { origin: parsed.origin, href: parsed.href, pathname: parsed.pathname };
@@ -45,12 +46,12 @@ async function executeRecipeCode(
     'document',
     'URL',
     'setTimeout',
+    'globalThis',
     `return (async () => {${code}})();`,
   ) as (...args: unknown[]) => Promise<unknown>;
-  return (await fn(input, location, document, URL, (cb: () => void) => cb())) as Record<
-    string,
-    unknown
-  >;
+  return (await fn(input, location, document, URL, (cb: () => void) => cb(), {
+    window: { __INITIAL_STATE__: state },
+  })) as Record<string, unknown>;
 }
 
 function makeSyntheticPng(width: number, height: number): Buffer {
@@ -304,7 +305,6 @@ describe('FX-13 Xiaohongshu cropped QR privacy handoff', () => {
       qrBounds: { x: 20, y: 16, width: 24, height: 24 },
       homeDir,
       userDataDir,
-      manageBaseUrl: 'http://127.0.0.1:12306',
       handoffStore: store,
       nowMs: now,
     });
@@ -320,7 +320,7 @@ describe('FX-13 Xiaohongshu cropped QR privacy handoff', () => {
     const surfacePng = decodePng(Buffer.from(userSurface!.qrImageDataUrl!.split(',')[1], 'base64'));
     expect(surfacePng.width).toBeLessThan(80);
     expect(surfacePng.height).toBeLessThan(64);
-    expect(userSurface?.handoffUrl).toBe(`http://127.0.0.1:12306/manage#xhs-handoff=${handoffId}`);
+    expect(userSurface?.handoffUrl).toBeUndefined();
 
     // 2) Agent output and serialized gate have ZERO QR image bytes.
     const agentJson = JSON.stringify({
@@ -386,6 +386,509 @@ describe('FX-13 Xiaohongshu cropped QR privacy handoff', () => {
       'data:image/png;base64,',
     );
     expect(store.getUserSurface(expiring.handoffId, now + 61_000)).toBeNull();
+  });
+});
+
+describe('Xiaohongshu hydrated pages', () => {
+  const noteId = 'a'.repeat(24);
+  const authorId = 'b'.repeat(24);
+  const home = 'https://www.xiaohongshu.com';
+  const dom = { querySelector: () => null, querySelectorAll: () => [] };
+  const read = async (
+    reader: string,
+    inputs: Record<string, unknown>,
+    path: string,
+    state: Record<string, unknown>,
+  ) => {
+    const definition = loadRecipe('xiaohongshu-' + reader);
+    const output = await executeRecipeCode(
+      definition.steps[0].args.code,
+      inputs,
+      home + path,
+      dom,
+      state,
+    );
+    if (output.success)
+      expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    return output;
+  };
+  const card = (index: number, displayTitle: string) => ({
+    id: index.toString(16).padStart(24, '0'),
+    modelType: 'note',
+    noteCard: {
+      displayTitle,
+      user: { userId: authorId, nickname: 'Author' },
+      cover: { urlDefault: 'https://img.xhscdn.com/file?xsec_token=PRIVATE' },
+      interactInfo: { likedCount: '0', commentCount: '2' },
+    },
+  });
+  const search = (query: string, items: unknown[], extra: Record<string, unknown> = {}) =>
+    read(
+      'visible-search',
+      { query, ...extra },
+      '/search_result?keyword=' + encodeURIComponent(query),
+      {
+        search: {
+          searchContext: { keyword: query },
+          feeds: { _rawValue: items },
+          hasMore: false,
+          loading: false,
+        },
+      },
+    );
+  it('filters recommendations, ads, duplicates and wrong versions before enforcing the note budget', async () => {
+    const items = [
+      { ...card(1, 'GPT 6.3'), adInfo: {} },
+      { ...card(2, 'GPT 6.3'), modelType: 'related' },
+      card(3, 'GPT 6.30'),
+      card(4, 'GPT 6.3 Astra'),
+      card(4, 'GPT 6.3'),
+      card(5, 'Astra forecast 6.3'),
+      card(6, 'GPT-6.3 update'),
+    ];
+    const result = await search('GPT6.3 Astra', items, { limit: 2 });
+    expect(result).toMatchObject({
+      returnedCount: 2,
+      requestedCount: 2,
+      stopReason: 'limit',
+      notes: [{ title: 'GPT 6.3 Astra', authorId, likes: '0' }, { title: 'GPT-6.3 update' }],
+    });
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+    expect(
+      await search('AI', [card(1, 'paid news'), card(2, 'AI research')], { match: 'exact' }),
+    ).toMatchObject({ returnedCount: 1, filteredCount: 1 });
+    expect(await search('unrelated', items)).toMatchObject({
+      returnedCount: 0,
+      stopReason: 'end_of_results',
+    });
+    expect(await search('unrelated', items, { match: 'site' })).toMatchObject({ returnedCount: 4 });
+  });
+  it('supports one, fifteen and fifty notes, distinguishes cold loading and a settled empty feed', async () => {
+    const items = Array.from({ length: 55 }, (_, index) => card(index, 'Coffee ' + index));
+    for (const limit of [1, undefined, 50])
+      expect(await search('coffee', items, { limit })).toMatchObject({
+        requestedCount: limit ?? 15,
+        returnedCount: limit ?? 15,
+      });
+    expect(await search('coffee', items, { limit: 51 })).toMatchObject({
+      success: false,
+      status: 'invalid_limit',
+    });
+    expect(await search('coffee', [])).toMatchObject({
+      success: true,
+      returnedCount: 0,
+      stopReason: 'end_of_results',
+    });
+    expect(
+      await read('visible-search', { query: 'coffee' }, '/search_result?keyword=coffee', {
+        search: { feeds: [], loading: true, hasMore: false },
+      }),
+    ).toMatchObject({ success: false, status: 'loading_timeout' });
+  });
+  it('rejects stale authors and filters cross-profile recommendations', async () => {
+    const url = '/user/profile/' + authorId;
+    const profile = {
+      basicInfo: { nickname: 'Person', userId: authorId },
+      interactions: [
+        { type: 'fans', count: 12 },
+        { type: 'follows', show: false, count: 21 },
+      ],
+    };
+    const user = {
+      userPageData: { _rawValue: profile },
+      notes: [
+        [
+          card(1, 'Topic'),
+          { ...card(2, 'Other'), noteCard: { title: 'Other', user: { userId: noteId } } },
+        ],
+      ],
+      noteQueries: [{ hasMore: false }],
+    };
+    expect(await read('author-summary', { userId: authorId }, url, { user })).toMatchObject({
+      nickname: 'Person',
+      stats: { fans: '12' },
+      returnedCount: 1,
+      notes: [{ title: 'Topic', authorId }],
+    });
+    profile.basicInfo.userId = noteId;
+    expect(await read('author-summary', { userId: authorId }, url, { user })).toMatchObject({
+      success: false,
+      status: 'wrong_author',
+    });
+  });
+  it('distinguishes an unavailable author from a public page and a stalled partial read', async () => {
+    const profile = { basicInfo: { userId: authorId, nickname: 'Public Author' } };
+    const url = '/user/profile/' + authorId;
+    expect(await read('author-summary', { userId: authorId }, '/login', {})).toMatchObject({
+      success: false,
+      status: 'requires_auth',
+    });
+    expect(await read('author-summary', { userId: authorId }, '/404', {})).toMatchObject({
+      success: false,
+      status: 'not_found',
+    });
+    const base = { userPageData: profile, notes: [[card(1, 'One')]] };
+    expect(
+      await read('author-summary', { userId: authorId }, url, {
+        user: { ...base, noteQueries: [{ hasMore: false }] },
+      }),
+    ).toMatchObject({ success: true, coverage: 'visible_only', stopReason: 'end_of_results' });
+
+    const definition = loadRecipe('xiaohongshu-author-summary');
+    const partial = await executeRecipeCode(
+      definition.steps[0].args.code,
+      { userId: authorId },
+      home + url,
+      { ...dom, scrollingElement: { scrollTop: 0, scrollHeight: 1000 } },
+      { user: { ...base, noteQueries: [{ hasMore: true }] } },
+    );
+    expect(validator.getValidator(definition.outputSchema)(partial).valid).toBe(true);
+    expect(partial).toMatchObject({
+      success: true,
+      coverage: 'partial_due_to_loading',
+      stopReason: 'loading_stalled',
+      returnedCount: 1,
+    });
+  });
+  const stream = {
+    h264: [
+      {
+        masterUrl: 'https://video.xhscdn.com/media.mp4?signature=PRIVATE',
+        width: 1080,
+        height: 1920,
+        duration: 33333,
+        size: 10500,
+        format: 'mp4',
+      },
+    ],
+  };
+  const note = {
+    noteId,
+    title: 'Example',
+    user: { userId: authorId, nickname: 'Author' },
+    time: 1700000000,
+    desc: 'Story #Work[话题]#',
+    tagList: [{ name: 'Work' }],
+    imageList: [
+      {
+        urlDefault: 'https://img.xhscdn.com/cover.jpg?xsec_token=PRIVATE',
+        livePhoto: true,
+        stream,
+      },
+    ],
+  };
+  const url = '/explore/' + noteId;
+  const state = {
+    note: {
+      noteDetailMap: {
+        [noteId]: {
+          note,
+          comments: {
+            hasMore: false,
+            list: [
+              { noteId: authorId, content: 'irrelevant' },
+              { noteId, content: 'one' },
+              { noteId, content: 'one' },
+              { noteId, invalid: true, content: 'removed' },
+            ],
+          },
+        },
+      },
+    },
+  };
+  it('identifies the right note, preserves live images, and does not count foreign or removed comments', async () => {
+    expect(await read('note-detail', { noteId }, url, state)).toMatchObject({
+      content: 'Story #Work',
+      type: 'live_photo',
+      images: ['https://img.xhscdn.com/cover.jpg'],
+      hasVideo: false,
+      comments: [{ content: 'one' }],
+      commentStatus: 'end_of_results',
+    });
+    expect(await read('note-detail', { noteId, maxComments: 0 }, url, state)).toMatchObject({
+      comments: [],
+      commentStatus: 'not_requested',
+    });
+    expect(await read('note-detail', { noteId, authorId: noteId }, url, state)).toMatchObject({
+      status: 'wrong_author',
+    });
+    expect(await read('note-detail', { noteId }, '/404?error_code=300031', state)).toMatchObject({
+      success: false,
+      status: 'note_unavailable',
+    });
+    expect(await read('media-discovery', { noteId, maxItems: 1 }, url, state)).toMatchObject({
+      media: [{ kind: 'image', livePhoto: true, motionUrl: 'https://video.xhscdn.com/media.mp4' }],
+    });
+  });
+  it('reports truncated note text, total distinct images, and the exact positive comment limit', async () => {
+    const prefix = '文'.repeat(15_999);
+    const imageList = Array.from({ length: 21 }, (_, index) => ({
+      urlDefault: `https://img.xhscdn.com/photo-${index}.jpg`,
+    }));
+    const entry = {
+      note: { ...note, desc: `${prefix}😀tail`, imageList: [...imageList, imageList[0]] },
+      comments: {
+        hasMore: false,
+        list: [
+          { noteId, content: 'first' },
+          { noteId, content: 'second' },
+        ],
+      },
+    };
+    const output = await read('note-detail', { noteId, maxComments: 1 }, url, {
+      note: { noteDetailMap: { [noteId]: entry } },
+    });
+    expect(output).toMatchObject({
+      content: prefix,
+      contentTruncated: true,
+      imageCount: 21,
+      images: imageList.slice(0, 20).map((image) => image.urlDefault),
+      comments: [{ content: 'first' }],
+      commentStatus: 'limit',
+    });
+    expect(
+      await read('note-detail', { noteId, maxComments: 0 }, url, {
+        note: { noteDetailMap: { [noteId]: { note: { ...note, desc: 'Short', imageList: [] } } } },
+      }),
+    ).toMatchObject({ content: 'Short', contentTruncated: false, imageCount: 0, images: [] });
+    expect(
+      await read('media-discovery', { noteId, maxItems: 2 }, url, {
+        note: { noteDetailMap: { [noteId]: entry } },
+      }),
+    ).toMatchObject({ availableCount: 21, returnedCount: 2, recommendedTools: ['gallery-dl'] });
+    expect(
+      await read('media-discovery', { noteId }, url, {
+        note: { noteDetailMap: { [noteId]: { note: { ...note, imageList: [] } } } },
+      }),
+    ).toMatchObject({ success: false, status: 'media_unavailable' });
+  });
+  it('keeps a video poster separate from the playable stream and reports measured metadata', async () => {
+    const video = { ...note, type: 'video', video: { media: { stream } } };
+    const out = await read('media-discovery', { noteId }, url, {
+      note: { noteDetailMap: { [noteId]: { note: video } } },
+    });
+    expect(out).toMatchObject({
+      availableCount: 1,
+      returnedCount: 1,
+      type: 'video',
+      media: [
+        {
+          kind: 'video',
+          posterUrl: 'https://img.xhscdn.com/cover.jpg',
+          width: 1080,
+          height: 1920,
+          durationMs: 33333,
+          sizeBytes: 10500,
+        },
+      ],
+    });
+    expect(JSON.stringify(out)).not.toContain('PRIVATE');
+  });
+  it('keeps linkless Dots cards distinct even when the cover and author match an illustration', async () => {
+    const definition = loadRecipe('xiaohongshu-dots-search');
+    const image = 'https://img.xhscdn.com/coffee';
+    const source = (title: string, link = '') => ({
+      querySelector(selector: string) {
+        if (selector.includes('__title')) return { textContent: title };
+        if (selector.includes('__author'))
+          return { pathname: '/user/profile/' + authorId, innerText: 'Author' };
+        return null;
+      },
+      querySelectorAll: (selector: string) =>
+        selector.includes('__cover') ? [{ src: image }] : link ? [{ href: link }] : [],
+    });
+    const cards = [
+      source('No link'),
+      source('No link'),
+      source('Confirmed'),
+      source('Confirmed', home + '/discovery/item/' + noteId + '/?xsec_token=PRIVATE'),
+    ];
+    const message = { querySelector: () => ({ click() {} }), querySelectorAll: () => [] };
+    const output = await executeRecipeCode(
+      definition.steps[0].args.code,
+      { query: 'coffee', maxSources: 3 },
+      home + '/ai_chat_tab?searchKeyWord=coffee',
+      {
+        querySelector: (selector: string) => (selector.includes('xhs-sq-source') ? cards[0] : null),
+        querySelectorAll: (selector: string) =>
+          selector.includes('xhs-sq-source') ? cards : selector === '.ai-message' ? [message] : [],
+      },
+      {
+        conversation: {
+          activeConversation: {
+            rounds: [
+              {
+                userMessage: { text: 'coffee' },
+                aiMessage: {
+                  text: `Answer::dqa:quote:{"params":{"entity_id":"${noteId},${noteId}"}}`,
+                  isFinished: true,
+                  agentElements: [
+                    {
+                      content: {
+                        imageList: [{ userId: authorId, noteId: 'c'.repeat(24), url: image }],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      requestedCount: 3,
+      returnedCount: 2,
+      citationCoverage: 'mixed',
+      answer: 'Answer [1]',
+      citations: [
+        {
+          index: 1,
+          title: 'Confirmed',
+          id: noteId,
+          authorId,
+          author: 'Author',
+          url: home + '/explore/' + noteId,
+        },
+      ],
+      sourceCards: [{ title: 'No link', authorId }],
+      illustrations: [{ relation: 'illustration', id: 'c'.repeat(24) }],
+    });
+    expect(JSON.stringify(output)).not.toContain('PRIVATE');
+  });
+  it('collects already-visible scoped Dots source cards when no progress toggle exists', async () => {
+    const definition = loadRecipe('xiaohongshu-dots-search');
+    const card = (title: string, link = '') => ({
+      querySelector(selector: string) {
+        if (selector.includes('__title')) return { textContent: title };
+        if (selector.includes('__author'))
+          return { pathname: '/user/profile/' + authorId, innerText: 'Author' };
+        return null;
+      },
+      querySelectorAll: (selector: string) =>
+        selector.includes('a[href]') && link ? [{ href: link }] : [],
+    });
+    const scopedCards = [card('Inline Card', home + '/explore/' + noteId)];
+    const staleDrawerCards = [card('Stale Drawer Card', home + '/explore/' + 'e'.repeat(24))];
+    const message = {
+      querySelector: () => null,
+      querySelectorAll: (selector: string) =>
+        selector.includes('xhs-sq-source') ? scopedCards : [],
+    };
+    const output = await executeRecipeCode(
+      definition.steps[0].args.code,
+      { query: 'coffee', maxSources: 2 },
+      home + '/ai_chat_tab?searchKeyWord=coffee',
+      {
+        querySelector: (selector: string) =>
+          selector.includes('xhs-sq-source') ? staleDrawerCards[0] : null,
+        querySelectorAll: (selector: string) =>
+          selector.includes('xhs-sq-source')
+            ? staleDrawerCards
+            : selector === '.ai-message'
+              ? [message]
+              : [],
+      },
+      {
+        conversation: {
+          activeConversation: {
+            rounds: [
+              {
+                userMessage: { text: 'coffee' },
+                aiMessage: { text: 'Inline answer', isFinished: true },
+              },
+            ],
+          },
+        },
+      },
+    );
+    expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
+    expect(output).toMatchObject({
+      citationCoverage: 'linked',
+      citations: [{ title: 'Inline Card', id: noteId, authorId }],
+      returnedCount: 1,
+    });
+    expect(JSON.stringify(output)).not.toContain('Stale Drawer Card');
+  });
+  it('keeps the source limit while enriching duplicated Dots links and rejecting unrelated URLs', async () => {
+    const rounds = [
+      {
+        userMessage: { text: 'coffee' },
+        aiMessage: {
+          text: 'Answer',
+          isFinished: true,
+          dataFragments: [
+            {
+              referenceNoteList: [
+                { link: home + '/user/profile/' + authorId },
+                { link: 'https://img.xhscdn.com/coffee' },
+                { noteId, link: home + '/explore/' + 'c'.repeat(24) },
+                { link: home + '/explore/' + noteId + '/' },
+                {
+                  noteId,
+                  displayTitle: 'First note',
+                  userId: authorId,
+                  sourceNickname: 'An author',
+                },
+                { noteId: 'd'.repeat(24) },
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    const out = await read(
+      'dots-search',
+      { query: 'coffee', maxSources: 1 },
+      '/ai_chat_tab?searchKeyWord=coffee',
+      { conversation: { activeConversation: { rounds } } },
+    );
+    expect(out).toMatchObject({
+      requestedCount: 1,
+      returnedCount: 1,
+      citationCoverage: 'linked',
+      citations: [{ title: 'First note', id: noteId, authorId, author: 'An author' }],
+    });
+  });
+  it('does not reuse an older answer or count illustrations as citations', async () => {
+    const input = { query: 'coffee', maxWaitMs: 1000, maxSources: 1 };
+    const path = '/ai_chat_tab?searchKeyWord=coffee&conversationId=PRIVATE';
+    const active = {
+      userMessage: { text: 'coffee' },
+      aiMessage: {
+        text: '<p>Fresh answer</p>',
+        isFinished: true,
+        agentElements: [
+          {
+            content: {
+              imageList: [{ noteId, userId: authorId, url: 'https://img.xhscdn.com/image' }],
+            },
+          },
+        ],
+      },
+    };
+    const reader = (rounds: unknown[]) =>
+      read('dots-search', input, path, { conversation: { activeConversation: { rounds } } });
+    const out = await reader([active]);
+    expect(out).toMatchObject({
+      answer: 'Fresh answer',
+      finished: true,
+      citations: [],
+      illustrations: [{ id: noteId, relation: 'illustration' }],
+      citationCoverage: 'none',
+      returnedCount: 0,
+    });
+    expect(JSON.stringify(out)).not.toContain('PRIVATE');
+    expect(await reader([active, { userMessage: { text: 'other' } }])).toMatchObject({
+      success: false,
+      status: 'wrong_search',
+    });
+    active.aiMessage.isFinished = false;
+    expect(await reader([active])).toMatchObject({
+      finished: false,
+      coverage: 'partial_due_to_loading',
+    });
   });
 });
 
@@ -867,7 +1370,6 @@ describe('FX-14 Xiaohongshu official capability fixtures (2+ per capability)', (
       coverage: 'authenticated_page',
       query: 'coffee',
       finished: true,
-      conversationId: convId,
       answer: '推荐 92 度水温 [1][2]。',
       citations: [
         {
@@ -890,6 +1392,7 @@ describe('FX-14 Xiaohongshu official capability fixtures (2+ per capability)', (
         api: 'https://edith.xiaohongshu.com/api/sns/agentspark/web/conversation/detail?biz=xhs_dots_pc',
       },
     });
+    expect(JSON.stringify(apiResult)).not.toContain(convId);
     expect(JSON.stringify(apiResult)).not.toContain('SECRET_XSEC');
     expect(JSON.stringify(apiResult)).not.toContain('SECRET_TOK');
     expect(JSON.stringify(apiResult)).not.toContain('session_id');

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
+import type { CapabilityStableSource } from 'chrome-mcp-shared';
 import { useOptionsCenterContext } from '../composables/useOptionsCenter';
 
 const {
@@ -21,6 +22,14 @@ const {
 } = useOptionsCenterContext();
 
 const dragDepth = ref(0);
+
+function sourceLabelFor(source: CapabilityStableSource): string {
+  if (source === 'official') return t('sourceLabelOfficial');
+  if (source === 'learned') return t('sourceLabelLearned');
+  if (source === 'reviewed-third-party') return t('sourceLabelReviewedThirdParty');
+  if (source === 'imported-third-party') return t('sourceLabelImportedThirdParty');
+  return t('sourceLabelCustom');
+}
 
 function onDragEnter() {
   dragDepth.value += 1;
@@ -49,7 +58,7 @@ function onDrop(event: DragEvent) {
         <div>
           <h2>{{ t('backupExportTitle') }}</h2>
         </div>
-        <span class="visual-chip accented">JSON · v1</span>
+        <span class="visual-chip accented">{{ t('backupFormatVersion', { version: 2 }) }}</span>
       </div>
       <div class="snapshot-manifest" aria-hidden="true">
         <div class="manifest-item"
@@ -131,7 +140,10 @@ function onDrop(event: DragEvent) {
             <div class="kv-grid preview-grid">
               <div
                 ><span>{{ t('backupFormat') }}</span
-                ><strong>{{ backupPreview.appVersion }}</strong></div
+                ><strong
+                  >{{ t('backupFormatVersion', { version: backupPreview.schemaVersion ?? 1 }) }} ·
+                  {{ backupPreview.appVersion }}</strong
+                ></div
               >
               <div
                 ><span>{{ t('exportedAt') }}</span
@@ -140,6 +152,10 @@ function onDrop(event: DragEvent) {
               <div
                 ><span>{{ t('settingsCount') }}</span
                 ><strong>{{ backupPreview.settingsCount }}</strong></div
+              >
+              <div
+                ><span>{{ t('backupUserChoicesCount') }}</span
+                ><strong>{{ backupPreview.userChoicesCount ?? 0 }}</strong></div
               >
               <div
                 ><span>{{ t('customSkills') }}</span
@@ -154,10 +170,47 @@ function onDrop(event: DragEvent) {
                 ><strong>{{ backupPreview.hasSitePolicy ? t('on') : t('off') }}</strong></div
               >
             </div>
+            <div v-if="backupPreview.conflicts?.length" class="backup-conflicts" role="note">
+              <strong>{{
+                t('backupConflictsTitle', { count: backupPreview.conflicts.length })
+              }}</strong>
+              <p class="muted-copy">{{ t('backupConflictsHint') }}</p>
+              <ul class="warning-list">
+                <li
+                  v-for="conflict in backupPreview.conflicts"
+                  :key="`${conflict.source}:${conflict.capabilityId}:${conflict.backupAction}`"
+                >
+                  {{ sourceLabelFor(conflict.source) }} · {{ conflict.capabilityId }} —
+                  {{
+                    conflict.localChoice === 'disabled'
+                      ? t('backupConflictLocalDisabled')
+                      : t('backupConflictLocalUninstalled')
+                  }}
+                </li>
+              </ul>
+            </div>
           </div>
         </div>
       </Transition>
       <p v-if="backupNotice" class="muted-copy" role="status">{{ backupNotice }}</p>
+      <div v-if="backupResult?.skippedConflicts?.length" class="backup-conflicts" role="status">
+        <strong>{{
+          t('backupSkippedSummary', { count: backupResult.skippedConflicts.length })
+        }}</strong>
+        <ul class="warning-list">
+          <li
+            v-for="conflict in backupResult.skippedConflicts"
+            :key="`skipped:${conflict.source}:${conflict.capabilityId}:${conflict.backupAction}`"
+          >
+            {{ sourceLabelFor(conflict.source) }} · {{ conflict.capabilityId }} —
+            {{
+              conflict.localChoice === 'disabled'
+                ? t('backupConflictLocalDisabled')
+                : t('backupConflictLocalUninstalled')
+            }}
+          </li>
+        </ul>
+      </div>
       <ul v-if="backupResult?.warnings.length" class="warning-list">
         <li v-for="warning in backupResult.warnings" :key="warning">{{ warning }}</li>
       </ul>

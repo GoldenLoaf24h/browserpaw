@@ -31,6 +31,7 @@ export interface WebContentExtraction {
   format: WebfetchFormat;
   tier: WebfetchTier;
   rawBytes: number;
+  extractedBytes: number;
   outputBytes: number;
   outputChars: number;
   truncated: boolean;
@@ -76,11 +77,20 @@ function normalizeText(text: string): string {
 }
 
 function normalizeMarkdown(text: string): string {
-  return text
-    .replace(/\r\n?/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const output: string[] = [];
+  let fence = '';
+  for (const line of lines) {
+    if (fence) {
+      output.push(line);
+      if (line.trim() === fence) fence = '';
+      continue;
+    }
+    const trimmed = line.trimEnd();
+    fence = trimmed.match(/^(`{3,})/)?.[1] ?? '';
+    if (trimmed || output.at(-1)) output.push(trimmed);
+  }
+  return output.join('\n').trim();
 }
 
 function roughBodyTextLength(html: string): number {
@@ -159,6 +169,57 @@ function markdownConverter(): TurndownService {
     bulletListMarker: '-',
   });
   converter.remove(['script', 'style', 'noscript']);
+  converter.addRule('preformatted', {
+    filter: 'pre',
+    replacement: (_, node) => {
+      const code = (node.textContent ?? '').replace(/\n$/, '');
+      const language =
+        (node.querySelector('code') ?? node).className?.match(
+          /(?:^|\s)language-([\w+#.-]+)/,
+        )?.[1] ?? '';
+      let length = 3;
+      for (const match of code.matchAll(/`{3,}/g)) length = Math.max(length, match[0].length + 1);
+      const fence = '`'.repeat(length);
+      return '\n\n' + fence + language + '\n' + code + '\n' + fence + '\n\n';
+    },
+  });
+  const cells = new WeakMap<Element, string>();
+  converter.addRule('tableCell', {
+    filter: ['th', 'td', 'caption'],
+    replacement: (content, node) => {
+      cells.set(
+        node,
+        content
+          .trim()
+          .replace(/\s*\n+\s*/g, '<br>')
+          .replace(/(?<!\\)\|/g, '\\|'),
+      );
+      return ' ' + content.trim() + ' ';
+    },
+  });
+  converter.addRule('dataTable', {
+    filter: 'table',
+    replacement: (content, node) => {
+      const rows = Array.from(node.querySelectorAll('tr'));
+      const width = rows[0]?.children.length ?? 0;
+      if (
+        !width ||
+        node.querySelector('table, [rowspan], [colspan]') ||
+        rows.some((row) => row.children.length !== width)
+      ) {
+        return '\n\n' + content.trim() + '\n\n';
+      }
+      const lines = rows.map(
+        (row) =>
+          '| ' + Array.from(row.children, (cell) => cells.get(cell) ?? '').join(' | ') + ' |',
+      );
+      if (!rows[0].querySelector('th')) lines.unshift('|' + '  |'.repeat(width));
+      lines.splice(1, 0, '|' + ' --- |'.repeat(width));
+      const caption = node.querySelector('caption');
+      if (caption && cells.has(caption)) lines.unshift(cells.get(caption)!, '');
+      return '\n\n' + lines.join('\n') + '\n\n';
+    },
+  });
   return converter;
 }
 
@@ -201,13 +262,15 @@ function finalize(
     truncated = defaultResult.truncated;
   }
 
+  const outputBytes = utf8ByteLength(output);
   return {
     ...metadata,
     content: output,
     format: input.format ?? 'markdown',
     tier,
     rawBytes,
-    outputBytes: utf8ByteLength(output),
+    extractedBytes: truncated ? utf8ByteLength(content) : outputBytes,
+    outputBytes,
     outputChars: countUnicodeChars(output),
     truncated,
     textLength,

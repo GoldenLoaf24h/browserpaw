@@ -47,7 +47,8 @@ function normalizeTerms(value: string): string {
     .normalize('NFKC')
     .toLowerCase()
     .replace(/([a-z])[-_\s‐‑–]+(?=\d)/g, '$1')
-    .replace(/(\d)[-_‐‑–](?=\d)/g, '$1.');
+    .replace(/(\d)[-_‐‑–](?=\d)/g, '$1.')
+    .replace(/(\d)[-_‐‑–]+(?=[a-z])/g, '$1 ');
 }
 
 export function tokenizeSearchQuery(query: string): string[] {
@@ -109,6 +110,52 @@ function containsTerm(text: string, term: string): boolean {
   return new RegExp(`(?:^|[^a-z0-9])${escaped}(?![0-9]|\\.[0-9])`).test(text);
 }
 
+type SearchDocument = Pick<MergedSearchCandidate, 'title' | 'canonicalUrl' | 'snippet'>;
+const VERSION_PATTERN = /\d+(?:\.\d+)+/g;
+const DOCUMENT_TERMS =
+  /^(?:documentation|docs|handbook|guide|tutorial|reference|manual|中文|文档|手册|中文手册|指南|教程|语言|官方|英文)$/;
+
+export function searchFocus(query: string) {
+  const terms = tokenizeSearchQuery(query);
+  const versions = new Set(terms.flatMap((term) => term.match(VERSION_PATTERN) ?? []));
+  const objects = terms.filter((term) => !DOCUMENT_TERMS.test(term));
+  const last = objects.at(-1);
+  const needsChapter = Boolean(
+    last && objects.length > 1 && terms.some((term) => DOCUMENT_TERMS.test(term)),
+  );
+  function assess(candidate: SearchDocument) {
+    const url = new URL(candidate.canonicalUrl);
+    const path = normalizeTerms(url.pathname + ' ' + url.hash);
+    const title = normalizeTerms(candidate.title);
+    const excerpt = normalizeTerms(candidate.snippet);
+    const identity = title + ' ' + path;
+    const identityVersions = identity.match(VERSION_PATTERN) ?? [];
+    const versionMatch =
+      versions.size > 0 && identityVersions.some((version) => versions.has(version));
+    const mentioned =
+      versionMatch ||
+      (excerpt.match(VERSION_PATTERN) ?? []).some((version) => versions.has(version));
+    const conflicting = versions.size > 0 && identityVersions.length > 0 && !versionMatch;
+    const related =
+      versionMatch ||
+      mentioned ||
+      objects.some((term) => containsTerm(identity + ' ' + excerpt, term));
+    const chapter =
+      needsChapter && last !== undefined && containsTerm(identity, last) && path.trim() !== '/';
+    return {
+      related,
+      versionMatch,
+      conflicting,
+      chapter,
+      strong: versions.size ? versionMatch : needsChapter ? chapter : related,
+    };
+  }
+  function satisfied(items: readonly SearchDocument[]) {
+    return !(versions.size || needsChapter) || items.some((item) => assess(item).strong);
+  }
+  return { assess, satisfied, needsChapter, versioned: versions.size > 0 };
+}
+
 function computeRelevanceScore(
   candidate: MergedSearchCandidate,
   tokens: readonly string[],
@@ -155,20 +202,25 @@ export function fuseAndRankCandidates(
   options: RankFusionOptions,
 ): SearchCoreResultItem[] {
   const tokens = tokenizeSearchQuery(options.query);
-  const versions = tokens.filter((token) => /\d+\.\d+/.test(token));
+  const focus = searchFocus(options.query);
   const scored = candidates.map((candidate) => {
     let rrf = 0;
+    let bestSource = 0;
     for (const source of candidate.sources) {
       const rank = Math.max(1, source.rankInSource ?? 10);
       const weight = options.providerWeight(source.id);
       const health = options.providerHealthFactor(source.id);
-      rrf += (weight * health) / (RRF_K + rank);
+      const contribution = (weight * health) / (RRF_K + rank);
+      rrf += contribution;
+      bestSource = Math.max(bestSource, contribution);
     }
     const relevanceScore = computeRelevanceScore(candidate, tokens);
     const title = normalizeTerms(candidate.title);
-    const versionMatch = versions.some((term) => containsTerm(title, term));
+    const { versionMatch, conflicting, chapter } = focus.assess(candidate);
     const precisionBonus =
-      (tokens.length > 1 && relevanceScore === 1 ? 0.025 : 0) + (versionMatch ? 0.045 : 0);
+      (tokens.length > 1 && relevanceScore === 1 ? 0.025 : 0) +
+      (versionMatch ? 0.105 : conflicting ? -0.04 : 0) +
+      (chapter ? 0.055 : 0);
     const url = new URL(candidate.canonicalUrl);
     const path = normalizeTerms(url.pathname).replace(/[-_/]+/g, ' ');
     const pathMatch = tokens.length > 1 && tokens.every((token) => containsTerm(path, token));
@@ -178,7 +230,7 @@ export function fuseAndRankCandidates(
       pathTerms.length === tokens.length &&
       pathTerms.every((part) => tokens.includes(part));
     const locale = LOCALE_PREFIX.exec(url.pathname)?.[1].toLowerCase();
-    const variantKey = url.host + url.pathname.replace(LOCALE_PREFIX, '/') + url.search;
+    const variantKey = url.host + url.pathname.replace(LOCALE_PREFIX, '/') + url.search + url.hash;
     const preferred = options.lang?.toLowerCase();
     const localeWeight = !locale
       ? 1
@@ -195,13 +247,15 @@ export function fuseAndRankCandidates(
       title.split(/\s+[-|–—·]\s+/).some((part) => part.replace(/\s/g, '') === publisher);
     const primarySourceBonus = relevanceScore === 1 && pathMatch ? (brandedTitle ? 0.06 : 0.01) : 0;
     const freshnessScore = computeFreshnessScore(candidate.publishedAt, options.nowMs);
-    const multiSourceBonus = Math.max(0, candidate.sources.length - 1) * MULTI_SOURCE_BONUS;
+    const multiSourceBonus =
+      Math.min(2, Math.max(0, candidate.sources.length - 1)) * MULTI_SOURCE_BONUS;
     const qualityBonus =
       (candidate.snippet ? SNIPPET_BONUS : 0) +
       (candidate.canonicalUrl.startsWith('https:') ? HTTPS_BONUS : 0);
     const totalScore = Number(
       (
-        rrf +
+        bestSource +
+        Math.min(0.016, (rrf - bestSource) * 0.25) +
         (exactPath ? 0.06 : 0) +
         precisionBonus +
         primarySourceBonus +

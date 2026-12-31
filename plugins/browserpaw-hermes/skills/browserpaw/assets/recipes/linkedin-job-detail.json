@@ -1,0 +1,236 @@
+{
+  "id": "linkedin-job-detail",
+  "name": "LinkedIn job detail reader",
+  "description": "Read a public LinkedIn job posting detail page including company, location, employment criteria, description, and open/closed status.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.linkedin.com/jobs/view/3900000000/"
+    ]
+  },
+  "domains": [
+    "www.linkedin.com",
+    "linkedin.com"
+  ],
+  "keywords": [
+    "linkedin",
+    "job",
+    "detail",
+    "position",
+    "领英",
+    "岗位详情"
+  ],
+  "startUrl": "https://www.linkedin.com/jobs/view/{{jobId}}/",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "jobId": {
+        "type": "string",
+        "pattern": "^[0-9]{4,20}$"
+      }
+    },
+    "required": [
+      "jobId"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": {
+        "const": true
+      },
+      "status": {
+        "const": "ok"
+      },
+      "job": {
+        "type": "object",
+        "properties": {
+          "jobId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "company": {
+            "type": "string"
+          },
+          "companyUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "type": "string"
+          },
+          "postedText": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "applicantCount": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "employmentStatus": {
+            "enum": [
+              "open",
+              "closed",
+              "unknown"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "criteria": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https://www\\.linkedin\\.com/jobs/view/"
+          }
+        },
+        "required": [
+          "jobId",
+          "title",
+          "company",
+          "companyUrl",
+          "location",
+          "postedText",
+          "applicantCount",
+          "employmentStatus",
+          "description",
+          "criteria",
+          "url"
+        ],
+        "additionalProperties": false
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "success",
+      "status",
+      "job",
+      "sources"
+    ],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const jobId = String(input.jobId || '').trim();\nconst pageUrl = 'https://www.linkedin.com/jobs/view/' + encodeURIComponent(jobId) + '/';\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nif (host !== 'linkedin.com' && !host.endsWith('.linkedin.com')) {\n  return { success: false, status: 'page_not_ready', jobId, message: 'LinkedIn page origin is not ready', source: pageUrl };\n}\nconst currentHref = pageUrl;\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst clean = v => String(v || '').replace(/\\s+/g, ' ').trim();\nconst doc = typeof document !== 'undefined' ? document : null;\nif (!doc || typeof doc.querySelector !== 'function') {\n  return { success: false, status: 'invalid_page', jobId, source: currentHref };\n}\nconst bodyText = doc.body ? clean(doc.body.innerText || doc.body.textContent) : '';\nif (/^\\/(?:authwall|login|checkpoint|uas\\/login)/i.test(pathname)) {\n  return { success: false, status: 'requires_auth', jobId, requiresLogin: true, message: 'LinkedIn requires login to view this job.', source: currentHref };\n}\nconst pageId = pathname.match(/^\\/jobs\\/view\\/(?:[^/]*-)?(\\d+)\\/?$/)?.[1];\nconst canonicalHref = doc.querySelector('link[rel=\"canonical\"]')?.href || '';\nconst canonicalId = canonicalHref.match(/\\/jobs\\/view\\/(?:[^/]*-)?(\\d+)(?:[/?#]|$)/)?.[1];\nconst responseStatus = typeof performance !== 'undefined' ? performance.getEntriesByType?.('navigation')?.[0]?.responseStatus : undefined;\nif (responseStatus === 429) return { success: false, status: 'rate_limited', jobId, source: currentHref };\nif ([401, 403, 999].includes(responseStatus)) return { success: false, status: 'access_denied', jobId, source: currentHref };\nif (responseStatus === 404 || responseStatus === 410 || pageId !== jobId || (canonicalId && canonicalId !== jobId) || /this job posting is no longer available|job not found|page not found|找不到此职位|职位不存在/i.test(bodyText.slice(0,400))) {\n  return { success: false, status: 'not_found', jobId, source: currentHref };\n}\nconst textOf = sel => {\n  const el = doc.querySelector(sel);\n  return el ? clean(el.innerText || el.textContent) : '';\n};\nconst title = textOf('h1.top-card-layout__title, h1.topcard__title, .job-details-jobs-unified-top-card__job-title h1');\nif (!title) {\n  if (doc.body && (!bodyText || doc.querySelector('[role=\"progressbar\"], [aria-busy=\"true\"]'))) return { success: false, status: 'loading_timeout', jobId, source: currentHref };\n  return { success: false, status: 'schema_changed', jobId, message: 'Could not read LinkedIn job title.', source: currentHref };\n}\nconst companyEl = ['.topcard__org-name-link', '.job-details-jobs-unified-top-card__company-name', '.sub-nav-cta__optional-url[href*=\"/company/\"]', '.topcard__flavor:not(.topcard__flavor--bullet):not(.topcard__flavor--metadata)']\n  .map(selector => doc.querySelector(selector)).find(el => clean(el?.innerText || el?.textContent));\nconst company = clean(companyEl && (companyEl.innerText || companyEl.textContent));\nlet companyUrl = null;\nif (companyEl && companyEl.getAttribute) {\n  try {\n    const cu = new URL(String(companyEl.getAttribute('href') || ''), 'https://www.linkedin.com');\n    if (cu.protocol === 'https:' && /(^|\\.)linkedin\\.com$/.test(cu.hostname) && cu.pathname.startsWith('/company/')) companyUrl = cu.origin + cu.pathname;\n  } catch {}\n}\nconst locationText = textOf('.topcard__flavor--bullet, .top-card-layout__second-subline .topcard__flavor:nth-child(2)');\nconst postedText = textOf('.posted-time-ago__text, .topcard__flavor--metadata');\nconst applicantCount = textOf('.num-applicants__caption');\nconst descriptionEl = doc.querySelector('.show-more-less-html__markup, .description__text');\nconst description = clean(descriptionEl && (descriptionEl.innerText || descriptionEl.textContent)).slice(0, 6000);\nconst closedNode = doc.querySelector('.closed-job, .topcard__flavor--closed, .job-details-jobs-unified-top-card__closed-badge');\nconst closedText = /no longer accepting applications|this job has expired|不再接受申请|已停止接受应聘|已失效/i.test(bodyText.slice(0,1200));\nconst applyButton = doc.querySelector('.apply-button:not([disabled]), .jobs-apply-button:not([disabled]), [data-tracking-control-name*=\"apply-link\"]');\nconst employmentStatus = closedNode || closedText ? 'closed' : applyButton ? 'open' : 'unknown';\nconst criteria = {};\nif (typeof doc.querySelectorAll === 'function') {\n  for (const item of Array.from(doc.querySelectorAll('.description__job-criteria-item')).slice(0, 10)) {\n    const k = clean(item.querySelector('h3')?.textContent).toLowerCase();\n    const v = clean(item.querySelector('span')?.textContent);\n    if (k && v) criteria[k] = v;\n  }\n}\nreturn {\n  success: true,\n  status: 'ok',\n  job: {\n    jobId,\n    title,\n    company,\n    companyUrl,\n    location: locationText,\n    postedText: postedText || null,\n    applicantCount: applicantCount || null,\n    employmentStatus,\n    description,\n    criteria,\n    url: pageUrl\n  },\n  sources: { page: pageUrl }\n};"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "main, [role=\"main\"], body",
+      "activeViewportOnly": false,
+      "limit": 80,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "jobId": "3900000000"
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "job": {
+            "type": "object",
+            "required": [
+              "url"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "job",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "LinkedIn|job|Job|Apply|closed"
+      }
+    },
+    {
+      "inputs": {
+        "jobId": "4000000000"
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "job": {
+            "type": "object",
+            "required": [
+              "url"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "job",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "LinkedIn|job|Job|Apply|closed"
+      }
+    }
+  ]
+}

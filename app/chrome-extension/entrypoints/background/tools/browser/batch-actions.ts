@@ -757,8 +757,7 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
 
                 const batchActNote = formatAgentCursorAction(item.type, loc);
                 await animateAgentCursor(tabId, targetX, targetY, {
-                  waitForArrival: true,
-                  timeoutMs: 350,
+                  waitForArrival: false,
                   actionNote: batchActNote,
                 });
                 let usedNativeCDP = false;
@@ -1303,8 +1302,8 @@ export class BatchActionsTool extends BaseBrowserToolExecutor {
                     mutableItem.actionNote ||
                     (scrollDir === 'up' ? 'Scrolling back up' : 'Scrolling down timeline');
                   await animateAgentCursor(tabId, scrollX, scrollY, {
-                    waitForArrival: true,
-                    timeoutMs: 350,
+                    waitForArrival: false,
+                    wheel: true,
                     actionNote: scrollNote,
                   });
                   await cdpSessionManager.withSession(tabId, 'batch-actions-scroll', async () => {

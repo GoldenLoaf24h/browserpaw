@@ -104,6 +104,8 @@ interface TelemetrySummaryState {
   successfulCommands: number;
   totalTasks: number;
   estimatedSecondsSaved: number;
+  reducedTextBytes: number;
+  usageDays: number;
 }
 
 function browserPawHome(): string {
@@ -178,6 +180,8 @@ function emptySummary(): TelemetrySummaryState {
     successfulCommands: 0,
     totalTasks: 0,
     estimatedSecondsSaved: 0,
+    reducedTextBytes: 0,
+    usageDays: 0,
   };
 }
 
@@ -248,6 +252,11 @@ function readSummary(homeDir = browserPawHome()): TelemetrySummaryState {
     summary.successfulCommands = nonNegativeInteger(raw.successfulCommands);
     summary.totalTasks = nonNegativeInteger(raw.totalTasks);
     summary.estimatedSecondsSaved = nonNegativeInteger(raw.estimatedSecondsSaved);
+    summary.reducedTextBytes = nonNegativeInteger(raw.reducedTextBytes);
+    summary.usageDays = Math.max(
+      nonNegativeInteger(raw.usageDays),
+      Object.values(summary.daily).filter((day) => day.commands > 0 || day.tasks > 0).length,
+    );
     return summary;
   } catch {
     return emptySummary();
@@ -339,6 +348,7 @@ function recordTelemetry(event: Record<string, unknown>): void {
     secondsSaved: 0,
   });
 
+  const firstActivityToday = bucket.commands === 0 && bucket.tasks === 0;
   let saved = 0;
   if (isTaskAction) {
     const category = 'tasks';
@@ -361,6 +371,9 @@ function recordTelemetry(event: Record<string, unknown>): void {
     if (ok) {
       summary.successfulCommands += 1;
       bucket.successes += 1;
+      if (command === 'webfetch' || command === 'observe') {
+        summary.reducedTextBytes += nonNegativeInteger(event.reducedTextBytes);
+      }
     }
     saved = command === 'recipe run' ? SECONDS_SAVED.recipe : SECONDS_SAVED.command;
     const workflowId = typeof event.workflowId === 'string' ? event.workflowId : '';
@@ -373,6 +386,7 @@ function recordTelemetry(event: Record<string, unknown>): void {
     if (workflowId || workflowName) bumpWorkflow(summary, workflowId, workflowName);
   }
 
+  if (firstActivityToday) summary.usageDays += 1;
   const domain = normalizeDomain(event.domain);
   if (domain) bumpDomain(summary, domain);
   bucket.secondsSaved += saved;
@@ -504,6 +518,8 @@ export function computeInsights(homeDir: string, activePluginsCount: number): In
   return {
     firstSeenAt: summary.firstSeenAt,
     companionDays: companionDays(summary),
+    usageDays: summary.usageDays,
+    estimatedTokensSaved: Math.floor(summary.reducedTextBytes / 4),
     totalCommands: summary.totalCommands,
     successfulCommands: summary.successfulCommands,
     totalTasks: summary.totalTasks,

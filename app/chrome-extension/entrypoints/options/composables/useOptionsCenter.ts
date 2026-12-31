@@ -9,15 +9,25 @@ import {
   watch,
   type InjectionKey,
 } from 'vue';
-import { GITHUB_REPO_URL } from 'chrome-mcp-shared';
+import { GITHUB_REPO_URL, NativeMessageType } from 'chrome-mcp-shared';
 import type {
   BackupImportResult,
   BackupPreviewPayload,
   BrowserPawBackupBundle,
   ChromeProfileEntry,
-  CleanOutResultPayload,
+  CrossSiteWorkflowView,
+  DiagnosticNodeStatus,
+  DiagnosticsCacheClearPayload,
+  DiagnosticsCachePreviewPayload,
+  DiagnosticsDoctorPayload,
   DiagnosticsSummaryPayload,
+  DiagnosticsTaskFilesDeletePayload,
+  DiagnosticsTaskFilesPreviewPayload,
+  GatewayPermissionScope,
+  GatewayStatusPayload,
   InsightsPayload,
+  LearningStatus,
+  MarketplaceCapabilitySummary,
   MarketplaceCategory,
   MarketplaceImportPreviewPayload,
   MarketplaceMutationPayload,
@@ -25,32 +35,48 @@ import type {
   MarketplaceSourceLabel,
   MarketplaceStatePayload,
   NativePreferences,
+  OverviewCanvasSlotView,
+  OverviewCanvasSnapshot,
+  RebuildableCacheCategoryId,
   SearchCoreApiProvider,
   SearchCoreConfigView,
   SearchCoreProviderName,
-  SearchCoreResponse,
+  SearchProviderConfigView,
   XiaohongshuQrHandoffUserSurface,
 } from 'chrome-mcp-shared';
-import { normalizeAgentSitePolicy } from '@/common/agent-policy';
+import { assertAgentSiteUrl, normalizeAgentSitePolicy } from '@/common/agent-policy';
 import { useConnectionStatus } from '@/common/connection-status';
 import { callManagement } from '@/common/management-client';
-import { formatDuration } from '@/common/i18n';
 import type { SelectSwatch } from '../components/select-types';
 import { useOptionsI18n } from '../i18n';
 import { groupPlugins, pluginSite, pluginSourceLabel } from '../plugin-sites';
+import {
+  invalidateSiteIconCache,
+  setSiteIconProfileScope,
+  siteIconMemoryCount,
+} from '../site-icon-resolver';
+import { clearSiteColorCache, setSiteColorProfileScope } from '../site-color';
 
 export type TabId = 'overview' | 'control' | 'learning' | 'marketplace' | 'backup' | 'diagnostics';
 export type MarketplaceView = 'discover' | 'installed';
 export type MarketplaceSourceFilter = 'all' | 'official' | 'learned' | 'custom' | 'third-party';
-export type CombinedSearchIntent = 'auto' | 'research' | 'site' | 'url';
 
-export interface LocalManagementStatusView {
-  listenHost: string;
-  port: number | null;
-  manageUrl: string | null;
-  remoteTransportEnabled: false;
-  remoteTransportInterface: string;
-  tokenRequired: boolean;
+export interface DerivedDiagnosticNode {
+  id: 'extension' | 'nativeHost' | 'cli';
+  status: DiagnosticNodeStatus;
+  evidenceSource: 'measured' | 'fallback' | 'unchecked';
+  detail?: string;
+}
+
+export interface DiagnosticsPrimaryIssue {
+  kind:
+    'settings_invalid' | 'offline' | 'build_mismatch' | 'doctor_failed' | 'healthy' | 'checking';
+  severity: 'ok' | 'degraded' | 'failed' | 'checking';
+  locationNode: 'extension' | 'nativeHost' | 'cli' | null;
+  title: string;
+  impact: string;
+  nextStep: string;
+  needsRepair: boolean;
 }
 
 export interface SelectedChromeProfileView {
@@ -59,42 +85,29 @@ export interface SelectedChromeProfileView {
   updatedAt: string;
 }
 
-export interface CombinedSearchOutput {
-  ok?: boolean;
-  selectedPath?: 'native_http' | 'search_core' | 'site_plugin' | 'browser_escalation';
-  durationMs?: number;
-  partial?: boolean;
-  cached?: boolean;
-  staleAgeMs?: number;
-  pages?: Array<{
-    title?: string;
-    finalUrl: string;
-    content: string;
-    depth: number;
-    chars: number;
-    truncated: boolean;
-  }>;
-  failures?: Array<{ code: string }>;
-  stopReason?: string;
-  attemptedSources?: SearchCoreResponse['attemptedSources'];
-  pluginResult?: { pluginId: string; capability: string; domain: string; coverage: string };
-  citations?: SearchCoreResponse['citations'];
-  providersUsed?: string[];
-  pluginCapabilityUsed?: { pluginId: string; capability: string; domain: string; coverage: string };
-  results?: SearchCoreResponse['results'];
-  searchResult?: SearchCoreResponse;
-  url?: string;
-  title?: string;
-  content?: string;
-  coverage?: string;
-  error?: string;
-  recoveryCommand?: string;
-  escalation?: {
-    recommended: true;
-    reason: string;
-    code?: string;
-    suggestedCommand?: string;
-  };
+export interface GatewayGrantInput {
+  name: string;
+  scopes: GatewayPermissionScope[];
+  mcpEnabled: boolean;
+  allowedDomains?: string[];
+  allowedTaskIds?: string[];
+  allowedProfileScopes?: string[];
+  allowedWorkflowIds?: string[];
+}
+
+export interface CreatedGatewayClientToken {
+  clientId: string;
+  clientName: string;
+  token: string;
+}
+
+export function isSearchProviderReady(item: SearchProviderConfigView): boolean {
+  if (!item.enabled || item.circuitState === 'open' || item.verificationStatus === 'failed')
+    return false;
+  if (item.kind === 'keyless') return true;
+  if (item.effectiveKeySource === 'none' || item.effectiveKeySource === 'unknown') return false;
+  if (item.keys.length) return item.keys.some((key) => key.enabled && key.health === 'healthy');
+  return item.envVarStatus === 'present' || item.effectiveKeySource === 'env_var';
 }
 
 type NavGroupId = 'insights' | 'control' | 'ecosystem';
@@ -138,14 +151,6 @@ function createOptionsCenter() {
       items: ['marketplace', 'backup', 'diagnostics'],
     },
   ]);
-  const navIconTone: Record<TabId, string> = {
-    overview: 'accent',
-    control: 'success',
-    learning: 'violet',
-    marketplace: 'indigo',
-    backup: 'warning',
-    diagnostics: 'danger',
-  };
   const appIconUrl = chrome.runtime.getURL('icon/48.png');
   const languageChoices = computed<
     readonly {
@@ -172,18 +177,6 @@ function createOptionsCenter() {
     { value: 'blocklist', label: t('modeBlocklist'), swatch: 'blocklist' },
     { value: 'allowlist', label: t('modeAllowlist'), swatch: 'allowlist' },
   ]);
-  const sectionCopy = computed<Record<TabId, { title: string; subtitle: string }>>(() => ({
-    overview: { title: t('overviewTitle'), subtitle: t('overviewSubtitle') },
-    control: { title: t('controlTitle'), subtitle: t('controlSubtitle') },
-    learning: { title: t('learningTitle'), subtitle: t('learningSubtitle') },
-    marketplace: { title: t('marketplaceTitle'), subtitle: t('marketplaceSubtitle') },
-    backup: { title: t('backupTitle'), subtitle: t('backupSubtitle') },
-    diagnostics: { title: t('diagnosticsTitle'), subtitle: t('diagnosticsSubtitle') },
-  }));
-  const currentSection = computed(() => sectionCopy.value[activeTab.value]);
-  const currentGroup = computed(() =>
-    navGroups.value.find((group) => group.items.includes(activeTab.value)),
-  );
   const connectionLabel = computed(
     () =>
       ({
@@ -200,44 +193,76 @@ function createOptionsCenter() {
 
   const insights = ref<InsightsPayload | null>(null);
   const insightsLoading = ref(true);
+  const overviewCanvas = ref<OverviewCanvasSnapshot | null>(null);
+  const overviewCanvasLoading = ref(false);
+  const canvasUnsupported = ref(false);
+  const workflowUnsupported = ref(false);
+  const overviewPanel = ref<'sources' | 'gateway' | 'work' | null>(null);
+  const inspectedWorkflowId = ref<string | null>(null);
+  const overviewOffline = computed(
+    () =>
+      connectionStatus.value === 'offline' ||
+      connectionStatus.value === 'unavailable' ||
+      overviewCanvas.value?.connected === false,
+  );
+  const highlightedWorkflowId = ref<string | null>(null);
+  const protectedCanvasTaskIds = ref<string[]>([]);
+  let overviewPanelTrigger: HTMLElement | null = null;
+  let overviewSnapshotSeq = 0;
+  let insightsSeq = 0;
+  let insightsRevision: number | undefined;
+  const lastInsightsSync = ref(0);
+  let workflowRevision = 0;
+  const OVERVIEW_INVALIDATION_COALESCE_MS = 80;
+  let pollInFlight = false;
+  let overviewNeedsCatchUp = false;
+  let pendingOverviewRevoked = false;
+  let gatewayRevision = 0;
+  let overviewCanvasTimer: ReturnType<typeof setTimeout> | undefined;
+  const workflows = ref<CrossSiteWorkflowView[]>([]);
+  const pinnedWorkflowId = ref<string | null>(null);
+  const workflowsLoading = ref(false);
+  const workflowBusy = ref('');
+  const gatewayStatus = ref<GatewayStatusPayload | null>(null);
+  const gatewayLoading = ref(false);
+  const gatewayBusy = ref(false);
+  const gatewayError = ref('');
+  const latestGatewayToken = ref<CreatedGatewayClientToken | null>(null);
   const searchCoreConfig = ref<SearchCoreConfigView | null>(null);
   const searchCoreLoading = ref(false);
   const searchCoreError = ref('');
-  const localManagementStatus = ref<LocalManagementStatusView | null>(null);
-  const combinedSearchQuery = ref('');
-  const combinedSearchIntent = ref<CombinedSearchIntent>('auto');
-  const combinedSearchSite = ref('');
-  const researchDomain = ref('');
-  const crawlPages = ref(1);
-  const combinedSearchRunning = ref(false);
-  const combinedSearchCancelled = ref(false);
-  const combinedSearchError = ref('');
-  const combinedSearchResult = ref<CombinedSearchOutput | null>(null);
-  let combinedSearchSeq = 0;
-  let activeSearchId: string | undefined;
-  watch(
-    [combinedSearchQuery, combinedSearchIntent, combinedSearchSite, researchDomain, crawlPages],
-    () => {
-      if (combinedSearchRunning.value) cancelCombinedSearch();
-      combinedSearchCancelled.value = false;
-      combinedSearchError.value = '';
-      combinedSearchResult.value = null;
-    },
-    { flush: 'sync' },
+  const verifyingProvider = ref('');
+  const learningSummary = ref<{ patterns: number; review: number; processing: number } | null>(
+    null,
   );
+  const lastLearningSync = ref(0);
+  const lastMarketSync = ref(0);
   const chromeProfiles = ref<ChromeProfileEntry[]>([]);
   const selectedProfiles = ref<Record<string, SelectedChromeProfileView>>({});
+  const selectedProfileStatuses = ref<
+    Record<string, { ok: boolean; code?: string; message?: string }>
+  >({});
   const profilesLoading = ref(false);
   const profilesSaving = ref(false);
   const profilesError = ref('');
   const xhsHandoff = ref<XiaohongshuQrHandoffUserSurface | null>(null);
   const xhsHandoffLoading = ref(false);
   const marketplace = ref<MarketplaceStatePayload | null>(null);
+  const activePluginCount = computed(() => {
+    if (insights.value && lastInsightsSync.value > lastMarketSync.value)
+      return insights.value.activePluginsCount;
+    return (
+      marketplace.value?.plugins.filter((plugin) => plugin.active).length ??
+      insights.value?.activePluginsCount
+    );
+  });
   const marketplaceLoading = ref(false);
   const refreshingCatalog = ref(false);
   const marketplaceBusy = ref('');
   const marketplaceError = ref('');
   const marketplaceRecoveryCommand = ref('');
+  const marketplaceRecoveryKind = ref<'' | 'uninstall' | 'verify'>('');
+  let marketplaceMutationSeq = 0;
   const mirrorEnabled = ref(false);
   const customMirrorBase = ref('');
   const savingMirror = ref(false);
@@ -246,7 +271,9 @@ function createOptionsCenter() {
   const installedFirst = ref(false);
   const categoryFilter = ref<'all' | MarketplaceCategory>('all');
   const marketplaceView = ref<MarketplaceView>('discover');
+  const requestedMarketplaceSite = ref('');
   const marketplaceNavExpanded = ref(false);
+  const marketDetailOpen = ref(false);
   const sourceFilter = ref<MarketplaceSourceFilter>('all');
   const showImportPanel = ref(false);
   const importText = ref('');
@@ -294,7 +321,13 @@ function createOptionsCenter() {
   }
 
   const installedPluginCount = computed(
-    () => (marketplace.value?.plugins ?? []).filter((plugin) => plugin.installed).length,
+    () => (marketplace.value?.plugins ?? []).filter((plugin) => plugin.installed === true).length,
+  );
+
+  const allMarketplaceSites = computed(() => groupPlugins(marketplace.value?.plugins ?? []));
+
+  const readySearchSourceCount = computed(
+    () => (searchCoreConfig.value?.providers ?? []).filter(isSearchProviderReady).length,
   );
 
   const featuredSites = computed(() => {
@@ -346,8 +379,12 @@ function createOptionsCenter() {
   const agentControlEnabled = computed(() => !sessionPaused.value && !persistentPaused.value);
   const cursorMode = ref<'off' | 'auto' | 'always'>('always');
   const windowMode = ref<'tab' | 'window'>('tab');
-  const pureCore = ref(false);
-  const savingPureCore = ref(false);
+  const autoDiscoverOfficialPlugins = ref(true);
+  const savingAutoDiscover = ref(false);
+  const preferencesLoaded = ref(false);
+  const preferencesError = ref('');
+  const choicesError = ref('');
+  const sitePolicyDrawerRequested = ref(0);
   const policyMode = ref<'blocklist' | 'allowlist'>('blocklist');
   const policyEditor = ref<'chips' | 'bulk'>('chips');
   const policyHosts = ref('');
@@ -376,16 +413,6 @@ function createOptionsCenter() {
   const hostCapacityPercent = computed(() =>
     Math.min(100, Math.round((hostCount.value / 64) * 100)),
   );
-  const savedDurationParts = computed(() => {
-    const formatted = formatDuration(insights.value?.estimatedSecondsSaved ?? 0, language.value);
-    const match = formatted.match(/^(\S+)\s+(.+)$/);
-    return match ? { value: match[1], unit: match[2] } : { value: formatted, unit: '' };
-  });
-  const cacheFillPercent = computed(() => {
-    const bytes = diagnostics.value?.outCache.totalBytes ?? 0;
-    if (bytes <= 0) return 0;
-    return Math.max(4, Math.min(100, Math.round((bytes / (50 * 1024 * 1024)) * 100)));
-  });
 
   function addHostChip() {
     const raw = newHostInput.value.trim();
@@ -423,16 +450,216 @@ function createOptionsCenter() {
   const backupResult = ref<BackupImportResult | null>(null);
   const backupBusy = ref(false);
   const backupNotice = ref('');
+  const checkingBackup = ref(false);
+  let backupRevision = 0;
+  let reviewedBackup = '';
   const backupInput = ref<HTMLInputElement>();
   const dragActive = ref(false);
 
   const diagnostics = ref<DiagnosticsSummaryPayload | null>(null);
+  const checkedAt = ref(0);
   const diagnosticsLoading = ref(false);
   const doctorLoading = ref(false);
-  const cleaningCache = ref(false);
   const diagnosticsNotice = ref('');
   const diagnosticsFailed = ref(false);
+  const diagnosticsStale = ref(false);
   const doctorData = ref<Record<string, unknown> | null>(null);
+  const doctorResult = ref<DiagnosticsDoctorPayload | null>(null);
+  const cachePreview = ref<DiagnosticsCachePreviewPayload | null>(null);
+  const cachePreviewLoading = ref(false);
+  const cacheClearing = ref(false);
+  const cacheError = ref('');
+  const cacheClearResult = ref<DiagnosticsCacheClearPayload | null>(null);
+  const storageHostUpgradeNeeded = ref(false);
+  const taskFilesPreview = ref<DiagnosticsTaskFilesPreviewPayload | null>(null);
+  const taskFilesLoading = ref(false);
+  const taskFilesDeleting = ref(false);
+  const taskFilesError = ref('');
+  const taskFilesDeleteResult = ref<DiagnosticsTaskFilesDeletePayload | null>(null);
+  const selectedTaskFileIds = ref<string[]>([]);
+  const memoryIconCacheEntries = computed(
+    () => (cachePreview.value?.memoryCache?.entries ?? 0) + siteIconMemoryCount.value,
+  );
+  let diagnosticsSeq = 0;
+  let cachePreviewSeq = 0;
+  let taskFilesSeq = 0;
+  let profileScope = '';
+
+  function summaryTime(value: number) {
+    return new Intl.DateTimeFormat(language.value, {
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).format(value);
+  }
+
+  function offlineSummary(value: number) {
+    const prefix = t('pageSummaryOverviewOffline');
+    return Number.isFinite(value) && value > 0
+      ? prefix + ' · ' + t('canvasLastSynced', { time: summaryTime(value) })
+      : prefix;
+  }
+
+  const sectionCopy = computed<Record<TabId, { title: string; subtitle: string }>>(() => {
+    const actors = overviewCanvas.value?.actors ?? [];
+    const canvasTabs = overviewCanvas.value?.tabs ?? [];
+    const slots = overviewCanvas.value?.slots ?? [];
+    const allSlots: OverviewCanvasSlotView[] = [
+      ...slots,
+      ...(overviewCanvas.value?.extraTasks ?? []),
+    ].flatMap((slot) => [slot, ...(slot.stackedTasks ?? [])]);
+    const recentCount = (category: 'search' | 'extract') =>
+      allSlots.reduce(
+        (count, slot) =>
+          slot.rootKind === 'local' && slot.category === category && slot.status === 'completed'
+            ? count + 1 + (slot.stackedResults?.length ?? 0)
+            : count,
+        0,
+      );
+    const searches = recentCount('search');
+    const fetches = recentCount('extract');
+    const liveSlotCount = allSlots.filter(
+      (slot) => slot.isLive && slot.status === 'running',
+    ).length;
+    const waitingSlotCount = allSlots.filter(
+      (slot) =>
+        slot.kind === 'task' && (slot.status === 'needs_handoff' || slot.status === 'blocked'),
+    ).length;
+    const handoffCount = workflows.value.filter(
+      (item) => item.status === 'needs_handoff' || item.status === 'blocked',
+    ).length;
+    let overviewSummary: string;
+    if (overviewOffline.value) {
+      overviewSummary = offlineSummary(
+        Date.parse(overviewCanvas.value?.lastSyncedAt || overviewCanvas.value?.updatedAt || ''),
+      );
+    } else if (canvasUnsupported.value) {
+      overviewSummary = t('hostFeatureUpdate');
+    } else if (overviewCanvasLoading.value && !overviewCanvas.value) {
+      overviewSummary = t('loading');
+    } else if (liveSlotCount > 0 || waitingSlotCount > 0) {
+      overviewSummary = t('canvasPageOverviewSlots', {
+        live: liveSlotCount,
+        handoff: waitingSlotCount,
+      });
+    } else if (actors.length > 0 && canvasTabs.length > 0) {
+      overviewSummary = t('pageSummaryOverviewActive', {
+        agents: actors.length,
+        tabs: canvasTabs.length,
+      });
+    } else if (handoffCount > 0) {
+      overviewSummary = t('pageSummaryOverviewHandoff', { count: handoffCount });
+    } else if (searches + fetches > 0) {
+      overviewSummary = t('boardReviewCount', { searches, fetches });
+    } else if (!searchCoreConfig.value || (!marketplace.value && !insights.value)) {
+      overviewSummary = t('canvasHistoryUnavailable');
+    } else {
+      overviewSummary = t('pageSummaryOverviewIdle', {
+        plugins: activePluginCount.value ?? 0,
+        sources: readySearchSourceCount.value,
+      });
+    }
+
+    const offline =
+      connectionStatus.value === 'offline' || connectionStatus.value === 'unavailable';
+    const policy = savedPolicy.value;
+    let controlSubtitle = t('pageSummaryControlIdle');
+    if (invalidPolicy.value || storageUnavailable.value || invalidPause.value)
+      controlSubtitle = t('searchCardUnknown');
+    else if (!reading.value) {
+      if (!agentControlEnabled.value) controlSubtitle = t('pausedBadge');
+      else if (!policy?.hosts.length)
+        controlSubtitle =
+          policy?.mode === 'allowlist' ? t('pageSummaryControlNone') : t('pageSummaryControlOpen');
+      else
+        controlSubtitle = t('pageSummaryControl', {
+          mode: policy.mode,
+          rules: policy.hosts.length,
+        });
+    }
+    const learningMeta = learningSummary.value;
+    const marketPlugins = marketplace.value?.plugins;
+    const preview = backupPreview.value;
+    const issue = derivedDiagnostics.value.primaryIssue;
+    const diagnosticsSubtitle =
+      issue.kind === 'checking'
+        ? t('pageSummaryChecking')
+        : issue.kind === 'healthy'
+          ? derivedDiagnostics.value.checkedAtLabel
+            ? t('pageSummaryDiagnostics', {
+                time: derivedDiagnostics.value.checkedAtLabel,
+                status: t('pageSummaryHealthy'),
+              })
+            : t('pageSummaryHealthy')
+          : t('pageSummaryAttention');
+    return {
+      overview: { title: t('overviewTitle'), subtitle: overviewSummary },
+      control: { title: t('controlTitle'), subtitle: controlSubtitle },
+      learning: {
+        title: t('navLearning'),
+        subtitle: offline
+          ? offlineSummary(lastLearningSync.value)
+          : learningMeta
+            ? t('pageSummaryLearning', learningMeta)
+            : t('pageSummaryLearningIdle'),
+      },
+      marketplace: {
+        title: t('marketplaceTitle'),
+        subtitle: offline
+          ? offlineSummary(lastMarketSync.value)
+          : !marketPlugins
+            ? t('pageSummaryMarketplaceIdle')
+            : marketplaceView.value === 'installed'
+              ? t('pageSummaryMarketplaceInstalled', {
+                  installed: installedPluginCount.value,
+                  active: marketPlugins.filter((plugin) => plugin.installed && plugin.active)
+                    .length,
+                })
+              : t('pageSummaryMarketplace', {
+                  sites: allMarketplaceSites.value.length,
+                  count: marketPlugins.length,
+                }),
+      },
+      backup: {
+        title: t('backupTitle'),
+        subtitle: checkingBackup.value
+          ? t('pageSummaryBackupBusy')
+          : preview?.valid
+            ? t('pageSummaryBackupPreview', {
+                settings: preview.settingsCount,
+                plugins:
+                  preview.builtinSkillIds.length +
+                  preview.customSkillIds.length +
+                  preview.customRecipeIds.length,
+              })
+            : t('pageSummaryBackup'),
+      },
+      diagnostics: { title: t('diagnosticsTitle'), subtitle: diagnosticsSubtitle },
+    };
+  });
+  const currentSection = computed(() => sectionCopy.value[activeTab.value]);
+  const currentGroup = computed(() =>
+    navGroups.value.find((group) => group.items.includes(activeTab.value)),
+  );
+
+  function syncLearningSummary(next: LearningStatus) {
+    lastLearningSync.value = Date.now();
+    const processing = next.claimSummary?.activeCount ?? 0;
+    learningSummary.value = {
+      patterns:
+        next.suggestions?.filter(
+          (item) =>
+            !item.reviews?.length && item.handoff !== 'claimed' && item.handoff !== 'completed',
+        ).length ?? Math.max(0, next.suggestionCount - processing),
+      processing,
+      review:
+        next.capabilities?.filter(
+          (item) =>
+            (item.status === 'candidate' && item.verificationState !== 'verified') ||
+            (item.hasCandidate && !item.candidateVerified),
+        ).length ?? 0,
+    };
+  }
 
   function notify(message: string) {
     toast.value = message;
@@ -443,50 +670,119 @@ function createOptionsCenter() {
     }, 4200);
   }
 
-  function responseError(response: { error?: string }, fallback: string): string {
-    return response.error || fallback;
+  function unsupported(response: { code?: string }): boolean {
+    return ['unknown_action', 'unsupported_action', 'capability_unavailable'].includes(
+      response.code ?? '',
+    );
+  }
+
+  function responseError(response: { error?: string; code?: string }, fallback: string): string {
+    return unsupported(response) ? t('hostFeatureUpdate') : response.error || fallback;
+  }
+
+  function setMarketplaceRecovery(kind: '' | 'uninstall' | 'verify', command = '') {
+    marketplaceRecoveryKind.value = kind;
+    marketplaceRecoveryCommand.value = command;
+  }
+
+  function setPluginActionFailure(
+    plugin: MarketplacePluginView,
+    response: { error?: string; code?: string },
+    fallback: string,
+  ) {
+    setMarketplaceRecovery('');
+    switch (response.code) {
+      case 'verification_required': {
+        const kind = plugin.sourceType === 'recipe' ? 'recipe' : 'skill';
+        marketplaceError.value = t('pluginVerificationRequired', {
+          name: pluginDisplayName(plugin),
+        });
+        setMarketplaceRecovery('verify', `browserpaw recipe validate ${plugin.id} --kind ${kind}`);
+        return;
+      }
+      case 'agent_curation_required':
+        marketplaceError.value = t('pluginNeedsCuration');
+        return;
+      case 'candidate_not_found':
+        marketplaceError.value = t('pluginNoNewRevision');
+        return;
+      case 'revision_not_found':
+        marketplaceError.value = t('pluginNoRollbackRevision');
+        return;
+      case 'checksum_mismatch':
+        marketplaceError.value = t('pluginCatalogChanged');
+        return;
+      case 'unknown_plugin':
+        marketplaceError.value = t('pluginNotFound');
+        return;
+      default:
+        marketplaceError.value = responseError(response, fallback);
+    }
   }
 
   async function copyText(text: string, success = t('copied')) {
     try {
       await navigator.clipboard.writeText(text);
       notify(success);
+      return true;
     } catch {
-      notify(text);
+      notify(t('gatewayCopyFailed'));
+      return false;
     }
   }
 
   async function copyCliCommand(command: string) {
-    await copyText(command);
+    if (!(await copyText(command))) {
+      copiedCommand.value = '';
+      return false;
+    }
     copiedCommand.value = command;
     if (copiedCommandTimer !== undefined) clearTimeout(copiedCommandTimer);
     copiedCommandTimer = setTimeout(() => {
       copiedCommand.value = '';
       copiedCommandTimer = undefined;
     }, 1600);
+    return true;
   }
 
-  async function loadInsights() {
-    insightsLoading.value = true;
+  async function loadInsights(silent = false) {
+    const seq = ++insightsSeq;
+    const revision = overviewCanvas.value?.insightsRevision;
+    const startedAt = Date.now();
+    if (!silent) insightsLoading.value = true;
     const response = await callManagement<InsightsPayload>('get_insights');
+    if (seq !== insightsSeq) return;
     if (response.ok && response.data) {
       insights.value = response.data;
-    } else if (!response.ok) {
-      notify(responseError(response, t('managementFailed')));
-    }
+      lastInsightsSync.value = startedAt;
+      insightsRevision = revision ?? overviewCanvas.value?.insightsRevision;
+    } else if (!response.ok && !silent) notify(responseError(response, t('managementFailed')));
     insightsLoading.value = false;
   }
 
   function applyMarketplaceState(state: MarketplaceStatePayload) {
+    marketplaceMutationSeq += 1;
     marketplace.value = state;
+    lastMarketSync.value = Date.now();
     mirrorEnabled.value = state.preferences.mirrorEnabled;
     customMirrorBase.value = state.preferences.customMirrorBase ?? '';
-    pureCore.value = state.preferences.pureCore;
+    autoDiscoverOfficialPlugins.value = resolveAutoDiscover(state.preferences);
+    preferencesLoaded.value = true;
+    preferencesError.value = state.preferencesError ?? '';
+    choicesError.value = state.choicesError ?? '';
+  }
+
+  function resolveAutoDiscover(prefs: NativePreferences | undefined): boolean {
+    if (typeof prefs?.autoDiscoverOfficialPlugins === 'boolean')
+      return prefs.autoDiscoverOfficialPlugins;
+    return !prefs?.pureCore;
   }
 
   async function loadMarketplace() {
+    marketplaceMutationSeq += 1;
     marketplaceLoading.value = true;
     marketplaceError.value = '';
+    setMarketplaceRecovery('');
     const response = await callManagement<MarketplaceStatePayload>('marketplace_list');
     if (response.ok && response.data) {
       applyMarketplaceState(response.data);
@@ -500,13 +796,17 @@ function createOptionsCenter() {
   async function refreshCatalog(force = false) {
     if (refreshingCatalog.value || marketplaceLoading.value || !marketplace.value) return;
     refreshingCatalog.value = true;
+    setMarketplaceRecovery('');
+    const seq = marketplaceMutationSeq;
     const response = await callManagement<{
       state: MarketplaceStatePayload;
       stale: boolean;
       staleFeeds?: Array<'official' | 'community'>;
     }>('marketplace_refresh', { force });
     refreshingCatalog.value = false;
+    if (seq !== marketplaceMutationSeq) return;
     if (response.ok && response.data) {
+      lastMarketSync.value = Date.now();
       marketplace.value = {
         ...marketplace.value,
         plugins: response.data.state.plugins,
@@ -528,11 +828,19 @@ function createOptionsCenter() {
     plugin: MarketplacePluginView,
     enabled?: boolean,
   ) {
+    marketplaceMutationSeq += 1;
     marketplaceBusy.value = plugin.id;
     marketplaceError.value = '';
-    marketplaceRecoveryCommand.value = '';
-    const params: Record<string, unknown> = { id: plugin.id };
+    setMarketplaceRecovery('');
+    const params: Record<string, unknown> = {
+      id: plugin.id,
+      source: plugin.stableSource ?? pluginSourceLabel(plugin),
+    };
+    const kind = plugin.sourceType === 'recipe' ? 'recipe' : 'skill';
+    if (action !== 'marketplace_install') params.kind = kind;
     if (action === 'marketplace_install' && plugin.sha256) params.sha256 = plugin.sha256;
+    if (action === 'marketplace_install' && plugin.userChoice === 'uninstalled')
+      params.reinstall = true;
     if (enabled !== undefined) params.enabled = enabled;
     const response = await callManagement<MarketplaceMutationPayload>(action, params);
     if (response.ok && response.data) {
@@ -556,19 +864,31 @@ function createOptionsCenter() {
       );
       void loadInsights();
     } else {
-      marketplaceError.value = responseError(response, t('installFailed'));
-      if (action === 'marketplace_uninstall')
-        marketplaceRecoveryCommand.value = `browserpaw plugin uninstall ${plugin.id} --yes`;
+      if (action === 'marketplace_uninstall') {
+        marketplaceError.value = responseError(response, t('installFailed'));
+        setMarketplaceRecovery(
+          'uninstall',
+          `browserpaw plugin uninstall ${plugin.id} --kind ${kind} --yes`,
+        );
+      } else {
+        setPluginActionFailure(plugin, response, t('installFailed'));
+      }
     }
     marketplaceBusy.value = '';
   }
 
   function installPlugin(plugin: MarketplacePluginView) {
     return runPluginAction(
-      plugin.installed ? 'marketplace_toggle' : 'marketplace_install',
+      plugin.installed && !plugin.officialCatalogMatch
+        ? 'marketplace_toggle'
+        : 'marketplace_install',
       plugin,
       true,
     );
+  }
+
+  function reinstallOfficialPlugin(plugin: MarketplacePluginView) {
+    return runPluginAction('marketplace_install', plugin, true);
   }
 
   function togglePlugin(plugin: MarketplacePluginView) {
@@ -581,9 +901,10 @@ function createOptionsCenter() {
   }
 
   async function activateLearnedCapability(plugin: MarketplacePluginView) {
+    marketplaceMutationSeq += 1;
     marketplaceBusy.value = plugin.id;
     marketplaceError.value = '';
-    marketplaceRecoveryCommand.value = '';
+    setMarketplaceRecovery('');
     const kind = plugin.sourceType === 'recipe' ? 'recipe' : 'skill';
     const response = await callManagement<{ state?: MarketplaceStatePayload }>(
       'learning.activate',
@@ -594,21 +915,16 @@ function createOptionsCenter() {
       notify(t('learningActivatedNotice', { id: plugin.id }));
       void loadInsights();
     } else {
-      marketplaceError.value = responseError(response, t('managementFailed'));
-      if (response.code === 'verification_required') {
-        marketplaceRecoveryCommand.value =
-          kind === 'recipe'
-            ? `browserpaw recipe validate ${plugin.id}`
-            : `browserpaw skill test ${plugin.id}`;
-      }
+      setPluginActionFailure(plugin, response, t('managementFailed'));
     }
     marketplaceBusy.value = '';
   }
 
   async function rollbackLearnedCapability(plugin: MarketplacePluginView) {
+    marketplaceMutationSeq += 1;
     marketplaceBusy.value = plugin.id;
     marketplaceError.value = '';
-    marketplaceRecoveryCommand.value = '';
+    setMarketplaceRecovery('');
     const kind = plugin.sourceType === 'recipe' ? 'recipe' : 'skill';
     const response = await callManagement<{ state?: MarketplaceStatePayload }>(
       'learning.rollback',
@@ -619,7 +935,7 @@ function createOptionsCenter() {
       notify(t('learningRolledBackNotice', { id: plugin.id }));
       void loadInsights();
     } else {
-      marketplaceError.value = responseError(response, t('managementFailed'));
+      setPluginActionFailure(plugin, response, t('managementFailed'));
     }
     marketplaceBusy.value = '';
   }
@@ -635,6 +951,7 @@ function createOptionsCenter() {
     if (!githubUrl && !jsonText) return;
     previewingImport.value = true;
     marketplaceError.value = '';
+    setMarketplaceRecovery('');
     const params = githubUrl ? { githubUrl } : { jsonText };
     const response = await callManagement<MarketplaceImportPreviewPayload>(
       'marketplace_preview_import',
@@ -657,8 +974,10 @@ function createOptionsCenter() {
     const githubUrl = importGithubUrl.value.trim();
     const jsonText = importText.value.trim();
     if ((!githubUrl && !jsonText) || importingPlugin.value || !importPreview.value?.sha256) return;
+    marketplaceMutationSeq += 1;
     importingPlugin.value = true;
     marketplaceError.value = '';
+    setMarketplaceRecovery('');
     const params: Record<string, unknown> = githubUrl ? { githubUrl } : { jsonText };
     params.expectedSha256 = importPreview.value.sha256;
     const response = await callManagement<MarketplaceMutationPayload>('marketplace_import', params);
@@ -680,6 +999,7 @@ function createOptionsCenter() {
     if (savingMirror.value) return;
     savingMirror.value = true;
     marketplaceError.value = '';
+    setMarketplaceRecovery('');
     const response = await callManagement<{ preferences: NativePreferences }>('preferences_set', {
       mirrorEnabled: mirrorEnabled.value,
       customMirrorBase: customMirrorBase.value.trim(),
@@ -734,7 +1054,7 @@ function createOptionsCenter() {
     } catch {
       if (revision === readRevision) storageUnavailable.value = true;
     } finally {
-      if (revision === readRevision && !silent) reading.value = false;
+      if (revision === readRevision) reading.value = false;
     }
   }
 
@@ -767,10 +1087,21 @@ function createOptionsCenter() {
       storageUnavailable.value = false;
     }
     if (changes.agentSitePolicy) {
+      overviewSnapshotSeq++;
+      overviewCanvasLoading.value = false;
+      workflowRevision++;
+      overviewCanvas.value = null;
+      applyWorkflows([], null);
+      setProtectedCanvasTaskIds([]);
+      workflowBusy.value = '';
+      invalidateSiteIconCache(true);
+      clearSiteColorCache();
       try {
         savedPolicy.value = normalizeAgentSitePolicy(changes.agentSitePolicy.newValue);
         invalidPolicy.value = false;
         applySavedPolicy();
+        if (activeTab.value === 'overview' && document.visibilityState === 'visible')
+          void loadOverviewCanvas();
       } catch {
         savedPolicy.value = undefined;
         invalidPolicy.value = true;
@@ -883,23 +1214,43 @@ function createOptionsCenter() {
     );
   }
 
-  async function togglePureCore() {
-    if (savingPureCore.value || marketplaceLoading.value) return;
-    savingPureCore.value = true;
-    const next = !pureCore.value;
-    pureCore.value = next;
-    const response = await callManagement<{ preferences: NativePreferences }>('preferences_set', {
-      pureCore: next,
+  async function toggleAutoDiscoverOfficialPlugins() {
+    if (
+      !preferencesLoaded.value ||
+      Boolean(preferencesError.value) ||
+      savingAutoDiscover.value ||
+      marketplaceLoading.value
+    )
+      return;
+    marketplaceMutationSeq += 1;
+    savingAutoDiscover.value = true;
+    const previous = autoDiscoverOfficialPlugins.value;
+    const next = !previous;
+    autoDiscoverOfficialPlugins.value = next;
+    const response = await callManagement<{
+      preferences: NativePreferences;
+      capabilitySummary?: MarketplaceCapabilitySummary;
+    }>('preferences_set', {
+      autoDiscoverOfficialPlugins: next,
+      pureCore: !next,
     });
     if (response.ok && response.data) {
-      if (marketplace.value) marketplace.value.preferences = response.data.preferences;
-      pureCore.value = response.data.preferences.pureCore;
+      if (marketplace.value) {
+        marketplace.value = {
+          ...marketplace.value,
+          preferences: response.data.preferences,
+          ...(response.data.capabilitySummary
+            ? { capabilitySummary: response.data.capabilitySummary }
+            : {}),
+        };
+      }
+      autoDiscoverOfficialPlugins.value = resolveAutoDiscover(response.data.preferences);
       notify(t('settingsSaved'));
     } else {
-      pureCore.value = !next;
+      autoDiscoverOfficialPlugins.value = previous;
       notify(responseError(response, t('settingSaveFailed')));
     }
-    savingPureCore.value = false;
+    savingAutoDiscover.value = false;
   }
 
   function pluginDisplayName(plugin: MarketplacePluginView): string {
@@ -913,44 +1264,543 @@ function createOptionsCenter() {
   }
 
   function pluginStatus(plugin: MarketplacePluginView): string {
-    if (plugin.active) return t('active');
-    if (plugin.installed) return t('disabled');
-    return t('notAvailable');
+    if (plugin.installed && plugin.active) return t('active');
+    if (plugin.installed && !plugin.active) return t('disabled');
+    if (plugin.userChoice === 'uninstalled') return t('pluginStatusUninstalled');
+    if (plugin.discoverable) return t('pluginStatusDiscoverable');
+    return t('pluginStatusNeverInstalled');
   }
 
-  function pluginSource(plugin: MarketplacePluginView): string {
-    const label = pluginSourceLabel(plugin);
-    if (label === 'official') return t('sourceLabelOfficial');
-    if (label === 'learned') return t('sourceLabelLearned');
-    if (label === 'custom') return t('sourceLabelCustom');
-    if (label === 'reviewed-third-party') return t('sourceLabelReviewedThirdParty');
-    return t('sourceLabelImportedThirdParty');
+  let searchConfigRequest = 0;
+  function applySearchConfig(config: SearchCoreConfigView) {
+    searchConfigRequest++;
+    searchCoreLoading.value = false;
+    searchCoreConfig.value = config;
   }
 
   async function loadSearchCoreConfig() {
+    const request = ++searchConfigRequest;
     searchCoreLoading.value = true;
     searchCoreError.value = '';
     const configRes = await callManagement<SearchCoreConfigView>('search_config_get');
+    if (request !== searchConfigRequest) return;
     if (configRes.ok && configRes.data) {
-      searchCoreConfig.value = configRes.data;
-      if (configRes.data.localManagement) {
-        localManagementStatus.value = {
-          listenHost: configRes.data.localManagement.listenHost,
-          port: localManagementStatus.value?.port ?? null,
-          manageUrl: localManagementStatus.value?.manageUrl ?? null,
-          remoteTransportEnabled: configRes.data.localManagement.remoteTransportEnabled,
-          remoteTransportInterface: configRes.data.localManagement.remoteTransportInterface,
-          tokenRequired: true,
-        };
-      }
+      applySearchConfig(configRes.data);
     } else {
       searchCoreError.value = responseError(configRes, t('settingSaveFailed'));
-      const statusRes = await callManagement<LocalManagementStatusView>('local_management_status');
-      if (statusRes.ok && statusRes.data) {
-        localManagementStatus.value = statusRes.data;
-      }
     }
     searchCoreLoading.value = false;
+  }
+
+  async function verifySearchProvider(provider: SearchCoreProviderName) {
+    if (verifyingProvider.value) return;
+    verifyingProvider.value = provider;
+    searchCoreError.value = '';
+    const response = await callManagement<{
+      config?: SearchCoreConfigView;
+      verified?: boolean;
+      error?: string;
+    }>('search_provider_verify', { provider });
+    verifyingProvider.value = '';
+    if (response.ok && response.data?.config) applySearchConfig(response.data.config);
+    if (response.ok && response.data?.verified === true) {
+      notify(t('searchVerifiedOk'));
+    } else {
+      searchCoreError.value =
+        (response.ok && response.data?.error) || responseError(response, t('searchVerifiedFail'));
+    }
+  }
+
+  function applyWorkflows(items: CrossSiteWorkflowView[], pinned?: string | null) {
+    workflowsLoading.value = false;
+    workflows.value = items;
+    const requested = pinned === undefined ? pinnedWorkflowId.value : pinned;
+    pinnedWorkflowId.value = items.some((item) => item.id === requested) ? requested : null;
+    if (!items.some((item) => item.id === inspectedWorkflowId.value))
+      inspectedWorkflowId.value = null;
+  }
+
+  function dropLiveState() {
+    workflowsLoading.value = false;
+    gatewayRevision++;
+    gatewayStatus.value = null;
+    gatewayLoading.value = false;
+    dismissGatewayToken();
+    if (overviewPanel.value) openOverviewPanel(null);
+    const current = overviewCanvas.value;
+    const freeze = (slots: OverviewCanvasSnapshot['slots']): OverviewCanvasSnapshot['slots'] =>
+      slots?.map((slot) => ({
+        ...slot,
+        stackedTasks: freeze(slot.stackedTasks),
+        isLive: false,
+        actors: undefined,
+        tabId: undefined,
+        windowId: undefined,
+        documentId: undefined,
+        actorPhase: undefined,
+        previewDataUrl: undefined,
+        favIconUrl: undefined,
+        url: undefined,
+      }));
+    overviewCanvas.value = {
+      updatedAt: current?.updatedAt ?? '',
+      ...current,
+      connected: false,
+      actors: [],
+      tabs: [],
+      workflows: current?.workflows ?? [],
+      slots: freeze(current?.slots),
+      extraTasks: freeze(current?.extraTasks),
+    };
+  }
+
+  async function loadOverviewCanvas(silent = false) {
+    const seq = ++overviewSnapshotSeq;
+    const revision = workflowRevision;
+    const protectedIds = protectedCanvasTaskIds.value;
+    if (!silent) overviewCanvasLoading.value = true;
+    const params: Record<string, unknown> = {};
+    if (protectedCanvasTaskIds.value.length > 0) {
+      params.protectedTaskIds = protectedCanvasTaskIds.value;
+    }
+    const response = await callManagement<OverviewCanvasSnapshot>(
+      'overview_canvas_snapshot',
+      params,
+    );
+    if (seq !== overviewSnapshotSeq) return;
+    overviewCanvasLoading.value = false;
+    if (workflowBusy.value || workflowRevision !== revision) return;
+    if (protectedIds !== protectedCanvasTaskIds.value) {
+      void loadOverviewCanvas(true);
+      return;
+    }
+    canvasUnsupported.value = unsupported(response);
+    if (response.ok && response.data) {
+      const reconnecting = overviewCanvas.value?.connected === false;
+      const previousSlots = overviewCanvas.value?.slots;
+      const nextSlots = Array.isArray(response.data.slots) ? response.data.slots : [];
+      const previousCompleted = new Set(
+        previousSlots
+          ?.flatMap((slot) => [slot, ...(slot.stackedTasks ?? [])])
+          .filter((slot) => slot.status === 'completed')
+          .map((slot) => slot.taskId),
+      );
+      if (
+        previousSlots &&
+        response.data.connected &&
+        nextSlots
+          .flatMap((slot) => [slot, ...(slot.stackedTasks ?? [])])
+          .some(
+            (slot) =>
+              slot.status === 'completed' &&
+              slot.rootKind === 'task' &&
+              !previousCompleted.has(slot.taskId),
+          )
+      ) {
+        void checkLearningNotice();
+      }
+      overviewCanvas.value = response.data;
+      const nextScope = response.data.profileScope;
+      if (nextScope && nextScope !== profileScope) {
+        const scopeChanged = profileScope !== '';
+        profileScope = nextScope;
+        setSiteIconProfileScope(profileScope);
+        setSiteColorProfileScope(profileScope);
+        if (scopeChanged) invalidateDiagnosticsState(false);
+      }
+      if (Array.isArray(response.data.workflows)) {
+        workflowUnsupported.value = false;
+        applyWorkflows(response.data.workflows, response.data.pinnedWorkflowId);
+      } else if (!silent && !workflowsLoading.value && response.data.connected) {
+        void loadWorkflows();
+      }
+      if (overviewOffline.value) dropLiveState();
+      else {
+        if (reconnecting) void loadGatewayStatus();
+        const nextRevision = response.data.insightsRevision;
+        if (
+          reconnecting ||
+          (!insightsLoading.value &&
+            nextRevision !== undefined &&
+            (insightsRevision !== nextRevision || !insights.value))
+        )
+          void loadInsights(true);
+      }
+    } else if (response.code === 'canvas_access_denied') {
+      overviewCanvas.value = null;
+      applyWorkflows([], null);
+      setProtectedCanvasTaskIds([]);
+      invalidateSiteIconCache(true);
+      clearSiteColorCache();
+    } else if (canvasUnsupported.value) {
+      overviewCanvas.value = null;
+      applyWorkflows([], null);
+      void loadWorkflows();
+    } else {
+      dropLiveState();
+    }
+  }
+
+  function setProtectedCanvasTaskIds(ids: string[]) {
+    const next = [...new Set(ids.filter(Boolean))].slice(0, 12);
+    if (
+      next.length !== protectedCanvasTaskIds.value.length ||
+      next.some((id, index) => id !== protectedCanvasTaskIds.value[index])
+    )
+      protectedCanvasTaskIds.value = next;
+  }
+
+  function openOverviewPanel(
+    panel: 'sources' | 'gateway' | 'work' | null,
+    trigger?: EventTarget | null,
+    refocus = false,
+    workflowId?: string,
+  ) {
+    if (overviewPanel.value === 'gateway') dismissGatewayToken();
+    inspectedWorkflowId.value = panel === 'work' ? (workflowId ?? null) : null;
+    if (panel === null || overviewPanel.value === panel) {
+      overviewPanel.value = null;
+      if (refocus && overviewPanelTrigger) {
+        const el = overviewPanelTrigger;
+        overviewPanelTrigger = null;
+        void nextTick(() => el.focus({ preventScroll: true }));
+      } else {
+        overviewPanelTrigger = null;
+      }
+      return;
+    }
+    if (trigger instanceof HTMLElement) {
+      overviewPanelTrigger = trigger;
+    }
+    overviewPanel.value = panel;
+    if (panel === 'sources') void loadSearchCoreConfig();
+  }
+
+  function setHighlightedWorkflowId(id: string | null) {
+    highlightedWorkflowId.value = id;
+  }
+
+  async function focusCanvasTab(slot: OverviewCanvasSlotView) {
+    if (!slot.isLive || overviewOffline.value || slot.tabId === undefined || !slot.domain) return;
+    try {
+      const [tab, frame] = await Promise.all([
+        chrome.tabs.get(slot.tabId),
+        chrome.webNavigation.getFrame({ tabId: slot.tabId, frameId: 0 }),
+      ]);
+      const url = new URL(tab.url || '');
+      if (savedPolicy.value) assertAgentSiteUrl(savedPolicy.value, tab.url);
+      if (
+        invalidPolicy.value ||
+        !slot.documentId ||
+        slot.documentId !== frame?.documentId ||
+        tab.url !== frame.url ||
+        (frame.documentLifecycle && frame.documentLifecycle !== 'active') ||
+        tab.incognito ||
+        tab.pendingUrl ||
+        !['https:', 'http:'].includes(url.protocol) ||
+        url.hostname.replace(/^www\./, '') !== slot.domain.replace(/^www\./, '') ||
+        (slot.windowId !== undefined && tab.windowId !== slot.windowId)
+      )
+        throw new Error('Target changed');
+      await chrome.tabs.update(slot.tabId, { active: true });
+      await chrome.windows.update(tab.windowId, { focused: true });
+    } catch {
+      notify(t('canvasTargetChanged'));
+      void loadOverviewCanvas(true);
+    }
+  }
+
+  async function loadWorkflows() {
+    const revision = ++workflowRevision;
+    workflowsLoading.value = true;
+    const response = await callManagement<{
+      workflows: CrossSiteWorkflowView[];
+      pinnedWorkflowId?: string | null;
+    }>('workflow_list');
+    if (revision !== workflowRevision) return;
+    workflowUnsupported.value = unsupported(response);
+    if (response.ok && Array.isArray(response.data?.workflows)) {
+      applyWorkflows(response.data.workflows, response.data.pinnedWorkflowId);
+    }
+    workflowsLoading.value = false;
+  }
+
+  async function pinWorkflow(id: string | null) {
+    if (workflowBusy.value) return;
+    const revision = ++workflowRevision;
+    workflowBusy.value = id ?? 'unpin';
+    const response = await callManagement<{
+      workflows?: CrossSiteWorkflowView[];
+      pinnedWorkflowId?: string | null;
+    }>('workflow_pin', { id });
+    if (revision !== workflowRevision) return;
+    workflowRevision++;
+    if (response.ok && response.data) {
+      applyWorkflows(
+        response.data.workflows ?? workflows.value,
+        response.data.pinnedWorkflowId === undefined ? id : response.data.pinnedWorkflowId,
+      );
+      notify(id ? t('boardPinned') : t('settingsSaved'));
+      if (id && overviewPanel.value === 'work' && pinnedWorkflowId.value === id)
+        openOverviewPanel(null, null, true);
+    } else {
+      notify(responseError(response, t('settingSaveFailed')));
+    }
+    workflowBusy.value = '';
+    void loadOverviewCanvas(true);
+  }
+
+  async function changeWorkflowExecution(
+    id: string,
+    action: 'workflow_resume' | 'workflow_cancel',
+  ) {
+    if (workflowBusy.value && !(workflowBusy.value === id && action === 'workflow_cancel')) return;
+    const revision = ++workflowRevision;
+    workflowBusy.value = id;
+    const response = await callManagement<{
+      workflow?: CrossSiteWorkflowView;
+      workflows?: CrossSiteWorkflowView[];
+    }>(action, { id });
+    if (revision !== workflowRevision) return;
+    workflowRevision++;
+    if (response.ok && response.data) {
+      if (Array.isArray(response.data.workflows)) {
+        workflows.value = response.data.workflows;
+      } else if (response.data.workflow) {
+        const updated = response.data.workflow;
+        workflows.value = workflows.value.map((item) => (item.id === updated.id ? updated : item));
+      }
+      if (action === 'workflow_cancel') notify(t('workflowStopped'));
+    } else {
+      notify(responseError(response, t('settingSaveFailed')));
+    }
+    workflowBusy.value = '';
+    void loadOverviewCanvas(true);
+  }
+  const resumeWorkflow = (id: string) => changeWorkflowExecution(id, 'workflow_resume');
+  const cancelWorkflow = (id: string) => changeWorkflowExecution(id, 'workflow_cancel');
+
+  async function deleteWorkflow(id: string) {
+    if (workflowBusy.value) return;
+    const revision = ++workflowRevision;
+    workflowBusy.value = id;
+    const response = await callManagement<{
+      workflows?: CrossSiteWorkflowView[];
+      pinnedWorkflowId?: string | null;
+    }>('workflow_delete', { id });
+    if (revision !== workflowRevision) return;
+    workflowRevision++;
+    if (response.ok && response.data) {
+      applyWorkflows(
+        response.data.workflows ?? workflows.value.filter((item) => item.id !== id),
+        response.data.pinnedWorkflowId,
+      );
+      notify(t('settingsSaved'));
+    } else {
+      notify(responseError(response, t('settingSaveFailed')));
+    }
+    workflowBusy.value = '';
+    void loadOverviewCanvas(true);
+  }
+
+  async function loadGatewayStatus() {
+    const revision = ++gatewayRevision;
+    gatewayLoading.value = true;
+    gatewayError.value = '';
+    const response = await callManagement<GatewayStatusPayload>('gateway_status');
+    if (revision !== gatewayRevision) return;
+    if (response.ok && response.data && !overviewOffline.value) {
+      gatewayStatus.value = response.data;
+    } else {
+      gatewayStatus.value = null;
+      gatewayError.value = responseError(response, t('managementFailed'));
+    }
+    gatewayLoading.value = false;
+  }
+
+  async function mutateGateway(
+    action:
+      | 'gateway_client_create'
+      | 'gateway_client_update'
+      | 'gateway_client_revoke'
+      | 'gateway_configure',
+    params: Record<string, unknown>,
+  ) {
+    if (gatewayBusy.value || overviewOffline.value) return false;
+    const revision = ++gatewayRevision;
+    gatewayLoading.value = false;
+    gatewayBusy.value = true;
+    gatewayError.value = '';
+    try {
+      const response = await callManagement<
+        | GatewayStatusPayload
+        | { client?: { id: string; name: string }; token?: string; status?: GatewayStatusPayload }
+      >(action, params);
+      if (revision !== gatewayRevision || overviewOffline.value) return false;
+      if (!response.ok || !response.data) {
+        gatewayError.value = responseError(response, t('settingSaveFailed'));
+        return false;
+      }
+      const data = response.data;
+      const status = 'clients' in data ? data : data.status;
+      if (!status) {
+        gatewayError.value = t('settingSaveFailed');
+        return false;
+      }
+      gatewayStatus.value = {
+        currentProfileScope: gatewayStatus.value?.currentProfileScope,
+        ...status,
+      };
+      if (
+        action === 'gateway_client_create' &&
+        'token' in data &&
+        data.token &&
+        data.client &&
+        overviewPanel.value === 'gateway'
+      ) {
+        latestGatewayToken.value = {
+          clientId: data.client.id,
+          clientName: data.client.name,
+          token: data.token,
+        };
+      } else if (
+        action === 'gateway_client_revoke' &&
+        latestGatewayToken.value?.clientId === params.id
+      )
+        dismissGatewayToken();
+      notify(t('settingsSaved'));
+      return true;
+    } finally {
+      gatewayBusy.value = false;
+    }
+  }
+
+  const createGatewayClient = (input: GatewayGrantInput) =>
+    mutateGateway('gateway_client_create', { ...input });
+  const updateGatewayClient = (id: string, patch: Partial<GatewayGrantInput>) =>
+    mutateGateway('gateway_client_update', { id, ...patch });
+  const revokeGatewayClient = (id: string) => mutateGateway('gateway_client_revoke', { id });
+  const configureGatewayAccess = (enabled: boolean) =>
+    mutateGateway('gateway_configure', { enabled });
+
+  function dismissGatewayToken() {
+    if (latestGatewayToken.value?.token === copiedCommand.value) copiedCommand.value = '';
+    latestGatewayToken.value = null;
+  }
+
+  function stopOverviewPolling() {
+    if (overviewCanvasTimer !== undefined) {
+      clearTimeout(overviewCanvasTimer);
+      overviewCanvasTimer = undefined;
+    }
+  }
+
+  function triggerOverviewRefresh(revoked: boolean) {
+    if (canvasUnsupported.value) return;
+    if (activeTab.value !== 'overview' || document.visibilityState !== 'visible') {
+      overviewNeedsCatchUp = true;
+      if (revoked) pendingOverviewRevoked = true;
+      return;
+    }
+    if (pollInFlight || workflowBusy.value || overviewCanvasLoading.value) {
+      overviewNeedsCatchUp = true;
+      if (revoked) pendingOverviewRevoked = true;
+      return;
+    }
+    overviewNeedsCatchUp = false;
+    pendingOverviewRevoked = false;
+    pollInFlight = true;
+    void loadOverviewCanvas(true).finally(() => {
+      pollInFlight = false;
+      if (
+        activeTab.value === 'overview' &&
+        document.visibilityState === 'visible' &&
+        (pendingOverviewRevoked || overviewNeedsCatchUp)
+      ) {
+        const nextRevoked = pendingOverviewRevoked;
+        triggerOverviewRefresh(nextRevoked);
+      }
+    });
+  }
+
+  function handleOverviewInvalidation(
+    message: { type?: string; payload?: { revoked?: boolean; profileScope?: string } },
+    sender: chrome.runtime.MessageSender,
+  ) {
+    if (
+      sender.tab ||
+      sender.id !== chrome.runtime.id ||
+      message?.type !== NativeMessageType.OVERVIEW_INVALIDATED
+    )
+      return;
+    const payload = message.payload;
+    if (payload?.profileScope && profileScope && payload.profileScope !== profileScope) return;
+    const revoked = Boolean(payload?.revoked);
+    if (activeTab.value !== 'overview' || document.visibilityState !== 'visible') {
+      overviewNeedsCatchUp = true;
+      if (revoked) pendingOverviewRevoked = true;
+      return;
+    }
+    if (revoked) {
+      stopOverviewPolling();
+      triggerOverviewRefresh(true);
+      return;
+    }
+    if (overviewCanvasTimer !== undefined) return;
+    overviewCanvasTimer = setTimeout(() => {
+      overviewCanvasTimer = undefined;
+      triggerOverviewRefresh(false);
+    }, OVERVIEW_INVALIDATION_COALESCE_MS);
+  }
+
+  function syncOverviewPolling() {
+    if (activeTab.value !== 'overview' || document.visibilityState !== 'visible') {
+      stopOverviewPolling();
+    }
+  }
+
+  let checkingLearningNotice = false;
+  let showLearningNotice = false;
+  async function checkLearningNotice() {
+    if (
+      checkingLearningNotice ||
+      document.visibilityState !== 'visible' ||
+      welcomeOpen.value ||
+      connectionStatus.value !== 'online'
+    )
+      return;
+    checkingLearningNotice = true;
+    try {
+      if (!showLearningNotice) {
+        const response = await callManagement<{ pendingReview?: boolean }>('learning.status', {
+          noticeOnly: true,
+        });
+        showLearningNotice = response.ok && response.data?.pendingReview === true;
+      }
+      if (
+        showLearningNotice &&
+        document.visibilityState === 'visible' &&
+        !welcomeOpen.value &&
+        connectionStatus.value === 'online'
+      ) {
+        showLearningNotice = false;
+        notify(t('learningNewEvidence'));
+      }
+    } finally {
+      checkingLearningNotice = false;
+    }
+  }
+
+  function handleVisibilityChange() {
+    void checkLearningNotice();
+    if (document.visibilityState === 'visible' && activeTab.value === 'overview') {
+      overviewNeedsCatchUp = false;
+      pendingOverviewRevoked = false;
+      stopOverviewPolling();
+      void loadOverviewCanvas(true);
+      if (connectionStatus.value === 'online') void loadSearchCoreConfig();
+    }
+    syncOverviewPolling();
   }
 
   async function toggleSearchProvider(provider: SearchCoreProviderName, enabled: boolean) {
@@ -960,7 +1810,7 @@ function createOptionsCenter() {
       enabled,
     });
     if (response.ok && response.data) {
-      searchCoreConfig.value = response.data;
+      applySearchConfig(response.data);
       notify(t('settingsSaved'));
     } else {
       searchCoreError.value = responseError(response, t('settingSaveFailed'));
@@ -979,7 +1829,7 @@ function createOptionsCenter() {
       secret,
     });
     if (response.ok && response.data?.config) {
-      searchCoreConfig.value = response.data.config;
+      applySearchConfig(response.data.config);
       notify(t('searchHubKeyAdded'));
       return true;
     }
@@ -994,7 +1844,7 @@ function createOptionsCenter() {
       enabled,
     });
     if (response.ok && response.data?.config) {
-      searchCoreConfig.value = response.data.config;
+      applySearchConfig(response.data.config);
       notify(t('settingsSaved'));
     } else {
       searchCoreError.value = responseError(response, t('settingSaveFailed'));
@@ -1007,7 +1857,7 @@ function createOptionsCenter() {
       id: keyId,
     });
     if (response.ok && response.data?.config) {
-      searchCoreConfig.value = response.data.config;
+      applySearchConfig(response.data.config);
       notify(t('searchHubKeyRemoved'));
     } else {
       searchCoreError.value = responseError(response, t('settingSaveFailed'));
@@ -1021,7 +1871,7 @@ function createOptionsCenter() {
       { provider, confirm: true },
     );
     if (response.ok && response.data?.config) {
-      searchCoreConfig.value = response.data.config;
+      applySearchConfig(response.data.config);
       notify(t('settingsSaved'));
     } else {
       searchCoreError.value = responseError(response, t('settingSaveFailed'));
@@ -1034,7 +1884,7 @@ function createOptionsCenter() {
       autoAddResearchPlugins: enabled,
     });
     if (response.ok && response.data) {
-      searchCoreConfig.value = response.data;
+      applySearchConfig(response.data);
       notify(t('settingsSaved'));
     } else {
       searchCoreError.value = responseError(response, t('settingSaveFailed'));
@@ -1048,7 +1898,7 @@ function createOptionsCenter() {
       togglePluginEnabled: enabled,
     });
     if (response.ok && response.data) {
-      searchCoreConfig.value = response.data;
+      applySearchConfig(response.data);
       if (marketplace.value) {
         marketplace.value = {
           ...marketplace.value,
@@ -1063,95 +1913,18 @@ function createOptionsCenter() {
     }
   }
 
-  async function runCombinedSearch() {
-    return executeCombinedSearch(false);
-  }
-
-  async function refreshCombinedSearch() {
-    return executeCombinedSearch(true);
-  }
-
-  async function executeCombinedSearch(noCache: boolean) {
-    const query = combinedSearchQuery.value.trim();
-    if (!query || combinedSearchRunning.value) return;
-    const searchId = crypto.randomUUID();
-    activeSearchId = searchId;
-    const seq = ++combinedSearchSeq;
-    combinedSearchRunning.value = true;
-    combinedSearchCancelled.value = false;
-    combinedSearchError.value = '';
-
-    const intent = combinedSearchIntent.value;
-    const site =
-      intent === 'site'
-        ? combinedSearchSite.value.trim()
-        : intent === 'research'
-          ? researchDomain.value.trim()
-          : undefined;
-    const crawl = intent === 'url' && crawlPages.value > 1 ? crawlPages.value : undefined;
-    const isUrlLike = /^https?:\/\//i.test(query);
-    const useWebfetch = intent !== 'research';
-
-    const response = useWebfetch
-      ? await callManagement<CombinedSearchOutput>('webfetch_execute', {
-          ...(isUrlLike ? { url: query } : { input: query }),
-          searchId,
-          noCache,
-          intent,
-          ...(site ? { site } : {}),
-          allowSearch: intent !== 'url',
-          allowPlugin: intent !== 'url',
-          ...(crawl ? { crawl, depth: crawl <= 3 ? 1 : crawl <= 5 ? 2 : 3 } : { limit: 6 }),
-        })
-      : await callManagement<CombinedSearchOutput>('search_execute', {
-          query,
-          searchId,
-          noCache,
-          intent,
-          ...(site ? { site } : {}),
-          limit: 6,
-        });
-
-    if (seq !== combinedSearchSeq) return;
-    activeSearchId = undefined;
-    combinedSearchRunning.value = false;
-    if (response.ok && response.data) {
-      combinedSearchResult.value = response.data;
-      const configAtStart = searchCoreConfig.value;
-      void callManagement<SearchCoreConfigView>('search_config_get').then((config) => {
-        if (
-          seq === combinedSearchSeq &&
-          config.ok &&
-          config.data &&
-          configAtStart === searchCoreConfig.value
-        )
-          searchCoreConfig.value = config.data;
-      });
-    } else {
-      combinedSearchResult.value = null;
-      combinedSearchError.value = responseError(response, t('searchHubNoResults'));
-    }
-  }
-
-  function cancelCombinedSearch() {
-    if (!combinedSearchRunning.value) return;
-    combinedSearchSeq += 1;
-    if (activeSearchId) void callManagement('search_cancel', { searchId: activeSearchId });
-    activeSearchId = undefined;
-    combinedSearchRunning.value = false;
-    combinedSearchCancelled.value = true;
-  }
-
   async function loadChromeProfiles() {
     profilesLoading.value = true;
     profilesError.value = '';
     const response = await callManagement<{
       profiles: ChromeProfileEntry[];
       selectedProfiles: Record<string, SelectedChromeProfileView>;
+      profileStatuses?: Record<string, { ok: boolean; code?: string; message?: string }>;
     }>('profiles_list');
     if (response.ok && response.data) {
       chromeProfiles.value = Array.isArray(response.data.profiles) ? response.data.profiles : [];
       selectedProfiles.value = response.data.selectedProfiles ?? {};
+      selectedProfileStatuses.value = response.data.profileStatuses ?? {};
     } else {
       profilesError.value = responseError(response, t('settingSaveFailed'));
     }
@@ -1159,12 +1932,14 @@ function createOptionsCenter() {
   }
 
   async function savePluginProfile(site: string, profileDirectory: string | null) {
+    marketplaceMutationSeq += 1;
     profilesSaving.value = true;
     profilesError.value = '';
     const response = await callManagement<{
       site: string;
       selection: SelectedChromeProfileView | null;
       selectedProfiles: Record<string, SelectedChromeProfileView>;
+      profileStatuses?: Record<string, { ok: boolean; code?: string; message?: string }>;
       state?: MarketplaceStatePayload;
     }>('plugin_profile_set', {
       site,
@@ -1172,6 +1947,7 @@ function createOptionsCenter() {
     });
     if (response.ok && response.data) {
       selectedProfiles.value = response.data.selectedProfiles ?? {};
+      selectedProfileStatuses.value = response.data.profileStatuses ?? {};
       if (response.data.state) {
         applyMarketplaceState(response.data.state);
       }
@@ -1219,43 +1995,73 @@ function createOptionsCenter() {
   }
 
   async function exportBackup() {
+    if (backupBusy.value) return;
     backupBusy.value = true;
     backupNotice.value = '';
-    const response = await callManagement<BrowserPawBackupBundle>('backup_export');
-    if (!response.ok || !response.data) {
-      backupNotice.value = responseError(response, t('exportFailed'));
+    try {
+      const extensionSettings = await chrome.storage.local.get([
+        'uiLanguage',
+        'themePreference',
+        'agentCursorMode',
+        'agentWindowMode',
+        'agentPausePersistent',
+        'agentSitePolicy',
+      ]);
+      const response = await callManagement<BrowserPawBackupBundle>('backup_export', {
+        extensionSettings,
+      });
+      if (!response.ok || !response.data) {
+        backupNotice.value = responseError(response, t('exportFailed'));
+        return;
+      }
+      const blob = new Blob([JSON.stringify(response.data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `browserpaw-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        anchor.click();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      backupNotice.value = t('exportSuccess');
+    } catch {
+      backupNotice.value = t('exportFailed');
+    } finally {
       backupBusy.value = false;
-      return;
     }
-    const blob = new Blob([JSON.stringify(response.data, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `browserpaw-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    anchor.click();
-    URL.revokeObjectURL(url);
-    backupNotice.value = t('exportSuccess');
-    backupBusy.value = false;
   }
 
   async function readBackupFile(file: File) {
+    if (backupBusy.value && !checkingBackup.value) return;
+    const revision = ++backupRevision;
     backupResult.value = null;
     backupPreview.value = null;
-    backupNotice.value = '';
-    if (file.size > 2 * 1024 * 1024) {
-      backupNotice.value = t('backupInvalid');
-      return;
-    }
     backupFileName.value = file.name;
-    backupText.value = await file.text();
-    await previewBackup();
+    backupText.value = '';
+    reviewedBackup = '';
+    backupNotice.value = '';
+    backupBusy.value = checkingBackup.value = true;
+    try {
+      if (file.size > 2 * 1024 * 1024) {
+        backupNotice.value = t('backupInvalid');
+        return;
+      }
+      const json = await file.text();
+      if (revision !== backupRevision) return;
+      backupText.value = json;
+      await previewBackup();
+    } catch {
+      if (revision === backupRevision) backupNotice.value = t('backupInvalid');
+    } finally {
+      if (revision === backupRevision) backupBusy.value = checkingBackup.value = false;
+    }
   }
 
   function handleFileInput(event: Event) {
     const file = (event.target as HTMLInputElement).files?.[0];
     if (file) void readBackupFile(file);
+    (event.target as HTMLInputElement).value = '';
   }
 
   function handleDrop(event: DragEvent) {
@@ -1265,27 +2071,33 @@ function createOptionsCenter() {
   }
 
   async function previewBackup() {
-    if (!backupText.value.trim()) {
-      backupNotice.value = t('noBackupSelected');
-      return;
+    if (backupBusy.value && !checkingBackup.value) return;
+    const revision = ++backupRevision;
+    const jsonText = backupText.value;
+    reviewedBackup = '';
+    backupPreview.value = null;
+    backupBusy.value = checkingBackup.value = true;
+    try {
+      if (!jsonText.trim()) {
+        backupNotice.value = t('noBackupSelected');
+        return;
+      }
+      const response = await callManagement<BackupPreviewPayload>('backup_preview', { jsonText });
+      if (revision !== backupRevision || jsonText !== backupText.value) return;
+      if (response.ok && response.data?.valid) {
+        backupPreview.value = response.data;
+        reviewedBackup = jsonText;
+        backupNotice.value = t('previewValid');
+      } else backupNotice.value = responseError(response, t('previewInvalid'));
+    } finally {
+      if (revision === backupRevision) backupBusy.value = checkingBackup.value = false;
     }
-    backupBusy.value = true;
-    const response = await callManagement<BackupPreviewPayload>('backup_preview', {
-      jsonText: backupText.value,
-    });
-    if (response.ok && response.data) {
-      backupPreview.value = response.data;
-      backupNotice.value = t('previewValid');
-    } else {
-      backupPreview.value = null;
-      backupNotice.value = responseError(response, t('previewInvalid'));
-    }
-    backupBusy.value = false;
   }
 
   async function confirmBackupImport() {
-    if (!backupText.value.trim()) {
-      backupNotice.value = t('noBackupSelected');
+    if (backupBusy.value) return;
+    if (!backupPreview.value?.valid || !reviewedBackup || reviewedBackup !== backupText.value) {
+      backupNotice.value = t('previewInvalid');
       return;
     }
     backupBusy.value = true;
@@ -1302,76 +2114,358 @@ function createOptionsCenter() {
     const payload = Object.fromEntries(
       Object.entries(applied).filter(([, value]) => value !== undefined),
     );
-    if (Object.keys(payload).length) {
-      await chrome.storage.local.set(payload);
+    try {
+      if (Object.keys(payload).length) await chrome.storage.local.set(payload);
+      await Promise.all([
+        readSettings(),
+        loadMarketplace(),
+        loadInsights(),
+        loadSearchCoreConfig(),
+        loadChromeProfiles(),
+      ]);
+      const skipped = response.data.skippedConflicts?.length ?? 0;
+      const warnings = response.data.warnings.length;
+      backupNotice.value =
+        skipped > 0
+          ? [t('backupSkippedSummary', { count: skipped }), warnings ? t('importWarnings') : '']
+              .filter(Boolean)
+              .join(' · ')
+          : warnings
+            ? t('importWarnings')
+            : t('backupImportSuccess');
+    } catch {
+      backupNotice.value = t('importFailed');
+    } finally {
+      backupBusy.value = false;
     }
-    await Promise.all([
-      readSettings(),
-      loadMarketplace(),
-      loadInsights(),
-      loadSearchCoreConfig(),
-      loadChromeProfiles(),
-    ]);
-    backupNotice.value = response.data.warnings.length
-      ? t('importWarnings')
-      : t('backupImportSuccess');
-    backupBusy.value = false;
+  }
+
+  function invalidateDiagnosticsState(clearDoctor: boolean) {
+    diagnosticsSeq += 1;
+    cachePreviewSeq += 1;
+    taskFilesSeq += 1;
+    diagnosticsStale.value = true;
+    diagnosticsLoading.value = false;
+    doctorLoading.value = false;
+    cachePreviewLoading.value = false;
+    cacheClearing.value = false;
+    taskFilesLoading.value = false;
+    taskFilesDeleting.value = false;
+    selectedTaskFileIds.value = [];
+    taskFilesPreview.value = null;
+    if (clearDoctor) {
+      doctorResult.value = null;
+      doctorData.value = null;
+    }
   }
 
   async function loadDiagnostics() {
-    if (diagnosticsLoading.value || doctorLoading.value || cleaningCache.value) return;
+    if (diagnosticsLoading.value || doctorLoading.value) return;
+    const seq = ++diagnosticsSeq;
     diagnosticsLoading.value = true;
     diagnosticsNotice.value = '';
     diagnosticsFailed.value = false;
     const response = await callManagement<DiagnosticsSummaryPayload>('diagnostics_summary');
+    if (seq !== diagnosticsSeq) return;
     if (response.ok && response.data) {
       diagnostics.value = response.data;
+      checkedAt.value = Date.now();
+      diagnosticsStale.value = false;
     } else {
       diagnosticsFailed.value = true;
       diagnosticsNotice.value = responseError(response, t('managementFailed'));
+      invalidateDiagnosticsState(false);
     }
     diagnosticsLoading.value = false;
   }
 
   async function runDoctor() {
-    if (doctorLoading.value || diagnosticsLoading.value || cleaningCache.value) return;
+    if (doctorLoading.value || diagnosticsLoading.value) return;
+    const seq = ++diagnosticsSeq;
     doctorLoading.value = true;
     diagnosticsNotice.value = '';
     diagnosticsFailed.value = false;
-    const response = await callManagement<{
-      doctor: Record<string, unknown>;
-      diagnostics: DiagnosticsSummaryPayload;
-    }>('diagnostics_doctor');
+    const response = await callManagement<DiagnosticsDoctorPayload>('diagnostics_doctor');
+    if (seq !== diagnosticsSeq) return;
     if (response.ok && response.data) {
+      doctorResult.value = response.data;
       doctorData.value = response.data.doctor;
       diagnostics.value = response.data.diagnostics;
-      diagnosticsNotice.value = t('doctorSuccess');
+      checkedAt.value = Date.now();
+      diagnosticsStale.value = false;
+      if (response.data.connectionOk === false) {
+        diagnosticsFailed.value = true;
+        diagnosticsNotice.value = t('doctorConnectionIssue');
+      } else if (response.data.healthy === false) {
+        diagnosticsNotice.value = response.data.buildMismatch
+          ? t('doctorBuildMismatch')
+          : t('doctorIssuesFound');
+      } else {
+        diagnosticsNotice.value = t('doctorSuccess');
+      }
     } else {
+      doctorResult.value = null;
+      doctorData.value = null;
       diagnosticsFailed.value = true;
       diagnosticsNotice.value = responseError(response, t('doctorFailed'));
+      invalidateDiagnosticsState(false);
     }
     doctorLoading.value = false;
   }
 
-  async function cleanOutCache() {
-    if (cleaningCache.value || diagnosticsLoading.value || doctorLoading.value) return;
-    cleaningCache.value = true;
-    diagnosticsNotice.value = '';
-    diagnosticsFailed.value = false;
-    const response = await callManagement<CleanOutResultPayload>('diagnostics_clean_out');
-    if (response.ok && response.data) {
-      if (diagnostics.value)
-        diagnostics.value = { ...diagnostics.value, outCache: response.data.outCache };
-      diagnosticsNotice.value = t('cleanSuccess', {
-        buckets: response.data.removedBuckets,
-        files: response.data.removedFiles,
-      });
-    } else {
-      diagnosticsFailed.value = true;
-      diagnosticsNotice.value = responseError(response, t('cleanFailed'));
+  async function loadCachePreview() {
+    if (cachePreviewLoading.value || cacheClearing.value) return;
+    const seq = ++cachePreviewSeq;
+    cachePreviewLoading.value = true;
+    cacheError.value = '';
+    const response = await callManagement<DiagnosticsCachePreviewPayload>(
+      'diagnostics_cache_preview',
+    );
+    if (seq !== cachePreviewSeq) return;
+    cachePreviewLoading.value = false;
+    if (unsupported(response)) {
+      storageHostUpgradeNeeded.value = true;
+      return;
     }
-    cleaningCache.value = false;
+    if (response.ok && response.data) {
+      cachePreview.value = response.data;
+      return;
+    }
+    cacheError.value = responseError(response, t('managementFailed'));
   }
+
+  async function clearRebuildableCache(categories: RebuildableCacheCategoryId[]) {
+    if (cacheClearing.value || !categories.length) return;
+    const seq = ++cachePreviewSeq;
+    cachePreviewLoading.value = false;
+    cacheClearing.value = true;
+    cacheError.value = '';
+    const response = await callManagement<DiagnosticsCacheClearPayload>('diagnostics_cache_clear', {
+      categories,
+    });
+    if (seq !== cachePreviewSeq) return;
+    cacheClearing.value = false;
+    if (response.ok && response.data) {
+      cachePreview.value = response.data.preview;
+      cacheClearResult.value = response.data;
+      if (categories.includes('site_icons')) {
+        invalidateSiteIconCache(true);
+        clearSiteColorCache();
+      }
+      return;
+    }
+    if (unsupported(response)) storageHostUpgradeNeeded.value = true;
+    cacheError.value = responseError(response, t('managementFailed'));
+  }
+
+  async function loadTaskFilesPreview() {
+    if (taskFilesLoading.value || taskFilesDeleting.value) return;
+    const seq = ++taskFilesSeq;
+    taskFilesLoading.value = true;
+    taskFilesError.value = '';
+    selectedTaskFileIds.value = [];
+    const response = await callManagement<DiagnosticsTaskFilesPreviewPayload>(
+      'diagnostics_task_files_preview',
+    );
+    if (seq !== taskFilesSeq) return;
+    taskFilesLoading.value = false;
+    if (unsupported(response)) {
+      storageHostUpgradeNeeded.value = true;
+      return;
+    }
+    if (response.ok && response.data) {
+      taskFilesPreview.value = response.data;
+      return;
+    }
+    taskFilesError.value = responseError(response, t('managementFailed'));
+  }
+
+  function resetTaskFilesSelection() {
+    selectedTaskFileIds.value = [];
+  }
+
+  async function deleteSelectedTaskFiles(confirmed: boolean) {
+    const preview = taskFilesPreview.value;
+    const selected = [...selectedTaskFileIds.value];
+    if (taskFilesDeleting.value || confirmed !== true || !selected.length || !preview?.previewId)
+      return;
+    const deletable = new Set(
+      preview.items.filter((item) => item.deletable).map((item) => item.opaqueId),
+    );
+    if (selected.some((id) => !deletable.has(id))) return;
+    const seq = ++taskFilesSeq;
+    taskFilesLoading.value = false;
+    taskFilesDeleting.value = true;
+    taskFilesError.value = '';
+    const response = await callManagement<DiagnosticsTaskFilesDeletePayload>(
+      'diagnostics_task_files_delete',
+      {
+        previewId: preview.previewId,
+        opaqueIds: selected,
+        confirmed: true,
+      },
+    );
+    if (seq !== taskFilesSeq) return;
+    taskFilesDeleting.value = false;
+    if (response.ok && response.data) {
+      taskFilesPreview.value = response.data.preview;
+      taskFilesDeleteResult.value = response.data;
+      selectedTaskFileIds.value = [];
+      return;
+    }
+    if (unsupported(response)) storageHostUpgradeNeeded.value = true;
+    taskFilesError.value = responseError(response, t('managementFailed'));
+  }
+
+  const derivedDiagnostics = computed(() => {
+    const offline =
+      connectionStatus.value === 'offline' || connectionStatus.value === 'unavailable';
+    const summary = diagnostics.value;
+    const doctor = doctorResult.value;
+    const buildMismatch =
+      doctor?.buildMismatch === true ||
+      doctor?.buildComparison === 'mismatch' ||
+      summary?.buildMismatch === true ||
+      summary?.buildComparison === 'mismatch';
+
+    let extensionStatus: DiagnosticNodeStatus = 'ok';
+    if (storageUnavailable.value || invalidPolicy.value || invalidPause.value)
+      extensionStatus = 'failed';
+    else if (buildMismatch) extensionStatus = 'degraded';
+
+    let nativeHostStatus: DiagnosticNodeStatus;
+    if (
+      offline ||
+      diagnosticsFailed.value ||
+      summary?.hostRunning === false ||
+      summary?.extensionConnected === false ||
+      doctor?.connectionOk === false
+    )
+      nativeHostStatus = 'failed';
+    else if (buildMismatch || doctor?.healthy === false) nativeHostStatus = 'degraded';
+    else if (
+      connectionStatus.value === 'online' &&
+      summary?.hostRunning === true &&
+      summary?.extensionConnected === true
+    )
+      nativeHostStatus = 'ok';
+    else nativeHostStatus = 'unchecked';
+
+    const nodes: DerivedDiagnosticNode[] = [
+      {
+        id: 'extension',
+        status: extensionStatus,
+        evidenceSource: extensionStatus === 'ok' ? 'measured' : 'fallback',
+      },
+      {
+        id: 'nativeHost',
+        status: nativeHostStatus,
+        evidenceSource:
+          nativeHostStatus === 'unchecked'
+            ? 'unchecked'
+            : offline || diagnosticsFailed.value
+              ? 'fallback'
+              : 'measured',
+      },
+    ];
+
+    const cliProbe = (doctor?.nodes ?? summary?.nodes)?.find((node) => node.id === 'cli');
+    const hasMeasuredCli =
+      nativeHostStatus !== 'failed' &&
+      nativeHostStatus !== 'unchecked' &&
+      cliProbe?.evidenceSource === 'measured';
+    nodes.push(
+      hasMeasuredCli
+        ? {
+            id: 'cli',
+            status: cliProbe.status,
+            evidenceSource: 'measured',
+            ...(cliProbe.summary ? { detail: cliProbe.summary } : {}),
+          }
+        : { id: 'cli', status: 'unchecked', evidenceSource: 'unchecked' },
+    );
+
+    let primaryIssue: DiagnosticsPrimaryIssue;
+    if (storageUnavailable.value || invalidPolicy.value || invalidPause.value) {
+      primaryIssue = {
+        kind: 'settings_invalid',
+        severity: 'failed',
+        locationNode: 'extension',
+        title: t('diagIssueSettingsInvalidTitle'),
+        impact: t('diagIssueSettingsInvalidImpact'),
+        nextStep: storageUnavailable.value
+          ? t('storageUnavailable')
+          : invalidPolicy.value
+            ? t('invalidPolicy')
+            : t('invalidPause'),
+        needsRepair: true,
+      };
+    } else if (offline || diagnosticsFailed.value || nativeHostStatus === 'failed') {
+      primaryIssue = {
+        kind: 'offline',
+        severity: 'failed',
+        locationNode: 'nativeHost',
+        title: t('diagIssueOfflineTitle'),
+        impact: t('diagIssueOfflineImpact'),
+        nextStep: repairCommand.value || t('runDoctor'),
+        needsRepair: true,
+      };
+    } else if (buildMismatch) {
+      primaryIssue = {
+        kind: 'build_mismatch',
+        severity: 'degraded',
+        locationNode: 'extension',
+        title: t('diagIssueBuildMismatchTitle'),
+        impact: t('diagIssueBuildMismatchImpact'),
+        nextStep: t('updateHost'),
+        needsRepair: true,
+      };
+    } else if (doctor?.healthy === false) {
+      primaryIssue = {
+        kind: 'doctor_failed',
+        severity: 'degraded',
+        locationNode: 'nativeHost',
+        title: t('diagIssueDoctorFailTitle'),
+        impact: t('diagIssueDoctorFailImpact'),
+        nextStep: repairCommand.value || t('runDoctor'),
+        needsRepair: true,
+      };
+    } else if (nativeHostStatus === 'ok') {
+      primaryIssue = {
+        kind: 'healthy',
+        severity: 'ok',
+        locationNode: null,
+        title: t('diagIssueHealthyTitle'),
+        impact: t('diagIssueHealthyImpact'),
+        nextStep: '',
+        needsRepair: false,
+      };
+    } else {
+      primaryIssue = {
+        kind: 'checking',
+        severity: 'checking',
+        locationNode: null,
+        title: t('pageSummaryChecking'),
+        impact: '',
+        nextStep: '',
+        needsRepair: false,
+      };
+    }
+
+    const userNotes: string[] = [];
+    if (!invalidPause.value && !storageUnavailable.value && !agentControlEnabled.value)
+      userNotes.push(t('diagIssuePausedNote'));
+    if (!storageUnavailable.value && cursorMode.value === 'off')
+      userNotes.push(t('diagIssueCursorOffNote'));
+
+    return {
+      nodes,
+      primaryIssue,
+      userNotes,
+      checkedAtLabel: checkedAt.value ? summaryTime(checkedAt.value) : '',
+      diagnosticsStale: diagnosticsStale.value,
+    };
+  });
 
   function formatBytes(bytes: number): string {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -1422,7 +2516,13 @@ function createOptionsCenter() {
   }
 
   function handleWelcomeComplete() {
-    void Promise.all([loadInsights(), loadMarketplace(), loadSearchCoreConfig()]);
+    void Promise.all([
+      loadInsights(),
+      loadMarketplace(),
+      loadSearchCoreConfig(),
+      loadOverviewCanvas(),
+      loadGatewayStatus(),
+    ]);
   }
 
   const outgoingScroll = ref(0);
@@ -1449,7 +2549,8 @@ function createOptionsCenter() {
     }
   }
 
-  function selectMarketplaceView(view: MarketplaceView, writeHash = true) {
+  function selectMarketplaceView(view: MarketplaceView, writeHash = true, siteKey = '') {
+    requestedMarketplaceSite.value = siteKey;
     marketplaceView.value = view;
     marketplaceNavExpanded.value = true;
     selectTab('marketplace', writeHash);
@@ -1473,19 +2574,70 @@ function createOptionsCenter() {
     diagnostics: '#diagnostics',
   };
 
+  function syncDiagnosticsOnOpen() {
+    if (!diagnostics.value || diagnosticsStale.value) void loadDiagnostics();
+    void loadCachePreview();
+  }
+
+  watch(connectionStatus, (status, previous) => {
+    if (status === 'online') void checkLearningNotice();
+    if (status === 'offline' || status === 'unavailable') {
+      overviewSnapshotSeq++;
+      insightsSeq++;
+      insightsLoading.value = false;
+      workflowRevision++;
+      workflowBusy.value = '';
+      overviewCanvasLoading.value = false;
+      invalidateSiteIconCache(false);
+      dropLiveState();
+      invalidateDiagnosticsState(true);
+    } else if (status === 'online' && previous !== 'checking') {
+      canvasUnsupported.value = false;
+      workflowUnsupported.value = false;
+      void loadGatewayStatus();
+      void loadOverviewCanvas();
+      void loadSearchCoreConfig();
+      void loadMarketplace();
+      if (activeTab.value === 'diagnostics') syncDiagnosticsOnOpen();
+    }
+  });
+
   watch(activeTab, (tab) => {
-    if (tab === 'diagnostics' && !diagnostics.value) void loadDiagnostics();
+    if (tab === 'learning') void checkLearningNotice();
+    if (tab !== 'overview') openOverviewPanel(null);
+    if (tab === 'overview') {
+      if (connectionStatus.value === 'online') void loadSearchCoreConfig();
+      void loadOverviewCanvas(true);
+      void loadGatewayStatus();
+    }
+    if (tab === 'diagnostics') syncDiagnosticsOnOpen();
     if (tab === 'marketplace' && !marketplaceLoading.value) {
       if (marketplace.value) void refreshCatalog();
       else void loadMarketplace();
     }
-    if (tab !== 'marketplace') showImportPanel.value = false;
+    if (tab !== 'marketplace') {
+      showImportPanel.value = false;
+      requestedMarketplaceSite.value = '';
+    }
+    syncOverviewPolling();
   });
+
+  function openSitePolicyRules() {
+    selectTab('control', false);
+    window.history.replaceState(
+      {},
+      '',
+      window.location.pathname + window.location.search + '#site-policy',
+    );
+    sitePolicyDrawerRequested.value += 1;
+    void nextTick(() => document.getElementById('site-policy')?.scrollIntoView({ block: 'start' }));
+  }
 
   function syncTabFromHash() {
     const hash = window.location.hash;
     if (hash === '#site-policy') {
       selectTab('control', false);
+      sitePolicyDrawerRequested.value += 1;
       void nextTick(() =>
         document.getElementById('site-policy')?.scrollIntoView({ block: 'start' }),
       );
@@ -1512,16 +2664,32 @@ function createOptionsCenter() {
 
   onMounted(() => {
     chrome.storage.onChanged.addListener(handleStorageChange);
-    void Promise.all([loadInsights(), loadMarketplace(), loadSearchCoreConfig(), readSettings()]);
-    void maybeOpenWelcome();
+    chrome.runtime.onMessage.addListener(handleOverviewInvalidation);
+    void Promise.all([
+      loadInsights(),
+      loadMarketplace(),
+      loadSearchCoreConfig(),
+      loadOverviewCanvas(),
+      loadGatewayStatus(),
+      readSettings(),
+    ]);
+    void maybeOpenWelcome().then(checkLearningNotice);
     syncTabFromHash();
     window.addEventListener('hashchange', syncTabFromHash);
+    window.addEventListener('focus', checkLearningNotice);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    syncOverviewPolling();
   });
 
   onUnmounted(() => {
-    cancelCombinedSearch();
+    stopOverviewPolling();
+    insightsSeq++;
+    overviewSnapshotSeq++;
     chrome.storage.onChanged.removeListener(handleStorageChange);
+    chrome.runtime.onMessage.removeListener(handleOverviewInvalidation);
     window.removeEventListener('hashchange', syncTabFromHash);
+    window.removeEventListener('focus', checkLearningNotice);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
     clearTimeout(toastTimer);
     clearTimeout(copiedCommandTimer);
   });
@@ -1544,7 +2712,6 @@ function createOptionsCenter() {
     welcomeOpen,
     navItems,
     navGroups,
-    navIconTone,
     appIconUrl,
     languageChoices,
     themeChoices,
@@ -1555,21 +2722,34 @@ function createOptionsCenter() {
     commands,
     insights,
     insightsLoading,
+    overviewCanvas,
+    overviewCanvasLoading,
+    canvasUnsupported,
+    workflowUnsupported,
+    overviewOffline,
+    inspectedWorkflowId,
+    overviewPanel,
+    highlightedWorkflowId,
+    protectedCanvasTaskIds,
+    workflows,
+    pinnedWorkflowId,
+    workflowsLoading,
+    workflowBusy,
+    gatewayStatus,
+    gatewayLoading,
+    gatewayBusy,
+    gatewayError,
+    latestGatewayToken,
     searchCoreConfig,
     searchCoreLoading,
     searchCoreError,
-    localManagementStatus,
-    combinedSearchQuery,
-    combinedSearchIntent,
-    combinedSearchSite,
-    researchDomain,
-    crawlPages,
-    combinedSearchRunning,
-    combinedSearchCancelled,
-    combinedSearchError,
-    combinedSearchResult,
+    verifyingProvider,
+    readySearchSourceCount,
+    learningSummary,
+    syncLearningSummary,
     chromeProfiles,
     selectedProfiles,
+    selectedProfileStatuses,
     profilesLoading,
     profilesSaving,
     profilesError,
@@ -1582,6 +2762,7 @@ function createOptionsCenter() {
     marketplaceBusy,
     marketplaceError,
     marketplaceRecoveryCommand,
+    marketplaceRecoveryKind,
     mirrorEnabled,
     customMirrorBase,
     savingMirror,
@@ -1591,8 +2772,12 @@ function createOptionsCenter() {
     categoryFilter,
     marketplaceView,
     marketplaceNavExpanded,
+    requestedMarketplaceSite,
+    marketDetailOpen,
     sourceFilter,
     installedPluginCount,
+    activePluginCount,
+    allMarketplaceSites,
     featuredSites,
     showImportPanel,
     importText,
@@ -1613,8 +2798,12 @@ function createOptionsCenter() {
     agentControlEnabled,
     cursorMode,
     windowMode,
-    pureCore,
-    savingPureCore,
+    autoDiscoverOfficialPlugins,
+    savingAutoDiscover,
+    preferencesLoaded,
+    preferencesError,
+    choicesError,
+    sitePolicyDrawerRequested,
     policyMode,
     policyEditor,
     policyHosts,
@@ -1629,8 +2818,6 @@ function createOptionsCenter() {
     hostCount,
     policyDirty,
     hostCapacityPercent,
-    savedDurationParts,
-    cacheFillPercent,
     mirrorChain,
     backupText,
     backupFileName,
@@ -1643,26 +2830,55 @@ function createOptionsCenter() {
     diagnostics,
     diagnosticsLoading,
     doctorLoading,
-    cleaningCache,
     diagnosticsNotice,
     diagnosticsFailed,
+    diagnosticsStale,
     doctorData,
+    doctorResult,
+    derivedDiagnostics,
+    cachePreview,
+    cachePreviewLoading,
+    cacheClearing,
+    cacheError,
+    cacheClearResult,
+    storageHostUpgradeNeeded,
+    taskFilesPreview,
+    taskFilesLoading,
+    taskFilesDeleting,
+    taskFilesError,
+    taskFilesDeleteResult,
+    selectedTaskFileIds,
+    memoryIconCacheEntries,
     notify,
     responseError,
     copyText,
     copyCliCommand,
     loadInsights,
+    loadOverviewCanvas,
+    setProtectedCanvasTaskIds,
+    openOverviewPanel,
+    setHighlightedWorkflowId,
+    focusCanvasTab,
+    loadWorkflows,
+    pinWorkflow,
+    resumeWorkflow,
+    cancelWorkflow,
+    deleteWorkflow,
+    loadGatewayStatus,
+    createGatewayClient,
+    configureGatewayAccess,
+    updateGatewayClient,
+    revokeGatewayClient,
+    dismissGatewayToken,
     loadSearchCoreConfig,
     toggleSearchProvider,
     addSearchApiKey,
     toggleSearchApiKey,
     removeSearchApiKey,
     resetSearchProvider,
+    verifySearchProvider,
     setAutoAddResearchPlugins,
     toggleResearchPlugin,
-    runCombinedSearch,
-    refreshCombinedSearch,
-    cancelCombinedSearch,
     loadChromeProfiles,
     savePluginProfile,
     loadXhsHandoff,
@@ -1671,6 +2887,7 @@ function createOptionsCenter() {
     loadMarketplace,
     runPluginAction,
     installPlugin,
+    reinstallOfficialPlugin,
     togglePlugin,
     uninstallPlugin,
     activateLearnedCapability,
@@ -1688,11 +2905,10 @@ function createOptionsCenter() {
     saveSegmentedSetting,
     saveSitePolicy,
     clearSitePolicy,
-    togglePureCore,
+    toggleAutoDiscoverOfficialPlugins,
     pluginDisplayName,
     pluginDescription,
     pluginStatus,
-    pluginSource,
     clearSearch,
     exportBackup,
     readBackupFile,
@@ -1702,7 +2918,11 @@ function createOptionsCenter() {
     confirmBackupImport,
     loadDiagnostics,
     runDoctor,
-    cleanOutCache,
+    loadCachePreview,
+    clearRebuildableCache,
+    loadTaskFilesPreview,
+    resetTaskFilesSelection,
+    deleteSelectedTaskFiles,
     formatBytes,
     formatEventTime,
     maybeOpenWelcome,
@@ -1710,6 +2930,7 @@ function createOptionsCenter() {
     closeWelcome,
     handleWelcomeComplete,
     selectTab,
+    openSitePolicyRules,
     selectMarketplaceView,
     toggleMarketplaceNav,
     TAB_HASH,

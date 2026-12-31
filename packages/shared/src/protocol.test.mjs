@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  AGENT_PHASES,
   CLI_CLIENT_CAPABILITIES,
   CLI_HOST_CAPABILITIES,
   CLI_HOST_PROTOCOL_RANGE,
   EXTENSION_NATIVE_CAPABILITIES,
+  GATEWAY_PERMISSION_SCOPES,
   HOST_CLI_CAPABILITIES,
   HOST_NATIVE_CAPABILITIES,
   LEGACY_EXTENSION_NATIVE_CAPABILITIES,
@@ -13,15 +15,19 @@ import {
   LEGACY_HOST_NATIVE_CAPABILITIES,
   NATIVE_CAPABILITIES,
   NATIVE_PROTOCOL_RANGE,
+  SWARM_CURSOR_COLORS,
   formatProtocolRangeHeader,
   hasCapability,
+  isAgentPhase,
   isCompatibleLegacyHostVersion,
+  isSwarmCursorColor,
   isValidCapabilityName,
   negotiateProtocol,
   parseCapabilities,
   parseProtocolRange,
   parseProtocolRangeHeader,
   requireCapability,
+  resolveSwarmCursorColor,
   summarizeNegotiation,
 } from '../dist/index.mjs';
 
@@ -240,6 +246,7 @@ test('negotiates legacy and explicit CLI-Host protocol payloads separately from 
   assert.equal(modernHost.mode, 'negotiated');
   assert.equal(hasCapability(modernHost, CLI_HOST_CAPABILITIES.UNIFIED_ROUTE_SUMMARY_V1), true);
   assert.equal(hasCapability(modernHost, CLI_HOST_CAPABILITIES.HOST_STAGED_UPDATE_V1), true);
+  assert.equal(hasCapability(modernHost, CLI_HOST_CAPABILITIES.TASK_RESEARCH_V1), true);
   assert.deepEqual(modernHost.degradedReasons, []);
 
   assert.equal(isCompatibleLegacyHostVersion('5.2.0', '5.2.0'), true);
@@ -247,4 +254,78 @@ test('negotiates legacy and explicit CLI-Host protocol payloads separately from 
   assert.equal(isCompatibleLegacyHostVersion('5.0.1', '5.2.0'), false);
   assert.equal(isCompatibleLegacyHostVersion('4.9.0', '5.2.0'), false);
   assert.equal(isCompatibleLegacyHostVersion('6.0.0', '5.2.0'), false);
+});
+
+test('freezes long-term extension, swarm cursor, gateway, and MCP contracts with legacy degradation', () => {
+  for (const cap of [
+    NATIVE_CAPABILITIES.AGENT_SWARM_V1,
+    NATIVE_CAPABILITIES.VISUAL_FALLBACK_V1,
+    NATIVE_CAPABILITIES.OVERVIEW_CANVAS_V1,
+    CLI_HOST_CAPABILITIES.GATEWAY_CLIENTS_V1,
+    CLI_HOST_CAPABILITIES.MCP_HOST_V1,
+    CLI_HOST_CAPABILITIES.CROSS_SITE_WORKFLOW_V1,
+  ]) {
+    assert.equal(isValidCapabilityName(cap), true);
+  }
+
+  const modernNative = negotiateProtocol({
+    channel: 'native',
+    localRange: NATIVE_PROTOCOL_RANGE,
+    localCapabilities: HOST_NATIVE_CAPABILITIES,
+    peerPayload: {
+      protocolRange: NATIVE_PROTOCOL_RANGE,
+      capabilities: [...EXTENSION_NATIVE_CAPABILITIES],
+    },
+    legacyPeerCapabilities: LEGACY_EXTENSION_NATIVE_CAPABILITIES,
+  });
+  assert.equal(modernNative.ok, true);
+  assert.equal(hasCapability(modernNative, NATIVE_CAPABILITIES.AGENT_SWARM_V1), true);
+  assert.equal(hasCapability(modernNative, NATIVE_CAPABILITIES.VISUAL_FALLBACK_V1), true);
+  assert.equal(hasCapability(modernNative, NATIVE_CAPABILITIES.OVERVIEW_CANVAS_V1), true);
+
+  const olderExtension = negotiateProtocol({
+    channel: 'native',
+    localRange: NATIVE_PROTOCOL_RANGE,
+    localCapabilities: HOST_NATIVE_CAPABILITIES,
+    peerPayload: {
+      protocolRange: NATIVE_PROTOCOL_RANGE,
+      capabilities: [...LEGACY_EXTENSION_NATIVE_CAPABILITIES],
+    },
+    legacyPeerCapabilities: LEGACY_EXTENSION_NATIVE_CAPABILITIES,
+  });
+  assert.equal(olderExtension.ok, true);
+  assert.equal(hasCapability(olderExtension, NATIVE_CAPABILITIES.AGENT_SWARM_V1), false);
+  assert.equal(hasCapability(olderExtension, NATIVE_CAPABILITIES.OVERVIEW_CANVAS_V1), false);
+
+  assert.equal(SWARM_CURSOR_COLORS.length, 12);
+  assert.equal(new Set(SWARM_CURSOR_COLORS).size, 12);
+  assert.deepEqual(
+    [...SWARM_CURSOR_COLORS],
+    [
+      '#F24E1E',
+      '#A259FF',
+      '#1ABCFE',
+      '#0ACF83',
+      '#FF7262',
+      '#FFC700',
+      '#9747FF',
+      '#E8467C',
+      '#14AE5C',
+      '#0D99FF',
+      '#FF8A00',
+      '#00B5CE',
+    ],
+  );
+  assert.equal(resolveSwarmCursorColor('default'), '#F24E1E');
+  assert.equal(resolveSwarmCursorColor('codex-a'), resolveSwarmCursorColor('codex-a'));
+  assert.equal(isSwarmCursorColor('#a259ff'), true);
+  assert.equal(isSwarmCursorColor('#123456'), false);
+
+  assert.equal(isAgentPhase('question'), true);
+  assert.equal(isAgentPhase('retrying'), true);
+  assert.equal(isAgentPhase('unknown_phase'), false);
+  assert.ok(AGENT_PHASES.includes('question'));
+  assert.ok(AGENT_PHASES.includes('retrying'));
+  assert.equal(GATEWAY_PERMISSION_SCOPES.includes('mcp'), true);
+  assert.equal(GATEWAY_PERMISSION_SCOPES.includes('workflows'), true);
 });

@@ -6,6 +6,7 @@ import {
   type MarketplaceSourceLabel,
   type MediaDependencyTool,
 } from 'chrome-mcp-shared';
+import type { ResolvedLanguage } from '@/common/i18n';
 
 const sites = [
   ['x.com', 'X (Twitter)', '推特 X', 'x', 'twitter.com'],
@@ -14,13 +15,15 @@ const sites = [
   ['xiaohongshu.com', 'Xiaohongshu', '小红书', 'redbook', 'xhslink.com'],
   ['reddit.com', 'Reddit', 'Reddit', 'reddit'],
   ['github.com', 'GitHub', '', 'github'],
-  ['youtube.com', 'YouTube', '', '', 'youtu.be'],
+  ['youtube.com', 'YouTube', '', 'youtube', 'youtu.be'],
+  ['linkedin.com', 'LinkedIn', '领英', 'linkedin'],
+  ['maps.google.com', 'Google Maps', 'Google 地图', 'google-maps', 'google.com'],
   ['npmjs.com', 'npm', '', 'npm', 'npmjs.org'],
-  ['douban.com', 'Douban', '豆瓣'],
-  ['v2ex.com', 'V2EX'],
-  ['news.ycombinator.com', 'Hacker News'],
-  ['developer.mozilla.org', 'MDN'],
-  ['arxiv.org', 'arXiv'],
+  ['douban.com', 'Douban', '豆瓣', 'douban'],
+  ['v2ex.com', 'V2EX', '', 'v2ex'],
+  ['news.ycombinator.com', 'Hacker News', '', 'hacker-news'],
+  ['developer.mozilla.org', 'MDN', '', 'mdn'],
+  ['arxiv.org', 'arXiv', '', 'arxiv'],
 ] as const;
 
 export function pluginSite(plugin: MarketplacePluginView) {
@@ -41,6 +44,75 @@ export function pluginSite(plugin: MarketplacePluginView) {
 }
 
 export type PluginSite = ReturnType<typeof pluginSite> & { plugins: MarketplacePluginView[] };
+
+export function compactCapabilityName(
+  site: PluginSite,
+  plugin: MarketplacePluginView,
+  label: string,
+) {
+  if (pluginSourceLabel(plugin) !== 'official') return label;
+  const names = [site.name, site.nameZh, ...(site.key === 'x.com' ? ['X'] : [])];
+  const prefix = names.find((name) => {
+    if (!label.startsWith(name)) return false;
+    return /[\u3400-\u9fff]/u.test(name) || /^\s/.test(label.slice(name.length));
+  });
+  const action = label.slice(prefix?.length ?? 0).trim();
+  return action.replace(/(?:读取| reader)$/iu, '').trim() || label;
+}
+
+const cardActions: Readonly<Record<string, readonly [string, string]>> = {
+  'x-search-thread': ['Search', '帖子搜索'],
+  'x-post-detail': ['Articles & media', '长文与媒体'],
+  'x-visible-thread': ['Threads', '主题串'],
+  'xiaohongshu-visible-search': ['Note search', '笔记搜索'],
+  'xiaohongshu-dots-search': ['Dots AI', '点点 AI 搜索'],
+  'github-repo-search': ['Repos', '仓库搜索'],
+  'github-repo-readme': ['README', 'README'],
+  'youtube-video-read': ['Timed captions', '时间轴字幕'],
+  'bilibili-popular-videos': ['Trending', '热门视频'],
+  'npm-compare': ['Compare versions & downloads', '版本与周下载量对比'],
+  'douban-subject-search': ['Films, books & music', '电影、图书与音乐搜索'],
+  'hackernews-top-stories': ['Top, new & best stories', '热门、最新与最佳故事'],
+};
+
+const featuredActions = new Set([
+  'x-visible-thread',
+  'xiaohongshu-dots-search',
+  'youtube-video-read',
+  'bilibili-popular-videos',
+]);
+
+export function siteCapabilityPreview(
+  site: PluginSite,
+  names: string[],
+  language: ResolvedLanguage,
+) {
+  const labels = site.plugins.map((plugin, index) => {
+    const short =
+      pluginSourceLabel(plugin) === 'official' &&
+      Object.hasOwn(cardActions, plugin.id) &&
+      cardActions[plugin.id];
+    return short
+      ? short[language === 'zh-CN' ? 1 : 0]
+      : compactCapabilityName(site, plugin, names[index]);
+  });
+  const featured = site.plugins.findIndex(
+    (plugin) => pluginSourceLabel(plugin) === 'official' && featuredActions.has(plugin.id),
+  );
+  const shown = labels.slice(0, 3);
+  while (shown.length > 1) {
+    const units = shown.join('  ').replace(/[\u0100-\u{10ffff}]/gu, 'xx').length;
+    const lineBudget = shown.length === labels.length ? 30 : 28;
+    if (units <= lineBudget) break;
+    shown.pop();
+  }
+  return {
+    preview: shown.join(' · '),
+    more: labels.length - shown.length,
+    highlight: labels[Math.max(0, featured)],
+    full: names.join(' · '),
+  };
+}
 
 export const SITE_SOURCE_LABEL_ORDER: readonly MarketplaceSourceLabel[] = [
   'official',

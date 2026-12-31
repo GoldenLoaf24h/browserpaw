@@ -56,6 +56,8 @@ export function isSensitiveFieldDescriptor(descriptor: string, type = ''): boole
 }
 
 function isSensitiveField(element: HTMLInputElement | HTMLTextAreaElement): boolean {
+  if (element.localName === 'input' && ['password', 'file', 'hidden'].includes(element.type))
+    return true;
   const autocomplete = (element.getAttribute('autocomplete') || '').trim().toLowerCase();
   // autocomplete is a space-separated token list, e.g. "section-login current-password"
   // or "billing cc-number"; only the standalone tokens carry meaning.
@@ -79,14 +81,25 @@ function isSensitiveField(element: HTMLInputElement | HTMLTextAreaElement): bool
   return SENSITIVE_COMPACT_FIELD.test(nameAndId.toLowerCase().replace(/[^a-z0-9]/g, ''));
 }
 
+export function isSensitiveControl(element: Element): boolean {
+  if (element.localName !== 'input' && element.localName !== 'textarea') return false;
+  return isSensitiveField(element as HTMLInputElement | HTMLTextAreaElement);
+}
+
+export function omitSensitiveEcho(element: Element, text: string): string {
+  if (!text) return '';
+  const field = element.localName === 'label' ? (element as HTMLLabelElement).control : element;
+  if (!field || (field.localName !== 'input' && field.localName !== 'textarea')) return text;
+  const value = (field as HTMLInputElement | HTMLTextAreaElement).value;
+  if (!value) return text;
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  if (!normalized || !text.replace(/\s+/g, ' ').includes(normalized)) return text;
+  return isSensitiveControl(field) ? '' : text;
+}
+
 export function getInputValuePreview(element: HTMLElement, limit: number): InputValuePreview {
   if (!(limit > 0)) return {};
-  if (element instanceof HTMLInputElement) {
-    if (['password', 'file', 'hidden'].includes(element.type)) return {};
-    if (isSensitiveField(element)) return {};
-  } else if (element instanceof HTMLTextAreaElement && isSensitiveField(element)) {
-    return {};
-  }
+  if (isSensitiveControl(element)) return {};
 
   const value =
     element instanceof HTMLInputElement ||

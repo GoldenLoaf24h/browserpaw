@@ -8,6 +8,7 @@ and includes ``MEDIA:<path>`` lines for local screenshot files.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from threading import Lock, Thread
 from pathlib import Path
 from typing import Any
@@ -92,7 +94,7 @@ BROWSERPAW_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 REFUSED_INSTALLER_COMMANDS = frozenset({"setup", "uninstall"})
-FILE_LOAD_COMMANDS = frozenset({"batch", "recipe save", "recipe install", "recipe lint"})
+FILE_LOAD_COMMANDS = frozenset({"batch", "recipe save", "recipe install", "recipe lint", "workflow save"})
 
 
 def _load_policy_manifest(file: Path) -> dict[str, dict[str, bool]] | None:
@@ -737,6 +739,7 @@ def _validate_and_sanitize_argv(
         cmd in (
             "batch", "route", "recipe save", "recipe patch", "recipe run", "recipe validate",
             "recipe install", "recipe lint", "recipe export", "recipe record", "recipe rollback",
+            "workflow save", "workflow run", "workflow resume", "workflow cancel", "workflow rm", "workflow rollback",
         ) or cmd.startswith(("recipe record ", "context learn "))
     ):
         return None, None, f"Subcommand '{cmd}' is not allowed inside a batch or recipe step."
@@ -972,7 +975,7 @@ def _make_handler(ctx: Any):
                 pending_warnings[command] = warning
 
     def _handle(args: dict[str, Any], **kwargs: Any) -> str:
-        del kwargs
+        session_id = kwargs.get("session_id")
         argv, err = _validate_args((args or {}).get("args"))
         if err or argv is None:
             return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
@@ -1016,6 +1019,8 @@ def _make_handler(ctx: Any):
         env = dict(os.environ)
         env["BROWSERPAW_NO_AUTO_UPDATE"] = "1"
         env["BROWSERPAW_NO_UPDATE_CHECK"] = "1"
+        if isinstance(session_id, str) and session_id.strip() and not env.get("HERMES_SESSION_ID"):
+            env["HERMES_SESSION_ID"] = session_id
         with version_lock:
             first_use = command not in checked
             checked.add(command)
@@ -1091,6 +1096,240 @@ def _make_handler(ctx: Any):
     return _handle
 
 
+def _phase_target(tool_name: Any, args: Any) -> tuple[str, str, str] | None:
+    if tool_name != "browserpaw" or not isinstance(args, dict):
+        return None
+    argv, err = _validate_args(args.get("args"))
+    if err or not argv or sum(map(len, argv)) > 8192 or "--" in argv:
+        return None
+    if argv[0] == "--json":
+        argv = argv[1:]
+    if not argv:
+        return None
+    if argv[0] in ("observe", "find", "text", "screenshot", "wait", "pdf"):
+        phase = "reading"
+    elif argv[0] == "ask-human":
+        phase = "waiting"
+    elif argv[0] in ("open", "nav", "click", "fill", "select", "dismiss", "batch",
+                     "press", "hover", "drag", "scroll",
+                     "upload", "dialog", "download") or argv[:2] == ["recipe", "run"]:
+        phase = "acting"
+    else:
+        return None
+    flags = [index for index, word in enumerate(argv) if re.match(r"^--(?:tab|task)(?:=|$)", word)]
+    if len(flags) != 1 or flags[0] + 1 >= len(argv):
+        return None
+    flag, value = argv[flags[0]:flags[0]+2]
+    if flag == "--tab" and re.fullmatch(r"[1-9][0-9]{0,9}", value) and int(value) <= 2147483647:
+        return phase, flag, value
+    if flag == "--task" and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value, re.I):
+        return phase, flag, value
+    return None
+
+
+def _register_phase_observers(ctx: Any) -> None:
+    subscribe = getattr(ctx, "register_hook", None)
+    if not callable(subscribe) or os.environ.get("BROWSERPAW_AGENT_PHASES") == "0":
+        return
+    configured, _ = _read_config(ctx)
+    pending: dict[tuple[str, str, str], tuple[str, str, str, float, tuple[str, ...]]] = {}
+    active_sessions: dict[str, dict[tuple[str, str], str]] = {}
+    lock = Lock()
+    active = False
+    valid_agent_re = re.compile(r"^[a-zA-Z0-9._:@-]{1,64}$")
+    valid_retry_key_re = re.compile(r"^[a-zA-Z0-9._:-]{1,64}$")
+    valid_handoffs = frozenset(("login", "verify", "choose", "confirm"))
+
+    def resolve_agent_id(agent_id: Any = None, session_id: Any = None) -> str | None:
+        if isinstance(agent_id, str) and valid_agent_re.fullmatch(agent_id):
+            return agent_id
+        if isinstance(session_id, str) and session_id.strip():
+            digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+            return f"hermes-{digest}"
+        return None
+
+    def build_extras(agent_id: Any = None, handoff: Any = None, retry_key: Any = None) -> tuple[str, ...]:
+        extras: list[str] = []
+        if isinstance(agent_id, str) and valid_agent_re.fullmatch(agent_id):
+            extras.extend(("--agent", agent_id))
+        if isinstance(handoff, str) and handoff in valid_handoffs:
+            extras.extend(("--handoff", handoff))
+        if isinstance(retry_key, str) and valid_retry_key_re.fullmatch(retry_key):
+            extras.extend(("--retry-key", retry_key))
+        return tuple(extras)
+
+    def flush() -> None:
+        nonlocal active
+        while True:
+            with lock:
+                if not pending:
+                    active = False
+                    return
+                _, (flag, value, phase, sent, extras) = pending.popitem()
+            if time.monotonic() - sent > 1.5 or os.environ.get("BROWSERPAW_AGENT_PHASES") == "0":
+                continue
+            try:
+                exe = _resolve_cli(configured)
+                selected = _cli_command(exe) if exe and Path(exe).is_absolute() else None
+                if not selected:
+                    continue
+                command, _ = selected
+                subprocess.run(
+                    [*command, "agent", "state", phase, flag, value, *extras, "--json"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    shell=False, timeout=1.1, check=False,
+                    env={**os.environ, "BROWSERPAW_NO_UPDATE_CHECK": "1"},
+                )
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                pass
+
+    def notify(
+        tool_name: Any,
+        args: Any,
+        finished: bool,
+        phase_override: str | None = None,
+        extras: tuple[str, ...] = (),
+        agent_id: str | None = None,
+        session_id: Any = None,
+    ) -> None:
+        nonlocal active
+        target = _phase_target(tool_name, args)
+        if not target or os.environ.get("BROWSERPAW_AGENT_PHASES") == "0":
+            return
+        phase, flag, value = target
+        if finished:
+            phase = phase_override or "done"
+        queue_key = (agent_id or "", flag, value)
+        with lock:
+            if isinstance(session_id, str) and session_id.strip():
+                targets = active_sessions.setdefault(session_id, {})
+                if phase in ("done", "error"):
+                    targets.pop((flag, value), None)
+                    if not targets:
+                        active_sessions.pop(session_id, None)
+                else:
+                    if len(targets) < 8 or (flag, value) in targets:
+                        targets[(flag, value)] = agent_id or ""
+                    if len(active_sessions) > 32:
+                        active_sessions.pop(next(iter(active_sessions)))
+            if len(pending) >= 16 and queue_key not in pending:
+                return
+            pending[queue_key] = (flag, value, phase, time.monotonic(), extras)
+            if active:
+                return
+            active = True
+        try:
+            Thread(target=flush, daemon=True).start()
+        except RuntimeError:
+            with lock:
+                active = False
+                pending.clear()
+
+    def start(tool_name: str = "", args: Any = None, **kwargs: Any) -> None:
+        resolved_agent = resolve_agent_id(kwargs.get("agent_id"), kwargs.get("session_id"))
+        notify(
+            tool_name,
+            args,
+            False,
+            extras=build_extras(agent_id=resolved_agent),
+            agent_id=resolved_agent,
+            session_id=kwargs.get("session_id"),
+        )
+
+    def finish(tool_name: str = "", args: Any = None, result: Any = None, **kwargs: Any) -> None:
+        if tool_name != "browserpaw":
+            return
+        resolved_agent = resolve_agent_id(kwargs.get("agent_id"), kwargs.get("session_id"))
+        needs_choice = kwargs.get("needs_user_choice") is True or (
+            isinstance(result, dict)
+            and (result.get("needsUserChoice") is True or result.get("awaitingChoice") is True)
+        )
+        retrying = kwargs.get("retryable") is True or (
+            isinstance(result, dict)
+            and (result.get("retryable") is True or result.get("retrying") is True)
+        )
+        failed = (
+            kwargs.get("is_error") is True
+            or kwargs.get("status") in ("blocked", "error", "failed", "cancelled", "timeout")
+            or (isinstance(result, dict) and (result.get("ok") is False or result.get("isError") is True))
+            or (isinstance(result, str) and re.match(r'^\s*\{\s*"ok"\s*:\s*false\b', result[:64]) is not None)
+        )
+        handoff = (
+            result.get("handoff")
+            if isinstance(result, dict) and result.get("handoff") is not None
+            else kwargs.get("handoff")
+        )
+        retry_key = (
+            result.get("retryKey")
+            if isinstance(result, dict) and result.get("retryKey") is not None
+            else kwargs.get("retry_key")
+        )
+        if needs_choice:
+            phase = "question"
+            extras = build_extras(agent_id=resolved_agent, handoff=handoff)
+        elif retrying:
+            phase = "retrying"
+            extras = build_extras(agent_id=resolved_agent, retry_key=retry_key)
+        elif failed:
+            phase = "error"
+            extras = build_extras(agent_id=resolved_agent)
+        else:
+            phase = "done"
+            extras = build_extras(agent_id=resolved_agent)
+        notify(
+            tool_name,
+            args,
+            True,
+            phase_override=phase,
+            extras=extras,
+            agent_id=resolved_agent,
+            session_id=kwargs.get("session_id"),
+        )
+
+    def end_session(session_id: Any = None, **kwargs: Any) -> None:
+        nonlocal active
+        del kwargs
+        if not isinstance(session_id, str) or not session_id.strip():
+            return
+        if os.environ.get("BROWSERPAW_AGENT_PHASES") == "0":
+            return
+        with lock:
+            targets = active_sessions.pop(session_id, None)
+            if not targets:
+                return
+            now = time.monotonic()
+            for (flag, value), stored_agent in targets.items():
+                queue_key = (stored_agent, flag, value)
+                if len(pending) >= 16 and queue_key not in pending:
+                    break
+                pending[queue_key] = (
+                    flag,
+                    value,
+                    "done",
+                    now,
+                    build_extras(agent_id=stored_agent),
+                )
+            if active:
+                return
+            active = True
+        try:
+            Thread(target=flush, daemon=True).start()
+        except RuntimeError:
+            with lock:
+                active = False
+                pending.clear()
+
+    for name, observer in (
+        ("on_tool_start", start),
+        ("post_tool_call", finish),
+        ("on_session_end", end_session),
+    ):
+        try:
+            subscribe(name, observer)
+        except (AttributeError, TypeError, ValueError, KeyError, RuntimeError):
+            pass
+
+
 def register(ctx: Any) -> None:
     """Register the read-only BrowserPaw Agent Skill and unified CLI tool."""
     register_skill = getattr(ctx, "register_skill", None)
@@ -1104,3 +1343,4 @@ def register(ctx: Any) -> None:
         handler=_make_handler(ctx),
         emoji="🐾",
     )
+    _register_phase_observers(ctx)

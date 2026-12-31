@@ -7,7 +7,10 @@ license: AGPL-3.0-or-later
 homepage: https://github.com/GoldenLoaf24h/browserpaw
 provides_tools:
   - browserpaw
-provides_hooks: []
+provides_hooks:
+  - on_tool_start
+  - post_tool_call
+  - on_session_end
 requires_env: []
 requires_hermes: '>=0.21.5'
 

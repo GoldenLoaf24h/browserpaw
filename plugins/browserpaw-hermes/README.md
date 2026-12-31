@@ -8,6 +8,12 @@ Native Hermes Agent plugin for **BrowserPaw v5.2.0**. It bundles the read-only c
 - **Self-learned workflows in `~/.browserpaw`**: Evolving site skills (`~/.browserpaw/skills/`), saved CLI recipes (`~/.browserpaw/recipes/`), and `~/.browserpaw/learned-index.json` stay in `~/.browserpaw` and are discovered through `browserpaw recipe find` / `browserpaw recipe run`.
 - **Single unified CLI tool**: Replaces the 18 v4 MCP wrapper tools with one `browserpaw` tool (`args: string[]`) that invokes the `browserpaw` binary directly (`shell=False`) and returns both `"media": [...]` and `MEDIA:<path>` lines when `browserpaw screenshot` produces local image files (preserve `MEDIA:<path>` verbatim in the final reply for Hermes gateway image delivery).
 
+## Optional cursor activity
+
+When `ctx.register_hook` is supported, `on_tool_start`, `post_tool_call` and `on_session_end` observe only the BrowserPaw tool. A bounded background worker coalesces recent, explicitly targeted updates per agent identity and closes only the ending session's targets. Missing hook support leaves the tool and skill usable. The observer sends neither command arguments beyond the target nor tool output.
+
+Set `BROWSERPAW_AGENT_PHASES=0` before launching the client to disable these optional activity signals. The browser must already be under recent BrowserPaw control. Status labels are hints, not a trace of the model's reasoning or confirmation of a successful action.
+
 ## Installation
 
 > **Note on npm dependency:** This plugin declares no bundled Node dependencies; install the `browserpaw` npm CLI separately once, then install this Hermes plugin. (Alternatively, see the root [README](../../README.md) Quick Start for global skill + npm installation.)

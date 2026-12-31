@@ -10,6 +10,7 @@ import {
 import { scrubUrl } from '@/utils/url-sanitizer';
 import { describeFrameCoverage } from '@/utils/frame-coverage';
 import { observationPriority } from '@/utils/observation-priority';
+import { rankObservationByHint } from '@/utils/observation-hint';
 import { formatErrorForAgent, truncateTextToBytes } from 'chrome-mcp-shared';
 import { executeInPage } from './in-page-engine';
 import { renderCompactElementLine } from './dom-indexer/compact-renderer';
@@ -66,7 +67,8 @@ export async function readStandardDOM(
 ): Promise<ToolResult> {
   const effectiveSelector = args.scope || args.selector;
   const prunerOpts = {
-    viewportThreshold: args.viewportThreshold ?? 1000,
+    ...(args.hint ? { hint: args.hint } : {}),
+    viewportThreshold: args.viewportThreshold ?? (args.hint ? undefined : 1000),
     maxElements: STANDARD_OBSERVATION_ELEMENT_LIMIT,
     highlight: args.highlight ?? false,
     maxTextLength: args.maxTextLength,
@@ -82,7 +84,7 @@ export async function readStandardDOM(
     virtualizeViewport: args.virtualizeViewport,
     flattenCards: args.flattenCards,
   };
-  const standardObservationKey = snapshotObservationKey(prunerOpts);
+  const standardObservationKey = (args.hint ? 'ranked:' : '') + snapshotObservationKey(prunerOpts);
 
   // allFrames is the coverage contract: a failed broadcast must not silently
   // degrade into a main-frame-only snapshot.
@@ -140,12 +142,14 @@ export async function readStandardDOM(
   const standardCoveragePromise = describeFrameCoverage(tab.id, frames);
   let totalCandidates = 0;
   let omittedCandidates = 0;
+  let scanTruncated = false;
   let occlusionBudgetExhausted = false;
   let documentNodeCount = 0;
   for (const frame of results) {
     if (frame.error || !frame.result || frame.result.isErrorPage) continue;
     totalCandidates += frame.result.totalCandidates ?? frame.result.elementCount;
     omittedCandidates += frame.result.omittedCandidates ?? 0;
+    scanTruncated ||= frame.result.scanTruncated === true;
     occlusionBudgetExhausted ||= frame.result.occlusionBudgetExhausted === true;
     documentNodeCount += frame.result.documentNodeCount ?? 0;
   }
@@ -156,6 +160,7 @@ export async function readStandardDOM(
   // (which cost hundreds of ms even for scoped/delta observations).
   if (
     tab.id &&
+    !scanTruncated &&
     !omittedCandidates &&
     !occlusionBudgetExhausted &&
     documentNodeCount <= AX_FUSION_MAX_DOCUMENT_NODES &&
@@ -327,7 +332,8 @@ export async function readStandardDOM(
     ? fairStandardElements.length
     : mergedData.elementCount || 0;
   const cursor = typeof args.cursor === 'number' ? Math.max(0, args.cursor) : 0;
-  const limit = typeof args.limit === 'number' && args.limit > 0 ? args.limit : 250;
+  const ranked = args.hint ? rankObservationByHint(fairStandardElements, args.hint) : undefined;
+  const limit = typeof args.limit === 'number' && args.limit > 0 ? args.limit : ranked ? 16 : 250;
 
   let treeString = mergedData.treeString;
   let returnElements = mergedData.indexedElements || [];
@@ -335,7 +341,7 @@ export async function readStandardDOM(
   let nextCursor: number | undefined = undefined;
 
   const end = Math.min(cursor + limit, totalElements);
-  returnElements = fairStandardElements.slice(cursor, end);
+  returnElements = (ranked?.elements ?? fairStandardElements).slice(cursor, end);
   hasMore = end < totalElements;
   nextCursor = hasMore ? end : undefined;
 
@@ -378,8 +384,9 @@ export async function readStandardDOM(
   } else if (totalElements !== 0 || cursor !== 0) {
     treeString = allTreeLines.slice(cursor, end).join('\n');
   }
-  if (omittedCandidates || occlusionBudgetExhausted) {
+  if (scanTruncated || omittedCandidates || occlusionBudgetExhausted) {
     const detail = [
+      scanTruncated ? 'scan reached a structural or list limit' : '',
       omittedCandidates ? `${omittedCandidates} of ${totalCandidates} candidates omitted` : '',
       occlusionBudgetExhausted ? 'pointer checks reached the work limit' : '',
     ]
@@ -402,8 +409,10 @@ export async function readStandardDOM(
     url: scrubbedTabUrl,
   });
   const canRecordTextBaseline =
+    !ranked &&
     cursor === 0 &&
     standardCoverage.status === 'complete' &&
+    !scanTruncated &&
     !omittedCandidates &&
     !occlusionBudgetExhausted;
   let textDiffResult: ReturnType<typeof computeTextDiffForTab> | undefined = undefined;
@@ -450,6 +459,7 @@ export async function readStandardDOM(
     coverage: standardCoverage,
     totalCandidates,
     ...(omittedCandidates > 0 ? { omittedCandidates } : {}),
+    ...(scanTruncated ? { scanTruncated: true } : {}),
     ...(occlusionBudgetExhausted ? { occlusionBudgetExhausted: true } : {}),
     ...(args.deltaOnly && (deltaRequiresFullBaseline || standardCoverage.status !== 'complete')
       ? {
@@ -472,6 +482,22 @@ export async function readStandardDOM(
           diffMeta: textDiffResult.meta,
           isTextDiff: textDiffResult.meta.mode === 'diff',
           ...(textDiffResult.meta.mode === 'unchanged' ? { unchanged: true } : {}),
+        }
+      : {}),
+    ...(ranked
+      ? {
+          hintSummary: {
+            ...ranked.summary,
+            scope:
+              args.viewportOnly || args.activeViewportOnly || args.viewportThreshold !== undefined
+                ? 'viewport'
+                : 'loaded',
+            partial:
+              scanTruncated ||
+              treeTruncated ||
+              standardCoverage.status !== 'complete' ||
+              Boolean(omittedCandidates || occlusionBudgetExhausted || mergedData.virtualizedCount),
+          },
         }
       : {}),
     indexedElements: returnElements,

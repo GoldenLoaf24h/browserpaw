@@ -42,7 +42,7 @@ class DoctorTool extends BaseBrowserToolExecutor {
         }
       } catch {}
 
-      let serverStatus = 'unknown';
+      let serverStatus: 'connected' | 'unreachable' | 'offline' | 'unknown' = 'unknown';
       let serverLatencyMs = 0;
       try {
         const start = performance.now();
@@ -63,6 +63,14 @@ class DoctorTool extends BaseBrowserToolExecutor {
       const allWindows = await chrome.windows.getAll().catch(() => []);
       const windowCount = Math.max(1, allWindows.length);
 
+      const controlState = !control
+        ? 'unreadable'
+        : control.persistentPaused
+          ? 'persistent_paused'
+          : control.sessionPaused
+            ? 'session_paused'
+            : 'enabled';
+
       const checks = [
         {
           name: `Native Server Port (${serverPort})`,
@@ -74,7 +82,7 @@ class DoctorTool extends BaseBrowserToolExecutor {
         },
         {
           name: 'Agent Automation Switch',
-          status: controlEnabled ? 'pass' : 'warn',
+          status: !control ? 'fail' : controlEnabled ? 'pass' : 'info',
           detail: !control
             ? 'Unavailable. Browser tools are paused until control settings can be verified.'
             : control.persistentPaused
@@ -85,7 +93,7 @@ class DoctorTool extends BaseBrowserToolExecutor {
         },
         {
           name: 'Virtual Cursor Engine',
-          status: cursorMode === 'off' ? 'warn' : 'pass',
+          status: cursorMode === 'off' ? 'info' : 'pass',
           detail: `Mode: ${cursorMode}`,
         },
         {
@@ -100,7 +108,9 @@ class DoctorTool extends BaseBrowserToolExecutor {
         },
       ];
 
-      const allPassed = checks.every((c) => c.status === 'pass');
+      const failedChecks = checks.filter((c) => c.status === 'fail');
+      const warnChecks = checks.filter((c) => c.status === 'warn');
+      const healthy = failedChecks.length === 0;
 
       return {
         content: [
@@ -110,10 +120,19 @@ class DoctorTool extends BaseBrowserToolExecutor {
               {
                 success: true,
                 agentControlEnabled: controlEnabled,
-                healthy: allPassed,
-                summary: allPassed
-                  ? 'All BrowserPaw core components healthy'
-                  : 'Some environment warnings detected',
+                controlState,
+                cursorMode,
+                windowMode,
+                serverStatus,
+                serverPort,
+                serverLatencyMs,
+                healthy,
+                summary:
+                  failedChecks.length > 0
+                    ? 'Some core checks failed'
+                    : warnChecks.length > 0
+                      ? 'Some environment warnings detected'
+                      : 'All BrowserPaw core components healthy',
                 checks,
                 ...(args?.verbose
                   ? {

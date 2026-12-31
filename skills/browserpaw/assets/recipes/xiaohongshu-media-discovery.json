@@ -1,12 +1,12 @@
 {
   "id": "xiaohongshu-media-discovery",
   "name": "Xiaohongshu media discovery",
-  "description": "Discover bounded image and video media resources from a mounted Xiaohongshu note page, returning source-linked URLs and optional gallery-dl/yt-dlp export recommendations.",
+  "description": "Find images, Live Photo motion streams and videos with dimensions, duration and size when available. Download helpers are optional.",
   "source": {
     "type": "builtin",
     "urls": [
-      "https://www.xiaohongshu.com/explore/0123456789abcdef01234567",
-      "https://www.xiaohongshu.com/explore/fedcba9876543210fedcba98"
+      "https://www.xiaohongshu.com/explore/6a7ff74000000000330314fa",
+      "https://www.xiaohongshu.com/explore/6ad37ada0000000018012d7a"
     ]
   },
   "domains": ["www.xiaohongshu.com", "xiaohongshu.com"],
@@ -16,7 +16,9 @@
     "type": "object",
     "properties": {
       "noteId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
-      "maxItems": { "type": "integer", "minimum": 1, "maximum": 20, "default": 12 }
+      "maxItems": { "type": "integer", "minimum": 1, "maximum": 20, "default": 12 },
+      "authorId": { "type": "string", "pattern": "^[a-fA-F0-9]{24}$" },
+      "fromQuery": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "\\S" }
     },
     "required": ["noteId"],
     "additionalProperties": false
@@ -39,52 +41,100 @@
             "kind": { "enum": ["image", "video"] },
             "url": { "type": "string", "pattern": "^https://" },
             "posterUrl": { "type": "string", "pattern": "^https://" },
-            "alt": { "type": "string" }
+            "alt": { "type": "string" },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 },
+            "livePhoto": { "type": "boolean" },
+            "durationMs": { "type": "integer", "minimum": 1 },
+            "sizeBytes": { "type": "integer", "minimum": 1 },
+            "motionUrl": { "type": "string", "pattern": "^https://" }
           },
           "required": ["index", "kind", "url"],
           "additionalProperties": false
         }
       },
-      "recommendedTools": {
-        "type": "array",
-        "items": { "enum": ["gallery-dl", "yt-dlp"] }
-      },
+      "recommendedTools": { "type": "array", "items": { "enum": ["gallery-dl", "yt-dlp"] } },
       "sources": {
         "type": "object",
         "properties": {
-          "page": { "type": "string", "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$" }
+          "page": {
+            "type": "string",
+            "pattern": "^https://www\\.xiaohongshu\\.com/explore/[a-fA-F0-9]{24}$"
+          }
         },
         "required": ["page"],
         "additionalProperties": false
-      }
+      },
+      "type": { "enum": ["normal", "video", "live_photo"] },
+      "availableCount": { "type": "integer", "minimum": 1 },
+      "returnedCount": { "type": "integer", "minimum": 1 }
     },
-    "required": ["success", "coverage", "noteId", "title", "media", "recommendedTools", "sources"],
+    "required": [
+      "success",
+      "coverage",
+      "noteId",
+      "title",
+      "media",
+      "recommendedTools",
+      "sources",
+      "type",
+      "availableCount",
+      "returnedCount"
+    ],
     "additionalProperties": false
   },
   "steps": [
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const { noteId, maxItems = 12 } = input;\nconst canonicalPage = 'https://www.xiaohongshu.com/explore/' + noteId;\nconst hasVisible = sel => Boolean(document.querySelector(sel)?.getClientRects?.().length);\nconst textOf = sel => (document.querySelector(sel)?.innerText || document.querySelector(sel)?.textContent || '').trim();\nconst isHttps = value => typeof value === 'string' && /^https:\\/\\//i.test(value);\nfor (let attempt = 0; attempt < 20; attempt++) {\n  const page = new URL(location.href);\n  if (hasVisible('.captcha-container, [class*=captcha], #red-captcha')) return { success: false, status: 'captcha_required' };\n  if (hasVisible('.login-container, .login-modal')) {\n    if (hasVisible('.qrcode-img, [class*=qrcode]')) return { success: false, status: 'qr_login_available' };\n    if (hasVisible('input[type=tel], .sms-login')) return { success: false, status: 'sms_login_available' };\n    return { success: false, status: 'requires_auth' };\n  }\n  const matchedId = page.pathname.match(/^\\/(?:explore|discovery\\/item)\\/([a-f0-9]{24})\\/?$/i)?.[1];\n  if (!matchedId || matchedId.toLowerCase() !== noteId.toLowerCase()) return { success: false, status: 'wrong_note' };\n  const title = textOf('#detail-title, .note-content .title, [data-testid=note-detail-title]');\n  const media = [];\n  const seen = new Set();\n  let hasImage = false;\n  let hasVideo = false;\n  for (const video of document.querySelectorAll('.media-container video, video.player-video, [data-testid=note-video]')) {\n    if (media.length >= maxItems) break;\n    const src = video.getAttribute?.('src') || video.currentSrc || video.querySelector?.('source')?.getAttribute?.('src') || '';\n    const poster = video.getAttribute?.('poster') || '';\n    if (isHttps(src) && !seen.has(src)) {\n      seen.add(src);\n      hasVideo = true;\n      const item = { index: media.length + 1, kind: 'video', url: src };\n      if (isHttps(poster)) item.posterUrl = poster;\n      media.push(item);\n    }\n  }\n  for (const img of document.querySelectorAll('.swiper-slide img, .note-slider-img, .media-container img, [data-testid=note-image]')) {\n    if (media.length >= maxItems) break;\n    const src = img.getAttribute?.('src') || img.src || '';\n    if (isHttps(src) && !seen.has(src)) {\n      seen.add(src);\n      hasImage = true;\n      const alt = (img.getAttribute?.('alt') || '').trim();\n      const item = { index: media.length + 1, kind: 'image', url: src };\n      if (alt) item.alt = alt;\n      media.push(item);\n    }\n  }\n  if (media.length) {\n    const authed = hasVisible('.user-side-nav, [data-testid=user-avatar], a[href*=\"/user/profile/\"].side-bar-link');\n    const recommendedTools = [];\n    if (hasImage) recommendedTools.push('gallery-dl');\n    if (hasVideo) recommendedTools.push('yt-dlp');\n    return { success: true, coverage: authed ? 'authenticated_page' : 'visible_only', noteId, title, media, recommendedTools, sources: { page: canonicalPage } };\n  }\n  if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));\n}\nreturn { success: false, status: 'loading_timeout' };"
+        "timeoutMs": 29000,
+        "maxOutputBytes": 196608,
+        "code": "return (async function readNote(input, tools, mediaOnly) {\n  const {\n    page,\n    wait,\n    unwrap,\n    state,\n    clean,\n    line,\n    text,\n    single,\n    many,\n    id,\n    count,\n    noteUrl,\n    userUrl,\n    cdn,\n    failed,\n    coverage,\n    gate,\n  } = tools;\n  const noteId = id(input.noteId);\n  if (!noteId) return failed('invalid_note');\n  const sourceId = id(input.authorId);\n  const sourceQuery = line(input.fromQuery);\n  const maxComments = mediaOnly ? 0 : (input.maxComments ?? 10);\n  const maxItems = input.maxItems ?? 12;\n  const sourceMissing = () =>\n    failed('note_source_missing', {\n      recovery:\n        'Open a fresh Xiaohongshu search or profile and use a listed noteId. Pass authorId or fromQuery to specify the source.',\n    });\n  async function openCard() {\n    const visited = new Set();\n    let idle = 0;\n    for (let step = 0; step < 35; step++) {\n      const failure = gate();\n      if (failure) return failure;\n      const url = page();\n      const profileMatch = sourceId && url.pathname === '/user/profile/' + sourceId;\n      const searchMatch =\n        sourceQuery &&\n        url.pathname === '/search_result' &&\n        line(url.searchParams.get('keyword')) === sourceQuery;\n      if (!profileMatch && !searchMatch) return sourceMissing();\n      if (profileMatch && unwrap(state().user?.userFetchingStatus) === 'rejected')\n        return failed('profile_load_failed');\n      const initial = visited.size;\n      for (const anchor of many(\n        'section.note-item a.cover[href], [data-testid=note-item] a.title[href]',\n      )) {\n        if (\n          !anchor.getClientRects?.().length ||\n          (anchor.target && anchor.target !== '_self') ||\n          anchor.hasAttribute?.('download')\n        )\n          continue;\n        let href;\n        try {\n          href = new URL(anchor.href);\n        } catch {\n          continue;\n        }\n        if (href.origin !== url.origin || href.username || href.password) continue;\n        const match = href.pathname.match(\n          /^\\/(?:explore|search_result|discovery\\/item|user\\/profile\\/([a-f0-9]{24}))\\/([a-f0-9]{24})\\/?$/i,\n        );\n        if (!match || (match[1] && id(match[1]) !== sourceId)) continue;\n        visited.add(id(match[2]));\n        if (id(match[2]) !== noteId) continue;\n        anchor.click();\n        return;\n      }\n      const scroll = document.scrollingElement;\n      if (!scroll) return sourceMissing();\n      idle = initial === visited.size ? idle + 1 : 0;\n      if ((idle > 6 && visited.size) || visited.size >= 160) break;\n      if (visited.size) scroll.scrollTop += Math.max(420, Math.round(scroll.clientHeight * 1.1));\n      await wait();\n    }\n    return sourceMissing();\n  }\n  const direct = /^\\/(?:explore|discovery\\/item|search_result)\\/([a-f0-9]{24})\\/?$/i;\n  const source = !direct.test(page().pathname) && (sourceId || sourceQuery);\n  if (source) {\n    const error = await openCard();\n    if (error) return error;\n  }\n  const current = () => unwrap(state().note?.noteDetailMap)?.[noteId];\n  const timestamp = (raw) => {\n    if (!Number.isFinite(Number(raw)) || Number(raw) <= 0 || Number(raw) > 8640000000000000)\n      return '';\n    return new Date(Number(raw) * (Number(raw) < 1e11 ? 1000 : 1)).toISOString();\n  };\n  function streams(value) {\n    const candidates = Object.values(value || {})\n      .flat()\n      .filter((item) => item && cdn(item.masterUrl || item.master_url || item.url));\n    const score = (item) => Number(item.width || 0) * Number(item.height || 0);\n    return candidates.sort(\n      (left, right) =>\n        Number(right.format === 'mp4') - Number(left.format === 'mp4') ||\n        score(right) - score(left),\n    )[0];\n  }\n  function metadata(media) {\n    const result = {};\n    for (const [key, raw] of Object.entries({\n      width: media?.width,\n      height: media?.height,\n      durationMs: media?.duration,\n      sizeBytes: media?.size,\n    })) {\n      if (Number.isSafeInteger(Number(raw)) && Number(raw) > 0) result[key] = Number(raw);\n    }\n    return result;\n  }\n  function readMedia(note) {\n    const items = [];\n    const seen = new Set();\n    const push = (kind, url, more = {}) => {\n      if (!url || seen.has(url)) return;\n      seen.add(url);\n      items.push({ index: items.length + 1, kind, url, ...more });\n    };\n    const images = Array.isArray(note?.imageList) ? note.imageList : [];\n    const video = streams(note?.video?.media?.stream);\n    const hasVideo =\n      note?.type === 'video' ||\n      (!note?.type &&\n        Boolean(\n          single(\n            '.media-container video:not(.live-video), video.player-video, [data-testid=note-video]',\n          ),\n        ));\n    if (video && note?.type === 'video') {\n      const posterUrl = cdn(images[0]?.urlDefault || images[0]?.urlPre);\n      push('video', cdn(video.masterUrl || video.master_url || video.url), {\n        ...metadata(video),\n        ...(posterUrl ? { posterUrl } : {}),\n      });\n    } else if (!note || hasVideo) {\n      for (const node of many(\n        '.media-container video:not(.live-video), video.player-video, [data-testid=note-video]',\n      )) {\n        if (node.closest?.('.live-photo, .live-video') || node.classList?.contains('live-video'))\n          continue;\n        const posterUrl = cdn(node.getAttribute?.('poster'));\n        const url =\n          cdn(node.getAttribute?.('src')) ||\n          cdn(node.currentSrc) ||\n          cdn(node.querySelector?.('source')?.getAttribute?.('src'));\n        push('video', url, posterUrl ? { posterUrl } : {});\n      }\n    }\n    if (note?.type !== 'video') {\n      for (const img of images) {\n        const motion = img?.livePhoto ? streams(img.stream) : undefined;\n        const motionUrl = cdn(motion?.masterUrl || motion?.master_url || motion?.url);\n        push('image', cdn(img?.urlDefault) || cdn(img?.urlPre), {\n          ...metadata(img),\n          ...(img?.livePhoto ? { livePhoto: true } : {}),\n          ...(motionUrl ? { motionUrl } : {}),\n        });\n      }\n      if (!items.some((item) => item.kind === 'image')) {\n        for (const img of many(\n          '.swiper-slide img, .note-slider-img, .media-container img, [data-testid=note-image]',\n        )) {\n          if (img.closest?.('.swiper-slide-duplicate')) continue;\n          const alt = line(img.getAttribute?.('alt'));\n          push('image', cdn(img.getAttribute?.('src')) || cdn(img.src), alt ? { alt } : {});\n        }\n      }\n    }\n    return { items, hasVideo: hasVideo || items.some((item) => item.kind === 'video') };\n  }\n  async function readComments() {\n    const comments = [];\n    const seen = new Set();\n    if (!maxComments) return { comments, commentStatus: 'not_requested' };\n    function push(item) {\n      const key = item.id || [item.author, item.content].join('\\u0000');\n      if (seen.has(key) || !item.content || comments.length >= maxComments) return;\n      seen.add(key);\n      comments.push(item);\n    }\n    let misses = 0;\n    for (let attempt = 0; attempt < 22; attempt++) {\n      const record = current()?.comments;\n      if (!record) {\n        for (const item of many('.comments-container .comment-item, [data-testid=note-comment]')) {\n          const author = line(\n            text(\n              item.querySelector?.('.author-wrapper .name, .name, [data-testid=comment-author]'),\n            ),\n          );\n          const content = text(\n            item.querySelector?.('.content, .note-text, [data-testid=comment-content]'),\n          );\n          const likes = count(\n            text(item.querySelector?.('.like .count, [data-testid=comment-likes]')),\n          );\n          push({ author, content, ...(likes ? { likes } : {}) });\n        }\n        return {\n          comments,\n          commentStatus: comments.length === maxComments ? 'limit' : 'visible_only',\n        };\n      }\n      const previous = comments.length;\n      for (const entry of Array.isArray(record.list) ? record.list : []) {\n        if (!entry || entry.invalid || (entry.noteId && id(entry.noteId) !== noteId)) continue;\n        const row = { author: line(entry.userInfo?.nickname), content: clean(entry.content) };\n        if (id(entry.id)) row.id = id(entry.id);\n        if (id(entry.userInfo?.userId)) row.authorId = id(entry.userInfo.userId);\n        if (timestamp(entry.createTime)) row.publishedAt = timestamp(entry.createTime);\n        if (count(entry.likeCount)) row.likes = count(entry.likeCount);\n        if (count(entry.subCommentCount)) row.replyCount = count(entry.subCommentCount);\n        push(row);\n      }\n      if (comments.length >= maxComments) return { comments, commentStatus: 'limit' };\n      if (\n        record.hasMore === false &&\n        !record.loading &&\n        (record.firstRequestFinish || record.list?.length)\n      )\n        return { comments, commentStatus: 'end_of_results' };\n      misses = comments.length === previous ? misses + 1 : 0;\n      if (misses >= 10) break;\n      if (record.hasMore && !record.loading) {\n        const container = single('.note-container .note-scroller, .note-scroller');\n        if (container) container.scrollTop = container.scrollHeight;\n      }\n      await wait();\n      if (gate() || !page().pathname.toLowerCase().endsWith(noteId)) break;\n    }\n    return { comments, commentStatus: 'loading_stalled' };\n  }\n  for (let attempt = 0; attempt < 32; attempt++) {\n    const problem = gate();\n    if (problem) return problem;\n    const path = page().pathname;\n    const matched = id(\n      path.match(direct)?.[1] ||\n        path.match(/^\\/user\\/profile\\/[a-f0-9]{24}\\/([a-f0-9]{24})\\/?$/i)?.[1],\n    );\n    if (matched !== noteId) {\n      if (source && !matched && attempt < 12) {\n        await wait();\n        continue;\n      }\n      return failed('wrong_note');\n    }\n    const note = current()?.note;\n    if (note?.noteId && id(note.noteId) !== noteId) return failed('wrong_note');\n    if (sourceId && note?.user?.userId && id(note.user.userId) !== sourceId)\n      return failed('wrong_author');\n    const ready =\n      !!note?.noteId &&\n      !!note.user?.userId &&\n      (note.time ||\n        note.lastUpdateTime ||\n        (Object.hasOwn(note, 'desc') && Object.hasOwn(note, 'tagList')));\n    if (state().note && !ready && attempt < 22) {\n      await wait();\n      continue;\n    }\n    if ((source && !ready) || (note && !ready))\n      return failed('note_unavailable', {\n        recovery: 'The site did not finish loading this note. Verify the source card in Chrome.',\n      });\n    const title = line(\n      note?.title ??\n        text(single('#detail-title, .note-content .title, [data-testid=note-detail-title]')),\n    );\n    const content = clean(\n      note?.desc ??\n        text(single('#detail-desc, .note-content .desc, [data-testid=note-detail-desc]')),\n    ).replace(/#([^#\\n]+?)\\[话题\\]#/g, '#$1');\n    const { items, hasVideo } = readMedia(note);\n    const common = {\n      success: true,\n      coverage: coverage(),\n      noteId,\n      title,\n      type: hasVideo ? 'video' : items.some((item) => item.livePhoto) ? 'live_photo' : 'normal',\n      sources: { page: noteUrl(noteId) },\n    };\n    if (mediaOnly && items.length) {\n      const media = items.slice(0, maxItems);\n      const recommendedTools = [];\n      if (media.some((item) => item.kind === 'image')) recommendedTools.push('gallery-dl');\n      if (media.some((item) => item.kind === 'video' || item.motionUrl))\n        recommendedTools.push('yt-dlp');\n      return {\n        ...common,\n        media,\n        recommendedTools,\n        availableCount: items.length,\n        returnedCount: media.length,\n      };\n    }\n    if (!mediaOnly && (title || content || items.length || hasVideo)) {\n      const authorLink = single(\n        '.author-wrapper a[href*=\"/user/profile/\"], a[data-testid=note-author-link]',\n      );\n      const userId =\n        id(note?.user?.userId) ||\n        id(authorLink?.pathname?.match(/^\\/user\\/profile\\/([a-f0-9]{24})\\/?$/i)?.[1]);\n      if (sourceId && userId && sourceId !== userId) return failed('wrong_author');\n      const author = {\n        name: line(\n          note?.user?.nickname ||\n            note?.user?.nickName ||\n            text(\n              single(\n                '.author-wrapper .username, .author-container .name, [data-testid=note-author-name]',\n              ),\n            ),\n        ),\n        ...(userId ? { userId, url: userUrl(userId) } : {}),\n      };\n      const publishedAt =\n        timestamp(note?.time) ||\n        text(single('.bottom-container .date, .note-content .date, [data-testid=note-date]'));\n      const updatedAt = timestamp(note?.lastUpdateTime);\n      const tags = [\n        ...new Set(\n          (note?.tagList?.length\n            ? note.tagList.map((item) => item?.name)\n            : many('#hash-tag, a.tag, [data-testid=note-tag]').map(text)\n          )\n            .map((t) => line(t).replace(/^#/, ''))\n            .filter(Boolean),\n        ),\n      ].slice(0, 20);\n      const stats = {};\n      const raw = note?.interactInfo;\n      for (const [key, value] of Object.entries({\n        likes: raw?.likedCount ?? text(single('.like-wrapper .count, [data-testid=note-likes]')),\n        collects:\n          raw?.collectedCount ??\n          text(single('.collect-wrapper .count, [data-testid=note-collects]')),\n        comments:\n          raw?.commentCount ??\n          text(single('.chat-wrapper .count, [data-testid=note-comments-count]')),\n        shares: raw?.shareCount ?? raw?.sharedCount,\n      })) {\n        if (count(value)) stats[key] = count(value);\n      }\n      const imageItems = items.filter((item) => item.kind === 'image');\n      const images = imageItems.slice(0, 20).map((item) => item.url);\n      const contentLimit = 16_000;\n      const contentTruncated = content.length > contentLimit;\n      // Avoid splitting a surrogate pair at the output boundary.\n      const visibleContent = contentTruncated\n        ? content.slice(0, contentLimit).replace(/[\\uD800-\\uDBFF]$/u, '')\n        : content;\n      const comments = await readComments();\n      const failedGate = gate();\n      if (failedGate) return failedGate;\n      if (path !== page().pathname) return failed('wrong_note');\n      return {\n        ...common,\n        content: visibleContent,\n        contentTruncated,\n        author,\n        publishedAt,\n        ...(updatedAt ? { updatedAt } : {}),\n        tags,\n        stats,\n        images,\n        imageCount: imageItems.length,\n        hasVideo,\n        ...(hasVideo && items.find((item) => item.posterUrl)\n          ? { posterUrl: items.find((item) => item.posterUrl).posterUrl }\n          : {}),\n        ...comments,\n      };\n    }\n    await wait();\n  }\n  return failed(mediaOnly ? 'media_unavailable' : 'loading_timeout');\n})(input, (function pageTools() {\n  const root = 'https://www.xiaohongshu.com';\n  const page = () => new URL(location.href);\n  const wait = (ms = 250) => new Promise((resolve) => setTimeout(resolve, ms));\n  const unwrap = (value) => value?._rawValue ?? value?.value ?? value;\n  const state = () => globalThis.window?.__INITIAL_STATE__ ?? {};\n  const clean = (raw) =>\n    typeof raw === 'string' || typeof raw === 'number'\n      ? String(raw)\n          .replace(/[\\u200b\\ufeff]/g, '')\n          .replace(\n            /([?&])(?:xsec_token|xsec_source|session_?id|conversation_?id|access_token|auth_token|signature)=[^&\\s<>\"'，。；）)]+/gi,\n            '',\n          )\n          .replace(/\\r\\n?/g, '\\n')\n          .trim()\n      : '';\n  const line = (raw) => clean(raw).replace(/\\s+/g, ' ');\n  const text = (node) => clean(node?.innerText || node?.textContent);\n  const single = (sel) => document.querySelector(sel);\n  const many = (sel) => [...(document.querySelectorAll?.(sel) || [])];\n  const visible = (sel) => Boolean(single(sel)?.getClientRects?.().length);\n  const id = (raw) =>\n    typeof raw === 'string' && /^[\\da-f]{24}$/i.test(raw) ? raw.toLowerCase() : '';\n  const count = (raw) => {\n    const value = line(raw);\n    return /^\\d[\\d,]*(?:\\.\\d+)?(?:[万亿wWkKmM])?\\+?$/.test(value) ? value : '';\n  };\n  const noteUrl = (key) => root + '/explore/' + key;\n  const userUrl = (key) => root + '/user/profile/' + key;\n  function cdn(raw) {\n    if (typeof raw !== 'string' || !raw) return '';\n    try {\n      const url = new URL(raw, root);\n      if (\n        !/^https?:$/.test(url.protocol) ||\n        !/(^|\\.)xhscdn\\.com$/i.test(url.hostname) ||\n        url.username ||\n        url.password ||\n        url.port ||\n        url.pathname === '/'\n      )\n        return '';\n      return 'https://' + url.hostname + url.pathname;\n    } catch {\n      return '';\n    }\n  }\n  const failed = (status, extra) => ({ success: false, status, ...extra });\n  const coverage = () =>\n    unwrap(state().user?.loggedIn) === true ||\n    visible(\n      '.user-side-nav, [data-testid=user-avatar], a[href*=\"/user/profile/\"].side-bar-link, a.link-wrapper[href*=\"/user/profile/\"], a.bottom-channel[href*=\"/user/profile/\"]',\n    )\n      ? 'authenticated_page'\n      : 'visible_only';\n  function gate() {\n    const url = page();\n    if (url.origin !== root && url.origin !== 'https://xiaohongshu.com')\n      return failed('wrong_site');\n    if (\n      /^\\/(?:captcha|verify)(?:\\/|$)/i.test(url.pathname) ||\n      visible('.captcha-container, [class*=captcha], #red-captcha')\n    )\n      return failed('captcha_required');\n    if (/^\\/(?:website-)?login(?:\\/|$)/i.test(url.pathname)) {\n      return failed(\n        /安全限制|访问受限|环境异常|risk|security/i.test(text(document.body))\n          ? 'blocked'\n          : 'requires_auth',\n        { requiresLogin: true, source: url.origin + url.pathname },\n      );\n    }\n    if (visible('.login-container, .login-modal, .login-modal-container')) {\n      if (visible('.qrcode-img, [class*=qrcode]')) return failed('qr_login_available');\n      if (visible('input[type=tel], .sms-login')) return failed('sms_login_available');\n      return failed('requires_auth');\n    }\n    if (url.pathname === '/404' || url.pathname === '/404/') {\n      return url.searchParams.get('error_code') === '300031' ||\n        /暂时无法浏览/.test(text(document.body))\n        ? failed('note_unavailable', {\n            recovery:\n              'Read the note from a current search or profile result, then retry using its noteId and authorId.',\n          })\n        : failed('not_found');\n    }\n    const message = text(\n      single(\n        '.error-container, .error-page, .error-reason, .access-limit, [data-testid=page-error]',\n      ),\n    );\n    if (/访问受限|网络环境存在安全限制|操作频繁|访问频繁/.test(message)) return failed('blocked');\n    if (/用户不存在|笔记不存在|笔记已删除|该账号已注销/.test(message)) return failed('not_found');\n    if (/未连接到服务器|网络异常|网络开小差/.test(message)) return failed('network_error');\n  }\n  return {\n    root,\n    page,\n    wait,\n    unwrap,\n    state,\n    clean,\n    line,\n    text,\n    single,\n    many,\n    visible,\n    id,\n    count,\n    noteUrl,\n    userUrl,\n    cdn,\n    failed,\n    coverage,\n    gate,\n  };\n})(), true);"
       },
       "resultPath": "/result"
     }
   ],
   "verification": {
     "tool": "chrome_read_dom",
-    "args": { "format": "compact", "activeViewportOnly": false },
+    "args": {
+      "selector": "#noteContainer, .note-container",
+      "format": "compact",
+      "activeViewportOnly": false
+    },
     "resultPath": "/treeString"
   },
   "tests": [
     {
-      "inputs": { "noteId": "0123456789abcdef01234567" },
-      "expect": { "type": "object", "properties": { "noteId": { "const": "0123456789abcdef01234567" }, "media": { "type": "array", "minItems": 1 } }, "required": ["noteId", "media"] },
-      "observe": { "type": "string", "pattern": "Coffee|Photo|咖啡" }
+      "inputs": {
+        "noteId": "6a7ff74000000000330314fa",
+        "authorId": "60e4ee220000000001008293",
+        "maxItems": 2
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "noteId": { "const": "6a7ff74000000000330314fa" },
+          "media": { "type": "array", "minItems": 1, "maxItems": 2 }
+        },
+        "required": ["noteId", "media"]
+      },
+      "observe": { "type": "string", "pattern": "评论|收藏|点赞|说点什么|赞同|留言|comment|like" }
     },
     {
-      "inputs": { "noteId": "fedcba9876543210fedcba98", "maxItems": 4 },
-      "expect": { "type": "object", "properties": { "noteId": { "const": "fedcba9876543210fedcba98" }, "media": { "type": "array", "minItems": 1, "maxItems": 4 } }, "required": ["noteId", "media"] },
-      "observe": { "type": "string", "pattern": "Video|Vlog|视频" }
+      "inputs": {
+        "authorId": "5c9a44f300000000160299f9",
+        "noteId": "6ad37ada0000000018012d7a",
+        "maxItems": 1
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "noteId": { "const": "6ad37ada0000000018012d7a" },
+          "media": { "type": "array", "minItems": 1, "maxItems": 1 }
+        },
+        "required": ["noteId", "media"]
+      },
+      "observe": { "type": "string", "pattern": "评论|收藏|点赞|说点什么|赞同|留言|comment|like" }
     }
   ]
 }

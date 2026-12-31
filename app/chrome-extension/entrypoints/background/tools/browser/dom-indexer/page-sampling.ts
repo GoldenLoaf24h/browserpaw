@@ -38,6 +38,7 @@ export interface PageSamplingResult {
   assets: PageAsset[];
   assetRegistry: Array<{ kind: string; el: Element; src?: string }>;
   totalOriginalNodes: number;
+  scanTruncated?: boolean;
   selectOptionOmissions: Map<HTMLSelectElement, { total: number; shown: number }>;
   virtualizedCount: number;
   virtualizedSummary: Array<{ selector: string; count: number }>;
@@ -48,6 +49,7 @@ export interface PageSamplingOptions {
   winWidth: number;
   winHeight: number;
   threshold: number;
+  scanBudget?: { nodes: number; candidates: number };
   shouldVirtualize: boolean;
   focusForVirtualization: Element | null;
   isExcluded: (element: Element, isRoot?: boolean) => boolean;
@@ -290,6 +292,11 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
   const virtualizedSummary: Array<{ selector: string; count: number }> = [];
   const domCache = options.domCache ?? createDomQueryCache();
   let totalOriginalNodes = 0;
+  let scanTruncated = false;
+  const budgetReached = () =>
+    options.scanBudget &&
+    (totalOriginalNodes >= options.scanBudget.nodes ||
+      candidates.length >= options.scanBudget.candidates);
   let assetSequence = 0;
   let virtualizedCount = 0;
   const visited = new Set<Element>();
@@ -348,8 +355,13 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
     parentHasPointer = false,
     insideShadow = false,
     insideProtectedLandmark = false,
+    depth = 0,
   ) {
     if (!node || visited.has(node)) return;
+    if (depth > 384 || budgetReached()) {
+      scanTruncated = true;
+      return;
+    }
     if (options.isExcluded(node, false)) return;
     visited.add(node);
     totalOriginalNodes++;
@@ -361,7 +373,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
       const nextProtected = insideProtectedLandmark || isProtectedLandmarkNode(node);
       for (const child of composedChildren(node)) {
         const childInShadow = insideShadow || child.getRootNode?.()?.nodeType === 11;
-        traverse(child, textCovered, nextPointer, childInShadow, nextProtected);
+        traverse(child, textCovered, nextPointer, childInShadow, nextProtected, depth + 1);
       }
       return;
     }
@@ -412,7 +424,14 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
           : composedChildren(node);
         for (const child of hiddenChildren) {
           const childInShadow = child.getRootNode?.()?.nodeType === 11 || (insideShadow && !isSlot);
-          traverse(child, textCovered, hiddenNextPointer, childInShadow, insideProtectedLandmark);
+          traverse(
+            child,
+            textCovered,
+            hiddenNextPointer,
+            childInShadow,
+            insideProtectedLandmark,
+            depth + 1,
+          );
         }
         return;
       }
@@ -702,6 +721,10 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
     }
 
     for (const child of childrenToTraverse) {
+      if (budgetReached()) {
+        scanTruncated = true;
+        break;
+      }
       const childInShadow =
         Boolean(shadowRoot) ||
         child.getRootNode?.()?.nodeType === 11 ||
@@ -709,7 +732,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
       const covered =
         nextTextCovered &&
         !(ownInlineText && isBlockLikeElement(child, window, undefined, domCache));
-      traverse(child, covered, nextPointer, childInShadow, nextProtectedLandmark);
+      traverse(child, covered, nextPointer, childInShadow, nextProtectedLandmark, depth + 1);
     }
   }
 
@@ -733,6 +756,7 @@ export function samplePage(options: PageSamplingOptions): PageSamplingResult {
     assets,
     assetRegistry,
     totalOriginalNodes,
+    ...(scanTruncated ? { scanTruncated: true } : {}),
     selectOptionOmissions,
     virtualizedCount,
     virtualizedSummary,

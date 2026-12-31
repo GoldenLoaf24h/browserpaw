@@ -121,6 +121,7 @@ export async function readBrowserInventory(
           ? { pendingUrl: rawTab.pendingUrl }
           : {}),
         ...(typeof rawTab.documentId === 'string' ? { documentId: rawTab.documentId } : {}),
+        ...(rawTab.navigationError === true && rawTab.documentId ? { navigationError: true } : {}),
         browserInstanceId:
           typeof rawTab.browserInstanceId === 'string'
             ? rawTab.browserInstanceId

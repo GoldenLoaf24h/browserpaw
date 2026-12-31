@@ -9,6 +9,12 @@ DeepSeek Harness (`dsh`) Cordis bundle for **BrowserPaw v5.2.0**. One install br
 - **Local-first control across Chrome & Microsoft Edge**: Instant pause, host allowlist/blocklist site policy, dedicated tab/window isolation, and zero cloud relay.
 - **CLI-first (v5)**: No MCP server, no `@deepseek-ai/dsh-mcp-client` dependency, and no separate tool-schema bloat.
 
+## Optional cursor activity
+
+On hosts exposing `tools/result` and `session/event`, an eligible BrowserPaw shell call can briefly show post-tool activity. Only the same recent session can end its indicator. This observer does not replace or wrap the browser tool, and it never passes shell command text or tool output to the display.
+
+Set `BROWSERPAW_AGENT_PHASES=0` before launching the client to disable these optional activity signals. The browser must already be under recent BrowserPaw control. Status labels are hints, not a trace of the model's reasoning or confirmation of a successful action.
+
 ## Installation
 
 > **Quick Start alternative:** For cross-agent setups, see the root [README](../../README.md) for the global CLI and Skill. Use `dsh-browserpaw` for a self-contained DeepSeek Harness profile plugin.

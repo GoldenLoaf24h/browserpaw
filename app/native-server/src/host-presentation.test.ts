@@ -9,8 +9,10 @@ import {
   applyHostResultPresentation,
   buildUnifiedCapabilityCatalog,
   buildUnifiedCapabilitySummary,
+  resetRouteHintDedupeForTests,
   resolveUnifiedPluginRoute,
 } from './host-presentation';
+import { commandDisplayAgent } from './command-tab-reservation';
 
 describe('host-presentation', () => {
   let homeDir: string;
@@ -20,6 +22,7 @@ describe('host-presentation', () => {
   });
 
   afterEach(() => {
+    resetRouteHintDedupeForTests();
     rmSync(homeDir, { recursive: true, force: true });
   });
 
@@ -135,5 +138,53 @@ describe('host-presentation', () => {
     expect(applyHostResultPresentation(smallResult, parseCommand(['tabs']), homeDir)).toBe(
       smallResult,
     );
+  });
+
+  it('deduplicates route hints across 4 identical observes and re-emits on SPA/agent change (5C-02)', () => {
+    const makeObs = (url: string): CallToolResult => ({
+      structuredContent: { url, tabId: 42, treeString: '[1] heading "Page"' },
+      content: [],
+    });
+    const parseObs = (result: CallToolResult) =>
+      result.structuredContent as { matchedRecipes?: Array<{ id: string }> };
+    const cmd = parseCommand(['observe', '--tab', '42', '--task', 't1']);
+    const deltaCmd = parseCommand(['observe', '--tab', '42', '--task', 't1', '--delta']);
+
+    const seen = commandDisplayAgent.run('codex-a', () => [
+      parseObs(applyHostResultPresentation(makeObs('https://github.com/vuejs/core'), cmd, homeDir))
+        .matchedRecipes?.length ?? 0,
+      parseObs(applyHostResultPresentation(makeObs('https://github.com/vuejs/core'), cmd, homeDir))
+        .matchedRecipes?.length ?? 0,
+      parseObs(
+        applyHostResultPresentation(makeObs('https://github.com/vuejs/core'), deltaCmd, homeDir),
+      ).matchedRecipes?.length ?? 0,
+      parseObs(applyHostResultPresentation(makeObs('https://github.com/vuejs/core'), cmd, homeDir))
+        .matchedRecipes?.length ?? 0,
+    ]);
+    expect(seen).toEqual([1, 0, 0, 0]);
+
+    // SPA navigation to an issue thread re-emits on delta observe
+    const spaDelta = commandDisplayAgent.run('codex-a', () =>
+      parseObs(
+        applyHostResultPresentation(
+          makeObs('https://github.com/vuejs/core/issues/123'),
+          deltaCmd,
+          homeDir,
+        ),
+      ),
+    );
+    expect(spaDelta.matchedRecipes?.some((item) => item.id === 'github-issue-thread')).toBe(true);
+
+    // Different agent still gets its own first hint on the same tab/URL
+    const otherAgent = commandDisplayAgent.run('codex-b', () =>
+      parseObs(
+        applyHostResultPresentation(
+          makeObs('https://github.com/vuejs/core/issues/123'),
+          cmd,
+          homeDir,
+        ),
+      ),
+    );
+    expect(otherAgent.matchedRecipes?.some((item) => item.id === 'github-issue-thread')).toBe(true);
   });
 });

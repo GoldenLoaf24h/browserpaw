@@ -1,0 +1,330 @@
+{
+  "id": "reddit-search",
+  "name": "Reddit site and subreddit search",
+  "description": "Search Reddit globally or inside a subreddit using Chrome session JSON API with sort, time window, pagination cursor, and DOM fallback.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.reddit.com/search/?q=browser+automation",
+      "https://www.reddit.com/r/programming/search/?q=rust&restrict_sr=1"
+    ]
+  },
+  "domains": [
+    "www.reddit.com",
+    "reddit.com",
+    "old.reddit.com"
+  ],
+  "keywords": [
+    "reddit",
+    "search",
+    "posts",
+    "subreddit",
+    "红迪",
+    "搜索",
+    "帖子"
+  ],
+  "startUrl": "https://www.reddit.com/search/?q={{query}}",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "subreddit": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_]{2,50}$"
+      },
+      "sort": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "hot",
+          "top",
+          "new",
+          "comments"
+        ],
+        "default": "relevance"
+      },
+      "t": {
+        "type": "string",
+        "enum": [
+          "hour",
+          "day",
+          "week",
+          "month",
+          "year",
+          "all"
+        ],
+        "default": "all"
+      },
+      "after": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_]{1,32}$"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 8
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": {
+        "const": true
+      },
+      "status": {
+        "enum": [
+          "ok",
+          "empty"
+        ]
+      },
+      "sourceType": {
+        "enum": [
+          "api",
+          "dom"
+        ]
+      },
+      "query": {
+        "type": "string",
+        "minLength": 1
+      },
+      "scope": {
+        "enum": [
+          "site",
+          "subreddit"
+        ]
+      },
+      "subreddit": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "sort": {
+        "type": "string"
+      },
+      "timeWindow": {
+        "type": "string"
+      },
+      "after": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "before": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "posts": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subreddit": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1
+            },
+            "author": {
+              "type": "string"
+            },
+            "score": {
+              "type": "integer"
+            },
+            "commentsCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "url": {
+              "type": "string",
+              "pattern": "^https://(?:(?:www|old|sh|new)\\.)?reddit\\.com/r/"
+            },
+            "externalUrl": {
+              "type": "string"
+            },
+            "createdUtc": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "id",
+            "subreddit",
+            "title",
+            "author",
+            "score",
+            "commentsCount",
+            "url",
+            "externalUrl",
+            "createdUtc"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "api": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "page": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "api",
+          "page"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "success",
+      "status",
+      "sourceType",
+      "query",
+      "scope",
+      "subreddit",
+      "sort",
+      "timeWindow",
+      "after",
+      "before",
+      "posts",
+      "sources"
+    ],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const query = String(input.query || '').trim();\nconst rawSub = String((input && input.subreddit) || '').trim();\nconst subreddit = /^[A-Za-z0-9_]{2,50}$/.test(rawSub) ? rawSub : '';\nconst rawSort = String((input && input.sort) || 'relevance').trim().toLowerCase();\nconst sort = ['relevance', 'hot', 'top', 'new', 'comments'].includes(rawSort) ? rawSort : 'relevance';\nconst rawT = String((input && input.t) || 'all').trim().toLowerCase();\nconst timeWindow = ['hour', 'day', 'week', 'month', 'year', 'all'].includes(rawT) ? rawT : 'all';\nconst rawAfter = String((input && input.after) || '').trim();\nconst afterCursor = /^[A-Za-z0-9_]{1,32}$/.test(rawAfter) ? rawAfter : '';\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst scope = subreddit ? 'subreddit' : 'site';\nconst fallbackBase = subreddit ? 'https://www.reddit.com/r/' + encodeURIComponent(subreddit) + '/search/' : 'https://www.reddit.com/search/';\nconst fallbackObj = new URL(fallbackBase);\nfallbackObj.searchParams.set('q', query);\nif (subreddit) fallbackObj.searchParams.set('restrict_sr', '1');\nconst fallbackUrl = fallbackObj.href;\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/(?:(?:www|old|new|sh)\\.)?reddit\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', query, scope, subreddit: subreddit || null, message: 'Reddit page origin is not ready', source: fallbackUrl };\n}\nconst pageUrlObj = new URL(subreddit ? '/r/' + encodeURIComponent(subreddit) + '/search/' : '/search/', origin);\npageUrlObj.searchParams.set('q', query);\nif (subreddit) pageUrlObj.searchParams.set('restrict_sr', '1');\npageUrlObj.searchParams.set('sort', sort);\npageUrlObj.searchParams.set('t', timeWindow);\nif (afterCursor) pageUrlObj.searchParams.set('after', afterCursor);\nconst pageUrl = pageUrlObj.href;\nconst jsonUrlObj = new URL(subreddit ? '/r/' + encodeURIComponent(subreddit) + '/search.json' : '/search.json', origin);\njsonUrlObj.searchParams.set('q', query);\nif (subreddit) jsonUrlObj.searchParams.set('restrict_sr', '1');\njsonUrlObj.searchParams.set('sort', sort);\njsonUrlObj.searchParams.set('t', timeWindow);\njsonUrlObj.searchParams.set('limit', String(Math.min(100, Math.max(limit * 2, 25))));\njsonUrlObj.searchParams.set('raw_json', '1');\nif (afterCursor) jsonUrlObj.searchParams.set('after', afterCursor);\nconst jsonUrl = jsonUrlObj.href;\nconst redditPostUrlRe = /^https:\\/\\/(?:(?:www|old|sh|new)\\.)?reddit\\.com\\/r\\//i;\nlet blockedStatus = null;\ntry {\n  const response = await fetch(jsonUrl, { credentials: 'include', headers: { Accept: 'application/json' } });\n  if (response.status === 429) {\n    blockedStatus = { success: false, status: 'rate_limited', query, scope, subreddit: subreddit || null, httpStatus: 429, source: response.url || jsonUrl };\n  } else if (response.status === 401) {\n    blockedStatus = { success: false, status: 'requires_auth', query, scope, subreddit: subreddit || null, requiresLogin: true, httpStatus: 401, source: response.url || jsonUrl };\n  } else if (response.status === 403) {\n    blockedStatus = { success: false, status: 'blocked', query, scope, subreddit: subreddit || null, httpStatus: 403, message: 'Reddit returned HTTP 403 for search', source: response.url || jsonUrl };\n  } else if (response.ok) {\n    const data = await response.json();\n    const children = data && data.data && Array.isArray(data.data.children) ? data.data.children : null;\n    if (children) {\n      const nextAfter = data.data && typeof data.data.after === 'string' && data.data.after ? data.data.after : null;\n      const prevBefore = data.data && typeof data.data.before === 'string' && data.data.before ? data.data.before : null;\n      const seen = new Set();\n      const posts = [];\n      for (const entry of children) {\n        const d = (entry && entry.data) || {};\n        if (d.promoted) continue;\n        const id = String(d.id || '').trim();\n        const title = String(d.title || '').trim();\n        const permalink = String(d.permalink || '').trim();\n        const url = permalink ? new URL(permalink, 'https://www.reddit.com').href : '';\n        if (!id || !title || !redditPostUrlRe.test(url) || seen.has(id)) continue;\n        seen.add(id);\n        posts.push({\n          id,\n          subreddit: String(d.subreddit || subreddit || '').trim(),\n          title,\n          author: String(d.author || '').trim(),\n          score: Math.floor(Number(d.score) || 0),\n          commentsCount: Math.max(0, Math.floor(Number(d.num_comments) || 0)),\n          url,\n          externalUrl: String(d.url || '').trim(),\n          createdUtc: Math.max(0, Math.floor(Number(d.created_utc) || 0))\n        });\n        if (posts.length >= limit) break;\n      }\n      return {\n        success: true,\n        status: posts.length > 0 ? 'ok' : 'empty',\n        sourceType: 'api',\n        query,\n        scope,\n        subreddit: subreddit || null,\n        sort,\n        timeWindow,\n        after: nextAfter,\n        before: prevBefore,\n        posts,\n        sources: { api: response.url || jsonUrl, page: pageUrl }\n      };\n    }\n  }\n} catch {}\nif (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {\n  const seen = new Set();\n  const posts = [];\n  for (const el of Array.from(document.querySelectorAll('shreddit-post, [data-testid=\"post-container\"]'))) {\n    if (el.hasAttribute && el.hasAttribute('promoted')) continue;\n    const permalink = String((el.getAttribute && el.getAttribute('permalink')) || '').trim();\n    const linkEl = !permalink && el.querySelector ? el.querySelector('a[href*=\"/comments/\"]') : null;\n    const rawHref = permalink || (linkEl && linkEl.getAttribute ? String(linkEl.getAttribute('href') || '') : '');\n    let url = '';\n    try { url = rawHref ? new URL(rawHref, 'https://www.reddit.com').href : ''; } catch {}\n    const idAttr = String((el.getAttribute && el.getAttribute('id')) || '').replace(/^t3_/, '').trim();\n    const idMatch = url.match(/\\/comments\\/([A-Za-z0-9]+)/);\n    const id = idAttr || (idMatch ? idMatch[1] : '');\n    const titleEl = el.querySelector ? el.querySelector('a[slot=\"title\"], h3, a[data-testid=\"post-title\"]') : null;\n    const title = String((el.getAttribute && el.getAttribute('post-title')) || (titleEl && (titleEl.textContent || titleEl.innerText)) || '').trim();\n    const subAttr = String((el.getAttribute && el.getAttribute('subreddit-prefixed-name')) || subreddit || '').replace(/^r\\//, '').trim();\n    if (!id || !title || !redditPostUrlRe.test(url) || seen.has(id)) continue;\n    seen.add(id);\n    const createdStr = String((el.getAttribute && el.getAttribute('created-timestamp')) || '').trim();\n    const createdMs = createdStr ? Date.parse(createdStr) : NaN;\n    posts.push({\n      id,\n      subreddit: subAttr,\n      title,\n      author: String((el.getAttribute && el.getAttribute('author')) || '').trim(),\n      score: Math.floor(Number(el.getAttribute && el.getAttribute('score')) || 0),\n      commentsCount: Math.max(0, Math.floor(Number(el.getAttribute && el.getAttribute('comment-count')) || 0)),\n      url,\n      externalUrl: String((el.getAttribute && el.getAttribute('content-href')) || url).trim(),\n      createdUtc: Number.isFinite(createdMs) && createdMs > 0 ? Math.floor(createdMs / 1000) : 0\n    });\n    if (posts.length >= limit) break;\n  }\n  if (posts.length > 0) {\n    return {\n      success: true,\n      status: 'ok',\n      sourceType: 'dom',\n      query,\n      scope,\n      subreddit: subreddit || null,\n      sort,\n      timeWindow,\n      after: null,\n      before: null,\n      posts,\n      sources: { api: null, page: location.href || pageUrl }\n    };\n  }\n  const bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || '');\n  if (/we couldn't find any results|didn't find any results/i.test(bodyText)) {\n    return {\n      success: true,\n      status: 'empty',\n      sourceType: 'dom',\n      query,\n      scope,\n      subreddit: subreddit || null,\n      sort,\n      timeWindow,\n      after: null,\n      before: null,\n      posts: [],\n      sources: { api: null, page: location.href || pageUrl }\n    };\n  }\n}\nif (blockedStatus) return blockedStatus;\nreturn { success: false, status: 'blocked', query, scope, subreddit: subreddit || null, message: 'Reddit search was not readable via JSON API or visible DOM', source: pageUrl };"
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "main, [role=\"main\"], body",
+      "activeViewportOnly": false,
+      "limit": 80,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "query": "typescript",
+        "limit": 3
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "const": "typescript"
+          },
+          "posts": {
+            "type": "array",
+            "minItems": 1
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "posts",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "typescript|Reddit|comments"
+      }
+    },
+    {
+      "inputs": {
+        "query": "rust",
+        "subreddit": "programming",
+        "sort": "top",
+        "t": "week",
+        "limit": 3
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "const": "rust"
+          },
+          "subreddit": {
+            "const": "programming"
+          },
+          "posts": {
+            "type": "array",
+            "minItems": 1
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "subreddit",
+          "posts",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "rust|programming|Reddit"
+      }
+    }
+  ]
+}

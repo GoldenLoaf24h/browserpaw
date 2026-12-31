@@ -1,3 +1,9 @@
+import {
+  checkLiveGrant,
+  gatewayRequestPolicy,
+  GatewayDenied,
+  requireGatewayTarget,
+} from '../gateway-policy';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -16,10 +22,12 @@ import {
   type SearchCoreSourcePolicy,
 } from 'chrome-mcp-shared';
 import { handleBrowserCall } from '../browser-dispatch';
+import { resolveBundledStartUrl } from '../bundled-recipe-context';
 import { commandFailed } from '../command-result';
 import { prepareSkillRun } from '../prepare-skill-run';
 import { tryParseCallResult } from '../browser-tasks';
 import { getSelectedChromeProfile } from '../chrome-profiles';
+import { publicReaderUrl } from '../xiaohongshu/urls';
 import {
   assertNoStoredCredentials,
   browserPawHome,
@@ -837,6 +845,27 @@ export function inspectBridgePlugin(
   return inspectLoadedSkillRecord(pluginId, record, targetHost);
 }
 
+function validateReaderInputs(
+  definition: BridgeSkillDefinition,
+  inputs: Record<string, unknown>,
+  limit?: number,
+) {
+  const properties = definition.inputSchema.properties;
+  const field = definition.id === 'xiaohongshu-dots-search' ? 'maxSources' : 'limit';
+  if (
+    limit === undefined ||
+    !isPlainObject(properties) ||
+    !Object.prototype.hasOwnProperty.call(properties, field)
+  )
+    return validateBridgePluginInputs(definition.inputSchema, inputs);
+  if (Object.prototype.hasOwnProperty.call(inputs, field) && inputs[field] !== limit)
+    return {
+      ok: false as const,
+      error: `Conflicting --limit and plugin input "${field}". Specify a single result count.`,
+    };
+  return validateBridgePluginInputs(definition.inputSchema, { ...inputs, [field]: limit });
+}
+
 function captureInputsFromUrl(definition: BridgeSkillDefinition, url: URL, limit?: number) {
   const targetHost = url.hostname.toLowerCase();
   if (!definition.domains.some((domain) => domainMatchesHost(targetHost, domain))) {
@@ -844,15 +873,7 @@ function captureInputsFromUrl(definition: BridgeSkillDefinition, url: URL, limit
   }
   const match = matchSkillUrl(definition, url);
   if (!match) return undefined;
-  const properties = definition.inputSchema.properties;
-  const includeLimit =
-    limit !== undefined &&
-    isPlainObject(properties) &&
-    Object.prototype.hasOwnProperty.call(properties, 'limit');
-  const validated = validateBridgePluginInputs(definition.inputSchema, {
-    ...match.inputs,
-    ...(includeLimit ? { limit } : {}),
-  });
+  const validated = validateReaderInputs(definition, match.inputs, limit);
   return validated.ok ? { inputs: validated.inputs, score: match.score } : undefined;
 }
 
@@ -873,18 +894,13 @@ function deriveInputsFromQuery(
     Object.prototype.hasOwnProperty.call(properties, 'query')
   ) {
     const withoutSite = query.replace(/\bsite:[^\s]+/gi, '').trim();
-    const cleaned = stripSiteRoutingPrefix(withoutSite, definition.domains);
+    let cleaned = stripSiteRoutingPrefix(withoutSite, definition.domains);
+    if (definition.id === 'xiaohongshu-dots-search' && cleaned !== withoutSite)
+      cleaned = cleaned
+        .replace(/^(?:点点(?:\s*AI)?|dots)(?:搜索|搜一下|搜)?[\s:：,，-]+/i, '')
+        .trim();
     if (!cleaned) return undefined;
-    const candidate: Record<string, unknown> = { query: cleaned };
-    if (
-      typeof limit === 'number' &&
-      Number.isInteger(limit) &&
-      limit >= 1 &&
-      Object.prototype.hasOwnProperty.call(properties, 'limit')
-    ) {
-      candidate.limit = limit;
-    }
-    const validated = validateBridgePluginInputs(definition.inputSchema, candidate);
+    const validated = validateReaderInputs(definition, { query: cleaned }, limit);
     if (validated.ok) return validated.inputs;
   }
   return undefined;
@@ -1043,7 +1059,7 @@ export function preflightSiteCapability(options: {
   let parsedUrl: URL | undefined;
   if (options.url) {
     try {
-      parsedUrl = new URL(options.url);
+      parsedUrl = new URL(publicReaderUrl(options.url));
       if (parsedUrl.username || parsedUrl.password) return {};
     } catch {
       parsedUrl = undefined;
@@ -1088,9 +1104,10 @@ export function preflightSiteCapability(options: {
 
     let derivedInputs: Record<string, unknown> | undefined;
     if (options.pluginInputs) {
-      const validated = validateBridgePluginInputs(
-        inspected.definition.inputSchema,
+      const validated = validateReaderInputs(
+        inspected.definition,
         options.pluginInputs,
+        options.limit,
       );
       if (!validated.ok) {
         return {
@@ -1255,9 +1272,9 @@ function extractCitationsFromPluginData(
   const seen = new Set<string>();
   const citations: SearchCoreCitation[] = [];
 
-  const pushLink = (rawUrl: unknown, rawTitle?: unknown): void => {
+  const pushLink = (rawUrl: unknown, rawTitle?: unknown, fetched = true): void => {
     if (typeof rawUrl !== 'string') return;
-    const trimmed = rawUrl.trim();
+    const trimmed = publicReaderUrl(rawUrl.trim());
     if (!/^https?:\/\//i.test(trimmed)) return;
     const canonical = canonicalizeSearchUrl(trimmed);
     if (!canonical || seen.has(canonical.url)) return;
@@ -1271,10 +1288,16 @@ function extractCitationsFromPluginData(
       canonicalUrl: canonical.url,
       domain: canonical.domain,
       sources: [pluginId],
-      fetched: true,
+      fetched,
       coverage,
     });
   };
+
+  if (pluginId === 'xiaohongshu-dots-search' && Array.isArray(data.citations)) {
+    for (const entry of data.citations)
+      if (isPlainObject(entry)) pushLink(entry.url, entry.title, false);
+    return citations;
+  }
 
   if (isPlainObject(data.sources)) {
     pushLink(data.sources.page, data.title ?? data.query ?? pluginId);
@@ -1306,7 +1329,11 @@ function extractCitationsFromPluginData(
     if (!Array.isArray(list)) continue;
     for (const entry of list) {
       if (!isPlainObject(entry)) continue;
-      pushLink(entry.url ?? entry.href ?? entry.link, entry.title ?? entry.text ?? entry.name);
+      pushLink(
+        entry.url ?? entry.href ?? entry.link,
+        entry.title ?? entry.text ?? entry.name,
+        key !== 'notes',
+      );
     }
   }
 
@@ -1314,6 +1341,47 @@ function extractCitationsFromPluginData(
     pushLink(fallbackPageUrl, data.title ?? data.query ?? pluginId);
   }
   return citations;
+}
+
+function formatXiaohongshuContent(data: Record<string, unknown>, lines: string[]) {
+  const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
+  const author = isPlainObject(data.author) ? text(data.author.name) : text(data.nickname);
+  const header = [text(data.title), author, text(data.publishedAt)].filter(Boolean);
+  if (header.length) lines.push('', header.join(' · '));
+  if (isPlainObject(data.stats)) {
+    const stats = Object.entries(data.stats)
+      .filter(([, value]) => text(value) || typeof value === 'number')
+      .map(([key, value]) => `${key}: ${value}`);
+    if (stats.length) lines.push(stats.join(' · '));
+  }
+  if (data.finished === false) lines.push('', 'Incomplete answer (still loading).');
+  for (const body of [data.bio, data.content, data.answer])
+    if (text(body)) lines.push('', text(body));
+  if (Array.isArray(data.sourceCards) && data.sourceCards.length) {
+    lines.push('', 'Source cards without original links:');
+    for (const item of data.sourceCards)
+      if (isPlainObject(item) && text(item.title))
+        lines.push('- ' + [text(item.title), text(item.author)].filter(Boolean).join(' · '));
+  }
+  if (Array.isArray(data.comments) && data.comments.length) {
+    lines.push('', 'Comments:');
+    for (const item of data.comments)
+      if (isPlainObject(item) && text(item.content))
+        lines.push('- ' + [text(item.author), text(item.content)].filter(Boolean).join(': '));
+  }
+  if (Array.isArray(data.media))
+    for (const item of data.media) {
+      if (!isPlainObject(item)) continue;
+      for (const [label, url] of [
+        [text(item.kind), text(item.url)],
+        ['motion', text(item.motionUrl)],
+      ])
+        if (/^https:\/\//i.test(url)) lines.push(`- ${label}: ${url}`);
+    }
+  if (Array.isArray(data.notes)) {
+    const stop = text(data.stopReason);
+    lines.push('', `${data.notes.length} notes${stop ? ' (' + stop + ')' : ''}`);
+  }
 }
 
 function formatPluginContent(
@@ -1329,6 +1397,8 @@ function formatPluginContent(
   } else {
     lines.push(`# ${definition.name}`);
   }
+  const isXiaohongshu = definition.id.startsWith('xiaohongshu-');
+  if (isXiaohongshu) formatXiaohongshuContent(data, lines);
   if (typeof data.text === 'string' && data.text.trim()) {
     lines.push('', data.text.trim());
   }
@@ -1337,6 +1407,7 @@ function formatPluginContent(
   }
   const listKeys = ['notes', 'posts', 'items', 'results', 'stories', 'topics', 'papers', 'videos'];
   for (const key of listKeys) {
+    if (isXiaohongshu && key === 'notes') continue;
     const list = data[key];
     if (!Array.isArray(list) || list.length === 0) continue;
     lines.push('');
@@ -1486,7 +1557,21 @@ export async function invokePluginThroughBridge(options: {
     options.definition.inputSchema,
     options.inputs,
   );
-  const pageUrl = options.targetUrl || renderStartUrl(options.definition.startUrl, options.inputs);
+  const pageUrl =
+    (options.targetUrl && publicReaderUrl(options.targetUrl)) ||
+    resolveBundledStartUrl(
+      options.definition,
+      renderStartUrl(options.definition.startUrl, options.inputs),
+      options.inputs,
+    );
+  const grant = checkLiveGrant('plugins');
+  if (grant) {
+    if (!grant.allowPlugins || !options.definition.domains.length)
+      throw new GatewayDenied('Site plugin is unavailable for this client.');
+    for (const domain of options.definition.domains)
+      requireGatewayTarget(domain.replace(/^\*\./, ''), 'plugins');
+    if (pageUrl) requireGatewayTarget(new URL(pageUrl).hostname, 'plugins');
+  }
 
   if (!validatedInputs.ok) {
     return {
@@ -1602,9 +1687,14 @@ export async function invokePluginThroughBridge(options: {
   const statusField = typeof payload.status === 'string' ? payload.status : '';
   const failed = rawResult.isError === true || payload.success === false;
   if (failed) {
-    const classified = statusField
-      ? classifyPluginStatusEscalation(statusField, pageUrl, options.definition.id)
-      : undefined;
+    const profileCode =
+      payload.code === 'profile_not_configured' || payload.code === 'profile_unavailable'
+        ? payload.code.toUpperCase()
+        : undefined;
+    const classified =
+      statusField && !profileCode
+        ? classifyPluginStatusEscalation(statusField, pageUrl, options.definition.id)
+        : undefined;
     const rawError =
       typeof payload.error === 'string'
         ? payload.error
@@ -1633,15 +1723,14 @@ export async function invokePluginThroughBridge(options: {
       truncated: false,
       redirects: 0,
       durationMs: Math.max(0, now() - startedAt),
-      selectedPath: 'browser_escalation',
+      selectedPath: profileCode ? 'site_plugin' : 'browser_escalation',
       intent: options.intent,
       coverage: classified?.coverage ?? 'visible_only',
       citations: [],
       preflight: options.preflight,
-      code: classified?.code ?? 'PLUGIN_UNAVAILABLE',
+      code: profileCode ?? classified?.code ?? 'PLUGIN_UNAVAILABLE',
       error: safeError,
-      recoveryCommand: escalation.suggestedCommand,
-      escalation,
+      ...(!profileCode ? { recoveryCommand: escalation.suggestedCommand, escalation } : {}),
     };
   }
 
@@ -1659,7 +1748,8 @@ export async function invokePluginThroughBridge(options: {
     options.format,
     options.maxChars,
   );
-  const finalUrl = citations[0]?.url ?? pageUrl;
+  const finalUrl =
+    options.definition.id === 'xiaohongshu-dots-search' ? pageUrl : (citations[0]?.url ?? pageUrl);
   const domain = options.definition.domains[0] ?? 'unknown';
 
   return {
@@ -1728,6 +1818,7 @@ export async function runWebfetchCapability(
       );
     }
     assertStaticSafeUrl(classified.parsedUrl);
+    classified.parsedUrl = new URL(publicReaderUrl(classified.parsedUrl.href));
   } else if (target.length > SEARCH_CORE_MAX_QUERY_LENGTH) {
     throw new WebfetchError(
       `Search query cannot exceed ${SEARCH_CORE_MAX_QUERY_LENGTH} characters.`,
@@ -1759,7 +1850,11 @@ export async function runWebfetchCapability(
     return runWebCrawl(classified.parsedUrl, request, signal, deps);
   }
   const homeDir = deps.homeDir ?? browserPawHome();
-  const allowPlugin = request.allowPlugin !== false && request.raw !== true;
+  const grant = gatewayRequestPolicy.getStore();
+  const allowPlugin =
+    grant?.allowPlugins !== false && request.allowPlugin !== false && request.raw !== true;
+  if (request.pluginId && !allowPlugin)
+    throw new WebfetchError('An explicit plugin cannot run with plugins disabled.', 'INVALID_URL');
   const searchOnly =
     Boolean(request.providers?.length) ||
     request.sourcePolicy === 'api_only' ||

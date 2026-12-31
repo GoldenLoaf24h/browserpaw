@@ -14,6 +14,8 @@ const douban = [
 ];
 const github = ['github.com'];
 const hackerNews = ['news.ycombinator.com', 'hacker-news.firebaseio.com'];
+const googleMaps = ['maps.google.com', 'www.google.com', 'google.com'];
+const linkedin = ['linkedin.com', 'www.linkedin.com'];
 const reddit = ['reddit.com', 'www.reddit.com', 'old.reddit.com'];
 const v2ex = ['v2ex.com', 'www.v2ex.com'];
 const x = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
@@ -87,6 +89,15 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
     { hosts: github, paths: ['/search?q={{query}}&type=repositories'] },
     { hosts: ['api.github.com'], paths: ['/search/repositories?q={{query}}'] },
   ],
+  'google-maps-place-detail': [
+    { hosts: googleMaps, paths: ['/maps/place/{{placeName}}', '/maps/search/{{query}}'] },
+  ],
+  'google-maps-place-reviews': [
+    { hosts: googleMaps, paths: ['/maps/place/{{placeName}}', '/maps/search/{{query}}'] },
+  ],
+  'google-maps-place-search': [
+    { hosts: googleMaps, paths: ['/maps/search/{{query}}', '/maps/search?q={{query}}'] },
+  ],
   'hackernews-top-stories': [
     {
       hosts: hackerNews,
@@ -104,8 +115,15 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
       paths: ['/en-US/search?q={{query}}', '/api/v1/search?q={{query}}'],
     },
   ],
+  'linkedin-company-read': [{ hosts: linkedin, paths: ['/company/{{companySlug}}'] }],
+  'linkedin-job-detail': [{ hosts: linkedin, paths: ['/jobs/view/{{jobId}}'] }],
+  'linkedin-job-search': [{ hosts: linkedin, paths: ['/jobs/search?keywords={{keywords}}'] }],
+  'linkedin-profile-read': [{ hosts: linkedin, paths: ['/in/{{profileHandle}}'] }],
   'npm-compare': [
-    { hosts: ['npmjs.com'], paths: ['/package/{{package}}', '/package/{{scope}}/{{package}}'] },
+    {
+      hosts: ['npmjs.com', 'www.npmjs.com'],
+      paths: ['/package/{{package}}', '/package/{{scope}}/{{package}}'],
+    },
     {
       hosts: ['registry.npmjs.org'],
       paths: ['/{{package}}/latest', '/{{scope}}/{{package}}/latest'],
@@ -119,6 +137,9 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
     },
   ],
   'reddit-post-read': [{ hosts: reddit, paths: ['/r/{{subreddit}}/comments/{{postId}}/**'] }],
+  'reddit-search': [
+    { hosts: reddit, paths: ['/search?q={{query}}', '/r/{{subreddit}}/search?q={{query}}'] },
+  ],
   'reddit-subreddit-posts': [
     {
       hosts: reddit,
@@ -127,6 +148,7 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
         '/r/{{subreddit}}/hot',
         '/r/{{subreddit}}/new',
         '/r/{{subreddit}}/top',
+        '/r/{{subreddit}}/rising',
       ],
     },
   ],
@@ -182,19 +204,24 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
   'xiaohongshu-visible-search': [
     {
       hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
-      paths: ['/search_result?keyword={{query}}'],
+      paths: ['/search_result?keyword={{query}}', '/search_result'],
     },
   ],
   'xiaohongshu-dots-search': [
     {
       hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
-      paths: ['/ai_chat_tab?searchKeyWord={{query}}'],
+      paths: ['/ai_chat_tab?searchKeyWord={{query}}', '/ai_chat_tab'],
     },
   ],
   'xiaohongshu-note-detail': [
     {
       hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
-      paths: ['/explore/{{noteId}}', '/discovery/item/{{noteId}}'],
+      paths: [
+        '/explore/{{noteId}}',
+        '/discovery/item/{{noteId}}',
+        '/search_result/{{noteId}}',
+        '/user/profile/{{authorId}}/{{noteId}}',
+      ],
     },
   ],
   'xiaohongshu-author-summary': [
@@ -206,7 +233,12 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
   'xiaohongshu-media-discovery': [
     {
       hosts: ['www.xiaohongshu.com', 'xiaohongshu.com'],
-      paths: ['/explore/{{noteId}}', '/discovery/item/{{noteId}}'],
+      paths: [
+        '/explore/{{noteId}}',
+        '/discovery/item/{{noteId}}',
+        '/search_result/{{noteId}}',
+        '/user/profile/{{authorId}}/{{noteId}}',
+      ],
     },
   ],
   'x-visible-thread': [

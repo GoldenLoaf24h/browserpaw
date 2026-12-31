@@ -250,6 +250,28 @@ describe('BrowserPaw CLI dispatch regressions', () => {
     );
   });
 
+  it('forwards a bounded, non-executable observation hint and rejects incompatible modes', async () => {
+    const dispatch = (...args: string[]) =>
+      dispatchCommand(
+        parseCommand(['observe', '--tab', '12', '--hint', ...args]),
+        AbortSignal.timeout(1000),
+      );
+    mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
+    await dispatch('Save changes', '--max', '6', '--viewport');
+    expect(mockedBrowserCall).toHaveBeenCalledWith(
+      'chrome_read_dom',
+      { tabId: 12, hint: 'Save changes', limit: 6, viewportOnly: true },
+      'cli-tab:12',
+      expect.any(AbortSignal),
+    );
+    await expect(dispatch('x'.repeat(161))).rejects.toThrow(/hint/);
+    await expect(dispatch('...')).rejects.toThrow(/hint/);
+    await expect(dispatch('label', '--delta')).rejects.toThrow(/hint/);
+    await expect(dispatch('label', '--text-diff')).rejects.toThrow(/hint/);
+    await expect(dispatch('label', '--delta-format', 'json')).rejects.toThrow(/hint/);
+    expect(mockedBrowserCall).toHaveBeenCalledTimes(1);
+  });
+
   it('passes observation offsets and rejects pagination of a delta', async () => {
     mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
     const dispatch = (...args: string[]) =>
@@ -445,6 +467,37 @@ describe('BrowserPaw CLI dispatch regressions', () => {
     );
   });
 
+  it('checks the final page only after an explicit handoff receipt', async () => {
+    const args = ['ask-human', 'Finish', '--tab', '12'];
+    const signal = new AbortController().signal;
+    const confirmed = result({ resolved: true, action: 'completed_by_user', tabId: 12 });
+    mockedBrowserCall.mockResolvedValueOnce(confirmed);
+    expect((await dispatchCommand(parseCommand(args), signal)).structuredContent).toMatchObject({
+      readyToResume: false,
+      verification: 'required',
+    });
+    mockedBrowserCall
+      .mockResolvedValueOnce(confirmed)
+      .mockResolvedValueOnce(result({ result: 'https://example.test/ready?private=hidden' }));
+    const checked = await dispatchCommand(parseCommand([...args, '--url', '/ready']), signal);
+    expect(checked.structuredContent).toMatchObject({
+      readyToResume: true,
+      verification: 'verified',
+    });
+    expect(JSON.stringify(checked)).not.toContain('private');
+    mockedBrowserCall
+      .mockResolvedValueOnce(confirmed)
+      .mockResolvedValueOnce(result({ error: 'Unreadable' }, true));
+    await expect(
+      dispatchCommand(parseCommand([...args, '--text', 'Finished']), signal),
+    ).rejects.toMatchObject({ code: 'handoff_unverified' });
+    mockedBrowserCall.mockResolvedValueOnce(result({ resolved: true }));
+    await expect(dispatchCommand(parseCommand(args), signal)).rejects.toMatchObject({
+      code: 'handoff_unverified',
+    });
+    expect(mockedBrowserCall).toHaveBeenCalledTimes(6);
+  });
+
   it('does not satisfy wait --url from a URL embedded in a query parameter', async () => {
     mockedBrowserCall.mockResolvedValue(
       result({ result: 'https://shop.test/checkout?next=https://example.test/done' }),
@@ -530,6 +583,105 @@ describe('BrowserPaw CLI dispatch regressions', () => {
       'cli-tab:12',
       expect.any(AbortSignal),
     );
+  });
+
+  it('requires a conclusive independent check after the final navigation of learned workflows', async () => {
+    const id = 'checked-workflow';
+    const directory = join(homeDir, 'recipes');
+    mkdirSync(directory, { recursive: true });
+    const candidate = join(directory, id + '.candidate.json');
+    const save = (steps: string[][]) =>
+      writeFileSync(
+        candidate,
+        JSON.stringify({
+          id,
+          steps,
+          origin: 'learned',
+          status: 'candidate',
+          domains: ['example.com'],
+          curation: { by: 'agent', summary: 'Confirm the saved result before reuse.' },
+        }),
+      );
+    const verify = () =>
+      dispatchCommand(
+        parseCommand(['recipe', 'validate', id, '--tab', '7']),
+        new AbortController().signal,
+      );
+    for (const steps of [
+      [['observe'], ['text']],
+      [
+        ['find', 'private'],
+        ['nav', 'https://example.com/'],
+      ],
+      [['observe', '--hint', 'Save', '--cursor', '1']],
+    ]) {
+      save(steps);
+      expect((await verify()).structuredContent).toMatchObject({
+        code: 'recipe_postcondition_required',
+        requestDispatched: false,
+      });
+    }
+    expect(mockedBrowserCall).not.toHaveBeenCalled();
+    const hint = {
+      matchedElements: 1,
+      ambiguousBest: false,
+      partial: false,
+      bestMatch: 'exact',
+      bestBlocked: false,
+    };
+    for (const patch of [
+      { bestBlocked: true },
+      { ambiguousBest: true },
+      { partial: true },
+      { bestMatch: 'partial' },
+    ]) {
+      save([['observe', '--hint', 'Secret label']]);
+      mockedBrowserCall.mockResolvedValueOnce(result({ hintSummary: { ...hint, ...patch } }));
+      const receipt = await verify();
+      expect(receipt.structuredContent).toMatchObject({
+        status: 'candidate',
+        code: 'recipe_verification_empty',
+        failedStepIndex: 0,
+      });
+      expect(JSON.stringify(receipt)).not.toContain('Secret label');
+    }
+    save([['find', 'expected']]);
+    mockedBrowserCall.mockResolvedValueOnce(result({ success: true }));
+    expect((await verify()).structuredContent).toMatchObject({
+      status: 'candidate',
+      code: 'recipe_verification_empty',
+    });
+    save([['text', 'css:main']]);
+    mockedBrowserCall.mockResolvedValueOnce(
+      result({ success: true, extractedData: { text: ' ' } }),
+    );
+    expect((await verify()).structuredContent).toMatchObject({
+      status: 'candidate',
+      code: 'recipe_verification_empty',
+    });
+    expect(existsSync(join(directory, id + '.json'))).toBe(false);
+    save([
+      ['observe', '--scope', 'css:main', '--hint', 'Save'],
+      ['observe', '--hint', 'Save'],
+    ]);
+    for (const scope of [
+      { selectorMatched: false, totalElements: 1 },
+      { selectorMatched: true, totalElements: 0 },
+      { selectorMatched: true, totalElements: 1, treeTruncated: true },
+    ]) {
+      mockedBrowserCall
+        .mockResolvedValueOnce(result({ ...scope, hintSummary: hint }))
+        .mockResolvedValueOnce(result({ selectorMatched: false, hintSummary: hint }));
+      expect((await verify()).structuredContent).toMatchObject({
+        status: 'candidate',
+        code: 'recipe_verification_empty',
+      });
+    }
+    mockedBrowserCall
+      .mockResolvedValueOnce(result({ selectorMatched: true, totalElements: 1, hintSummary: hint }))
+      .mockResolvedValueOnce(result({ selectorMatched: false, hintSummary: hint }));
+    expect((await verify()).structuredContent).toMatchObject({ id, status: 'active' });
+    expect(existsSync(candidate)).toBe(false);
   });
 
   it('does not activate a candidate whose find verification returns zero matches', async () => {

@@ -78,7 +78,11 @@ export interface TaskPage {
 
 export interface BrowserTask {
   id: string;
+  profileScope?: string;
   ownerSessionId?: string;
+  workflowId?: string;
+  workflowRunId?: string;
+  workflowStepId?: string;
   name: string;
   goal?: string;
   browser?: string;
@@ -159,6 +163,7 @@ export interface BrowserTabSnapshot {
   status?: string;
   pendingUrl?: string | null;
   documentId?: string;
+  navigationError?: boolean;
   browserInstanceId: string;
   isAgentManaged?: boolean;
   downloads: DownloadObservation[];
@@ -301,6 +306,7 @@ export interface BrowserTaskBudgetDiagnostic {
 
 export interface BrowserTaskManagerOptions {
   call: BrowserCall;
+  getProfileScope?: () => string | undefined;
   storageDir?: string;
   reserveTab?: (tabId: number) => boolean;
 }

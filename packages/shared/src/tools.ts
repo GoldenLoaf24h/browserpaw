@@ -736,6 +736,12 @@ const schemas: Tool[] = [
       properties: {
         selector: { type: 'string' },
         scope: { type: 'string' },
+        hint: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 160,
+          description: 'Rank refs by label before pagination. Not a locator; omit for deltas.',
+        },
         isolateModal: { type: 'boolean' },
         exclude: {
           oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],

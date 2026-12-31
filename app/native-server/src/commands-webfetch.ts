@@ -1,6 +1,7 @@
 import type { CallToolResult, ParsedCommand, SearchCoreIntent } from 'chrome-mcp-shared';
 import { argumentCount, CommandError, integer } from './command-utils';
 import { runWebfetchCapability } from './search-core/plugin-bridge';
+import { gatewayRequestPolicy } from './server/gateway-auth';
 import * as webfetchModule from './webfetch';
 import type { WebfetchFormat } from './webfetch';
 import { WEBFETCH_MAX_BYTES, WebfetchError, type WebfetchErrorCode } from './webfetch/fetch';
@@ -104,7 +105,13 @@ export async function dispatchWebfetch(
       : integer(command.options.limit, 'Result limit', 1, 20);
   const headers = parseHeaders(command.options.header);
   const target = command.operands.join(' ').trim();
-  const allowPlugin = command.options['no-plugin'] === true ? false : undefined;
+  const gwPolicy = gatewayRequestPolicy.getStore();
+  const allowPlugin =
+    gwPolicy && !gwPolicy.allowPlugins
+      ? false
+      : command.options['no-plugin'] === true
+        ? false
+        : undefined;
   const allowSearch = command.options['allow-search'] === true ? true : undefined;
   const crawl =
     command.options.crawl === undefined
@@ -137,6 +144,9 @@ export async function dispatchWebfetch(
         noMemory: command.options['no-memory'] === true,
         ...(allowPlugin === undefined ? {} : { allowPlugin }),
         ...(allowSearch === undefined ? {} : { allowSearch }),
+        ...(gwPolicy && !gwPolicy.allowBrowserEscalation
+          ? { browserEscalationPolicy: 'never' as const }
+          : {}),
       },
       signal,
       {

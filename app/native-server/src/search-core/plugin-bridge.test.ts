@@ -264,6 +264,187 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
     expect(result.content).toContain('Shipped the new Search Core bridge today.');
   });
 
+  it('preserves the Dots answer, source numbering and reader budget without claiming to fetch linked notes', async () => {
+    const pluginId = 'xiaohongshu-dots-search';
+    installSkillRecord(homeDir, pluginId, readBundledRecipe(pluginId));
+    const page = 'https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=coffee';
+    const note = 'https://www.xiaohongshu.com/explore/' + 'c'.repeat(24);
+    const invokeSkill = jest.fn<PluginBridgeSkillInvoker>().mockResolvedValue(
+      makeSkillResult({
+        output: {
+          success: true,
+          coverage: 'authenticated_page',
+          query: 'coffee',
+          finished: true,
+          answer: 'Use a finer grind [1].',
+          citations: [{ index: 1, title: 'Guide', url: note }],
+          sources: { page },
+          sourceCards: [{ title: 'Related', authorUrl: page }],
+          illustrations: [{ url: 'https://example.com/extra' }],
+        },
+      }),
+    );
+    const result = await runWebfetchCapability(
+      { pluginId, pluginInputs: { query: 'coffee' }, limit: 2 },
+      new AbortController().signal,
+      { homeDir, bundledDir: BUNDLED_RECIPES_DIR, invokeSkill },
+    );
+    expect(invokeSkill).toHaveBeenCalledWith(
+      pluginId,
+      expect.objectContaining({ query: 'coffee', maxSources: 2 }),
+      expect.any(AbortSignal),
+    );
+    expect(result.content).toContain('Use a finer grind [1].');
+    expect(result.citations).toEqual([
+      expect.objectContaining({ index: 1, title: 'Guide', url: note, fetched: false }),
+    ]);
+    expect(result.finalUrl).toBe(page);
+    expect(result.content).not.toContain('example.com/extra');
+  });
+
+  it('keeps unlinked Dots cards distinct from a source and marks incomplete answers', async () => {
+    const pluginId = 'xiaohongshu-dots-search';
+    installSkillRecord(homeDir, pluginId, readBundledRecipe(pluginId));
+    const invokeSkill = jest.fn<PluginBridgeSkillInvoker>().mockResolvedValue(
+      makeSkillResult({
+        output: {
+          success: true,
+          coverage: 'partial_due_to_loading',
+          query: 'coffee',
+          finished: false,
+          answer: 'Still writing',
+          citations: [],
+          sourceCards: [{ title: 'Unlinked title' }],
+          sources: { page: 'https://www.xiaohongshu.com/ai_chat_tab?searchKeyWord=coffee' },
+        },
+      }),
+    );
+    const result = await runWebfetchCapability(
+      { pluginId, input: 'coffee', limit: 3, format: 'text' },
+      new AbortController().signal,
+      { homeDir, invokeSkill },
+    );
+    expect(invokeSkill).toHaveBeenCalledWith(
+      pluginId,
+      expect.objectContaining({ query: 'coffee', maxSources: 3 }),
+      expect.any(AbortSignal),
+    );
+    expect(result.content).toMatch(/incomplete/i);
+    expect(result.content).toContain('Still writing');
+    expect(result.content).toContain('Unlinked title');
+    expect(result.citations).toEqual([]);
+    expect(result.coverage).toBe('partial_due_to_loading');
+  });
+
+  it('keeps the public note as the source while rendering detail, comments and media', async () => {
+    const noteId = 'b'.repeat(24);
+    const page = 'https://www.xiaohongshu.com/explore/' + noteId;
+    for (const media of [false, true]) {
+      const pluginId = 'xiaohongshu-' + (media ? 'media-discovery' : 'note-detail');
+      installSkillRecord(homeDir, pluginId, readBundledRecipe(pluginId));
+      const output = {
+        success: true,
+        title: 'Coffee',
+        sources: { page },
+        noteId,
+        ...(media
+          ? { media: [{ kind: 'image', url: 'https://sns-img.xhscdn.com/abc' }] }
+          : {
+              author: { name: 'Roaster' },
+              content: 'Recipe instructions',
+              comments: [{ author: 'Reviewer', content: 'Tried this' }],
+            }),
+      };
+      const invokeSkill = jest
+        .fn<PluginBridgeSkillInvoker>()
+        .mockResolvedValue(makeSkillResult({ output }));
+      const result = await runWebfetchCapability(
+        { pluginId, url: page + '?xsec_token=private-value&xsec_source=test#private-value' },
+        new AbortController().signal,
+        { homeDir, invokeSkill },
+      );
+      expect(result.ok).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('private-value');
+      expect(result.citations).toEqual([expect.objectContaining({ url: page, fetched: true })]);
+      expect(result.content).toContain('Coffee');
+      for (const label of media
+        ? ['https://sns-img.xhscdn.com/abc']
+        : ['Roaster', 'Recipe instructions', 'Reviewer', 'Tried this'])
+        expect(result.content).toContain(label);
+    }
+  });
+
+  it('renders author metadata, avoids duplicate note links and honors an explicit note limit', async () => {
+    const pluginId = 'xiaohongshu-author-summary';
+    const userId = 'c'.repeat(24);
+    installSkillRecord(homeDir, pluginId, readBundledRecipe(pluginId));
+    const page = 'https://www.xiaohongshu.com/user/profile/' + userId;
+    const url = 'https://www.xiaohongshu.com/explore/' + 'd'.repeat(24);
+    const invokeSkill = jest.fn<PluginBridgeSkillInvoker>().mockResolvedValue(
+      makeSkillResult({
+        output: {
+          success: true,
+          nickname: 'Roaster',
+          bio: 'Coffee guide',
+          stats: { fans: '100' },
+          notes: [{ title: 'Filter', url }],
+          sources: { page },
+        },
+      }),
+    );
+    const result = await runWebfetchCapability(
+      { pluginId, pluginInputs: { userId }, limit: 1 },
+      new AbortController().signal,
+      { homeDir, invokeSkill },
+    );
+    expect(invokeSkill).toHaveBeenCalledWith(
+      pluginId,
+      expect.objectContaining({ userId, limit: 1 }),
+      expect.any(AbortSignal),
+    );
+    for (const value of ['Roaster', 'Coffee guide', '100', 'Filter'])
+      expect(result.content).toContain(value);
+    expect(result.content.split(url)).toHaveLength(2);
+    expect(result.citations.find((item) => item.url === url)?.fetched).toBe(false);
+    const conflict = await runWebfetchCapability(
+      { pluginId, pluginInputs: { userId, limit: 2 }, limit: 1 },
+      new AbortController().signal,
+      { homeDir, invokeSkill },
+    );
+    expect(conflict.code).toBe('INVALID_INPUT');
+    expect(invokeSkill).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['profile_not_configured', 'profile_unavailable'])(
+    'preserves a %s failure without suggesting a browser bypass',
+    async (code) => {
+      const id = 'xiaohongshu-visible-search';
+      installSkillRecord(homeDir, id, readBundledRecipe(id));
+      const invokeSkill = jest.fn<PluginBridgeSkillInvoker>().mockResolvedValue(
+        makeSkillResult({
+          success: false,
+          code,
+          status: 'blocked',
+          requestDispatched: false,
+          error: 'Select a Chrome Profile in BrowserPaw Settings.',
+        }),
+      );
+      const result = await runWebfetchCapability(
+        { input: 'coffee', site: 'www.xiaohongshu.com' },
+        new AbortController().signal,
+        { homeDir, bundledDir: BUNDLED_RECIPES_DIR, invokeSkill },
+      );
+      expect(result).toMatchObject({
+        ok: false,
+        selectedPath: 'site_plugin',
+        code: code.toUpperCase(),
+      });
+      expect(result.escalation).toBeUndefined();
+      expect(result.recoveryCommand).toBeUndefined();
+      expect(result.error).toContain('Settings');
+    },
+  );
+
   it('FX-08: routes login-required plugin output -> browser_escalation without fabricating results', async () => {
     installSkillRecord(
       homeDir,
@@ -462,7 +643,7 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
     >;
     expect(validateBridgePluginInputs(schema, { query: 'coffee' })).toEqual({
       ok: true,
-      inputs: { query: 'coffee', limit: 8 },
+      inputs: { query: 'coffee', limit: 15, match: 'related' },
     });
     const extra = validateBridgePluginInputs(schema, { query: 'coffee', injectedHeader: 'bad' });
     expect(extra.ok).toBe(false);
@@ -585,7 +766,7 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
       requireOptedInResearch: true,
     });
     expect(afterOptIn.matchedPlugin?.id).toBe('xiaohongshu-visible-search');
-    expect(afterOptIn.derivedInputs).toEqual({ query: '咖啡', limit: 8 });
+    expect(afterOptIn.derivedInputs).toEqual({ query: '咖啡', limit: 15, match: 'related' });
   });
 
   it('blocks SSRF targets before plugin preflight or invocation', async () => {
@@ -653,6 +834,6 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
       bundledDir: BUNDLED_RECIPES_DIR,
     });
     expect(dotsPreflight.matchedPlugin?.id).toBe('xiaohongshu-dots-search');
-    expect(dotsPreflight.derivedInputs).toMatchObject({ query: '点点 露营攻略' });
+    expect(dotsPreflight.derivedInputs).toMatchObject({ query: '露营攻略' });
   });
 });

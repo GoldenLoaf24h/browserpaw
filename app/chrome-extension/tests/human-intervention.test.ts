@@ -37,7 +37,18 @@ describe('HumanInterventionTool (Human-in-the-Loop Barrier Solver)', () => {
     expect(parsed.success).toBe(true);
     expect(parsed.resolved).toBe(true);
     expect(parsed.action).toBe('completed_by_user');
+    expect(parsed.readyToResume).toBe(false);
+    expect(parsed.verification).toBe('required');
   });
+
+  it.each([undefined, {}, { ok: true }])(
+    'rejects a missing completion receipt %j',
+    async (reply) => {
+      vi.mocked(chrome.tabs.sendMessage).mockResolvedValueOnce(reply);
+      const result = await tool.execute({ tabId: 1, reason: 'Confirm' });
+      expect(result.isError).toBe(true);
+    },
+  );
 
   it('handles timeout when user does not intervene within deadline', async () => {
     (chrome.tabs.sendMessage as any).mockImplementationOnce(

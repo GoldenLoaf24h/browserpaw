@@ -57,30 +57,35 @@ describe('Phase 1: Contract & Assertion Engine Hardening', () => {
         <button id="btn-aria-disabled" aria-disabled="true">Save</button>
         <input id="input-required" required value="" />
         <input id="input-checkbox" type="checkbox" checked />
-        <div role="listbox">
+        <div role="listbox" id="choices">
           <div role="option" id="opt-1" aria-selected="true">One</div>
           <div role="option" id="opt-2" aria-selected="false">Two</div>
         </div>
       </div>
     `;
 
-    // Index the elements
-    inPageDOMPruner();
+    const snapshot = inPageDOMPruner();
+    const coordinates = (id: string) => {
+      const item = snapshot.indexedElements?.find((element) => element.attributes?.id === id);
+      if (!item) throw new Error(`Missing indexed control: ${id}`);
+      return inPageGetElementCoordinates(item.index);
+    };
 
-    const btnDisabled = inPageGetElementCoordinates('1');
+    const btnDisabled = coordinates('btn-disabled');
     expect(btnDisabled.disabled).toBe(true);
 
-    const btnAria = inPageGetElementCoordinates('2');
+    const btnAria = coordinates('btn-aria-disabled');
     expect(btnAria.ariaDisabled).toBe(true);
 
-    const inputReq = inPageGetElementCoordinates('3');
+    const inputReq = coordinates('input-required');
     expect(inputReq.validity).toBeDefined();
 
-    const chk = inPageGetElementCoordinates('4');
+    const chk = coordinates('input-checkbox');
     expect(chk.checked).toBe(true);
 
-    const opt = inPageGetElementCoordinates('5');
-    expect(opt.selected).toBe(true);
+    expect(coordinates('choices').success).toBe(true);
+    expect(coordinates('opt-1').selected).toBe(true);
+    expect(coordinates('opt-2').selected).toBe(false);
 
     // Also test native select option via extractElementLocationDetails
     const nativeOpt = document.createElement('option');

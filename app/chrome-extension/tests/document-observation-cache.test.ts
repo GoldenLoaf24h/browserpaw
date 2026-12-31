@@ -46,6 +46,37 @@ describe('document observation reuse', () => {
     expect(collect).toHaveBeenCalledTimes(1);
   });
 
+  it('finds a late loaded control before trimming, unless the caller requested a viewport scan', () => {
+    document.body.innerHTML =
+      '<main><button>Choose 1</button><button>Choose 2</button><button id="far">Choose 1082</button></main>';
+    const far = document.getElementById('far')!;
+    vi.spyOn(far, 'getBoundingClientRect').mockReturnValue({
+      x: 10,
+      y: 12000,
+      width: 100,
+      height: 25,
+      top: 12000,
+      left: 10,
+      right: 110,
+      bottom: 12025,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const options = { hint: 'Choose 1082', maxElements: 1 };
+    const collect = vi.fn(() => inPageDOMPruner(options));
+    const result = cache.read('standard', options, collect);
+    expect(result.treeString).toContain('Choose 1082');
+    expect(result.treeString).toContain('offscreen');
+    expect(result.omittedCandidates).toBeGreaterThan(0);
+    cache.read('standard', options, collect);
+    expect(collect).toHaveBeenCalledTimes(2);
+    expect(inPageDOMPruner({ ...options, viewportOnly: true }).treeString).not.toContain(
+      'Choose 1082',
+    );
+    expect(inPageDOMPruner({ ...options, exclude: '#far' }).treeString).not.toContain(
+      'Choose 1082',
+    );
+  });
+
   it('invalidates synchronous DOM changes, including a replaced node with identical markup', () => {
     const collect = vi.fn(() => inPageDOMPruner());
     const originalButton = document.querySelector('button')!;

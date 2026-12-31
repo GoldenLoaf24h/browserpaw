@@ -1,7 +1,7 @@
 import { parseCommand } from 'chrome-mcp-shared';
 import { dispatchWebfetch } from '../commands-webfetch';
 import { runWebfetchCapability } from '../search-core/plugin-bridge';
-import { resetThrottleRegistry } from './throttle-registry';
+import { getThrottleRegistryStats, resetThrottleRegistry } from './throttle-registry';
 
 jest.mock('linkedom', () => {
   const { createRequire } = require('node:module');
@@ -101,6 +101,74 @@ describe('bounded public web crawling', () => {
     ]);
   });
 
+  it('filters low-value and repeated entries before assigning queue slots', async () => {
+    const seen: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/robots.txt') return new Response('User-agent: *\nDisallow: /blocked');
+      seen.push(url.pathname);
+      if (url.pathname !== '/') return html('<p>Chapter body</p>');
+      return html(
+        '<nav><a href="/legal">Legal</a></nav>' +
+          '<a href="/logout">skip</a><a href="/blocked">robots</a><a href="/#self">dup</a>'.repeat(
+            145,
+          ) +
+          '<a href="/start?srsltid=tracking">Start</a><a href="/next">Next</a>' +
+          '<a rel="NEXT" href="/next#part">Continue</a>',
+      );
+    };
+    const report = await runWebfetchCapability(
+      { url: origin, crawl: 3 },
+      new AbortController().signal,
+      { lookupImpl, fetchImpl },
+    );
+    expect(seen).toEqual(['/', '/next', '/start']);
+    expect(report.skipped).toMatchObject({ duplicate: 146, robots: 145, outOfScope: 145 });
+    expect(report.pages?.[2].url).toBe(origin + '/start');
+  });
+
+  it('does not project a permissive bare host policy onto a www redirect', async () => {
+    const seen: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      seen.push(url.href);
+      if (url.pathname === '/robots.txt') {
+        return new Response(
+          'User-agent: *\nDisallow: ' + (url.hostname.startsWith('www.') ? '/secret' : ''),
+        );
+      }
+      return new Response('', {
+        status: 301,
+        headers: { location: 'https://www.example.org/secret' },
+      });
+    };
+    const report = await runWebfetchCapability(
+      { url: 'https://example.org/', crawl: 2 },
+      new AbortController().signal,
+      { lookupImpl, fetchImpl },
+    );
+    expect(report.ok).toBe(false);
+    expect(report.skipped?.robots).toBe(1);
+    expect(seen).toEqual([
+      'https://example.org/robots.txt',
+      'https://example.org/',
+      'https://www.example.org/robots.txt',
+    ]);
+  });
+
+  it('reports truncated discovery rather than claiming that a bounded scan exhausted every link', async () => {
+    const fetchImpl: typeof fetch = async (input) =>
+      new URL(String(input)).pathname === '/robots.txt'
+        ? new Response('', { status: 404 })
+        : html('<a href="/">again</a>'.repeat(1510) + '<a href="/b">late</a>');
+    const report = await runWebfetchCapability(
+      { url: origin, crawl: 2 },
+      new AbortController().signal,
+      { lookupImpl, fetchImpl },
+    );
+    expect(report).toMatchObject({ frontierTruncated: true, partial: true, fetchedCount: 1 });
+  });
+
   it('rejects a robots redirect to a regular page before issuing the request', async () => {
     const fetchImpl = jest.fn(
       async () => new Response('', { status: 302, headers: { location: '/home' } }),
@@ -174,6 +242,28 @@ describe('bounded public web crawling', () => {
     ).rejects.toThrow();
   });
 
+  it('rejects control characters in link paths before fetching and retains global request accounting', async () => {
+    const seen: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      seen.push(url.pathname);
+      if (url.pathname === '/robots.txt') return new Response('', { status: 404 });
+      if (url.pathname === '/')
+        return html(
+          '<a href="/a%00b">Null</a><a href="/a%E2%80%A8b">Newline</a><a href="/next">Read</a>',
+        );
+      return html('<p>Second chapter</p>');
+    };
+    const report = await runWebfetchCapability(
+      { url: origin, crawl: 2 },
+      new AbortController().signal,
+      { lookupImpl, fetchImpl },
+    );
+    expect(report).toMatchObject({ fetchedCount: 2, skipped: { outOfScope: 2 } });
+    expect(seen).toEqual(['/robots.txt', '/', '/next']);
+    expect(getThrottleRegistryStats().global).toMatchObject({ inFlight: 0, windowCount: 3 });
+  });
+
   it('treats bare domain and www. as same-scope while granting up to 12k rolling chars per page', async () => {
     const longText = 'Chapter paragraph content. '.repeat(360);
     const fetchImpl: typeof fetch = async (input) => {
@@ -198,6 +288,10 @@ describe('bounded public web crawling', () => {
     expect(report.ok).toBe(true);
     expect(report.fetchedCount).toBe(2);
     expect(report.pages?.[0]?.chars).toBeGreaterThan(8000);
+    expect(getThrottleRegistryStats()).toMatchObject({
+      hostCount: 2,
+      global: { windowCount: 5, inFlight: 0 },
+    });
     expect(report.pages?.map((p) => p.finalUrl)).toEqual([
       'https://www.example.org/guide/',
       'https://example.org/guide/next',

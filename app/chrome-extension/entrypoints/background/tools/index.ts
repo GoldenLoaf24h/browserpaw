@@ -47,6 +47,7 @@ export interface ToolCallParam {
   name: string;
   args: any;
   sessionId?: string;
+  displayAgentId?: string;
 }
 
 type TaskExecutionGuard = NonNullable<ToolCallContext['taskExecutionGuard']>;
@@ -499,6 +500,13 @@ async function assertToolSitePolicy(
   };
 }
 
+const READ_ACTIVITY_TOOLS = new Set<string>([
+  TOOL_NAMES.BROWSER.READ_DOM,
+  TOOL_NAMES.BROWSER.GET_MARKDOWN,
+  TOOL_NAMES.BROWSER.GET_DROPDOWN_OPTIONS,
+  TOOL_NAMES.BROWSER.GREP,
+]);
+
 const ACTIVITY_SILENT_TOOLS = new Set<string>([
   TOOL_NAMES.BROWSER.SCREENSHOT,
   TOOL_NAMES.BROWSER.INSPECT_MEDIA,
@@ -590,8 +598,14 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
       !ACTIVITY_SILENT_TOOLS.has(param.name) && typeof args.tabId === 'number' && args.tabId > 0
         ? args.tabId
         : undefined;
+    const phase = READ_ACTIVITY_TOOLS.has(param.name)
+      ? 'reading'
+      : param.name === TOOL_NAMES.BROWSER.REQUEST_HUMAN_INTERVENTION
+        ? 'waiting'
+        : 'acting';
+    const activityAgent = { agentId: param.displayAgentId ?? 'primary' };
     if (initialActivityTabId) {
-      beginTabAgentActivity(initialActivityTabId);
+      beginTabAgentActivity(initialActivityTabId, phase, activityAgent);
     }
     let result: any;
     try {
@@ -601,7 +615,13 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
       );
     } finally {
       if (initialActivityTabId) {
-        endTabAgentActivity(initialActivityTabId);
+        endTabAgentActivity(
+          initialActivityTabId,
+          650,
+          !result || Boolean(result.isError),
+          activityAgent,
+          !recheckSite,
+        );
       }
     }
     try {
@@ -647,7 +667,7 @@ export const handleCallTool = async (param: ToolCallParam, context?: ToolCallCon
       !ACTIVITY_SILENT_TOOLS.has(param.name) &&
       !result?.isError
     ) {
-      pulseTabAgentActivity(targetTabId, 1600);
+      pulseTabAgentActivity(targetTabId, 1600, phase, activityAgent);
     }
     return result;
   } catch (error) {

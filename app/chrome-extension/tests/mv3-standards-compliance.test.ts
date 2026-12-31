@@ -136,10 +136,15 @@ describe('MV3 Extension Standards Compliance', () => {
       });
       expect(thirdResponse).not.toHaveBeenCalled();
 
-      // Completing the active request responds once, and subsequent Enter / Cancel are no-ops
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      expect(thirdResponse).not.toHaveBeenCalled();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
       expect(thirdResponse).toHaveBeenCalledTimes(1);
-      expect(thirdResponse).toHaveBeenCalledWith({ ok: true, action: 'completed_by_user' });
+      expect(thirdResponse).toHaveBeenCalledWith({
+        ok: false,
+        cancelled: true,
+        reason: 'cancelled',
+      });
 
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
       cursorListener!({ type: 'HUMAN_INTERVENTION_CANCEL' }, trustedSender, vi.fn());

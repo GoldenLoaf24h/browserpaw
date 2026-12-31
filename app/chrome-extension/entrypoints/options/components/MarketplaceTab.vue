@@ -2,16 +2,19 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   GITHUB_REPO_URL,
+  type CapabilityStableSource,
   type MarketplacePluginView,
   type MarketplaceSourceLabel,
 } from 'chrome-mcp-shared';
 import CategoryGlyph from './CategoryGlyph.vue';
+import { cycleDialogFocus } from '../dialog-focus';
 import SiteIcon from './SiteIcon.vue';
 import ViewStack from './ViewStack.vue';
 import AnimatedNumber from './AnimatedNumber.vue';
 import MediaDependency from './MediaDependency.vue';
 import XiaohongshuProfilePanel from './XiaohongshuProfilePanel.vue';
 import {
+  siteCapabilityPreview,
   hasMediaExport,
   pluginMediaTools,
   pluginSourceLabel,
@@ -35,9 +38,18 @@ const {
   refreshCatalog,
   saveMirrorPreferences,
   mirrorChain,
+  autoDiscoverOfficialPlugins,
+  savingAutoDiscover,
+  preferencesLoaded,
+  preferencesError,
+  choicesError,
+  toggleAutoDiscoverOfficialPlugins,
   marketplaceView,
+  requestedMarketplaceSite,
+  marketDetailOpen,
   selectMarketplaceView,
   sourceFilter,
+  allMarketplaceSites,
   featuredSites,
   installedPluginCount,
   showImportPanel,
@@ -59,16 +71,17 @@ const {
   categoryCounts,
   marketplaceError,
   marketplaceRecoveryCommand,
+  marketplaceRecoveryKind,
   pluginDisplayName,
   pluginStatus,
   pluginDescription,
   marketplaceBusy,
   installPlugin,
+  reinstallOfficialPlugin,
   togglePlugin,
   uninstallPlugin,
   activateLearnedCapability,
   rollbackLearnedCapability,
-  pluginSource,
   searchCoreConfig,
   toggleResearchPlugin,
   copyText,
@@ -82,10 +95,25 @@ const refreshTitle = computed(() => {
     ? `${t('catalogRefresh')} · ${new Date(updated).toLocaleString(language.value)}`
     : t('catalogRefresh');
 });
+const recoveryGuide = computed(() =>
+  marketplaceRecoveryKind.value === 'verify' ? t('pluginVerifyGuide') : t('uninstallGuide'),
+);
+const recoveryActionLabel = computed(() =>
+  marketplaceRecoveryKind.value === 'verify' ? t('pluginVerifyCommand') : t('uninstallCommand'),
+);
+function isOfficialCatalogPlugin(plugin: MarketplacePluginView): boolean {
+  return (
+    plugin.trustTier === 'official' &&
+    plugin.sourceType !== 'recipe' &&
+    (plugin.stableSource ?? pluginSourceLabel(plugin)) === 'official'
+  );
+}
 watch(
   showImportPanel,
   (open) => {
     marketplaceError.value = '';
+    marketplaceRecoveryCommand.value = '';
+    marketplaceRecoveryKind.value = '';
     if (open) importDialog.value?.showModal();
     else importDialog.value?.close();
   },
@@ -95,6 +123,7 @@ const scrimRef = ref<HTMLElement>();
 const detailPanelRef = ref<HTMLElement>();
 const detailBodyRef = ref<HTMLElement>();
 const activeSiteKey = ref('');
+const detailScope = ref<'matched' | 'all'>('matched');
 const isClosing = ref(false);
 const pendingReader = ref('');
 const showCustomMirror = ref(false);
@@ -102,8 +131,8 @@ const recoveryCopied = ref(false);
 let recoveryCopyTimer: ReturnType<typeof setTimeout> | undefined;
 const stageBounds = ref({ top: 0, left: 0, width: 0, height: 0 });
 
-function copyRecoveryCommand(cmd: string) {
-  copyText(cmd, t('copied'));
+async function copyRecoveryCommand(cmd: string) {
+  if (!(await copyText(cmd, t('copied')))) return;
   recoveryCopied.value = true;
   if (recoveryCopyTimer !== undefined) clearTimeout(recoveryCopyTimer);
   recoveryCopyTimer = setTimeout(() => {
@@ -134,12 +163,32 @@ let activeAnimations: Animation[] = [];
 let modalRunId = 0;
 let lastTriggerButton: HTMLElement | null = null;
 
-const activeSite = computed<PluginSite | null>(
+const matchedActiveSite = computed<PluginSite | null>(
   () =>
     filteredPlugins.value.find((site) => site.key === activeSiteKey.value) ??
     featuredSites.value.find((site) => site.key === activeSiteKey.value) ??
     null,
 );
+
+const fullActiveSite = computed<PluginSite | null>(
+  () => allMarketplaceSites.value.find((site) => site.key === activeSiteKey.value) ?? null,
+);
+
+const hasSiteScopeSwitch = computed(() =>
+  Boolean(
+    matchedActiveSite.value &&
+    fullActiveSite.value &&
+    fullActiveSite.value.plugins.length > matchedActiveSite.value.plugins.length,
+  ),
+);
+
+const activeSite = computed<PluginSite | null>(() => {
+  if (!activeSiteKey.value) return null;
+  if (detailScope.value === 'all' && fullActiveSite.value) return fullActiveSite.value;
+  return matchedActiveSite.value ?? fullActiveSite.value;
+});
+
+const activeSummary = computed(() => activeSite.value && summarizeSiteBlock(activeSite.value));
 
 const sharedReader = computed(() => {
   const readers = activeSite.value?.plugins.filter(hasMediaExport) ?? [];
@@ -150,7 +199,10 @@ const sharedReader = computed(() => {
     : undefined;
 });
 
-function sourceBadgeFor(label: MarketplaceSourceLabel): { label: string; tone: string } {
+function sourceBadgeFor(label: MarketplaceSourceLabel | CapabilityStableSource): {
+  label: string;
+  tone: string;
+} {
   if (label === 'official') return { label: t('sourceLabelOfficial'), tone: 'official' };
   if (label === 'learned') return { label: t('sourceLabelLearned'), tone: 'learned' };
   if (label === 'custom') return { label: t('sourceLabelCustom'), tone: 'custom' };
@@ -159,18 +211,116 @@ function sourceBadgeFor(label: MarketplaceSourceLabel): { label: string; tone: s
   return { label: t('sourceLabelImportedThirdParty'), tone: 'imported' };
 }
 
-function siteSourceBadges(site: PluginSite): Array<{ key: string; label: string; tone: string }> {
-  return summarizeSiteBlock(site).sourceLabels.map((key) => ({
-    key,
-    ...sourceBadgeFor(key),
-  }));
+function siteSourceBadges(
+  labels: MarketplaceSourceLabel[],
+): Array<{ key: string; label: string; tone: string }> {
+  if (sourceFilter.value === 'all' && labels.length > 1) {
+    return [
+      {
+        key: 'multi',
+        label: t('marketMultiSources', { count: labels.length }),
+        tone: 'multi',
+      },
+    ];
+  }
+  if (sourceFilter.value === 'all' && labels[0] && labels[0] !== 'official') {
+    return [{ key: labels[0], ...sourceBadgeFor(labels[0]) }];
+  }
+  return [];
 }
+
+function cardContent(site: PluginSite) {
+  const summary = summarizeSiteBlock(site);
+  const actions = siteCapabilityPreview(site, site.plugins.map(pluginDisplayName), language.value);
+  const research = site.plugins.some((plugin) => plugin.active && isPluginInResearch(plugin));
+  const eligible = site.plugins.some((plugin) => plugin.active && plugin.researchCapable);
+  const readyToEnable = site.plugins.some(
+    (plugin) =>
+      (plugin.officialCatalogMatch || plugin.activeOfficialCatalogMatch) && !plugin.active,
+  );
+  const needsOfficialReinstall = site.plugins.some(
+    (plugin) =>
+      plugin.installed &&
+      !plugin.active &&
+      !plugin.officialCatalogMatch &&
+      isOfficialCatalogPlugin(plugin) &&
+      !plugin.activeOfficialCatalogMatch,
+  );
+  const officialUpdate = site.plugins.some(
+    (plugin) =>
+      plugin.active &&
+      (plugin.officialCatalogMatch ||
+        (isOfficialCatalogPlugin(plugin) && !plugin.activeOfficialCatalogMatch)),
+  );
+  const needsCheck = site.plugins.some(
+    (plugin) =>
+      plugin.verificationState === 'candidate' &&
+      !plugin.officialCatalogMatch &&
+      (plugin.hasCandidate || !plugin.disabled || pluginSourceLabel(plugin) !== 'official'),
+  );
+  const pending =
+    needsCheck ||
+    site.plugins.some((plugin) => plugin.hasCandidate && !plugin.officialCatalogMatch);
+  const publicFeed = site.plugins.some(
+    (plugin) => plugin.id === 'hackernews-top-stories' && pluginSourceLabel(plugin) === 'official',
+  );
+  const hint =
+    needsOfficialReinstall || officialUpdate
+      ? t('marketCardOfficialReinstall')
+      : pending
+        ? t(needsCheck ? 'marketCardCheck' : 'marketCardCandidate')
+        : research
+          ? t('marketCardReady')
+          : summary.hasLoginRequired
+            ? t('marketCardLogin')
+            : summary.hasProfileRequired
+              ? t('siteProfileRequired')
+              : eligible
+                ? t('marketCardEligible')
+                : summary.mediaTools.length
+                  ? t('marketCardMedia')
+                  : publicFeed
+                    ? t('marketCardPublic')
+                    : site.domain;
+  const state =
+    marketplaceView.value === 'installed'
+      ? t('marketCardInstalled', { installed: summary.installedCount, active: summary.activeCount })
+      : summary.activeCount
+        ? t('marketCardActive', { active: summary.activeCount, total: summary.totalCount })
+        : readyToEnable
+          ? t('marketCardEnableReady')
+          : summary.installedCount
+            ? t('marketCardPaused')
+            : t('marketCardAvailable', { count: summary.totalCount });
+  return {
+    site,
+    summary,
+    ...actions,
+    hint,
+    state,
+    pending,
+    updateReady: needsOfficialReinstall || officialUpdate,
+    research,
+    badges: siteSourceBadges(summary.sourceLabels),
+  };
+}
+
+const siteCards = computed(() => filteredPlugins.value.map(cardContent));
+const featuredCards = computed(() => featuredSites.value.map(cardContent));
 
 function isPluginInResearch(plugin: MarketplacePluginView): boolean {
   return (
     plugin.researchEnabled === true ||
     (searchCoreConfig.value?.researchPluginIds ?? []).includes(plugin.id)
   );
+}
+
+function pluginStatusTone(plugin: MarketplacePluginView): string {
+  if (plugin.installed && plugin.active) return 'active';
+  if (plugin.installed && !plugin.active) return 'disabled';
+  if (plugin.userChoice === 'uninstalled') return 'warning';
+  if (plugin.discoverable) return 'discoverable';
+  return 'neutral';
 }
 
 function verificationBadgeLabel(plugin: MarketplacePluginView): string {
@@ -222,15 +372,27 @@ function computeFlipDelta(originRect: DOMRect, targetRect: DOMRect) {
 }
 
 async function openSite(siteKey: string, event?: Event) {
+  requestedMarketplaceSite.value = '';
   if (activeSiteKey.value === siteKey && !isClosing.value) return;
+  marketplaceError.value = '';
+  marketplaceRecoveryCommand.value = '';
+  marketplaceRecoveryKind.value = '';
   cancelAnimations();
   const runId = ++modalRunId;
   isClosing.value = false;
-  const trigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+  const trigger =
+    event?.currentTarget instanceof HTMLElement
+      ? event.currentTarget
+      : (stageRef.value?.querySelector<HTMLElement>(
+          `[aria-controls="capabilities-${CSS.escape(siteKey)}"]`,
+        ) ??
+        searchField.value ??
+        null);
   lastTriggerButton = trigger;
   const originRect = trigger?.getBoundingClientRect();
 
   activeSiteKey.value = siteKey;
+  detailScope.value = event ? 'matched' : 'all';
   updateStageBounds();
   pendingReader.value = '';
   await nextTick();
@@ -294,6 +456,9 @@ async function openSite(siteKey: string, event?: Event) {
 
 async function closeSite() {
   if (!activeSiteKey.value || isClosing.value) return;
+  marketplaceError.value = '';
+  marketplaceRecoveryCommand.value = '';
+  marketplaceRecoveryKind.value = '';
   const runId = ++modalRunId;
   isClosing.value = true;
   const panelEl = detailPanelRef.value;
@@ -353,6 +518,8 @@ async function closeSite() {
 }
 
 function handleGlobalKey(event: KeyboardEvent) {
+  if (event.defaultPrevented || !activeSiteKey.value) return;
+  cycleDialogFocus(event, detailPanelRef.value);
   if (event.key === 'Escape' && activeSiteKey.value) {
     event.preventDefault();
     void closeSite();
@@ -360,32 +527,61 @@ function handleGlobalKey(event: KeyboardEvent) {
 }
 
 watch(activeSite, (site) => {
+  marketDetailOpen.value = !!site;
   if (!site && activeSiteKey.value && !isClosing.value) {
     activeSiteKey.value = '';
   }
 });
 
+function openRequestedSite() {
+  const siteKey = requestedMarketplaceSite.value;
+  if (!siteKey || !stageRef.value) return;
+  if (allMarketplaceSites.value.some((site) => site.key === siteKey)) void openSite(siteKey);
+  else if (!marketplaceLoading.value) requestedMarketplaceSite.value = '';
+}
+watch([requestedMarketplaceSite, allMarketplaceSites, marketplaceLoading], openRequestedSite, {
+  flush: 'post',
+});
+
+let stageResizeObserver: ResizeObserver | null = null;
+
 onMounted(() => {
+  openRequestedSite();
   window.addEventListener('keydown', handleGlobalKey);
   window.addEventListener('resize', updateStageBounds, { passive: true });
   window.addEventListener('scroll', updateStageBounds, { passive: true });
+  if (typeof ResizeObserver === 'function') {
+    const target =
+      (stageRef.value?.closest('.main-content') as HTMLElement | null) ?? stageRef.value;
+    if (target) {
+      stageResizeObserver = new ResizeObserver(updateStageBounds);
+      stageResizeObserver.observe(target);
+    }
+  }
 });
 
 onUnmounted(() => {
+  marketDetailOpen.value = false;
   modalRunId++;
   cancelAnimations();
   if (recoveryCopyTimer !== undefined) {
     clearTimeout(recoveryCopyTimer);
     recoveryCopyTimer = undefined;
   }
+  stageResizeObserver?.disconnect();
+  stageResizeObserver = null;
   window.removeEventListener('keydown', handleGlobalKey);
   window.removeEventListener('resize', updateStageBounds);
   window.removeEventListener('scroll', updateStageBounds);
 });
 
+function capabilityKey(plugin: MarketplacePluginView) {
+  return `${plugin.sourceType === 'recipe' ? 'recipe' : 'skill'}:${plugin.id}`;
+}
+
 function install(plugin: MarketplacePluginView) {
-  if (hasMediaExport(plugin) && pendingReader.value !== plugin.id) {
-    pendingReader.value = plugin.id;
+  if (hasMediaExport(plugin) && pendingReader.value !== capabilityKey(plugin)) {
+    pendingReader.value = capabilityKey(plugin);
     return;
   }
   pendingReader.value = '';
@@ -440,6 +636,35 @@ function handleImportFile(event: Event) {
         </div>
 
         <div class="market-top-controls">
+          <div
+            class="mirror-compact-pill"
+            :title="
+              preferencesError
+                ? t('autoDiscoverUnavailable')
+                : choicesError
+                  ? t('choicesUnavailable')
+                  : t('autoDiscoverDesc')
+            "
+          >
+            <span class="mirror-compact-text">{{ t('autoDiscoverTitle') }}</span>
+            <button
+              type="button"
+              class="toggle compact-toggle"
+              :class="{ on: autoDiscoverOfficialPlugins }"
+              role="switch"
+              :aria-label="t('autoDiscoverTitle')"
+              :aria-checked="autoDiscoverOfficialPlugins"
+              :disabled="
+                savingAutoDiscover ||
+                !preferencesLoaded ||
+                Boolean(preferencesError) ||
+                Boolean(choicesError)
+              "
+              @click="toggleAutoDiscoverOfficialPlugins"
+            >
+              <span></span>
+            </button>
+          </div>
           <div class="mirror-compact-pill" :title="t('mirrorCompactHint')">
             <span class="mirror-compact-text">{{ t('mirrorCompactLabel') }}</span>
             <button
@@ -664,7 +889,7 @@ function handleImportFile(event: Event) {
             </div>
             <div class="featured-grid">
               <article
-                v-for="site in featuredSites"
+                v-for="{ site, highlight, full } in featuredCards"
                 :key="`featured:${site.key}`"
                 class="featured-card"
               >
@@ -672,18 +897,9 @@ function handleImportFile(event: Event) {
                   <SiteIcon :site="site" />
                   <div class="featured-copy">
                     <strong>{{ language === 'zh-CN' ? site.nameZh : site.name }}</strong>
-                    <small>{{ t('siteCapabilities', { count: site.plugins.length }) }}</small>
+                    <small :title="full">{{ highlight }}</small>
                   </div>
-                  <span class="site-source-badges">
-                    <span
-                      v-for="badge in siteSourceBadges(site)"
-                      :key="badge.key"
-                      class="trust-pill"
-                      :data-tone="badge.tone"
-                    >
-                      {{ badge.label }}
-                    </span>
-                  </span>
+                  <i-lucide-chevron-right class="featured-more" aria-hidden="true" />
                 </button>
               </article>
             </div>
@@ -729,7 +945,7 @@ function handleImportFile(event: Event) {
               </div>
               <span class="plugin-count" role="status">
                 <AnimatedNumber :value="filteredPlugins.length" :locale="language" />
-                <span>{{ t('pluginsLabel') }}</span>
+                <span>{{ t('marketSitesLabel', { count: filteredPlugins.length }) }}</span>
               </span>
               <div class="sort-slot" :inert="marketplaceView !== 'discover'">
                 <button
@@ -762,7 +978,7 @@ function handleImportFile(event: Event) {
             marketplaceError
           }}</p>
           <div v-if="marketplaceRecoveryCommand && !showImportPanel" class="market-recovery">
-            <span>{{ t('uninstallGuide') }}</span>
+            <span>{{ recoveryGuide }}</span>
             <code>{{ marketplaceRecoveryCommand }}</code>
             <button
               type="button"
@@ -773,7 +989,7 @@ function handleImportFile(event: Event) {
                 <i-lucide-check v-if="recoveryCopied" key="ok" aria-hidden="true" />
                 <i-lucide-copy v-else key="cp" aria-hidden="true" />
               </Transition>
-              {{ recoveryCopied ? t('copied') : `${t('uninstallCommand')} · ${t('copy')}` }}
+              {{ recoveryCopied ? t('copied') : `${recoveryActionLabel} · ${t('copy')}` }}
             </button>
           </div>
           <ViewStack motion="soft" :backward="marketplaceView === 'discover'">
@@ -814,12 +1030,22 @@ function handleImportFile(event: Event) {
               }}</div>
               <div v-else class="plugin-grid">
                 <article
-                  v-for="site in filteredPlugins"
+                  v-for="{
+                    site,
+                    summary,
+                    preview,
+                    more,
+                    full,
+                    badges,
+                    state,
+                    hint,
+                    pending,
+                    updateReady,
+                    research,
+                  } in siteCards"
                   :key="site.key"
                   class="plugin-card site-card"
-                  :class="{
-                    active: site.plugins.some((item) => item.active),
-                  }"
+                  :data-installed="summary.installedCount > 0"
                 >
                   <button
                     type="button"
@@ -828,79 +1054,46 @@ function handleImportFile(event: Event) {
                     :aria-controls="`capabilities-${site.key}`"
                     @click="openSite(site.key, $event)"
                   >
-                    <SiteIcon :site="site" />
-                    <span class="plugin-title-stack">
-                      <span class="site-name-row">
-                        <strong :title="language === 'zh-CN' ? site.nameZh : site.name">{{
-                          language === 'zh-CN' ? site.nameZh : site.name
-                        }}</strong>
-                        <span class="site-source-badges">
-                          <span
-                            v-for="badge in siteSourceBadges(site)"
-                            :key="badge.key"
-                            class="trust-pill"
-                            :data-tone="badge.tone"
-                          >
-                            {{ badge.label }}
-                          </span>
-                        </span>
-                      </span>
-                      <span class="plugin-meta">
-                        {{ t('siteCapabilities', { count: summarizeSiteBlock(site).totalCount }) }}
-                        <template v-if="summarizeSiteBlock(site).installedCount > 0">
-                          ·
-                          {{
-                            t('siteInstalledCount', {
-                              count: summarizeSiteBlock(site).installedCount,
-                            })
-                          }}
-                        </template>
-                        <template v-if="summarizeSiteBlock(site).activeCount > 0">
-                          ·
-                          {{ t('siteEnabled', { count: summarizeSiteBlock(site).activeCount }) }}
-                        </template>
-                      </span>
-                      <span class="site-capability-tags">
-                        <span
-                          v-if="summarizeSiteBlock(site).hasLoginRequired"
-                          class="site-mini-tag"
-                          :title="t('siteLoginRequired')"
-                        >
-                          {{ t('siteLoginRequired') }}
-                        </span>
-                        <span
-                          v-if="summarizeSiteBlock(site).mediaTools.length"
-                          class="site-mini-tag"
-                          :title="summarizeSiteBlock(site).mediaTools.join(' · ')"
-                        >
-                          {{ summarizeSiteBlock(site).mediaTools.join(' · ') }}
-                        </span>
-                        <span
-                          v-if="summarizeSiteBlock(site).researchEnabledCount > 0"
-                          class="site-mini-tag accent"
-                          :title="
-                            t('siteResearchEnabled', {
-                              count: summarizeSiteBlock(site).researchEnabledCount,
-                            })
-                          "
-                        >
-                          {{
-                            t('siteResearchEnabled', {
-                              count: summarizeSiteBlock(site).researchEnabledCount,
-                            })
-                          }}
-                        </span>
-                      </span>
+                    <span class="site-name-row">
+                      <SiteIcon :site="site" />
+                      <strong :title="language === 'zh-CN' ? site.nameZh : site.name">{{
+                        language === 'zh-CN' ? site.nameZh : site.name
+                      }}</strong>
                       <span
-                        v-if="site.plugins[0]"
-                        class="site-card-summary"
-                        :title="pluginDescription(site.plugins[0])"
+                        v-for="badge in badges"
+                        :key="badge.key"
+                        class="trust-pill"
+                        :data-tone="badge.tone"
+                        >{{ badge.label }}</span
                       >
-                        {{ pluginDescription(site.plugins[0]) }}
-                      </span>
-                      <span v-else class="site-card-summary"></span>
+                      <i-lucide-arrow-up-right class="site-open-icon" aria-hidden="true" />
                     </span>
-                    <i-lucide-arrow-up-right class="site-open-icon" aria-hidden="true" />
+                    <span class="site-card-preview" :title="full">
+                      <span class="site-card-line2">{{ preview }}</span>
+                      <span v-if="more" class="site-more">{{
+                        t('marketCardMore', { count: more })
+                      }}</span>
+                    </span>
+                    <span class="site-card-meta">
+                      <span class="site-activation" :class="{ active: summary.activeCount > 0 }"
+                        ><i aria-hidden="true"></i>{{ state }}</span
+                      >
+                      <span
+                        v-if="hint"
+                        class="site-hint"
+                        :title="hint"
+                        :class="{ pending, update: updateReady }"
+                      >
+                        <i-lucide-refresh-cw v-if="updateReady" aria-hidden="true" />
+                        <i-lucide-shield-alert v-else-if="pending" aria-hidden="true" />
+                        <i-lucide-search v-else-if="research" aria-hidden="true" />
+                        <i-lucide-key-round
+                          v-else-if="summary.hasLoginRequired"
+                          aria-hidden="true"
+                        />
+                        <span>{{ hint }}</span>
+                      </span>
+                    </span>
                   </button>
                 </article>
               </div>
@@ -937,11 +1130,12 @@ function handleImportFile(event: Event) {
               <h2>{{ language === 'zh-CN' ? activeSite.nameZh : activeSite.name }}</h2>
               <p class="plugin-meta">
                 {{ t('siteCapabilities', { count: activeSite.plugins.length }) }}
-                <template v-if="activeSite.plugins.some((item) => item.active)">
+                <template v-if="activeSummary?.installedCount">
                   ·
                   {{
-                    t('siteEnabled', {
-                      count: activeSite.plugins.filter((item) => item.active).length,
+                    t('marketCardInstalled', {
+                      installed: activeSummary.installedCount,
+                      active: activeSummary.activeCount,
                     })
                   }}
                 </template>
@@ -957,12 +1151,35 @@ function handleImportFile(event: Event) {
             </button>
           </header>
           <div ref="detailBodyRef" class="site-modal-body">
+            <div
+              v-if="hasSiteScopeSwitch && matchedActiveSite && fullActiveSite"
+              class="site-scope-bar"
+            >
+              <div class="source-filter-pills" role="group">
+                <button
+                  type="button"
+                  class="source-pill"
+                  :aria-pressed="detailScope === 'matched'"
+                  @click="detailScope = 'matched'"
+                >
+                  {{ t('marketScopeMatched', { count: matchedActiveSite.plugins.length }) }}
+                </button>
+                <button
+                  type="button"
+                  class="source-pill"
+                  :aria-pressed="detailScope === 'all'"
+                  @click="detailScope = 'all'"
+                >
+                  {{ t('marketScopeAll', { count: fullActiveSite.plugins.length }) }}
+                </button>
+              </div>
+            </div>
             <p class="muted-copy route-hint"
               ><i-lucide-route aria-hidden="true" />{{ t('pluginRouting') }}</p
             >
             <p v-if="marketplaceError" class="form-error" role="alert">{{ marketplaceError }}</p>
             <div v-if="marketplaceRecoveryCommand" class="market-recovery">
-              <span>{{ t('uninstallGuide') }}</span>
+              <span>{{ recoveryGuide }}</span>
               <code>{{ marketplaceRecoveryCommand }}</code>
               <button
                 type="button"
@@ -973,7 +1190,7 @@ function handleImportFile(event: Event) {
                   <i-lucide-check v-if="recoveryCopied" key="ok" aria-hidden="true" />
                   <i-lucide-copy v-else key="cp" aria-hidden="true" />
                 </Transition>
-                {{ recoveryCopied ? t('copied') : `${t('uninstallCommand')} · ${t('copy')}` }}
+                {{ recoveryCopied ? t('copied') : `${recoveryActionLabel} · ${t('copy')}` }}
               </button>
             </div>
             <MediaDependency
@@ -987,33 +1204,52 @@ function handleImportFile(event: Event) {
               v-if="activeSite.plugins.some((item) => item.profileRequired)"
               class="shared-tools"
             />
-            <section v-for="plugin in activeSite.plugins" :key="plugin.id" class="capability">
+            <section
+              v-for="plugin in activeSite.plugins"
+              :key="capabilityKey(plugin)"
+              class="capability"
+            >
               <div class="setting-title-row">
                 <div class="capability-title-group">
                   <h3>{{ pluginDisplayName(plugin) }}</h3>
                   <span
                     class="trust-pill"
-                    :data-tone="sourceBadgeFor(pluginSourceLabel(plugin)).tone"
+                    :data-tone="
+                      sourceBadgeFor(plugin.stableSource ?? pluginSourceLabel(plugin)).tone
+                    "
                   >
-                    {{ sourceBadgeFor(pluginSourceLabel(plugin)).label }}
+                    {{ sourceBadgeFor(plugin.stableSource ?? pluginSourceLabel(plugin)).label }}
                   </span>
                   <span
-                    v-if="plugin.verificationState && pluginSourceLabel(plugin) !== 'official'"
+                    v-if="
+                      plugin.verificationState &&
+                      (plugin.verificationState !== 'verified' ||
+                        (plugin.stableSource ?? pluginSourceLabel(plugin)) !== 'official')
+                    "
                     class="site-mini-tag"
                   >
                     {{ verificationBadgeLabel(plugin) }}
                   </span>
                 </div>
                 <span
-                  v-if="plugin.installed"
+                  v-if="
+                    plugin.installed || plugin.discoverable || plugin.userChoice === 'uninstalled'
+                  "
                   class="plugin-status"
-                  :class="{ active: plugin.active }"
+                  :class="pluginStatusTone(plugin)"
                 >
                   <i v-if="plugin.active"></i>{{ pluginStatus(plugin) }}
                 </span>
               </div>
               <code class="plugin-meta">{{ plugin.id }} · v{{ plugin.version }}</code>
               <p class="muted-copy">{{ pluginDescription(plugin) }}</p>
+              <p
+                v-if="!plugin.installed && plugin.userChoice === 'uninstalled'"
+                class="muted-copy"
+                role="note"
+              >
+                {{ t('pluginUninstalledNote') }}
+              </p>
               <div class="domain-pills">
                 <span v-for="domain in plugin.domains" :key="domain">{{ domain }}</span>
                 <span v-if="plugin.loginRequired">{{ t('siteLoginRequired') }}</span>
@@ -1040,7 +1276,7 @@ function handleImportFile(event: Event) {
                 v-if="!sharedReader && hasMediaExport(plugin)"
                 :id="plugin.id"
                 :tools="pluginMediaTools(plugin)"
-                :prompt="pendingReader === plugin.id"
+                :prompt="pendingReader === capabilityKey(plugin)"
               />
               <div class="plugin-actions">
                 <button
@@ -1050,10 +1286,47 @@ function handleImportFile(event: Event) {
                   :disabled="!!marketplaceBusy"
                   @click="install(plugin)"
                 >
-                  {{ t(pendingReader === plugin.id ? 'mediaContinue' : 'pluginInstall') }}
+                  {{
+                    t(
+                      pendingReader === capabilityKey(plugin)
+                        ? 'mediaContinue'
+                        : plugin.userChoice === 'uninstalled'
+                          ? 'pluginReinstall'
+                          : 'pluginInstall',
+                    )
+                  }}
                 </button>
                 <button
-                  v-if="plugin.installed && plugin.hasCandidate"
+                  v-if="plugin.installed && plugin.officialCatalogMatch && !plugin.active"
+                  class="primary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="install(plugin)"
+                >
+                  {{ t('pluginEnable') }}
+                </button>
+                <button
+                  v-else-if="
+                    plugin.installed &&
+                    !plugin.active &&
+                    !plugin.officialCatalogMatch &&
+                    isOfficialCatalogPlugin(plugin) &&
+                    !plugin.activeOfficialCatalogMatch
+                  "
+                  class="primary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="reinstallOfficialPlugin(plugin)"
+                >
+                  {{ t('pluginReinstallOfficial') }}
+                </button>
+                <button
+                  v-else-if="
+                    plugin.installed &&
+                    !plugin.active &&
+                    plugin.hasCandidate &&
+                    !plugin.activeOfficialCatalogMatch
+                  "
                   class="primary-button small"
                   type="button"
                   :disabled="!!marketplaceBusy"
@@ -1062,7 +1335,52 @@ function handleImportFile(event: Event) {
                   {{ t('learningActivateButton') }}
                 </button>
                 <button
-                  v-if="plugin.installed && (plugin.active || !plugin.hasCandidate)"
+                  v-else-if="
+                    plugin.installed &&
+                    plugin.active &&
+                    plugin.hasCandidate &&
+                    !plugin.officialCatalogMatch &&
+                    !isOfficialCatalogPlugin(plugin)
+                  "
+                  class="secondary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="activateLearnedCapability(plugin)"
+                >
+                  {{ t('learningActivateButton') }}
+                </button>
+                <button
+                  v-if="plugin.installed && plugin.active && plugin.officialCatalogMatch"
+                  class="secondary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="reinstallOfficialPlugin(plugin)"
+                >
+                  {{ t('pluginUpdateOfficial') }}
+                </button>
+                <button
+                  v-else-if="
+                    plugin.installed &&
+                    !plugin.officialCatalogMatch &&
+                    isOfficialCatalogPlugin(plugin) &&
+                    plugin.active &&
+                    !plugin.activeOfficialCatalogMatch
+                  "
+                  class="secondary-button small"
+                  type="button"
+                  :disabled="!!marketplaceBusy"
+                  @click="reinstallOfficialPlugin(plugin)"
+                >
+                  {{ t('pluginReinstallOfficial') }}
+                </button>
+                <button
+                  v-if="
+                    plugin.installed &&
+                    (plugin.active ||
+                      (!plugin.officialCatalogMatch &&
+                        (plugin.activeOfficialCatalogMatch ||
+                          (!plugin.hasCandidate && !isOfficialCatalogPlugin(plugin)))))
+                  "
                   class="secondary-button small"
                   type="button"
                   :disabled="!!marketplaceBusy"
@@ -1088,7 +1406,6 @@ function handleImportFile(event: Event) {
                 >
                   {{ t('pluginUninstall') }}
                 </button>
-                <span class="plugin-source">{{ pluginSource(plugin) }}</span>
               </div>
             </section>
           </div>
@@ -1373,6 +1690,7 @@ function handleImportFile(event: Event) {
   grid-template-rows: 1fr;
 }
 .featured-strip {
+  container-type: inline-size;
   display: grid;
   min-height: 0;
   overflow: clip;
@@ -1404,11 +1722,11 @@ function handleImportFile(event: Event) {
   width: 0;
   margin-inline-start: calc(-1 * var(--space-3));
 }
-@media (max-width: 850px) {
-  .market-results {
-    flex-wrap: wrap;
-    row-gap: 4px;
-  }
+.market-results {
+  max-width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  row-gap: var(--space-2);
 }
 @media (prefers-reduced-motion: reduce) {
   .featured-fold,
@@ -1433,9 +1751,54 @@ function handleImportFile(event: Event) {
 }
 .featured-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 196px), 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-3);
   padding-bottom: var(--space-4);
+}
+.featured-more {
+  width: 14px;
+  height: 14px;
+  color: var(--ink-tertiary);
+  flex: none;
+}
+@container (max-width: 760px) {
+  .featured-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+}
+@container (max-width: 390px) {
+  .featured-card .featured-btn {
+    padding-inline: 8px;
+    gap: 6px;
+  }
+  .featured-card .featured-more {
+    display: none;
+  }
+  .featured-card .featured-btn {
+    --site-icon-size: 24px;
+  }
+}
+@container (max-width: 300px) {
+  .featured-grid .featured-card {
+    height: 78px;
+  }
+  .featured-card .featured-btn {
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 3px;
+    text-align: center;
+  }
+  .featured-card .featured-copy {
+    flex: none;
+    min-width: 0;
+    max-width: 100%;
+    line-height: 1.22;
+  }
+  .featured-card .featured-copy strong {
+    font-size: 12px;
+  }
 }
 .featured-card {
   height: 56px;
@@ -1444,7 +1807,7 @@ function handleImportFile(event: Event) {
   border: 1px solid var(--line);
   border-radius: var(--r-panel);
   background: var(--surface-raised);
-  box-shadow: var(--shadow-card);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 4%);
   transition:
     transform var(--duration-fast) var(--ease-smooth-out),
     box-shadow var(--duration-fast) var(--ease-smooth-out),
@@ -1454,7 +1817,7 @@ function handleImportFile(event: Event) {
   .featured-card:hover {
     transform: translateY(-2px);
     border-color: var(--line-strong);
-    box-shadow: var(--shadow-lift);
+    box-shadow: 0 4px 12px rgb(15 23 42 / 7%);
   }
 }
 .featured-btn {
@@ -1493,6 +1856,9 @@ function handleImportFile(event: Event) {
 }
 .source-filter-pills {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
   align-items: center;
   gap: 2px;
   padding: 2px;
@@ -1516,6 +1882,7 @@ function handleImportFile(event: Event) {
   font-weight: var(--weight-bold);
 }
 .source-pill {
+  white-space: nowrap;
   height: 26px;
   padding: 0 9px;
   border: 0;
@@ -1539,11 +1906,13 @@ function handleImportFile(event: Event) {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   overflow: hidden;
 }
 .site-name-row strong {
+  font-size: var(--text-sm);
+  letter-spacing: -0.015em;
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -1558,15 +1927,6 @@ function handleImportFile(event: Event) {
   gap: 4px;
   max-width: 100%;
   min-width: 0;
-  overflow: hidden;
-}
-.site-capability-tags {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  height: 18px;
   overflow: hidden;
 }
 .site-mini-tag {
@@ -1586,17 +1946,6 @@ function handleImportFile(event: Event) {
 .site-mini-tag.accent {
   background: var(--accent-tint);
   color: var(--accent-text);
-}
-.site-card-summary {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  height: 18px;
-  color: var(--ink-secondary);
-  font-size: var(--text-xs);
-  line-height: 18px;
 }
 .capability-title-group {
   display: inline-flex;
@@ -1648,6 +1997,11 @@ function handleImportFile(event: Event) {
   color: var(--ink);
   border: 1px solid var(--line-strong);
 }
+.trust-pill[data-tone='multi'] {
+  background: var(--surface-sunken);
+  color: var(--ink-secondary);
+  border: 1px solid var(--line);
+}
 .installed-empty {
   display: grid;
   justify-items: center;
@@ -1656,8 +2010,9 @@ function handleImportFile(event: Event) {
 }
 .site-card {
   align-self: stretch;
-  height: 106px;
-  --site-icon-size: 36px;
+  min-height: 104px;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 4%);
+  --site-icon-size: 30px;
   display: flex;
   overflow: hidden;
   gap: 0;
@@ -1669,16 +2024,19 @@ function handleImportFile(event: Event) {
     opacity var(--duration-quick) var(--ease-out);
 }
 .plugin-grid {
-  contain: layout paint;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  gap: 12px;
+  contain: layout;
   grid-auto-rows: 1fr;
 }
 .market-grid-region {
+  container: site-grid / inline-size;
   min-width: 0;
 }
 @media (hover: hover) and (pointer: fine) {
   .site-card:hover {
     transform: translateY(-1px);
-    box-shadow: var(--shadow-lift);
+    box-shadow: 0 4px 12px rgb(15 23 42 / 7%);
   }
 }
 .site-head {
@@ -1687,30 +2045,92 @@ function handleImportFile(event: Event) {
   width: 100%;
   height: 100%;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 30px 20px auto;
+  gap: 6px;
   align-items: center;
   text-align: start;
   border-radius: inherit;
-  padding: 10px 14px;
+  padding: 12px;
   overflow: hidden;
 }
-.plugin-title-stack {
-  display: grid;
-  grid-template-rows: 20px 16px 18px 18px;
-  align-content: center;
-  gap: 3px;
+.site-card-preview,
+.site-card-meta,
+.site-activation,
+.site-hint {
+  display: flex;
+  align-items: center;
   min-width: 0;
+  gap: 6px;
+}
+.site-card-meta {
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.site-more {
+  flex: none;
+  font-size: 11px;
+  color: var(--ink-tertiary);
+}
+.site-hint {
+  gap: 4px;
+  overflow: hidden;
+  color: var(--ink-tertiary);
+}
+.site-hint.pending {
+  color: var(--warning-text);
+}
+.site-hint.update {
+  color: var(--accent-text);
+}
+.site-hint svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+.site-hint span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
   overflow: hidden;
 }
-.plugin-title-stack .plugin-meta {
+.site-card-line2 {
   display: block;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+}
+.site-activation {
+  flex: none;
+}
+.site-activation i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--ink-tertiary);
+}
+.site-activation.active {
+  color: var(--success-text);
+}
+.site-activation.active i {
+  background: var(--success-fill);
+}
+.site-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: var(--space-3) var(--space-5) 0;
 }
 .site-open-icon {
+  margin-left: auto;
+  flex: none;
   width: 16px;
   height: 16px;
   color: var(--ink-tertiary);

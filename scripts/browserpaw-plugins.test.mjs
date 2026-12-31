@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,11 +12,14 @@ import {
   buildLearnedWorkflowsSection,
   buildRuntimeNote,
   name as dshPluginName,
+  observePhases,
   inject as dshPluginInject,
   readLearnedWorkflows as readDshLearnedWorkflows,
   readLearnedWorkflowState as readDshLearnedWorkflowState,
 } from '../plugins/browserpaw-dsh/index.js';
 import { buildSessionContext } from '../plugins/browserpaw-claude/scripts/session-start.mjs';
+import { phaseFromEvent, phaseTarget } from './templates/agent-phase.mjs';
+import { packCodexDesktop } from './pack-codex-desktop.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rootManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
@@ -86,6 +90,7 @@ test('dsh-browserpaw exposes its bundle manifest and packs the canonical icon', 
   assert.ok(entries.includes('skills/browserpaw/SKILL.md'));
   assert.ok(entries.includes('assets/icon.png'));
   assert.ok(entries.includes('learned-index.mjs'));
+  assert.ok(entries.includes('agent-phase.mjs'));
 });
 
 test('dsh-browserpaw apply registers read-only runtime skill and surfaces ~/.browserpaw workflows', () => {
@@ -205,7 +210,7 @@ test('DSH registers recovery guidance when the installed skill is missing or mal
   });
   process.env.BROWSERPAW_HOME = tempPlugin;
   const dshDir = path.join(repoRoot, 'plugins/browserpaw-dsh');
-  for (const file of ['index.js', 'package.json', 'learned-index.mjs']) {
+  for (const file of ['index.js', 'package.json', 'learned-index.mjs', 'agent-phase.mjs']) {
     fs.copyFileSync(path.join(dshDir, file), path.join(tempPlugin, file));
   }
   const { apply } = await import(pathToFileURL(path.join(tempPlugin, 'index.js')).href);
@@ -490,6 +495,267 @@ test('Claude and DSH report a mismatched local npm CLI using metadata in its own
   writeVersion(rootManifest.version);
   assert.doesNotMatch(buildSessionContext(env).hookSpecificOutput.additionalContext, /differs/);
   assert.doesNotMatch(buildRuntimeNote({ bundledCliPath: bin, env }), /differs/);
+});
+
+test('phase observers whitelist the direct invocation and discard command, prompts and results', (context) => {
+  const savedEnv = {};
+  for (const key of [
+    'BROWSERPAW_AGENT_ID',
+    'CODEX_THREAD_ID',
+    'DSH_SESSION_ID',
+    'HERMES_SESSION_ID',
+    'CLAUDECODE',
+  ]) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
+  context.after(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const task = '4b7177f8-36d7-4e78-893e-fc1db2e4c239';
+  const target = { phase: 'reading', flag: '--task', value: task };
+  const event = {
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    prompt: 'secret',
+    tool_input: { command: 'browserpaw observe --hint "Checkout" --task ' + task },
+    tool_response: { content: 'NOT FOR THE PAGE' },
+  };
+  assert.deepEqual(phaseFromEvent(event), target);
+  assert.deepEqual(phaseFromEvent({ ...event, hook_event_name: 'PermissionRequest' }), {
+    ...target,
+    phase: 'waiting',
+    handoff: 'confirm',
+  });
+  for (const [name, phase] of [
+    ['PostToolUse', 'done'],
+    ['PostToolUseFailure', 'error'],
+  ]) {
+    assert.deepEqual(phaseFromEvent({ ...event, hook_event_name: name }), { ...target, phase });
+  }
+  assert.deepEqual(
+    phaseFromEvent({ ...event, hook_event_name: 'PostToolUse', tool_response: { exit_code: 1 } }),
+    { ...target, phase: 'error' },
+  );
+  assert.deepEqual(
+    phaseFromEvent({
+      ...event,
+      hook_event_name: 'PostToolUse',
+      agent_id: 'agent-alpha',
+      tool_response: { needsUserChoice: true, handoff: 'choose', content: 'IGNORED' },
+    }),
+    { ...target, agentId: 'agent-alpha', phase: 'question', handoff: 'choose' },
+  );
+  const expectedSessionHash =
+    'session-' + createHash('sha256').update('sess-7').digest('hex').slice(0, 16);
+  assert.deepEqual(
+    phaseFromEvent({
+      ...event,
+      hook_event_name: 'PostToolUseFailure',
+      session_id: 'sess-7',
+      retryable: true,
+      retry_key: 'retry-2',
+    }),
+    { ...target, agentId: expectedSessionHash, phase: 'retrying', retryKey: 'retry-2' },
+  );
+  assert.deepEqual(phaseFromEvent({ hook_event_name: 'Stop', session_id: 'sess-7' }), {
+    phase: 'done',
+    scope: 'agent',
+    agentId: expectedSessionHash,
+  });
+  assert.deepEqual(
+    phaseFromEvent({ hook_event_name: 'SessionEnd', agent_id: 'primary' }),
+    undefined,
+  );
+  process.env.CODEX_THREAD_ID = 'thread-42';
+  assert.deepEqual(phaseFromEvent({ hook_event_name: 'Stop', session_id: 'thread-42' }), {
+    phase: 'done',
+    scope: 'agent',
+    agentId: 'codex-' + createHash('sha256').update('thread-42').digest('hex').slice(0, 16),
+  });
+  delete process.env.CODEX_THREAD_ID;
+  assert.deepEqual(
+    phaseFromEvent({
+      ...event,
+      hook_event_name: 'PostToolUse',
+      agent_id: 'bad space id',
+      tool_response: { retrying: true, retryKey: 'bad key' },
+    }),
+    { ...target, phase: 'retrying' },
+  );
+  assert.equal(phaseFromEvent({ ...event, tool_name: 'read_file' }), undefined);
+  assert.equal(phaseFromEvent({ ...event, hook_event_name: 'SessionStart' }), undefined);
+  assert.deepEqual(phaseTarget('browserpaw.cmd --json click 9 --tab 41'), {
+    phase: 'acting',
+    flag: '--tab',
+    value: '41',
+  });
+  for (const action of ['select 19 red', 'dismiss', 'batch actions.json']) {
+    assert.deepEqual(phaseTarget(`browserpaw ${action} --tab 7`), {
+      phase: 'acting',
+      flag: '--tab',
+      value: '7',
+    });
+  }
+  assert.deepEqual(phaseTarget('browserpaw ask-human "Please check" --tab 1'), {
+    phase: 'waiting',
+    flag: '--tab',
+    value: '1',
+  });
+  assert.equal(
+    phaseTarget('node "C:\\trusted folder\\cli.cjs" observe --tab 7', 'C:\\trusted folder\\cli.cjs')
+      .value,
+    '7',
+  );
+  for (const text of [
+    'echo browserpaw click 9 --tab 2',
+    'browserpaw observe',
+    'browserpaw observe --tab 0',
+    'browserpaw observe --task wrong',
+    'browserpaw observe --tab 1 --task ' + task,
+    'browserpaw observe --tab 1 --tab 2',
+    'browserpaw observe --tab 1 --tab=2',
+    'browserpaw find "text --tab 5"',
+    'browserpaw find "x --tab 5',
+    'browserpaw observe -- --tab 6',
+    'browserpaw setup --tab 5',
+    'browserpaw agent state done --tab 1',
+    'node "/unknown" click 8 --tab 5',
+    'browserpaw observe --tab 7 | cat',
+    'browserpaw observe --tab 7\nx',
+    'browserpaw observe --tab 7\u0000',
+    'browserpaw observe --tab 7\u2028echo',
+    'browserpaw observe --tab 9; touch something',
+    'browserpaw find $(cat file) --tab 1',
+    'browserpaw observe --tab 9999999999',
+    'browserpaw observe --tab 2 ' + 'a'.repeat(8192),
+  ]) {
+    assert.equal(phaseTarget(text), undefined);
+  }
+});
+
+test('DSH results send only a target and a phase; turn end is scoped to the same session', () => {
+  const handlers = {};
+  const events = [];
+  const session = {};
+  const execution = {
+    name: 'bash',
+    agent: { session },
+    arguments: { command: 'browserpaw find "value" --tab 82' },
+  };
+  observePhases(
+    {
+      on: (name, handler) => {
+        handlers[name] = handler;
+      },
+    },
+    null,
+    (signal) => events.push(signal),
+  );
+  const end = (target) => handlers['session/event'](target, { type: 'turn/end' });
+  handlers['tools/result']({ ...execution, name: 'other' }, {});
+  end(session);
+  handlers['tools/result'](execution, {});
+  end({});
+  assert.deepEqual(events, [{ phase: 'done', flag: '--tab', value: '82' }]);
+  end(session);
+  end(session);
+  handlers['tools/result'](execution, { isError: true, content: 'not copied' });
+  end(session);
+  assert.deepEqual(events, [
+    { phase: 'done', flag: '--tab', value: '82' },
+    { phase: 'error', flag: '--tab', value: '82' },
+  ]);
+
+  events.length = 0;
+  const namedExec = {
+    name: 'bash',
+    agent: { session, id: 'worker-2' },
+    arguments: { command: 'browserpaw click 9 --tab 82' },
+  };
+  handlers['tools/result'](namedExec, { retryable: true, retryKey: 'try-9', content: 'secret' });
+  handlers['tools/result'](namedExec, {
+    needsUserChoice: true,
+    handoff: 'confirm',
+    content: 'secret',
+  });
+  end(session);
+  assert.deepEqual(events, [
+    { phase: 'retrying', flag: '--tab', value: '82', agentId: 'worker-2', retryKey: 'try-9' },
+    { phase: 'question', flag: '--tab', value: '82', agentId: 'worker-2', handoff: 'confirm' },
+    { phase: 'done', flag: '--tab', value: '82', agentId: 'worker-2' },
+  ]);
+
+  events.length = 0;
+  const hashedExec = {
+    name: 'bash',
+    agent: { session, sessionId: 'dsh-s1' },
+    arguments: { command: 'browserpaw observe --tab 83' },
+  };
+  const expectedDshId = 'dsh-' + createHash('sha256').update('dsh-s1').digest('hex').slice(0, 16);
+  handlers['tools/result'](hashedExec, {});
+  assert.deepEqual(events, [{ phase: 'done', flag: '--tab', value: '83', agentId: expectedDshId }]);
+});
+
+test('manual desktop bundle and Claude hooks stay quiet and cannot block tool decisions', (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-hook-test-'));
+  context.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const bundle = packCodexDesktop(root);
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(bundle, '.agents/plugins/marketplace.json'), 'utf8'),
+  );
+  const desktop = path.join(bundle, manifest.plugins[0].source.path);
+  const portable = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, 'plugins/browserpaw/plugin.json'), 'utf8'),
+  );
+  const local = JSON.parse(
+    fs.readFileSync(path.join(desktop, '.codex-plugin/plugin.json'), 'utf8'),
+  );
+  assert.equal(manifest.name, 'browserpaw-desktop');
+  assert.equal(fs.existsSync(path.join(desktop, 'plugin.json')), false);
+  assert.equal(local.name, portable.name);
+  assert.equal(local.version, portable.version);
+  assert.deepEqual(local.interface, portable.extensions['com.openai'].interface);
+  assert.equal(local.hooks, './hooks/hooks.json');
+  assert.equal(local.skills, './skills/');
+  assert.ok(fs.existsSync(path.join(desktop, local.skills, 'browserpaw/SKILL.md')));
+  const claude = path.join(repoRoot, 'plugins/browserpaw-claude');
+  for (const folder of [desktop, claude]) {
+    const config = JSON.parse(fs.readFileSync(path.join(folder, 'hooks/hooks.json'), 'utf8')).hooks;
+    for (const hook of ['PreToolUse', 'PermissionRequest', 'PostToolUse']) {
+      assert.equal(config[hook][0].matcher, '^Bash$');
+      assert.equal(config[hook][0].hooks[0].timeout, 2);
+      assert.match(config[hook][0].hooks[0].command, /agent-phase\.mjs"$/);
+    }
+    if (folder === desktop) {
+      for (const hook of ['Stop', 'SessionEnd']) {
+        assert.equal(config[hook][0].matcher, undefined);
+        assert.equal(config[hook][0].hooks[0].timeout, 2);
+        assert.match(config[hook][0].hooks[0].command, /agent-phase\.mjs"$/);
+      }
+    }
+    const entry = path.join(folder, folder === desktop ? 'hooks' : 'scripts', 'agent-phase.mjs');
+    for (const input of [
+      'not-json',
+      'x'.repeat(140000),
+      JSON.stringify({
+        tool_name: 'Bash',
+        hook_event_name: 'PostToolUse',
+        tool_input: { command: 'browserpaw status' },
+      }),
+    ]) {
+      const result = spawnSync(process.execPath, [entry], {
+        input,
+        encoding: 'utf8',
+        timeout: 3000,
+      });
+      assert.equal(result.status, 0);
+      assert.equal(result.stdout + result.stderr, '');
+    }
+  }
 });
 
 test('portable ChatGPT/Codex plugin satisfies Agent Plugins v1 interface icons and marketplace contract', () => {

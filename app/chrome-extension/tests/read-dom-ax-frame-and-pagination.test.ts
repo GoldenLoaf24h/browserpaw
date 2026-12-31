@@ -231,6 +231,54 @@ describe('chrome_read_dom AX fusion frame identity', () => {
 });
 
 describe('chrome_read_dom pagination continuation lines', () => {
+  it('ranks by label without changing refs or dropping rows, even when fast was requested', async () => {
+    const elements = ['Back', 'Continue', 'Save', 'Save', 'Save'].map((text, position) => ({
+      index: position + 1,
+      tagName: 'button',
+      text,
+      attributes: position === 2 ? { disabled: 'true' } : {},
+      rect: { x: 0, y: 10, width: 50, height: 12 },
+      isInteractive: true,
+    }));
+    const sample = buildSample({
+      treeString: elements
+        .map((entry) => '[' + entry.index + '] button "' + entry.text + '"')
+        .join('\n'),
+      elementCount: elements.length,
+      interactiveCount: elements.length,
+      indexMap: Object.fromEntries(elements.map((entry) => [entry.index, { tagName: 'button' }])),
+      indexedElements: elements,
+    });
+    const top = await runReadDom(
+      { hint: 'Save', fast: true, limit: 2, includeDetails: true },
+      sample,
+      [],
+    );
+    expect(top.hintSummary).toMatchObject({
+      matchedElements: 3,
+      actionableMatches: 2,
+      topMatches: 2,
+      ambiguousBest: true,
+    });
+    expect(top.treeString).toBe('[4] button "Save"\n[5] button "Save"');
+    expect(top.totalElements).toBe(5);
+    expect(top.nextCursor).toBe(2);
+    const rest = await runReadDom({ hint: 'Save', cursor: top.nextCursor }, sample, []);
+    expect(rest.treeString).toBe('[3] button "Save"\n[1] button "Back"\n[2] button "Continue"');
+    const none = await runReadDom({ hint: 'unmatched-marker' }, sample, []);
+    expect(none.hintSummary).toMatchObject({ matchedElements: 0, ambiguousBest: false });
+    expect(none.treeString).toBe(sample.treeString);
+    expect(JSON.stringify(none)).not.toContain('unmatched-marker');
+    const clipped = await runReadDom({ hint: 'Save', maxChars: 12 }, sample, []);
+    expect(clipped.hintSummary).toMatchObject({ scope: 'loaded', partial: true });
+    const limited = await runReadDom(
+      { hint: 'Save', viewportOnly: true },
+      { ...sample, scanTruncated: true },
+      [],
+    );
+    expect(limited.hintSummary).toMatchObject({ scope: 'viewport', partial: true });
+  });
+
   it('keeps select omission lines with their element block across pages', async () => {
     const sample = buildSample({
       treeString: ['[1] button "A"', '~ ... 3 more options', '[2] button "B"'].join('\n'),

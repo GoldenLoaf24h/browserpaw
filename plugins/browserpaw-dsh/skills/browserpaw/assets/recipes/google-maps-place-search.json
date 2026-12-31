@@ -1,0 +1,289 @@
+{
+  "id": "google-maps-place-search",
+  "name": "Google Maps place search",
+  "description": "Search visible Google Maps results by city and name or category. Distinguish branches by address, Place ID, and canonical link.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.google.com/maps/search/coffee+San+Francisco/"
+    ]
+  },
+  "domains": [
+    "maps.google.com",
+    "www.google.com",
+    "google.com"
+  ],
+  "keywords": [
+    "google maps",
+    "maps",
+    "place",
+    "restaurant",
+    "cafe",
+    "谷歌地图",
+    "地点搜索"
+  ],
+  "startUrl": "https://www.google.com/maps/search/{{query}}/",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "city": {
+        "type": "string",
+        "maxLength": 120
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 10
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": {
+        "const": true
+      },
+      "status": {
+        "enum": [
+          "ok",
+          "empty"
+        ]
+      },
+      "query": {
+        "type": "string",
+        "minLength": 1
+      },
+      "city": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "places": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "placeId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cid": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lat": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "lng": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "rating": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "reviewCount": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "snippet": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "duplicateNameCount": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "address": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "placeId",
+            "cid",
+            "lat",
+            "lng",
+            "rating",
+            "reviewCount",
+            "snippet",
+            "url",
+            "duplicateNameCount",
+            "category",
+            "address"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "success",
+      "status",
+      "query",
+      "city",
+      "places",
+      "sources"
+    ],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const query = String(input.query || '').trim();\nconst city = String((input && input.city) || '').trim();\nconst fullQuery = city && !query.toLowerCase().includes(city.toLowerCase()) ? query + ' ' + city : query;\nconst limit = Math.max(1, Math.min(Math.floor(Number((input && input.limit) || 10)), 20));\nconst fallbackUrl = 'https://www.google.com/maps/search/' + encodeURIComponent(fullQuery) + '/';\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst pathname = typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname : '';\nif (/^\\/sorry(?:\\/|$)/i.test(pathname) || host.startsWith('consent.')) {\n  return { success: false, status: host.startsWith('consent.') ? 'consent_required' : 'bot_check', query, source: fallbackUrl };\n}\nif (!(host === 'maps.google.com' || ((host === 'google.com' || host === 'www.google.com') && pathname.startsWith('/maps')))) {\n  return { success: false, status: 'page_not_ready', query, city: city || null, message: 'Google Maps page origin is not ready', source: fallbackUrl };\n}\nconst clean = v => String(v || '').replace(/\\s+/g, ' ').trim();\nconst doc = typeof document !== 'undefined' ? document : null;\nif (!doc || typeof doc.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, city: city || null, source: fallbackUrl };\n}\nlet links = [];\nlet bodyText = '';\nfor (let attempt = 0; attempt < 30; attempt += 1) {\n  const feed = doc.querySelector?.('[role=\"feed\"]');\n  links = Array.from((feed || doc).querySelectorAll('a[href*=\"/maps/place/\"]'));\n  bodyText = doc.body ? clean(doc.body.innerText || doc.body.textContent) : '';\n  if (feed && links.length && (links.length >= limit || attempt >= 6)) break;\n  if (/before you continue to google|google maps can.?t find|no results found|找不到/i.test(bodyText)) break;\n  if (!feed && doc.querySelector?.('h1.DUwDvf') && location.pathname.startsWith('/maps/place/') && doc.querySelector('[data-item-id=\"address\"]')) {\n    links = [{ getAttribute: key => key === 'href' ? location.href : doc.querySelector('h1.DUwDvf').innerText, closest: () => doc.querySelector('h1.DUwDvf').closest('[role=\"main\"]') }];\n    break;\n  }\n  if (links.length && !feed && !doc.querySelector) break;\n  if (attempt < 29) await new Promise(resolve => setTimeout(resolve, 200));\n}\nconst currentHref = String(location.href || fallbackUrl).split('#')[0];\nif (/before you continue to google/i.test(bodyText)) {\n  return { success: false, status: 'consent_required', query, city: city || null, source: currentHref };\n}\nconst readRating = block => {\n  const text = clean(block?.innerText || block?.textContent);\n  const labels = [block?.getAttribute?.('aria-label'), ...Array.from(block?.querySelectorAll?.('[aria-label]') || []).map(node => node.getAttribute('aria-label'))];\n  let rating = null;\n  let reviewCount = null;\n  for (const value of [text, ...labels].filter(Boolean)) {\n    const score = value.match(/(?:^|\\s)([0-5](?:[.,]\\d)?)(?=\\s*(?:\\(|stars?\\b|星|$)|\\s+\\d[\\d,. ]*\\s*(?:reviews?\\b|条))/i);\n    if (score && rating === null) rating = Number(score[1].replace(',', '.')) || null;\n    const count = value.match(/\\((\\d[\\d,. ]*)\\)|(?:^|[^\\d.,])(\\d{1,3}(?:[, .]\\d{3})+|\\d+)\\s*(?:Google\\s+reviews?\\b|reviews?\\b|条\\s*(?:Google\\s*)?(?:评价|评论)|则评论)/i);\n    const digits = count && (count[1] || count[2]).trim();\n    if (digits && /^(?:\\d+|\\d{1,3}(?:[, .]\\d{3})+)$/.test(digits)) {\n      const parsed = Number(digits.replace(/\\D/g, ''));\n      if (Number.isSafeInteger(parsed)) reviewCount ??= parsed;\n    }\n  }\n  return {rating, reviewCount};\n};\nconst seen = new Set();\nconst rawPlaces = [];\nfor (const link of links) {\n  const rawHref = link && link.getAttribute ? String(link.getAttribute('href') || '') : '';\n  if (!rawHref.includes('/maps/place/')) continue;\n  let parsedUrl = null;\n  try { parsedUrl = new URL(rawHref, 'https://www.google.com'); } catch { continue; }\n  if (!['https://www.google.com', 'https://google.com', 'https://maps.google.com'].includes(parsedUrl.origin) || !parsedUrl.pathname.startsWith('/maps/place/')) continue;\n  const placeIdMatch = rawHref.match(/!19s(ChIJ[A-Za-z0-9_-]+)/);\n  const cidMatch = rawHref.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i);\n  const coordMatch = rawHref.match(/!3d(-?\\d+(?:\\.\\d+)?)!4d(-?\\d+(?:\\.\\d+)?)/);\n  const placeId = placeIdMatch ? placeIdMatch[1] : null;\n  const cid = cidMatch ? cidMatch[1] : null;\n  const dedupeKey = placeId || cid || (parsedUrl.origin + parsedUrl.pathname);\n  if (seen.has(dedupeKey)) continue;\n  seen.add(dedupeKey);\n  const card = typeof link.closest === 'function' ? (link.closest('[role=\"article\"]') || link.parentElement) : null;\n  const cardText = clean(card && (card.innerText || card.textContent));\n  const ariaName = clean(link.getAttribute && link.getAttribute('aria-label'));\n  const pathNameMatch = parsedUrl.pathname.match(/\\/maps\\/place\\/([^/]+)/);\n  let pathName = '';\n  try { pathName = pathNameMatch ? decodeURIComponent(pathNameMatch[1].replace(/\\+/g, ' ')) : ''; } catch {}\n  const name = ariaName || clean(link.innerText || link.textContent) || pathName;\n  if (!name) continue;\n  const info = Array.from(card?.querySelectorAll?.('.W4Efsd') || []).filter(node => !node.querySelector?.('.W4Efsd')).map(node => clean(node.innerText || node.textContent));\n  const locationLine = info.find(value => value.includes('·') && !/^(?:open|closed|正在营业|已打烊)/i.test(value));\n  const fragments = (locationLine || '').split('·').map(value => clean(value.replace(/[\\ue000-\\uf8ff]/g,''))).filter(Boolean);\n  const category = fragments[0] || clean(card?.querySelector?.('button[jsaction*=\"category\"], .DkEaL')?.innerText) || null;\n  const address = (fragments.length > 1 && !/^[$€£¥₩]+$/.test(fragments.at(-1)) ? fragments.at(-1) : '') || clean(card?.querySelector?.('[data-item-id=\"address\"]')?.innerText) || null;\n  const { rating, reviewCount } = readRating(card?.querySelector?.('.F7nice, .MW4etd, .W4Efsd:has([role=\"img\"])'));\n  rawPlaces.push({\n    name,\n    category,\n    address,\n    placeId,\n    cid,\n    lat: coordMatch ? Number(coordMatch[1]) : null,\n    lng: coordMatch ? Number(coordMatch[2]) : null,\n    rating,\n    reviewCount,\n    snippet: cardText.slice(0, 260),\n    url: parsedUrl.href.split('#')[0]\n  });\n  if (rawPlaces.length >= limit) break;\n}\nif (rawPlaces.length > 0) {\n  const nameCounts = Object.create(null);\n  for (const p of rawPlaces) {\n    const k = p.name.toLowerCase();\n    nameCounts[k] = (nameCounts[k] || 0) + 1;\n  }\n  const places = rawPlaces.map(p => ({\n    ...p,\n    duplicateNameCount: nameCounts[p.name.toLowerCase()] || 1\n  }));\n  return {\n    success: true,\n    status: 'ok',\n    query,\n    city: city || null,\n    places,\n    sources: { page: currentHref }\n  };\n}\nif (/google maps can.?t find|no results found|找不到/i.test(bodyText)) {\n  return { success: true, status: 'empty', query, city: city || null, places: [], sources: { page: currentHref } };\n}\nif (doc.body && (!clean(doc.body.innerText || doc.body.textContent) || doc.querySelector?.('[role=\"progressbar\"], [aria-busy=\"true\"]'))) {\n  return { success: false, status: 'loading_timeout', query, source: currentHref };\n}\nreturn { success: false, status: 'schema_changed', query, city: city || null, message: 'No Google Maps place cards found in DOM.', source: currentHref };",
+        "timeoutMs": 12000
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "main, [role=\"main\"], body",
+      "activeViewportOnly": false,
+      "limit": 80,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "query": "coffee",
+        "city": "San Francisco",
+        "limit": 5
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "const": "coffee"
+          },
+          "places": {
+            "type": "array",
+            "minItems": 1
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "places",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Coffee|coffee|San Francisco|Maps"
+      }
+    },
+    {
+      "inputs": {
+        "query": "museum",
+        "city": "Tokyo",
+        "limit": 5
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "query": {
+            "const": "museum"
+          },
+          "places": {
+            "type": "array",
+            "minItems": 1
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "query",
+          "places",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Museum|museum|Tokyo|Maps"
+      }
+    }
+  ]
+}

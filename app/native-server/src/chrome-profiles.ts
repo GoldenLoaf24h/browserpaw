@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -195,12 +196,33 @@ export function pluginProfilesPath(homeDir = browserPawHome()): string {
   return path.join(homeDir, 'plugin-profiles.json');
 }
 
+type StoredSelection = SelectedChromeProfileRecord & { scopeDigest?: string };
+function scopeDigest(scope: string) {
+  return createHash('sha256').update(scope).digest('hex');
+}
+function visibleSelection({
+  profileDirectory,
+  profileName,
+  updatedAt,
+}: StoredSelection): SelectedChromeProfileRecord {
+  return { profileDirectory, profileName, updatedAt };
+}
+
 export function readPluginProfileSelections(
   homeDir = browserPawHome(),
 ): Record<string, SelectedChromeProfileRecord> {
+  return Object.fromEntries(
+    Object.entries(readStoredSelections(homeDir)).map(([site, selection]) => [
+      site,
+      visibleSelection(selection),
+    ]),
+  );
+}
+
+function readStoredSelections(homeDir = browserPawHome()): Record<string, StoredSelection> {
   const raw = readRegularJson(pluginProfilesPath(homeDir), MAX_SELECTIONS_BYTES);
   if (!raw) return {};
-  const out: Record<string, SelectedChromeProfileRecord> = {};
+  const out: Record<string, StoredSelection> = {};
   for (const [site, entry] of Object.entries(raw)) {
     if (
       !SITE_KEY_PATTERN.test(site) ||
@@ -212,7 +234,13 @@ export function readPluginProfileSelections(
     }
     const record = entry as Record<string, unknown>;
     if (!isValidChromeProfileDirectory(record.profileDirectory)) continue;
+    if (
+      record.scopeDigest !== undefined &&
+      (typeof record.scopeDigest !== 'string' || !/^[a-f0-9]{64}$/.test(record.scopeDigest))
+    )
+      continue;
     out[site] = {
+      ...(typeof record.scopeDigest === 'string' ? { scopeDigest: record.scopeDigest } : {}),
       profileDirectory: record.profileDirectory.trim(),
       profileName:
         typeof record.profileName === 'string' && record.profileName.trim()
@@ -234,19 +262,20 @@ export function getSelectedChromeProfile(
 }
 
 /**
- * Persists only the selected Chrome Profile directory and display name.
+ * Persists selection metadata and, when available, a one-way browser scope binding.
  * Refuses non-existent or invalid profiles and never copies cookies or tokens.
  */
 export function setSelectedChromeProfile(options: {
   siteOrPluginId: string;
   profileDirectory: string | null;
   homeDir?: string;
+  profileScope?: string;
   userDataDir?: string;
   now?: () => number;
 }): { site: string; selection: SelectedChromeProfileRecord | null } {
   const home = options.homeDir ?? browserPawHome();
   const site = normalizeProfileSiteKey(options.siteOrPluginId);
-  const selections = readPluginProfileSelections(home);
+  const selections = readStoredSelections(home);
 
   if (options.profileDirectory === null || options.profileDirectory.trim() === '') {
     delete selections[site];
@@ -273,7 +302,9 @@ export function setSelectedChromeProfile(options: {
     profileName: matched.displayName,
     updatedAt: new Date((options.now ?? Date.now)()).toISOString(),
   };
-  selections[site] = selection;
+  selections[site] = options.profileScope
+    ? { ...selection, scopeDigest: scopeDigest(options.profileScope) }
+    : selection;
   ensureDirectory(home);
   atomicWrite(pluginProfilesPath(home), `${JSON.stringify(selections, null, 2)}\n`);
   return { site, selection };
@@ -288,12 +319,13 @@ export function verifySelectedChromeProfile(
   options?: {
     homeDir?: string;
     userDataDir?: string;
+    profileScope?: string;
   },
 ): ProfileVerificationResult {
   const home = options?.homeDir ?? browserPawHome();
   const site = normalizeProfileSiteKey(siteOrPluginId);
-  const selection = getSelectedChromeProfile(site, home);
-  if (!selection) {
+  const stored = readStoredSelections(home)[site];
+  if (!stored) {
     return {
       ok: false,
       site,
@@ -302,6 +334,19 @@ export function verifySelectedChromeProfile(
         'No Chrome Profile is configured for Xiaohongshu. Select a Profile in BrowserPaw Settings before running this capability.',
     };
   }
+  if (
+    stored.scopeDigest &&
+    (!options?.profileScope || stored.scopeDigest !== scopeDigest(options.profileScope))
+  ) {
+    return {
+      ok: false,
+      site,
+      code: 'profile_unavailable',
+      message:
+        'Connect the Chrome Profile that saved this selection or select the profile again in BrowserPaw Settings.',
+    };
+  }
+  const selection = visibleSelection(stored);
   const discovered = discoverChromeProfiles({ userDataDir: options?.userDataDir });
   const matched = discovered.find((entry) => entry.directory === selection.profileDirectory);
   if (!matched || !matched.exists) {

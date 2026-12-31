@@ -75,10 +75,48 @@ describe('DoctorTool buildId and verbose reporting', () => {
     expect(result.isError).toBe(false);
     expect(JSON.parse(result.content[0].text)).toMatchObject({
       agentControlEnabled: false,
+      healthy: false,
       checks: expect.arrayContaining([
         expect.objectContaining({
           name: 'Agent Automation Switch',
+          status: 'fail',
           detail: expect.stringContaining('Unavailable'),
+        }),
+      ]),
+    });
+  });
+
+  it('keeps doctor healthy when control is intentionally paused or cursor is off', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true } as Response);
+    vi.mocked(chrome.storage.local.get).mockResolvedValue({
+      agentPausePersistent: true,
+      agentCursorMode: 'off',
+    });
+    const result = await doctorTool.execute({ verbose: true });
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      healthy: true,
+      serverStatus: 'connected',
+      controlState: 'persistent_paused',
+      cursorMode: 'off',
+      checks: expect.arrayContaining([
+        expect.objectContaining({ name: 'Agent Automation Switch', status: 'info' }),
+        expect.objectContaining({ name: 'Virtual Cursor Engine', status: 'info' }),
+      ]),
+    });
+  });
+
+  it('marks doctor unhealthy when the local server port is unreachable', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 503 } as Response);
+    const result = await doctorTool.execute({});
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      healthy: false,
+      serverStatus: 'unreachable',
+      checks: expect.arrayContaining([
+        expect.objectContaining({
+          name: expect.stringContaining('Native Server Port'),
+          status: 'fail',
         }),
       ]),
     });

@@ -10,6 +10,7 @@ import { requiredString } from './browser-task-results';
  */
 export class BrowserTaskRuntime {
   protected readonly call: BrowserCall;
+  protected readonly getProfileScope?: () => string | undefined;
   protected readonly ledgerStore: BrowserTaskLedger;
   protected lastKnownBrowserInstanceId?: string;
   protected readonly readInventory = async (
@@ -60,6 +61,7 @@ export class BrowserTaskRuntime {
 
   constructor(options: BrowserTaskManagerOptions) {
     this.call = options.call;
+    this.getProfileScope = options.getProfileScope;
     this.ledgerStore = new BrowserTaskLedger(options.storageDir);
     this.reserveTab = options.reserveTab ?? reserveCommandTab;
   }

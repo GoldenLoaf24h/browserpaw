@@ -297,6 +297,32 @@ export function composedClosest(element: Element | null, selector: string): Elem
   return null;
 }
 
+export function isDisabledInComposedTree(
+  element: Element,
+  inherited = new WeakMap<Element, boolean>(),
+): boolean {
+  if (element.matches?.(':disabled') || element.hasAttribute('disabled')) return true;
+  const trail = new Set<Element>();
+  let disabled = false;
+  for (let node: Element | null = element; node && !trail.has(node); node = composedParent(node)) {
+    const cached = inherited.get(node);
+    if (cached !== undefined) {
+      disabled = cached;
+      break;
+    }
+    trail.add(node);
+    if (
+      node.getAttribute('aria-disabled')?.trim().toLowerCase() === 'true' ||
+      node.hasAttribute('inert')
+    ) {
+      disabled = true;
+      break;
+    }
+  }
+  for (const node of trail) inherited.set(node, disabled);
+  return disabled;
+}
+
 /**
  * Check whether an element or any of its composed ancestors hides it from layout/assistive perception.
  * Respects CSS visibility inheritance semantics: only the element's own computed `visibility`
@@ -341,7 +367,7 @@ export function isElementHiddenInComposedTree(
       cur.hasAttribute?.('hidden') ||
       (cur as any).inert === true ||
       cur.hasAttribute?.('inert') ||
-      (checkAriaHidden && cur.getAttribute?.('aria-hidden') === 'true')
+      (checkAriaHidden && cur.getAttribute?.('aria-hidden')?.trim().toLowerCase() === 'true')
     ) {
       hidden = true;
       break;
@@ -396,6 +422,8 @@ export function isBlockLikeElement(
 export interface ComposedVisibleTextOptions {
   maxLen?: number;
   exclude?: (element: Element) => boolean;
+  alternative?: (element: Element) => string | undefined;
+  maxNodes?: number;
   includeSvgTitle?: boolean;
   includeHidden?: boolean;
   skipAriaHidden?: boolean;
@@ -470,7 +498,7 @@ function collectComposedVisibleText(
       el.hasAttribute?.('hidden') ||
       (el as any).inert === true ||
       el.hasAttribute?.('inert') ||
-      (skipAriaHidden && el.getAttribute?.('aria-hidden') === 'true')
+      (skipAriaHidden && el.getAttribute?.('aria-hidden')?.trim().toLowerCase() === 'true')
     ) {
       return { pruneSubtree: true, visibilityHidden: true, style: null };
     }
@@ -547,6 +575,13 @@ function collectComposedVisibleText(
     if (NON_CONTENT_TAGS.has(tag)) return;
     const vis = inspectNodeVisibility(el, visibilityHidden);
     if (vis.pruneSubtree) return;
+    if (el !== root && !vis.visibilityHidden && options.alternative) {
+      const replacement = options.alternative(el);
+      if (replacement !== undefined) {
+        if (replacement) pushChunk(' ' + replacement + ' ');
+        return;
+      }
+    }
 
     if (tag === 'br') {
       if (!vis.visibilityHidden) pushChunk(' ');
@@ -608,7 +643,8 @@ function collectComposedVisibleText(
 
   visit(root, false, false);
   while (stack.length > 0) {
-    if (exceedsLimits()) return null;
+    if (exceedsLimits() || (options.maxNodes !== undefined && nodesVisited > options.maxNodes))
+      return null;
     const branch = stack[stack.length - 1];
     const child =
       branch.cursor < branch.children.length
@@ -666,6 +702,8 @@ export function extractComposedVisibleText(
     rawCache && typeof rawCache === 'object' && rawCache.visibleText ? rawCache : undefined;
   const isDefaultOptions =
     !options.exclude &&
+    !options.alternative &&
+    options.maxNodes === undefined &&
     !options.includeSvgTitle &&
     !options.includeHidden &&
     options.skipAriaHidden !== false &&
@@ -699,7 +737,7 @@ export function extractComposedVisibleText(
             el.hasAttribute?.('hidden') ||
             (el as any).inert === true ||
             el.hasAttribute?.('inert') ||
-            (skipAriaHidden && el.getAttribute?.('aria-hidden') === 'true')
+            (skipAriaHidden && el.getAttribute?.('aria-hidden')?.trim().toLowerCase() === 'true')
           ) {
             hidden = true;
           } else {

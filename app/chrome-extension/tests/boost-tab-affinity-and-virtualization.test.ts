@@ -28,6 +28,7 @@ describe('Auto Tab Affinity Handover, Viewport Virtualization & Universal Framew
   beforeEach(() => {
     document.body.innerHTML = '';
     getIsolatedIndexMap().clear();
+    Reflect.deleteProperty(globalThis, Symbol.for('__browser_use_index_identity__'));
     sessionTabAffinity.clearAll();
     vi.restoreAllMocks();
   });

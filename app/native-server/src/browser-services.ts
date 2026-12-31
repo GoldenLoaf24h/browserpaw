@@ -15,7 +15,21 @@ import {
   type BrowserCall,
 } from './browser-tasks';
 import { BrowserSkillStore, type SkillDefinition } from './browser-skills';
-import { readNativePreferences } from './preferences';
+import {
+  capabilityChoiceKey,
+  readCapabilityChoicesResult,
+  readNativePreferencesResult,
+} from './preferences';
+import {
+  discoverOfficialForUrl,
+  isOfficialCatalogId,
+  isOfficialDiscoveryAllowed,
+  loadTrustedOfficialCatalogEntries,
+} from './official-discovery';
+import { gatewayRequestPolicy } from './gateway-policy';
+import { browserPawHome } from './learned-recipes';
+import { getSelectedChromeProfile, verifySelectedChromeProfile } from './chrome-profiles';
+import { XIAOHONGSHU_PLUGIN_IDS } from './xiaohongshu/capabilities';
 
 function resolveBundledRecipesDir(): string {
   const besideHost = path.join(__dirname, 'recipes');
@@ -56,30 +70,13 @@ function bundledRecipesWarning(directory: string): BundledSkillWarning | undefin
   };
 }
 
-function bundledRecipesSignature(directory: string): string {
-  try {
-    if (fs.lstatSync(directory).isSymbolicLink()) return 'symlink';
-    return fs
-      .readdirSync(directory)
-      .filter((item) => /^[a-z][a-z0-9-]*\.json$/.test(item))
-      .sort()
-      .map((name) => {
-        const stat = fs.lstatSync(path.join(directory, name));
-        if (stat.isSymbolicLink()) return `${name}:symlink`;
-        return `${name}:${stat.size}:${stat.mtimeMs}`;
-      })
-      .join('|');
-  } catch {
-    return `unreadable:${Date.now()}`;
-  }
-}
-
 export function createBrowserServices(
   call: BrowserCall,
-  storageDir?: string,
+  storageDir = browserPawHome(),
   bundledRecipesDir?: string,
+  getProfileScope?: () => string | undefined,
 ) {
-  const tasks = new BrowserTaskManager({ call, storageDir });
+  const tasks = new BrowserTaskManager({ call, storageDir, getProfileScope });
   const requireTask = async (
     action: string,
     args: Record<string, unknown>,
@@ -96,7 +93,19 @@ export function createBrowserServices(
     return result.task;
   };
   const skills = new BrowserSkillStore({
-    ...(storageDir ? { root: path.join(storageDir, 'skills') } : {}),
+    root: path.join(storageDir, 'skills'),
+    getReaderScope: () => {
+      const profile = getProfileScope?.();
+      const selection = profile && getSelectedChromeProfile('xiaohongshu', storageDir);
+      return selection
+        ? JSON.stringify([
+            profile,
+            selection.profileDirectory,
+            selection.updatedAt,
+            gatewayRequestPolicy.getStore()?.client.id,
+          ])
+        : undefined;
+    },
     browser: {
       start: async (name, sessionId, signal) => ({
         taskId: (await requireTask('start', { name }, sessionId, signal)).id,
@@ -114,44 +123,131 @@ export function createBrowserServices(
     },
   });
   let bundleQueue: Promise<unknown> = Promise.resolve();
-  let readySignature: string | undefined;
+  let bundleGeneration = 0;
+  const loadedBundleGeneration = new Map<string, number>();
 
-  function prepareBundledSkills(id: string, needsFullIndex: boolean, action?: string) {
+  type StoredSkillVersion = {
+    version?: number;
+    status?: string;
+    definition?: { source?: { type?: string } };
+  };
+
+  function readLocalSkillRecord(
+    id: string,
+  ): { activeVersion?: number; versions: StoredSkillVersion[] } | undefined {
+    if (!/^[a-z][a-z0-9-]{0,63}$/.test(id)) return undefined;
+    const file = path.join(storageDir, 'skills', `${id}.json`);
+    try {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) return undefined;
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.versions))
+        return undefined;
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function inspectTargetSkillVersion(
+    id: string,
+    action: string,
+    requestedVersion?: number,
+  ): { existsLocally: boolean; isOfficial: boolean } {
+    const record = readLocalSkillRecord(id);
+    if (!record) {
+      return { existsLocally: false, isOfficial: isOfficialCatalogId(id) };
+    }
+    const versions = record.versions;
+    let target: StoredSkillVersion | undefined;
+    if (requestedVersion !== undefined) {
+      target = versions.find((item) => item.version === requestedVersion);
+    } else if (action === 'validate') {
+      target =
+        [...versions].reverse().find((item) => item.status === 'candidate') ??
+        versions.find((item) => item.version === record.activeVersion) ??
+        versions[versions.length - 1];
+    } else if (action === 'run') {
+      target = versions.find((item) => item.version === record.activeVersion);
+    } else {
+      target =
+        versions.find((item) => item.version === record.activeVersion) ??
+        versions[versions.length - 1];
+    }
+    if (!target) {
+      return { existsLocally: false, isOfficial: isOfficialCatalogId(id) };
+    }
+    return {
+      existsLocally: true,
+      isOfficial: target.definition?.source?.type === 'builtin',
+    };
+  }
+
+  function checkOfficialChoiceBlock(id: string): { code: string; error: string } | undefined {
+    const choices = readCapabilityChoicesResult(storageDir);
+    if (choices.status === 'error') {
+      return {
+        code: 'capability_choices_unreadable',
+        error: 'Saved plugin choices could not be read; official plugin access is paused.',
+      };
+    }
+    const choice = choices.map.get(capabilityChoiceKey('official', id));
+    if (choice?.state === 'disabled') {
+      return {
+        code: 'official_skill_disabled',
+        error: `Official skill "${id}" is disabled by your local choice.`,
+      };
+    }
+    if (choice?.state === 'uninstalled') {
+      return {
+        code: 'official_skill_uninstalled',
+        error: `Official skill "${id}" was uninstalled by your local choice.`,
+      };
+    }
+    return undefined;
+  }
+
+  function isLocalOfficialSkillBlocked(id: string): boolean {
+    const info = inspectTargetSkillVersion(id, 'run');
+    if (!info.existsLocally || !info.isOfficial) return false;
+    return Boolean(checkOfficialChoiceBlock(id));
+  }
+
+  function blockedSkillResult(code: string, error: string): CallToolResult {
+    return withStructuredPayload(undefined, {
+      success: false,
+      status: 'blocked',
+      code,
+      retry: false,
+      requestDispatched: false,
+      error,
+    });
+  }
+
+  function checkBundledAvailability(): BundledSkillWarning | undefined {
+    const directory = bundledRecipesDir ?? resolveBundledRecipesDir();
+    const warning = bundledRecipesWarning(directory);
+    if (warning) {
+      bundleGeneration += 1;
+      loadedBundleGeneration.clear();
+      skills.invalidateBundledSkills();
+    }
+    return warning;
+  }
+
+  function prepareBundledSkill(id: string) {
     const prepared = bundleQueue.then(async () => {
       const directory = bundledRecipesDir ?? resolveBundledRecipesDir();
-      const invalidateIfUnavailable = () => {
-        const warning = bundledRecipesWarning(directory);
-        if (warning) {
-          readySignature = undefined;
-          skills.invalidateBundledSkills();
-        }
-        return warning;
-      };
-      const warning = invalidateIfUnavailable();
+      const warning = checkBundledAvailability();
       if (warning) return warning;
-      // Pure Core keeps ~/.browserpaw/skills clean until the user explicitly
-      // installs or activates a plugin, so bulk materialization is skipped.
-      const pureCore = readNativePreferences(storageDir).pureCore;
-      const blockedByPureCore =
-        pureCore &&
-        (needsFullIndex || (action !== undefined && !['run', 'get', 'validate'].includes(action)));
-      if (blockedByPureCore) return invalidateIfUnavailable();
       try {
-        if (needsFullIndex) {
-          const signature = `${directory}|${bundledRecipesSignature(directory)}`;
-          if (readySignature !== signature) {
-            await skills.loadBundledSkills(directory);
-            readySignature = signature;
-          }
-        } else {
-          await skills.loadBundledSkill(directory, id);
-        }
+        await skills.loadBundledSkill(directory, id);
       } catch (error) {
-        const unavailable = invalidateIfUnavailable();
+        const unavailable = checkBundledAvailability();
         if (unavailable) return unavailable;
         throw error;
       }
-      return invalidateIfUnavailable();
+      return checkBundledAvailability();
     });
     bundleQueue = prepared.catch(() => undefined);
     return prepared;
@@ -199,23 +295,133 @@ export function createBrowserServices(
         error: 'Verified skills use a new page. Validation also uses independent tasks.',
       });
     }
-    const needsFullIndex = action === 'find' || action === 'list' || !id;
-    const warning =
-      action === 'propose' ? undefined : await prepareBundledSkills(id, needsFullIndex, action);
-    const diagnostics = warning ? { warnings: [warning] } : undefined;
+    if ((action === 'run' || action === 'validate') && XIAOHONGSHU_PLUGIN_IDS.includes(id)) {
+      const verified = verifySelectedChromeProfile(id, {
+        homeDir: storageDir,
+        profileScope: getProfileScope?.(),
+      });
+      if (!verified.ok) {
+        return withStructuredPayload(undefined, {
+          success: false,
+          status: 'blocked',
+          code: verified.code,
+          retry: false,
+          requestDispatched: false,
+          error:
+            verified.code === 'profile_not_configured'
+              ? verified.message
+              : 'Open the selected Chrome Profile and confirm it in BrowserPaw Settings before running Xiaohongshu.',
+        });
+      }
+    }
     const version = typeof args.version === 'number' ? args.version : undefined;
+    if (['get', 'run', 'validate', 'disable', 'rollback'].includes(action) && !id) {
+      return withStructuredPayload(undefined, {
+        success: false,
+        status: 'failed',
+        code: 'missing_skill_id',
+        retry: false,
+        requestDispatched: false,
+        error: `Skill action "${action}" requires an id.`,
+      });
+    }
+    let warning: BundledSkillWarning | undefined;
+    if (action === 'find' || action === 'list') {
+      warning = checkBundledAvailability();
+    } else if (['get', 'run', 'validate'].includes(action)) {
+      const target = inspectTargetSkillVersion(id, action, version);
+      if (target.isOfficial) {
+        const choiceBlock = checkOfficialChoiceBlock(id);
+        if (choiceBlock) return blockedSkillResult(choiceBlock.code, choiceBlock.error);
+        const needsBundleRefresh =
+          bundleGeneration > 0 && loadedBundleGeneration.get(id) !== bundleGeneration;
+        if (!target.existsLocally || needsBundleRefresh) {
+          if (!target.existsLocally) {
+            const allowed = isOfficialDiscoveryAllowed(storageDir, id);
+            if (!allowed.allowed) {
+              return blockedSkillResult(
+                allowed.reason ?? 'discovery_blocked',
+                `Official skill "${id}" is unavailable (${allowed.reason ?? 'blocked'}).`,
+              );
+            }
+          }
+          warning = await prepareBundledSkill(id);
+          if (!warning) {
+            loadedBundleGeneration.set(id, bundleGeneration);
+          }
+          const recheckChoice = checkOfficialChoiceBlock(id);
+          if (recheckChoice) return blockedSkillResult(recheckChoice.code, recheckChoice.error);
+        }
+      } else if (!target.existsLocally && bundledRecipesDir) {
+        const prefs = readNativePreferencesResult(storageDir);
+        if (prefs.status !== 'error' && prefs.preferences.autoDiscoverOfficialPlugins === true) {
+          warning = await prepareBundledSkill(id);
+        }
+      }
+    }
+    const diagnostics = warning ? { warnings: [warning] } : undefined;
     try {
       switch (args.action) {
-        case 'find':
-          value = await skills.find(
-            String(args.url || ''),
-            String(args.intent || ''),
-            signal ? { signal } : undefined,
-          );
+        case 'find': {
+          const url = String(args.url || '');
+          const localMatches = (
+            await skills.find(url, String(args.intent || ''), signal ? { signal } : undefined)
+          ).filter((item) => !isLocalOfficialSkillBlocked(item.id));
+          const seen = new Set(localMatches.map((item) => item.id));
+          const inputHints =
+            args.inputs && typeof args.inputs === 'object' && !Array.isArray(args.inputs)
+              ? (args.inputs as Record<string, unknown>)
+              : {};
+          const discovered = warning
+            ? []
+            : discoverOfficialForUrl(storageDir, url, inputHints)
+                .filter(({ entry }) => !seen.has(entry.id))
+                .map(({ entry, matchedPattern, extractedParams, missingRequiredInputs }) => ({
+                  id: entry.id,
+                  name: entry.name,
+                  description: entry.description,
+                  domains: entry.domains,
+                  status: 'discoverable',
+                  source: 'official',
+                  matchedPattern,
+                  extractedParams,
+                  missingRequiredInputs,
+                }));
+          value = [...localMatches, ...discovered];
           break;
-        case 'list':
-          value = skills.list();
+        }
+        case 'list': {
+          const localItems = skills
+            .list()
+            .filter((item) => (!id || item.id === id) && !isLocalOfficialSkillBlocked(item.id));
+          const seen = new Set(localItems.map((item) => item.id));
+          const prefs = readNativePreferencesResult(storageDir);
+          const choices = readCapabilityChoicesResult(storageDir);
+          const discovered =
+            !warning &&
+            prefs.status !== 'error' &&
+            prefs.preferences.autoDiscoverOfficialPlugins === true &&
+            choices.status !== 'error'
+              ? loadTrustedOfficialCatalogEntries(storageDir)
+                  .entries.filter(
+                    (entry) =>
+                      entry.discovery?.readOnly === true &&
+                      (!id || entry.id === id) &&
+                      !seen.has(entry.id) &&
+                      !choices.map.has(capabilityChoiceKey('official', entry.id)),
+                  )
+                  .map((entry) => ({
+                    id: entry.id,
+                    name: entry.name,
+                    description: entry.description,
+                    domains: entry.domains,
+                    status: 'discoverable',
+                    source: 'official',
+                  }))
+              : [];
+          value = [...localItems, ...discovered];
           break;
+        }
         case 'get':
           value = skills.get(id, version);
           break;

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { CallToolResult } from 'chrome-mcp-shared';
 import { validator } from './schema-validation';
 import { TOOL_SCHEMAS } from 'chrome-mcp-shared';
@@ -17,6 +18,9 @@ import {
   programHash,
 } from './skill-read-program';
 import { assertNoPersistedSecrets } from './secret-scan';
+import { parseAgentCuration, type AgentCuration } from './learning-curation';
+import { resolveBundledStartUrl, resolvePlaceTimeZone } from './bundled-recipe-context';
+import { NoteOrigins } from './xiaohongshu/note-origins';
 
 type JsonObject = Record<string, unknown>;
 interface SkillVerification {
@@ -29,6 +33,7 @@ export interface SkillDefinition {
   name: string;
   description: string;
   source: { type: 'agent' | 'builtin'; urls: string[] };
+  curation?: AgentCuration;
   domains: string[];
   keywords: string[];
   startUrl: string;
@@ -362,6 +367,8 @@ function assertDomain(url: string, definition: SkillDefinition): void {
 export class BrowserSkillStore {
   private readonly root: string;
   private readonly browser: SkillBrowser;
+  private readonly noteOrigins = new NoteOrigins();
+  private readonly getReaderScope?: () => string | undefined;
   private readonly running = new Set<string>();
   private readonly executions = new Map<string, number>();
   private readonly validating = new Map<
@@ -387,6 +394,7 @@ export class BrowserSkillStore {
   constructor(options: {
     root?: string;
     browser: SkillBrowser;
+    getReaderScope?: () => string | undefined;
     publishedPrograms?: Readonly<Record<string, string>>;
     previousPublishedPrograms?: Readonly<Record<string, readonly string[]>>;
   }) {
@@ -395,6 +403,7 @@ export class BrowserSkillStore {
         path.join(process.env.BROWSERPAW_HOME || path.join(os.homedir(), '.browserpaw'), 'skills'),
     );
     this.browser = options.browser;
+    this.getReaderScope = options.getReaderScope;
     this.publishedPrograms = options.publishedPrograms ?? PUBLISHED_READ_ONLY_PROGRAMS;
     this.previousPublishedPrograms =
       options.previousPublishedPrograms ?? PREVIOUS_PUBLISHED_READ_ONLY_PROGRAMS;
@@ -908,6 +917,11 @@ export class BrowserSkillStore {
 
   async propose(definition: SkillDefinition) {
     const filename = this.filename(definition.id);
+    if (definition.curation !== undefined) {
+      if (definition.source?.type !== 'agent')
+        throw new Error('Only Agent readers may cite learning evidence.');
+      definition = { ...definition, curation: parseAgentCuration(definition.curation) };
+    }
     if (Buffer.byteLength(JSON.stringify(definition)) > 128 * 1024)
       throw new Error('Skill definition exceeds 128 KiB');
     this.assertSupportedDefinition(definition);
@@ -990,7 +1004,10 @@ export class BrowserSkillStore {
           throw new Error('Independent observation must contain a concrete assertion');
         validator.getValidator(observation);
       }
-      assertDomain(expandUrl(definition.startUrl, testInputs), definition);
+      assertDomain(
+        resolveBundledStartUrl(definition, expandUrl(definition.startUrl, testInputs), testInputs),
+        definition,
+      );
     }
     for (const verification of verifications) {
       if (
@@ -1092,10 +1109,22 @@ export class BrowserSkillStore {
         ? structuredClone(rawInputs)
         : rawInputs;
     checkWithDefaults(def.inputSchema, inputs, 'input');
+    const isNoteReader =
+      def.source?.type === 'builtin' &&
+      def.id.startsWith('xiaohongshu-') &&
+      typeof def.steps[0]?.args.code === 'string' &&
+      programHash(def.steps[0].args.code) === this.publishedPrograms[def.id];
+    const profile = isNoteReader && !observationSchema && this.getReaderScope?.();
+    const readerScope = profile ? JSON.stringify([profile, sessionId]) : undefined;
+    const origin =
+      readerScope && !inputs.authorId && !inputs.fromQuery
+        ? this.noteOrigins.lookup(readerScope, inputs.noteId)
+        : undefined;
+    if (origin) Object.assign(inputs, origin);
     if (!outputContract(def.outputSchema)) {
       throw new Error('Skill output contract is no longer valid');
     }
-    const url = expandUrl(def.startUrl, inputs);
+    const url = resolveBundledStartUrl(def, expandUrl(def.startUrl, inputs), inputs);
     assertDomain(url, def);
     const taskId =
       callerTaskId || (await this.browser.start(`Skill: ${def.name}`, sessionId, signal)).taskId;
@@ -1104,7 +1133,7 @@ export class BrowserSkillStore {
     let failed = false;
     try {
       checkCancelled();
-      const { tabId } = await this.browser.open(taskId, url, sessionId, signal);
+      let { tabId } = await this.browser.open(taskId, url, sessionId, signal);
       for (const step of def.steps) {
         checkCancelled();
         const args: JsonObject = { ...step.args, tabId };
@@ -1120,15 +1149,34 @@ export class BrowserSkillStore {
           args.url = expandUrl(String(args.url), inputs);
           assertDomain(String(args.url), def);
         }
-        const result = await this.browser.call(taskId, step.tool, args, sessionId, signal);
-        const decoded = readSkillResult(result);
-        output = pointer(decoded, step.resultPath);
-        if (step.tool === 'chrome_javascript' && typeof output === 'string') {
-          try {
-            output = JSON.parse(output);
-          } catch {
-            /* Plain string results stay strings. */
+        const runStep = async () => {
+          const result = await this.browser.call(taskId, step.tool, args, sessionId, signal);
+          const decoded = readSkillResult(result);
+          let value = pointer(decoded, step.resultPath);
+          if (step.tool === 'chrome_javascript' && typeof value === 'string') {
+            try {
+              value = JSON.parse(value);
+            } catch {
+              /* Plain string results stay strings. */
+            }
           }
+          return value;
+        };
+        output = await runStep();
+        if (
+          origin?.authorId &&
+          origin.fromQuery &&
+          (output as JsonObject | undefined)?.status === 'note_source_missing' &&
+          step.tool === 'chrome_javascript'
+        ) {
+          checkCancelled();
+          delete inputs.fromQuery;
+          const nextUrl = resolveBundledStartUrl(def, expandUrl(def.startUrl, inputs), inputs);
+          assertDomain(nextUrl, def);
+          ({ tabId } = await this.browser.open(taskId, nextUrl, sessionId, signal));
+          args.tabId = tabId;
+          args.code = `const input = ${JSON.stringify(inputs)};\n${this.resolveProgramStep(step, approvedPrograms).code}`;
+          output = await runStep();
         }
         if (output && typeof output === 'object' && (output as JsonObject).success === false) {
           throw Object.assign(new Error('Skill result is not successful'), {
@@ -1138,8 +1186,16 @@ export class BrowserSkillStore {
           });
         }
       }
+      resolvePlaceTimeZone(def, output);
       check(def.outputSchema, output, 'output');
       checkCancelled();
+      if (
+        readerScope &&
+        profile === this.getReaderScope?.() &&
+        output &&
+        typeof output === 'object'
+      )
+        this.noteOrigins.remember(readerScope, output as JsonObject);
       if (observationSchema) {
         const verifications = Array.isArray(def.verification)
           ? def.verification
@@ -1155,18 +1211,28 @@ export class BrowserSkillStore {
             args.url = expandUrl(String(args.url), inputs);
             assertDomain(String(args.url), def);
           }
-          const observed = await this.browser.call(taskId, verify.tool, args, sessionId, signal);
-          const decoded = readSkillResult(observed);
-          if (
-            decoded &&
-            typeof decoded === 'object' &&
-            (decoded as JsonObject).coverage &&
-            (((decoded as JsonObject).coverage as JsonObject).partial === true ||
-              ((decoded as JsonObject).coverage as JsonObject).status === 'incomplete')
-          ) {
-            throw new SkillContractError('Independent observation has incomplete frame coverage');
+          const settle = isNoteReader && verify.tool === 'chrome_read_dom';
+          for (let attempt = 0; ; attempt++) {
+            if (attempt) {
+              await delay(300 * attempt, undefined, { signal });
+              checkCancelled();
+            }
+            const observed = await this.browser.call(taskId, verify.tool, args, sessionId, signal);
+            const decoded = readSkillResult(observed);
+            const coverage = (decoded as JsonObject | undefined)?.coverage as
+              JsonObject | undefined;
+            const incomplete = coverage?.partial === true || coverage?.status === 'incomplete';
+            try {
+              if (incomplete)
+                throw new SkillContractError(
+                  'Independent observation has incomplete frame coverage',
+                );
+              check(schemas[i], pointer(decoded, verify.resultPath), 'independent observation');
+              break;
+            } catch (error) {
+              if (!settle || attempt >= 2 || !(error instanceof SkillContractError)) throw error;
+            }
           }
-          check(schemas[i], pointer(decoded, verify.resultPath), 'independent observation');
         }
       }
       checkCancelled();

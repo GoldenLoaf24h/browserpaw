@@ -35,6 +35,23 @@ describe('compact form semantics', () => {
     document.body.innerHTML = '';
   });
 
+  it('retains the accessible name of a glyph-only control without duplicating the fallback text', () => {
+    const restore = withStubbedGeometry();
+    try {
+      document.body.innerHTML =
+        '<button aria-label="Save &quot;draft&quot;">★</button><button aria-label="Cancel"></button>';
+      const buttons = inPageDOMPruner().indexedElements!.filter(
+        (item) => item.tagName.toLowerCase() === 'button',
+      );
+      expect(renderCompactElementLine(buttons[0])).toContain(
+        'label=' + JSON.stringify('Save "draft"'),
+      );
+      expect(renderCompactElementLine(buttons[1]).match(/Cancel/g)).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
   it('renders native label, value, validity, message, and focus in the default format', () => {
     const restore = withStubbedGeometry();
     try {
@@ -99,6 +116,8 @@ describe('compact form semantics', () => {
 
       expect(line).toContain('value="•••"');
       expect(line).not.toContain('hunter2');
+      expect(JSON.stringify(indexed)).not.toContain('hunter2');
+      expect(res.treeString).not.toContain('hunter2');
     } finally {
       restore();
     }
@@ -143,7 +162,9 @@ describe('compact form semantics', () => {
       expect(indexedOptions).toHaveLength(50);
       expect(res.treeString).toContain('label="Choice"');
       expect(res.treeString).toContain('50 enabled options omitted');
-      expect(res.treeString).toContain('browserpaw select 12');
+      const select = res.indexedElements?.find((item) => item.attributes.id === 'choice');
+      expect(select).toBeDefined();
+      expect(res.treeString).toContain(`browserpaw select ${select!.index}`);
       expect(res.treeString).not.toContain('Option 100');
     } finally {
       restore();

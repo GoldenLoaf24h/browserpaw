@@ -12,6 +12,7 @@ import {
 import { atomicWrite, ensureDirectory, readJson } from '../cli-files';
 import {
   PROVIDER_ENV_VARS,
+  buildEffectiveProviderEnv,
   loadSearchCoreConfig,
   resolveSearchCoreHome,
   saveSearchCoreConfig,
@@ -25,7 +26,7 @@ const DPAPI_ENTROPY_B64 = Buffer.from('BrowserPaw.SearchCore.Credentials.v1', 'u
 );
 const BASE_RATE_LIMIT_COOLDOWN_MS = 30_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 300_000;
-const AUTH_FAILURE_COOLDOWN_MS = 600_000;
+const unavailableKeys = new Set<string>();
 const envCooldowns = new Map<
   string,
   Pick<SearchKeyProfileView, 'cooldownUntil' | 'health' | 'lastErrorCode' | 'consecutiveFailures'>
@@ -45,12 +46,17 @@ export function envProfileIdentity(
 export function envProfileHealth(identity: string | undefined, nowMs: number) {
   if (!identity) return;
   const current = envCooldowns.get(identity);
-  if (current?.cooldownUntil && Date.parse(current.cooldownUntil) > nowMs) return current;
+  if (
+    current?.health === 'auth_failed' ||
+    (current?.cooldownUntil && Date.parse(current.cooldownUntil) > nowMs)
+  )
+    return current;
   envCooldowns.delete(identity);
 }
 
 export function clearEnvCooldownsForTests(): void {
   envCooldowns.clear();
+  unavailableKeys.clear();
 }
 
 interface DpapiVaultDiskShape {
@@ -202,6 +208,19 @@ export function resolveCredentialVault(vault?: OsCredentialVault): OsCredentialV
   return defaultWindowsVault;
 }
 
+export function listAvailableKeyIds(homeDir?: string, vault?: OsCredentialVault): Set<string> {
+  const home = resolveSearchCoreHome(homeDir);
+  try {
+    return new Set(
+      resolveCredentialVault(vault)
+        .listSecretIds(home)
+        .filter((id) => !unavailableKeys.has(home + ':' + id)),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
 export interface ResolvedApiKeyCandidate {
   id: string;
   provider: SearchCoreApiProvider;
@@ -334,14 +353,16 @@ export function selectOrderedApiKeyCandidates(options: {
   nowMs?: number;
   excludeIds?: ReadonlySet<string>;
   firstOnly?: boolean;
+  ignoreCooldown?: boolean;
 }): {
   candidates: ResolvedApiKeyCandidate[];
   allSecrets: string[];
   hasCoolingDownKeys: boolean;
   hasAuthFailedKeys: boolean;
+  hasUnavailableKeys: boolean;
 } {
   const home = resolveSearchCoreHome(options.homeDir);
-  const env = options.env ?? process.env;
+  const env = options.env ?? buildEffectiveProviderEnv(undefined).env;
   const vault = resolveCredentialVault(options.vault);
   const nowMs = options.nowMs ?? Date.now();
   const exclude = options.excludeIds ?? new Set<string>();
@@ -354,11 +375,12 @@ export function selectOrderedApiKeyCandidates(options: {
   const secrets = new Set<string>();
   let hasCoolingDownKeys = false;
   let hasAuthFailedKeys = false;
+  let hasUnavailableKeys = false;
 
   for (const item of storedForProvider) {
     if (exclude.has(item.id)) continue;
     const cooldownTs = item.cooldownUntil ? Date.parse(item.cooldownUntil) : 0;
-    if (cooldownTs > nowMs) {
+    if (!options.ignoreCooldown && (item.health === 'auth_failed' || cooldownTs > nowMs)) {
       if (item.health === 'auth_failed') hasAuthFailedKeys = true;
       else hasCoolingDownKeys = true;
       continue;
@@ -383,8 +405,20 @@ export function selectOrderedApiKeyCandidates(options: {
 
   const candidates: ResolvedApiKeyCandidate[] = [];
   for (const item of eligibleMeta) {
-    const secret = vault.getSecret(home, item.id);
-    if (!secret || secrets.has(secret)) continue;
+    let secret: string | undefined;
+    try {
+      secret = vault.getSecret(home, item.id);
+    } catch {
+      secret = undefined;
+    }
+    const identity = home + ':' + item.id;
+    if (!secret) {
+      hasUnavailableKeys = true;
+      unavailableKeys.add(identity);
+      continue;
+    }
+    unavailableKeys.delete(identity);
+    if (secrets.has(secret)) continue;
     secrets.add(secret);
     candidates.push({
       id: item.id,
@@ -400,7 +434,9 @@ export function selectOrderedApiKeyCandidates(options: {
   const envSecret = typeof env[envVar] === 'string' ? env[envVar]!.trim() : '';
   if (envSecret && !secrets.has(envSecret) && (!options.firstOnly || !candidates.length)) {
     const envId = `env:${options.provider}`;
-    const health = envProfileHealth(envProfileIdentity(options.provider, env, home), nowMs);
+    const health = options.ignoreCooldown
+      ? undefined
+      : envProfileHealth(envProfileIdentity(options.provider, env, home), nowMs);
     if (health?.health === 'auth_failed') hasAuthFailedKeys = true;
     else if (health) hasCoolingDownKeys = true;
     else if (!exclude.has(envId)) {
@@ -415,14 +451,22 @@ export function selectOrderedApiKeyCandidates(options: {
     }
   }
 
-  return { candidates, allSecrets: [...secrets], hasCoolingDownKeys, hasAuthFailedKeys };
+  return {
+    candidates,
+    allSecrets: [...secrets],
+    hasCoolingDownKeys,
+    hasAuthFailedKeys,
+    hasUnavailableKeys,
+  };
 }
 
 export function recordApiKeySuccess(options: {
   keyId: string;
+  envIdentity?: string;
   homeDir?: string;
   nowMs?: number;
 }): void {
+  if (options.envIdentity) envCooldowns.delete(options.envIdentity);
   if (options.keyId.startsWith('env:')) return;
   const home = resolveSearchCoreHome(options.homeDir);
   const config = loadSearchCoreConfig(home);
@@ -449,14 +493,12 @@ export function recordApiKeyFailure(options: {
   if (options.keyId.startsWith('env:')) {
     if (!options.envIdentity) return;
     const auth = options.code === 'AUTH_FAILED';
-    const delay = auth
-      ? AUTH_FAILURE_COOLDOWN_MS
-      : Math.max(BASE_RATE_LIMIT_COOLDOWN_MS, options.retryAfterMs ?? 0);
+    const delay = Math.max(BASE_RATE_LIMIT_COOLDOWN_MS, options.retryAfterMs ?? 0);
     envCooldowns.set(options.envIdentity, {
       health: auth ? 'auth_failed' : 'cooldown',
       lastErrorCode: options.code,
       consecutiveFailures: 1,
-      cooldownUntil: new Date(nowMs + delay).toISOString(),
+      ...(!auth ? { cooldownUntil: new Date(nowMs + delay).toISOString() } : {}),
     });
     if (envCooldowns.size > 64) envCooldowns.delete(envCooldowns.keys().next().value!);
     return;
@@ -471,7 +513,7 @@ export function recordApiKeyFailure(options: {
 
   if (options.code === 'AUTH_FAILED') {
     item.health = 'auth_failed';
-    item.cooldownUntil = new Date(nowMs + AUTH_FAILURE_COOLDOWN_MS).toISOString();
+    delete item.cooldownUntil;
   } else if (options.code === 'RATE_LIMITED') {
     item.health = 'cooldown';
     const expMs = Math.min(
@@ -479,9 +521,7 @@ export function recordApiKeyFailure(options: {
       BASE_RATE_LIMIT_COOLDOWN_MS * Math.pow(2, Math.min(4, item.consecutiveFailures - 1)),
     );
     const cooldownMs = Math.max(expMs, options.retryAfterMs ?? 0);
-    item.cooldownUntil = new Date(
-      nowMs + Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, cooldownMs),
-    ).toISOString();
+    item.cooldownUntil = new Date(nowMs + cooldownMs).toISOString();
   }
   saveSearchCoreConfig(config, home);
 }

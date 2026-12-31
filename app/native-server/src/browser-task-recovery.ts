@@ -29,6 +29,42 @@ import type {
 import { assertTaskPageDomain, requiredNumber } from './browser-task-domain';
 import { BrowserTaskLease, leaseConflictMessage } from './browser-task-lease';
 import { markDownloadsHandedOff } from './browser-task-downloads';
+import { recordClosedSite } from './canvas-state';
+
+function rememberFinishedPage(
+  storageDir: string,
+  task: BrowserTask,
+  inventory: BrowserInventory,
+  page?: TaskPage,
+) {
+  if (
+    !task.profileScope ||
+    !task.finishedAt ||
+    task.pages.length ||
+    !page ||
+    page.incognito ||
+    page.pendingUrl ||
+    page.pendingDocumentId ||
+    page.navigationPending
+  )
+    return;
+  const observed = inventory.tabs.find((tab) => tab.tabId === page.tabId);
+  if (
+    !observed ||
+    observed.incognito ||
+    observed.pendingUrl ||
+    observed.url !== page.url ||
+    !page.documentId ||
+    observed.documentId !== page.documentId
+  )
+    return;
+  try {
+    assertTaskPageDomain(task, inventory, page.tabId);
+    recordClosedSite(storageDir, task.profileScope, task.id, task.finishedAt, page.url);
+  } catch {
+    return;
+  }
+}
 
 /**
  * Disconnect/crash recovery, orphan cleanup, stale pruning, and ledger
@@ -773,6 +809,8 @@ export class BrowserTaskRecovery extends BrowserTaskLease {
             page.state = 'closed';
           }
         }
+        const terminalPage =
+          ownedToClose.find((page) => page.tabId === current.currentTabId) ?? ownedToClose.at(-1);
         current.pages = current.pages.filter((page) => !ids.includes(page.tabId));
         current.pages = current.pages.filter((page) => page.state !== 'closed');
         current.pages = current.pages.filter((page) => page.ownership !== 'borrowed');
@@ -789,6 +827,7 @@ export class BrowserTaskRecovery extends BrowserTaskLease {
           this.pendingPopupOpeners.delete(taskId);
         }
         await this.ledgerStore.persist();
+        rememberFinishedPage(this.ledgerStore.storageDir, current, inventory, terminalPage);
         return {
           ok: true,
           action: 'finish',

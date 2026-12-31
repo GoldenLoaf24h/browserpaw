@@ -227,6 +227,111 @@ describe('Phase 2: Extension security hardening & MV3 SW resilience', () => {
       expect(response.error).toContain('Security Restriction');
       expect(textSpy).not.toHaveBeenCalled();
     });
+
+    it('network-helper returns structured fetch failure without logging console.error', async () => {
+      const helperPath = path.resolve(__dirname, '../inject-scripts/network-helper.js');
+      const helperSource = fs.readFileSync(helperPath, 'utf8');
+      let messageHandler: any;
+      const errorSpy = vi.fn();
+
+      const sandbox: any = {
+        window: {},
+        URL,
+        AbortController,
+        FormData,
+        Blob,
+        atob,
+        setTimeout,
+        clearTimeout,
+        console: { ...console, error: errorSpy },
+        fetch: vi.fn(async () => {
+          throw new TypeError('Failed to fetch');
+        }),
+        chrome: {
+          runtime: {
+            onMessage: {
+              addListener: (fn: any) => {
+                messageHandler = fn;
+              },
+            },
+          },
+        },
+      };
+      vm.runInNewContext(helperSource, sandbox);
+
+      const response = await new Promise<any>((resolve) => {
+        messageHandler(
+          {
+            action: 'sendPureNetworkRequest',
+            url: 'https://export.arxiv.org/api/query?search_query=all:test',
+            method: 'GET',
+          },
+          {},
+          resolve,
+        );
+      });
+
+      expect(response).toEqual({
+        success: false,
+        error: 'Error replaying request: Failed to fetch',
+      });
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('networkRequestTool returns structured replay errors without duplicate console.error while logging IPC failures', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const sendMessageMock = vi
+        .fn()
+        .mockResolvedValueOnce({
+          success: false,
+          error: 'Error replaying request: Failed to fetch',
+        })
+        .mockRejectedValueOnce(new Error('Could not establish connection'));
+      (globalThis as any).chrome = {
+        runtime: { id: 'test-ext-id' },
+        tabs: {
+          get: vi.fn(async () => ({ id: 42, windowId: 1, url: 'https://example.com/' })),
+          sendMessage: sendMessageMock,
+        },
+        scripting: {
+          executeScript: vi.fn(async () => [{ result: true }]),
+        },
+      };
+      vi.spyOn(networkRequestTool as any, 'injectContentScript').mockResolvedValue(undefined);
+      vi.spyOn(networkRequestTool as any, 'ensureFocus').mockResolvedValue(undefined);
+      vi.spyOn(networkRequestTool as any, 'tryGetTab').mockResolvedValue({
+        id: 42,
+        windowId: 1,
+        url: 'https://example.com/',
+      });
+      vi.spyOn(networkRequestTool as any, 'resolveAffinityTab').mockResolvedValue({
+        id: 42,
+        windowId: 1,
+        url: 'https://example.com/',
+      });
+
+      try {
+        const structuredFailure = await networkRequestTool.execute({
+          url: 'https://export.arxiv.org/api/query?search_query=all:test',
+          tabId: 42,
+        });
+        expect(structuredFailure.isError).toBe(true);
+        expect((structuredFailure.content[0] as any).text).toContain(
+          'Error replaying request: Failed to fetch',
+        );
+        expect(errorSpy).not.toHaveBeenCalled();
+
+        const ipcFailure = await networkRequestTool.execute({
+          url: 'https://export.arxiv.org/api/query?search_query=all:test',
+          tabId: 42,
+        });
+        expect(ipcFailure.isError).toBe(true);
+        expect((ipcFailure.content[0] as any).text).toContain('Could not establish connection');
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
   });
 
   describe('batchActionsTool screenshot coordinate binding & origin violation guards', () => {

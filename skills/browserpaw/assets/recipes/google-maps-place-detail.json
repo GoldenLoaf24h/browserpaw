@@ -1,0 +1,299 @@
+{
+  "id": "google-maps-place-detail",
+  "name": "Google Maps place detail reader",
+  "description": "Read a verified Google Maps place panel, its address, point coordinates, hours, visible rating and review count. Time zones are offline coordinate estimates. Use a place ID for ambiguous names.",
+  "source": {
+    "type": "builtin",
+    "urls": [
+      "https://www.google.com/maps/search/Blue+Bottle+Coffee+San+Francisco/"
+    ]
+  },
+  "domains": [
+    "maps.google.com",
+    "www.google.com",
+    "google.com"
+  ],
+  "keywords": [
+    "google maps",
+    "place detail",
+    "hours",
+    "address",
+    "谷歌地图",
+    "地点详情",
+    "营业时间"
+  ],
+  "startUrl": "https://www.google.com/maps/search/{{query}}/",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "placeId": {
+        "type": "string",
+        "pattern": "^ChIJ[A-Za-z0-9_-]{8,80}$"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "success": {
+        "const": true
+      },
+      "status": {
+        "const": "ok"
+      },
+      "place": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "placeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lat": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lng": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeZone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "website": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reviewCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "hoursStatus": {
+            "enum": [
+              "listed",
+              "unknown"
+            ]
+          },
+          "hoursText": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "closureStatus": {
+            "enum": [
+              "open_or_listed",
+              "temporarily_closed",
+              "permanently_closed",
+              "unknown"
+            ]
+          },
+          "url": {
+            "type": "string"
+          },
+          "timeZoneSource": {
+            "enum": [
+              "coordinate_estimate",
+              "unknown"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "category",
+          "placeId",
+          "cid",
+          "lat",
+          "lng",
+          "address",
+          "timeZone",
+          "phone",
+          "website",
+          "rating",
+          "reviewCount",
+          "hoursStatus",
+          "hoursText",
+          "closureStatus",
+          "url",
+          "timeZoneSource"
+        ],
+        "additionalProperties": false
+      },
+      "sources": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "success",
+      "status",
+      "place",
+      "sources"
+    ],
+    "additionalProperties": false
+  },
+  "steps": [
+    {
+      "tool": "chrome_javascript",
+      "args": {
+        "code": "const query = String(input.query || '').trim();\nconst inputPlaceId = String((input && input.placeId) || '').trim();\nconst fallbackUrl = inputPlaceId\n  ? 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(query) + '&query_place_id=' + encodeURIComponent(inputPlaceId)\n  : 'https://www.google.com/maps/search/' + encodeURIComponent(query) + '/';\nconst sleep = ms => (typeof setTimeout === 'function' ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve());\nconst isMaps = (h, p) => h === 'maps.google.com' || ((h === 'google.com' || h === 'www.google.com') && p.startsWith('/maps'));\nlet host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nlet pathname = typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname : '';\nfor (let attempt = 0; attempt < 16 && !isMaps(host, pathname); attempt += 1) {\n  if (typeof setTimeout !== 'function') break;\n  await sleep(250);\n  host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\n  pathname = typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname : '';\n}\nif (/^\\/sorry(?:\\/|$)/i.test(pathname) || host.startsWith('consent.')) {\n  return { success: false, status: host.startsWith('consent.') ? 'consent_required' : 'bot_check', query, source: fallbackUrl };\n}\nif (!isMaps(host, pathname)) {\n  return { success: false, status: 'page_not_ready', query, message: 'Google Maps page origin is not ready', source: fallbackUrl };\n}\nconst clean = v => String(v || '').replace(/\\s+/g, ' ').trim();\nconst doc = typeof document !== 'undefined' ? document : null;\nif (!doc || typeof doc.querySelector !== 'function') {\n  return { success: false, status: 'invalid_page', query, source: fallbackUrl };\n}\nlet name = '';\nlet panel = doc;\nlet currentHref = fallbackUrl;\nlet identity = null;\nconst identify = href => {\n  const cid = href.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i)?.[1] || null;\n  const placeId = href.match(/!19s(ChIJ[A-Za-z0-9_-]+)/)?.[1] || null;\n  if (!inputPlaceId) return { cid, placeId };\n  if (placeId) return placeId === inputPlaceId ? { cid, placeId } : null;\n  if (cid && typeof atob === 'function') {\n    try {\n      const bytes = atob(inputPlaceId.replace(/-/g, '+').replace(/_/g, '/'));\n      const field = start => '0x' + Array.from(bytes.slice(start, start + 8)).reverse().map(ch => ch.charCodeAt(0).toString(16).padStart(2, '0')).join('').replace(/^0+(?=.)/, '');\n      if (bytes.length === 20 && bytes.charCodeAt(11) === 17 && cid.toLowerCase() === field(3) + ':' + field(12)) return { cid, placeId: inputPlaceId };\n    } catch {}\n  }\n  return null;\n};\nfor (let attempt = 0; attempt < 36; attempt += 1) {\n  currentHref = String(location.href || fallbackUrl).split('#')[0];\n  const placePage = /^\\/maps\\/place\\//.test(location.pathname);\n  const heading = doc.querySelector('h1.DUwDvf') || (placePage ? doc.querySelector('h1.DUwDvf, h1') : null);\n  panel = heading?.closest?.('[role=\"main\"]') || doc;\n  if (heading && placePage && !panel.querySelector('[role=\"feed\"]')) {\n    const title = clean(heading.innerText || heading.textContent);\n    const hasAddress = panel.querySelector('[data-item-id=\"address\"]');\n    const hasRating = panel.querySelector('.F7nice');\n    const hasEvidence = hasAddress || hasRating || panel.querySelector('[data-item-id^=\"phone:\"]') || panel.querySelector('[data-item-id=\"authority\"]');\n    if (title && hasEvidence && ((hasAddress && hasRating) || attempt >= 8)) {\n      identity = identify(currentHref);\n      if (identity) { name = title; break; }\n    }\n  }\n  if (attempt >= 9 && doc.querySelector('[role=\"feed\"] a[href*=\"/maps/place/\"]') && !placePage) {\n    return { success: false, status: 'choose_place', query, message: 'Multiple places matched. Run google-maps-place-search and select a placeId.', source: fallbackUrl };\n  }\n  if (attempt < 35) await sleep(200);\n}\nif (!name) {\n  if (doc.body && (!clean(doc.body.innerText || doc.body.textContent) || doc.querySelector?.('[role=\"progressbar\"], [aria-busy=\"true\"]'))) {\n    return { success: false, status: 'loading_timeout', query, source: currentHref };\n  }\n  return { success: false, status: inputPlaceId ? 'place_unverified' : 'schema_changed', query, message: 'Could not verify the requested place in the visible detail panel.', source: fallbackUrl };\n}\nconst textOf = sel => {\n  const el = panel.querySelector(sel);\n  return el ? clean(el.innerText || el.textContent) : '';\n};\nconst category = textOf('button[jsaction*=\"category\"], .DkEaL') || null;\nconst readRating = block => {\n  const text = clean(block?.innerText || block?.textContent);\n  const labels = [block?.getAttribute?.('aria-label'), ...Array.from(block?.querySelectorAll?.('[aria-label]') || []).map(node => node.getAttribute('aria-label'))];\n  let rating = null;\n  let reviewCount = null;\n  for (const value of [text, ...labels].filter(Boolean)) {\n    const score = value.match(/(?:^|\\s)([0-5](?:[.,]\\d)?)(?=\\s*(?:\\(|stars?\\b|颗?星|$)|\\s+\\d[\\d,. ]*\\s*(?:reviews?\\b|条))/i);\n    if (score && rating === null) rating = Number(score[1].replace(',', '.')) || null;\n    const count = value.match(/\\((\\d[\\d,. ]*)\\)|(?:^|[^\\d.,])(\\d{1,3}(?:[, .]\\d{3})+|\\d+)\\s*(?:Google\\s+reviews?\\b|reviews?\\b|条\\s*(?:Google\\s*)?(?:评价|评论)|则评论)/i);\n    const digits = count && (count[1] || count[2]).trim();\n    if (digits && /^(?:\\d+|\\d{1,3}(?:[, .]\\d{3})+)$/.test(digits)) {\n      const parsed = Number(digits.replace(/\\D/g, ''));\n      if (Number.isSafeInteger(parsed)) reviewCount ??= parsed;\n    }\n  }\n  return {rating, reviewCount};\n};\nconst ratingInfo = readRating(panel.querySelector('.F7nice'));\nconst rating = ratingInfo.rating;\nconst reviewsTab = Array.from(panel.querySelectorAll?.('[role=\"tab\"]') || []).find(tab => /reviews?|评价|评论/i.test(clean(tab.innerText || tab.textContent || tab.getAttribute?.('aria-label'))));\nconst reviewCount = ratingInfo.reviewCount ?? readRating(reviewsTab).reviewCount;\nconst addressEl = panel.querySelector('[data-item-id=\"address\"]');\nconst address = clean((addressEl && (addressEl.getAttribute?.('aria-label') || addressEl.innerText || addressEl.textContent)) || '').replace(/^(?:address|地址)[:：\\s]*/i, '') || null;\nconst phoneEl = panel.querySelector('[data-item-id^=\"phone:\"]');\nconst phone = clean((phoneEl && (phoneEl.getAttribute?.('aria-label') || phoneEl.innerText || phoneEl.textContent)) || '').replace(/^(?:phone|电话)[:：\\s]*/i, '') || null;\nconst siteEl = panel.querySelector('[data-item-id=\"authority\"]');\nconst rawWebsite = siteEl && siteEl.getAttribute ? String(siteEl.getAttribute('href') || '') : '';\nlet website = null;\ntry {\n  if (rawWebsite) {\n    const wu = new URL(rawWebsite);\n    if (wu.protocol === 'http:' || wu.protocol === 'https:') website = wu.href;\n  }\n} catch {}\nconst rows = Array.from(panel.querySelectorAll?.('table tr') || []).slice(0, 14);\nconst dailyHours = rows.map(row => clean(Array.from(row.cells || []).map(cell => cell.innerText || cell.textContent).join(' ')).replace(/[\\ue000-\\uf8ff]/g, '').trim()).filter(value => /\\d{1,2}:\\d{2}|\\d\\s*(?:am|pm)\\b|24\\s*(?:h|小时)|closed|休息|歇业/i.test(value));\nconst ohEl = panel.querySelector('[data-item-id=\"oh\"], [aria-label*=\"Hours\"], [aria-label*=\"营业\"]');\nconst label = clean(ohEl?.getAttribute?.('aria-label'));\nconst fallbackHours = clean(ohEl?.innerText || ohEl?.textContent || label);\nconst hoursRaw = (dailyHours.join('; ') || (/\\d{1,2}:\\d{2}|\\d\\s*(?:am|pm)\\b|24\\s*(?:h|小时)|closed|休息/i.test(fallbackHours) ? fallbackHours : '')).slice(0, 720);\nconst availability = clean([label, fallbackHours, textOf('.ZDu9vd, .o0Svhf, [data-item-id=\"closed\"]')].join(' '));\nlet closureStatus = 'unknown';\nif (/temporarily closed|临时停业|暂停营业|暂时关闭|暂时停业/i.test(availability)) closureStatus = 'temporarily_closed';\nelse if (/permanently closed|永久停业|永久关闭/i.test(availability)) closureStatus = 'permanently_closed';\nelse if (hoursRaw) closureStatus = 'open_or_listed';\nconst hoursStatus = hoursRaw ? 'listed' : 'unknown';\nconst coordMatch = currentHref.match(/!3d(-?\\d+(?:\\.\\d+)?)!4d(-?\\d+(?:\\.\\d+)?)/);\nconst placeUrl = identity.placeId\n  ? 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(name) + '&query_place_id=' + encodeURIComponent(identity.placeId)\n  : currentHref.split(/[?#]/)[0];\nreturn {\n  success: true,\n  status: 'ok',\n  place: {\n    name,\n    category,\n    placeId: identity.placeId,\n    cid: identity.cid,\n    lat: coordMatch ? Number(coordMatch[1]) : null,\n    lng: coordMatch ? Number(coordMatch[2]) : null,\n    address,\n    timeZone: null,\n    timeZoneSource: 'unknown',\n    phone,\n    website,\n    rating,\n    reviewCount,\n    hoursStatus,\n    hoursText: hoursRaw || null,\n    closureStatus,\n    url: placeUrl\n  },\n  sources: { page: placeUrl }\n};",
+        "timeoutMs": 20000
+      },
+      "resultPath": "/result"
+    }
+  ],
+  "verification": {
+    "tool": "chrome_read_dom",
+    "args": {
+      "format": "compact",
+      "selector": "main, [role=\"main\"], body",
+      "activeViewportOnly": false,
+      "limit": 80,
+      "maxTextLength": 220
+    },
+    "resultPath": "/treeString"
+  },
+  "tests": [
+    {
+      "inputs": {
+        "query": "Golden Gate Bridge",
+        "placeId": "ChIJw____96GhYARCVVwg5cT7c0"
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "place": {
+            "type": "object",
+            "required": [
+              "url"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "place",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Golden Gate|San Francisco|Maps"
+      }
+    },
+    {
+      "inputs": {
+        "query": "Tokyo Tower Tokyo"
+      },
+      "expect": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "const": true
+          },
+          "status": {
+            "const": "ok"
+          },
+          "place": {
+            "type": "object",
+            "required": [
+              "url"
+            ]
+          },
+          "sources": {
+            "type": "object",
+            "required": [
+              "page"
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "status",
+          "place",
+          "sources"
+        ]
+      },
+      "observe": {
+        "type": "string",
+        "pattern": "Tokyo Tower|Tokyo|Maps"
+      }
+    }
+  ]
+}

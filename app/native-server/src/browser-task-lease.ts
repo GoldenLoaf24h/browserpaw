@@ -691,6 +691,7 @@ export class BrowserTaskLease extends BrowserTaskDomain {
         persisted: boolean;
         cancelled: boolean;
         budgetExceeded?: BrowserTaskBudgetDiagnostic;
+        navigationError?: boolean;
         error?: string;
         task: BrowserTaskInventory;
       };
@@ -718,9 +719,30 @@ export class BrowserTaskLease extends BrowserTaskDomain {
           throw new Error(`Created tab ${tabId} was not observed in browser inventory`);
         }
         if (!observed.documentId) {
-          throw new Error(
-            `Browser inventory did not provide documentId for created tab ${tabId}; cannot prove identity`,
-          );
+          const pending = isInitialOpenNavigationPending(observed);
+          return this.ledgerStore.withLock(async () => {
+            const current = this.requireTask(taskId);
+            const cancelled = signal?.aborted || current.status === 'cancelled';
+            const code = cancelled
+              ? 'cancelled'
+              : pending
+                ? 'navigation_timeout'
+                : 'navigation_unverified';
+            return {
+              ok: false,
+              action: 'open',
+              status: code,
+              code,
+              retry: false,
+              committed: false,
+              dispatched: true,
+              pendingCreation,
+              ledgerPersisted: true,
+              task: taskInventory(current),
+              error:
+                'Chrome created the tab but did not confirm the document. Inspect task status before opening another page.',
+            };
+          });
         }
         if (observed.isAgentManaged !== true) {
           throw new Error(`Created tab ${tabId} was not confirmed as agent-managed`);
@@ -801,6 +823,7 @@ export class BrowserTaskLease extends BrowserTaskDomain {
             page,
             persisted: true,
             cancelled,
+            navigationError: observed.navigationError,
             budgetExceeded,
             task: taskInventory(current),
           };
@@ -899,6 +922,21 @@ export class BrowserTaskLease extends BrowserTaskDomain {
           windowId,
           url: committed.page.url,
           message: `Created owned page ${tabId}; navigation to ${url} is still pending. Inspect the tab with observe --task and run task resume --task --adopt after the document commits.`,
+          task: committed.task,
+          created: pageInventory(committed.page),
+        };
+      }
+
+      if (committed.navigationError) {
+        return {
+          ok: false,
+          action: 'open',
+          status: 'navigation_error',
+          code: 'navigation_error',
+          retry: false,
+          dispatched: true,
+          error:
+            'Chrome reported a failed main-frame navigation. Check connectivity before reopening the page.',
           task: committed.task,
           created: pageInventory(committed.page),
         };

@@ -1,3 +1,5 @@
+import { checkLiveGrant, checkResearchTarget, requireGatewayTarget } from '../gateway-policy';
+import { isGatewayDomainAllowed } from '../gateway-clients';
 import {
   SEARCH_CORE_MAX_QUERY_LENGTH,
   SEARCH_CORE_PROVIDERS,
@@ -15,13 +17,20 @@ import {
 } from './cache';
 import { constrainHits } from './constraints';
 import { SearchCircuitBreaker } from './circuit-breaker';
-import { clearEnvCooldownsForTests, envProfileHealth, envProfileIdentity } from './credentials';
+import {
+  clearEnvCooldownsForTests,
+  envProfileHealth,
+  envProfileIdentity,
+  listAvailableKeyIds,
+} from './credentials';
 import {
   DEFAULT_SEARCH_LIMIT,
   DEFAULT_SEARCH_TIMEOUT_MS,
   buildSearchCoreConfigView,
+  buildEffectiveProviderEnv,
   loadSearchCoreConfig,
   resolveSearchCoreHome,
+  type LiveEnvLookupFn,
 } from './config';
 import { deduplicateAndMergeHits } from './dedupe';
 import {
@@ -30,7 +39,7 @@ import {
   providerTimeSupportNote,
   resolveEligibleProviders,
 } from './provider-registry';
-import { fuseAndRankCandidates, selectItemsForContentFetch } from './rank-fusion';
+import { fuseAndRankCandidates, searchFocus, selectItemsForContentFetch } from './rank-fusion';
 import { executeAdapterWithKeyRotation, type AdapterExecutionOutcome } from './retry-policy';
 import {
   type RawSourceHit,
@@ -75,20 +84,29 @@ export function resetSearchCoreStateForTests(): void {
 export function getSearchCoreConfigView(options?: {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
+  envLookup?: LiveEnvLookupFn;
+  vault?: SearchCoreDeps['credentialVault'];
+  freshEnv?: boolean;
   nowMs?: number;
 }): SearchCoreConfigView {
   const config = loadSearchCoreConfig(options?.homeDir);
   const nowMs = options?.nowMs ?? Date.now();
+  const resolvedEnv = buildEffectiveProviderEnv(options?.env, {
+    fresh: options?.freshEnv ?? true,
+    lookup: options?.envLookup,
+    nowMs,
+  });
   return buildSearchCoreConfigView({
     config,
-    env: options?.env,
+    env: resolvedEnv.env,
+    envStatuses: resolvedEnv.statuses,
+    availableIds: config.keys.length
+      ? listAvailableKeyIds(options?.homeDir, options?.vault)
+      : undefined,
     nowMs,
     getCircuitStatus: (provider) => runtimeCircuitBreaker.status(provider, nowMs),
     getEnvHealth: (provider) =>
-      envProfileHealth(
-        envProfileIdentity(provider, options?.env ?? process.env, options?.homeDir),
-        nowMs,
-      ),
+      envProfileHealth(envProfileIdentity(provider, resolvedEnv.env, options?.homeDir), nowMs),
   });
 }
 
@@ -241,6 +259,11 @@ export async function runSearchCore(
   signal: AbortSignal,
   deps: SearchCoreDeps = {},
 ): Promise<SearchCoreResponse> {
+  const grant = checkLiveGrant('search');
+  if (grant) {
+    checkResearchTarget(request.query, request.site);
+    if ((request.fetchCount ?? 0) > 0) checkLiveGrant('webfetch');
+  }
   const now = deps.now ?? Date.now;
   const startedAt = now();
   const normalizedQuery = normalizeSearchQuery(request.query ?? '');
@@ -341,7 +364,14 @@ export async function runSearchCore(
     };
   }
 
-  const env = deps.env ?? process.env;
+  const useApi =
+    request.sourcePolicy !== 'keyless_only' &&
+    (!explicitProviders.length || explicitProviders.some(isSearchCoreApiProvider));
+  const env =
+    deps.env ??
+    (useApi
+      ? buildEffectiveProviderEnv(undefined, { lookup: deps.envLookup, fresh: true }).env
+      : {});
   const limit = Math.min(
     SEARCH_CORE_MAX_LIMIT,
     Math.max(1, request.limit ?? config.defaultLimit ?? DEFAULT_SEARCH_LIMIT),
@@ -357,6 +387,8 @@ export async function runSearchCore(
     Math.max(1_000, request.timeoutMs ?? config.defaultTimeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS),
   );
   const effectiveQuery = buildEffectiveQuery(normalizedQuery, site);
+  const focus = searchFocus(normalizedQuery);
+  const deadline = startedAt + timeoutMs;
   const missingKeys: SearchCoreProviderName[] = [];
 
   const eligibleProviders = resolveEligibleProviders({
@@ -390,6 +422,7 @@ export async function runSearchCore(
 
   const cacheKey = JSON.stringify([
     resolveSearchCoreHome(deps.homeDir),
+    grant ? [grant.client.id, grant.client.allowedDomains, grant.profileScope] : null,
     config.domainDiversityCap,
     config.maxConcurrentSources,
     config.providers,
@@ -443,7 +476,8 @@ export async function runSearchCore(
       ? providersToRun.filter((provider) => SECONDARY_PROVIDERS.has(provider))
       : [];
     const primary = providersToRun.filter((provider) => !reserves.includes(provider));
-    const searchDeadline = startedAt + timeoutMs;
+    const searchDeadline =
+      deadline - (fetchCount > 0 ? Math.min(2000, Math.floor(timeoutMs / 4)) : 0);
     const runBatch = async (providers: SearchCoreProviderName[], deadline: number) => {
       const enoughResults = new AbortController();
       const batchSignal = AbortSignal.any([signal, enoughResults.signal]);
@@ -454,7 +488,8 @@ export async function runSearchCore(
       const completedProviders = new Set<SearchCoreProviderName>();
       const scheduleAdaptiveAbort = () => {
         if (!adaptive || providers.length < 2) return;
-        if (deduplicateAndMergeHits(available).candidates.length < limit) return;
+        const { candidates } = deduplicateAndMergeHits(available);
+        if (candidates.length < limit || !focus.satisfied(candidates)) return;
         const hasInFlightApi = providers.some(
           (candidate) => isSearchCoreApiProvider(candidate) && !completedProviders.has(candidate),
         );
@@ -470,7 +505,17 @@ export async function runSearchCore(
         graceTimer = setTimeout(() => enoughResults.abort(), grace);
       };
       const collect = (outcome: AdapterExecutionOutcome) => {
-        const filtered = constrainHits(outcome.hits, site, request.time, now());
+        const domains = grant?.client.allowedDomains;
+        const hits = domains?.length
+          ? outcome.hits.filter((hit) => {
+              try {
+                return isGatewayDomainAllowed(new URL(hit.url).hostname, domains);
+              } catch {
+                return false;
+              }
+            })
+          : outcome.hits;
+        const filtered = constrainHits(hits, site, request.time, now());
         outcome.hits = filtered.hits;
         outcome.attempt.resultCount = filtered.hits.length;
         if (filtered.note)
@@ -536,6 +581,7 @@ export async function runSearchCore(
             deps,
             now,
             note: providerTimeSupportNote(provider, request.time),
+            ignoreCooldown: deps.ignoreCooldown,
           });
           completedProviders.add(provider);
           if (
@@ -556,6 +602,7 @@ export async function runSearchCore(
                 outcome.error.code,
                 now(),
                 outcome.error.retryAfterMs,
+                outcome.error.retryScope === 'service',
               );
             }
           }
@@ -583,12 +630,15 @@ export async function runSearchCore(
         : searchDeadline;
       await runBatch(primary, primaryDeadline);
       const usable = attemptedSources.filter((attempt) => attempt.ok).length;
+      const { candidates: firstResults } = deduplicateAndMergeHits(rawHits);
+      const uniqueCount = firstResults.length;
       if (
         reserves.length &&
         !signal.aborted &&
         (usable < 2 ||
-          (attemptedSources.some((attempt) => !attempt.ok) &&
-            deduplicateAndMergeHits(rawHits).candidates.length < limit))
+          !focus.satisfied(firstResults) ||
+          uniqueCount < Math.min(limit, 2) ||
+          (attemptedSources.some((attempt) => !attempt.ok) && uniqueCount < limit))
       ) {
         await runBatch(reserves, searchDeadline);
       }
@@ -610,7 +660,17 @@ export async function runSearchCore(
       attemptedSources.every((entry) => entry.code === 'TIMEOUT');
 
     const { candidates, dedupedCount } = deduplicateAndMergeHits(rawHits);
-    const rankedResults = fuseAndRankCandidates(candidates, {
+    const missingFocus = candidates.length > 0 && !focus.satisfied(candidates);
+    const gaps = missingFocus
+      ? [
+          focus.versioned
+            ? 'No document title or path confirms the requested version.'
+            : 'No matching chapter found.',
+        ]
+      : [];
+    const relevant =
+      focus.versioned && !candidates.some((item) => focus.assess(item).related) ? [] : candidates;
+    const rankedResults = fuseAndRankCandidates(relevant, {
       query: normalizedQuery,
       lang: request.lang,
       limit,
@@ -665,15 +725,21 @@ export async function runSearchCore(
       };
     } else if (rankedResults.length === 0) {
       const { code, error } =
-        !aborted && !attemptedSources.length && missingKeys.length
+        !aborted && missingFocus
           ? {
-              code: 'MISSING_API_KEY' as const,
-              error: 'No enabled API provider has a configured key.',
+              code: 'NO_RESULTS' as const,
+              error: 'Search results do not match the requested subject or version.',
             }
-          : summarizeAllFailedError(attemptedSources, aborted, timedOut);
+          : !aborted && !attemptedSources.length && missingKeys.length
+            ? {
+                code: 'MISSING_API_KEY' as const,
+                error: 'No enabled API provider has a configured key.',
+              }
+            : summarizeAllFailedError(attemptedSources, aborted, timedOut);
       const suppressEscalation =
         request.browserEscalationPolicy === 'never' ||
         code === 'MISSING_API_KEY' ||
+        code === 'CREDENTIAL_UNAVAILABLE' ||
         code === 'AUTH_FAILED' ||
         code === 'INVALID_INPUT' ||
         code === 'INVALID_QUERY' ||
@@ -701,6 +767,7 @@ export async function runSearchCore(
         dedupedCount,
         code,
         error,
+        ...(gaps.length ? { gaps } : {}),
         ...(suppressEscalation
           ? {}
           : { escalation: buildSearchEscalation(effectiveQuery, attemptedSources, site) }),
@@ -715,7 +782,7 @@ export async function runSearchCore(
       }
       return failResponse;
     } else {
-      const partial = failedSourcesCount > 0 || aborted;
+      const partial = failedSourcesCount > 0 || aborted || gaps.length > 0;
       baseResponse = {
         ok: true,
         query: request.query,
@@ -729,6 +796,10 @@ export async function runSearchCore(
         attemptedSources,
         attemptedProviders: attemptedSources,
         results: rankedResults,
+        ...(gaps.length ? { gaps } : {}),
+        depthTier: reserves.some((provider) => providersUsed.includes(provider))
+          ? 'adaptive_deep'
+          : 'fast',
         citations: rankedResults.map((item) => ({
           index: item.rank,
           title: item.title,
@@ -781,10 +852,13 @@ export async function runSearchCore(
         ? undefined
         : resolveSiteMemoryHome(deps);
     const memory = memoryHome ? readSiteMemory(memoryHome, now()) : undefined;
-    const totalBudgetMs = deps.totalFetchBudgetMs ?? Math.max(timeoutMs * 2, 20_000);
     const fetchStart = now();
+    const totalBudgetMs = Math.max(
+      0,
+      Math.min(deps.totalFetchBudgetMs ?? timeoutMs, deadline - fetchStart),
+    );
     const budgetController = new AbortController();
-    let budgetExpired = false;
+    let budgetExpired = totalBudgetMs <= 0;
     const onCallerAbort = () => budgetController.abort();
     if (signal.aborted) budgetController.abort();
     else signal.addEventListener('abort', onCallerAbort, { once: true });
@@ -806,6 +880,7 @@ export async function runSearchCore(
           if (signal.aborted) return;
           const remaining = totalBudgetMs - Math.max(0, now() - fetchStart);
           if (budgetExpired || remaining <= 0) {
+            budgetExpired = true;
             fetchFailures += 1;
             fallbackUrls.push(
               buildFetchFailureHint(
@@ -862,6 +937,7 @@ export async function runSearchCore(
                 lookupImpl: deps.lookupImpl,
                 validateUrl(target, signal) {
                   const host = target.hostname.replace(/\.$/, '');
+                  requireGatewayTarget(host, 'webfetch');
                   if (site && host !== site && !host.endsWith(`.${site}`)) {
                     throw new WebfetchError(
                       'Redirect outside the requested search site.',
@@ -963,6 +1039,26 @@ export async function runSearchCore(
     if (fetchFailures > 0) {
       response.fetchFailures = fetchFailures;
       response.partial = true;
+    }
+    if (fetchedCount) {
+      const evidenceScore = (item: SearchCoreResultItem) => {
+        const matched = focus.assess(item);
+        if (matched.conflicting) return -1;
+        if (item.extractionStatus !== 'ok') return matched.strong ? 1 : 0;
+        const body = typeof item.fetched?.content === 'string' ? item.fetched.content : '';
+        const evidence = focus.assess({
+          title: body,
+          canonicalUrl: item.canonicalUrl,
+          snippet: '',
+        });
+        return evidence.strong ? 3 : matched.strong ? 2 : 1;
+      };
+      const priority = new Map(response.results.map((item) => [item, evidenceScore(item)]));
+      response.results.sort((left, right) => priority.get(right)! - priority.get(left)!);
+      response.results.forEach((item, index) => {
+        item.rank = index + 1;
+      });
+      response.depthTier = 'adaptive_deep';
     }
     response.citations = response.results.map((item): SearchCoreCitation => ({
       index: item.rank,

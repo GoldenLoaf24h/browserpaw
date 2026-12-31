@@ -2442,4 +2442,92 @@ describe('PR 1: CLI-Host protocol negotiation and status diagnostics', () => {
       },
     });
   });
+
+  it('routes profile list through profiles_list and rejects extra arguments', async () => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const secretToken = 'b2'.repeat(32);
+    writeFileSync(join(homeDir, 'token'), secretToken, { mode: 0o600 });
+    jest.spyOn(console, 'log').mockImplementation((...args) => stdout.push(args.join(' ')));
+    jest.spyOn(console, 'error').mockImplementation((...args) => stderr.push(args.join(' ')));
+    const seenActions: unknown[] = [];
+    const fakeHost = await startHttpServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/ping') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            service: 'browserpaw-native-host',
+            version: CURRENT_VERSION,
+            protocol: 1,
+            instanceId: 'inst-profile-cli',
+            pid: process.pid,
+          }),
+        );
+        return;
+      }
+      if (req.headers['x-browserpaw-token'] !== secretToken) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/management') {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          seenActions.push(body ? JSON.parse(body) : {});
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              data: {
+                profiles: [{ directory: 'Default', displayName: 'Primary', exists: true }],
+                selectedProfiles: {},
+                profileStatuses: {},
+              },
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(fakeHost.server);
+    writeFileSync(
+      join(homeDir, 'host.json'),
+      JSON.stringify({
+        pid: process.pid,
+        port: fakeHost.port,
+        version: CURRENT_VERSION,
+        protocol: 1,
+        protocolRange: { min: 1, max: 1 },
+        instanceId: 'inst-profile-cli',
+        capabilities: ['cli.run.v1'],
+      }),
+    );
+    const runCommands = await loadRunCommands();
+    expect(await runCommands(['profile', 'list', 'extra', '--json'])).toBe(2);
+    stderr.pop();
+    expect(await runCommands(['profile', 'list', '--json'])).toBe(0);
+    const receipt = JSON.parse(stdout.pop()!);
+    expect(receipt).toMatchObject({
+      ok: true,
+      command: 'profile list',
+      outcome: 'done',
+      data: {
+        profiles: [{ directory: 'Default', displayName: 'Primary', exists: true }],
+        selectedProfiles: {},
+        profileStatuses: {},
+      },
+    });
+    expect(await runCommands(['profile', 'list'])).toBe(0);
+    expect(stdout.pop()).toBe('Default\tPrimary\tpresent');
+    expect(seenActions).toEqual([
+      { action: 'profiles_list', params: {} },
+      { action: 'profiles_list', params: {} },
+    ]);
+  });
 });

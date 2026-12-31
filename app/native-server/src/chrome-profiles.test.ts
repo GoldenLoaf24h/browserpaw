@@ -97,6 +97,45 @@ describe('chrome-profiles discovery, selection, and privacy boundary', () => {
     expect(profiles.map((entry) => entry.directory)).toEqual(['Default', 'Profile 2']);
   });
 
+  it('binds a selection to the extension that saved it without exposing the scope', () => {
+    const settings = {
+      siteOrPluginId: 'xiaohongshu',
+      profileDirectory: 'Profile 2',
+      homeDir,
+      userDataDir,
+      profileScope: 'scope-one',
+    };
+    const saved = setSelectedChromeProfile(settings);
+    expect(fs.readFileSync(pluginProfilesPath(homeDir), 'utf8')).not.toContain('scope-one');
+    expect(JSON.stringify(saved)).not.toContain('scopeDigest');
+    expect(verifySelectedChromeProfile('xiaohongshu-dots-search', settings)).toMatchObject({
+      ok: true,
+    });
+    for (const profileScope of ['other-context', undefined]) {
+      expect(
+        verifySelectedChromeProfile('xiaohongshu-note-detail', {
+          homeDir,
+          userDataDir,
+          profileScope,
+        }),
+      ).toMatchObject({ ok: false, code: 'profile_unavailable' });
+    }
+    setSelectedChromeProfile({
+      ...settings,
+      siteOrPluginId: 'example.com',
+      profileScope: 'different',
+    });
+    expect(verifySelectedChromeProfile('xiaohongshu', { homeDir, userDataDir })).toMatchObject({
+      ok: false,
+      code: 'profile_unavailable',
+    });
+    setSelectedChromeProfile({ ...settings, profileScope: 'scope-two' });
+    expect(verifySelectedChromeProfile('xiaohongshu', settings)).toMatchObject({
+      ok: false,
+      code: 'profile_unavailable',
+    });
+  });
+
   it('persists only profile identifier metadata, refuses missing/invalid profiles, and never copies cookies', () => {
     expect(
       verifySelectedChromeProfile('xiaohongshu-visible-search', { homeDir, userDataDir }),

@@ -8,6 +8,7 @@ import {
   type SkillDefinition,
 } from './browser-skills';
 import { DOM_EXTRACTION_OUTPUT_SCHEMA, createDomExtractionStep } from './skill-read-program';
+import { NoteOrigins } from './xiaohongshu/note-origins';
 
 const result = (value: unknown, isError = false) => ({
   content: [{ type: 'text' as const, text: JSON.stringify(value) }],
@@ -113,6 +114,19 @@ describe('verified browser skills', () => {
     expect(browser.finish).toHaveBeenCalledTimes(2);
     expect((await store.find('https://example.com/', 'documentation'))[0].version).toBe(1);
     expect(await store.find('https://example.com.attacker.test/', 'documentation')).toEqual([]);
+  });
+
+  it('accepts bounded Agent evidence links without treating curation as verification', async () => {
+    const skill = definition();
+    skill.curation = { by: 'agent', summary: 'Read public documentation', suggestionIds: ['a/b'] };
+    await expect(store.propose(skill)).rejects.toThrow(/suggestionIds/);
+    skill.curation.suggestionIds = ['example-com-0123456789ab'];
+    await expect(
+      store.propose({ ...skill, source: { ...skill.source, type: 'builtin' } }),
+    ).rejects.toThrow(/Only Agent/);
+    expect(await store.propose(skill)).toMatchObject({ status: 'candidate' });
+    expect(browser.start).not.toHaveBeenCalled();
+    expect(await store.find('https://example.com/', 'search')).toEqual([]);
   });
 
   it('matches declared domains consistently and never accepts pseudo-suffixes', async () => {
@@ -567,6 +581,96 @@ describe('verified browser skills', () => {
     expect((runResult as any).definitionHash).toBeUndefined();
   });
 
+  it('expires note discovery hints, isolates identities and does not retain signed URL values', () => {
+    const memory = new NoteOrigins();
+    const noteId = 'A'.repeat(24);
+    const authorId = 'b'.repeat(24);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(12000);
+    try {
+      memory.remember('first', {
+        query: 'coffee',
+        notes: [{ noteId, authorId, url: 'https://example.com/?token=PRIVATE' }],
+      });
+      expect(memory.lookup('first', noteId.toLowerCase())).toEqual({
+        authorId,
+        fromQuery: 'coffee',
+      });
+      expect(memory.lookup('other', noteId)).toBeUndefined();
+      memory.remember('second', { query: 'xsec_token=PRIVATE', notes: [{ noteId, authorId }] });
+      expect(memory.lookup('second', noteId)).toEqual({ authorId });
+      clock.mockReturnValue(612000);
+      expect(memory.lookup('first', noteId)).toBeUndefined();
+      memory.remember('limited', {
+        query: 'tea',
+        notes: Array.from({ length: 501 }, (_, index) => ({
+          noteId: index.toString(16).padStart(24, '0'),
+        })),
+      });
+      expect(memory.lookup('limited', '0'.repeat(24))).toBeUndefined();
+      expect(memory.lookup('limited', '1'.padStart(24, '0'))).toEqual({ fromQuery: 'tea' });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('validates search limits before opening a browser and settles only incomplete DOM, without running the reader twice', async () => {
+    const name = 'xiaohongshu-visible-search';
+    const calls: Record<string, unknown>[] = [];
+    let observations = 0;
+    let incomplete = false;
+    browser.call = jest.fn(async (_taskId, tool, args) => {
+      if (tool === 'chrome_read_dom') {
+        observations++;
+        return result({
+          treeString: '手冲咖啡 杭州徒步',
+          coverage: { status: observations === 1 || incomplete ? 'incomplete' : 'complete' },
+        });
+      }
+      const input = JSON.parse(String(args.code).split('\n')[0].slice('const input = '.length, -1));
+      calls.push(input);
+      const noteId = 'a'.repeat(24);
+      return result({
+        result: {
+          success: true,
+          coverage: 'authenticated_page',
+          query: input.query,
+          match: input.match,
+          filteredCount: 0,
+          notes: [
+            { title: input.query, noteId, url: 'https://www.xiaohongshu.com/explore/' + noteId },
+          ],
+          requestedCount: input.limit,
+          returnedCount: 1,
+          stopReason: 'end_of_results',
+          sources: {
+            page:
+              'https://www.xiaohongshu.com/search_result?keyword=' +
+              encodeURIComponent(input.query),
+          },
+        },
+      });
+    });
+    const directory = path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes');
+    await store.loadBundledSkill(directory, name);
+    await store.validate(name);
+    expect(observations).toBe(3);
+    expect(calls).toHaveLength(2);
+    for (const limit of [51, 0, 0.5])
+      await expect(store.run(name, { query: 'coffee', limit })).rejects.toThrow(/input/i);
+    await expect(store.run(name, { query: '  ' })).rejects.toThrow(/input/i);
+    expect(browser.start).toHaveBeenCalledTimes(2);
+    await store.run(name, { query: 'coffee' });
+    expect(calls.at(-1)).toMatchObject({ limit: 15, match: 'related' });
+    await store.run(name, { query: 'coffee', limit: 50, match: 'site' });
+    expect(calls.at(-1)).toMatchObject({ limit: 50, match: 'site' });
+    const fresh = new BrowserSkillStore({ root: path.join(root, 'fresh'), browser });
+    await fresh.loadBundledSkill(directory, name);
+    incomplete = true;
+    await expect(fresh.validate(name)).rejects.toThrow(/incomplete frame coverage/);
+    expect(calls).toHaveLength(5);
+    expect(observations).toBe(6);
+  });
+
   it('applies Ajv schema defaults in executeVersion before expanding startUrl and does not self-disable', async () => {
     const bundledDir = path.join(root, 'bundled');
     fs.mkdirSync(bundledDir, { recursive: true });
@@ -619,6 +723,10 @@ describe('verified browser skills', () => {
             api: `https://www.reddit.com/r/${subreddit}/${sort}.json`,
             page: `https://www.reddit.com/r/${subreddit}/${sort}/`,
           },
+          sourceType: 'api',
+          timeWindow: null,
+          after: null,
+          before: null,
         },
       });
     });

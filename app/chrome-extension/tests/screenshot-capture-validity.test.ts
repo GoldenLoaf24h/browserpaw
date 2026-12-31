@@ -487,6 +487,7 @@ describe('Screenshot capture validity', () => {
     const { captureId } = JSON.parse(capture.content[0].text as string);
     const invalidStates = [
       { ...baseState, documentId: 'doc-replaced' },
+      { ...baseState, documentURL: 'https://example.com/another-route' },
       { ...baseState, viewportWidth: 1024 },
       { ...baseState, devicePixelRatio: 2.001 },
       { ...baseState, scrollY: 35 },
@@ -626,7 +627,7 @@ describe('Screenshot capture validity', () => {
     });
   });
 
-  it('marks cropped screenshot captureIds unsupported and refuses coordinate dispatch', async () => {
+  it('binds a CSS crop to its original viewport coordinates', async () => {
     probeQueue = [{ ...baseState }, { ...baseState }];
     const capture = await screenshotTool.execute({
       tabId,
@@ -635,10 +636,7 @@ describe('Screenshot capture validity', () => {
     });
     const payload = JSON.parse(capture.content[0].text as string);
 
-    expect(payload.coordinateValidation).toMatchObject({
-      supported: false,
-      reason: expect.stringMatching(/cropped screenshots/i),
-    });
+    expect(payload.coordinateValidation.supported).toBe(true);
     dispatchedEvents = [];
     const result = await interactIndexTool.execute({
       action: 'click',
@@ -651,9 +649,10 @@ describe('Screenshot capture validity', () => {
       skipLock: true,
     } as any);
 
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toMatch(/cropped screenshots/i);
-    expect(dispatchedEvents.some((event) => event.params?.type === 'mousePressed')).toBe(false);
+    expect(result.isError).toBe(false);
+    const presses = dispatchedEvents.filter((event) => event.params?.type === 'mousePressed');
+    expect(presses).toHaveLength(1);
+    expect(presses[0].params).toMatchObject({ x: 60, y: 70 });
   });
 
   it('invalidates captureId when a real style text change can move the target', async () => {
@@ -729,6 +728,20 @@ describe('Screenshot capture validity', () => {
     const after = inPageReadScreenshotState();
 
     expect(after.domRevision).toBe(before.domRevision);
+  });
+
+  it('isolates contained clock ticks while retaining changes to geometry and actionable text', () => {
+    document.body.innerHTML =
+      '<div style="contain:strict" role="timer">12:45</div><button style="contain:strict">1</button>';
+    const timer = document.querySelector('[role=timer]')!;
+    const before = inPageReadScreenshotState();
+    timer.textContent = '12:46';
+    expect(inPageReadScreenshotState().domRevision).toBe(before.domRevision);
+    document.querySelector('button')!.textContent = '2';
+    const changed = inPageReadScreenshotState();
+    expect(changed.domRevision).toBeGreaterThan(before.domRevision);
+    timer.setAttribute('style', 'position:absolute;top:20px');
+    expect(inPageReadScreenshotState().domRevision).toBeGreaterThan(changed.domRevision);
   });
 
   it('counts text changes on a ref-marked real button', async () => {

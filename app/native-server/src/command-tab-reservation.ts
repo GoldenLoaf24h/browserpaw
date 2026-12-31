@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export type CommandTabReserver = (tabId: number) => boolean;
 
 export const commandTabReservation = new AsyncLocalStorage<CommandTabReserver>();
+export const commandDisplayAgent = new AsyncLocalStorage<string | undefined>();
 
 const activeTabReservations = new Map<number, symbol>();
 

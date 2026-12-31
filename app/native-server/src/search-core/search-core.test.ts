@@ -431,7 +431,15 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
     );
     expect(result).toMatchObject({ ok: true, partial: true, fetchFailures: 2, fetchedCount: 2 });
     expect(result.citations.filter((item) => item.fetched)).toHaveLength(2);
-    expect(result.results[0].extractionStatus).toBe('blocked');
+    expect(result.results.find((item) => item.domain === 'one.example.org')?.extractionStatus).toBe(
+      'blocked',
+    );
+    expect(result.results[0].extractionStatus).toBe('ok');
+    expect(result.citations[0]).toMatchObject({
+      index: 1,
+      url: result.results[0].url,
+      fetched: true,
+    });
     expect(visits).not.toContain('https://other.example/doc');
   });
 
@@ -956,5 +964,237 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
       new Date(now).toISOString(),
     );
     expect(normalizePublicationDate(new Date(now + 600_000).toISOString(), now)).toBeUndefined();
+  });
+
+  it('dispatches reserve sources when primary sources collide on one homepage (S1)', async () => {
+    const seenUrls: string[] = [];
+    const response = await runSearchCore(
+      {
+        query: 'TypeScript 中文手册 泛型',
+        sourcePolicy: 'keyless_only',
+        limit: 5,
+        noThrottle: true,
+      },
+      new AbortController().signal,
+      {
+        homeDir: tempHome,
+        env: {},
+        lookupImpl: publicLookup,
+        fetchImpl: fetchMock(async (url) => {
+          seenUrls.push(url);
+          if (url.includes('bing.com') && url.includes('format=rss')) {
+            return makeResponse(
+              bingRss([
+                {
+                  title: 'TypeScript 中文手册',
+                  url: 'https://ts.example.org/docs/',
+                  snippet: 'Handbook homepage.',
+                },
+              ]),
+              200,
+              { 'content-type': 'application/rss+xml' },
+            );
+          }
+          if (url.includes('duckduckgo.com')) {
+            return makeResponse(
+              ddgHtml([
+                {
+                  title: 'TypeScript 中文手册',
+                  url: 'https://ts.example.org/docs/',
+                  snippet: 'Handbook homepage.',
+                },
+              ]),
+            );
+          }
+          if (url.includes('search.yahoo.co.jp')) {
+            return makeResponse(
+              `<div class="Algo"><a class="sw-Card__titleInner" href="https://ts.example.org/docs/generics">TypeScript 中文手册 泛型</a><p class="sw-Card__summary">泛型专章文档</p></div>`,
+            );
+          }
+          if (url.includes('search.seznam.cz')) {
+            return makeResponse(
+              `<div id="searchpage-root"><article><h3><a href="https://ts.example.org/docs/generics-advanced">TypeScript 泛型进阶</a></h3><p>高级泛型约束</p></article></div>`,
+            );
+          }
+          return makeResponse('', 200);
+        }),
+      },
+    );
+    expect(response.ok).toBe(true);
+    expect(seenUrls.some((url) => url.includes('search.yahoo.co.jp'))).toBe(true);
+    expect(seenUrls.some((url) => url.includes('search.seznam.cz'))).toBe(true);
+    expect(response.results[0]).toMatchObject({
+      url: 'https://ts.example.org/docs/generics',
+      title: 'TypeScript 中文手册 泛型',
+    });
+  });
+
+  it('never merges distinct versions, post IDs, or homepage/chapter documents (S2)', () => {
+    const { candidates } = deduplicateAndMergeHits([
+      {
+        provider: 'bing',
+        rankInSource: 1,
+        title: 'Official Astra Model Release Notes 6.3',
+        url: 'https://docs.example.com/models/astra-6-3',
+        snippet: 'Details exclusively about release 6.3.',
+      },
+      {
+        provider: 'duckduckgo',
+        rankInSource: 1,
+        title: 'Official Astra Model Release Notes 6.4',
+        url: 'https://docs.example.com/models/astra-6-4',
+        snippet: 'Details exclusively about release 6.4.',
+      },
+      {
+        provider: 'bing',
+        rankInSource: 2,
+        title: 'TypeScript Handbook Reference Guide Overview',
+        url: 'https://ts.example.com/docs',
+        snippet: 'Homepage index.',
+      },
+      {
+        provider: 'seznam',
+        rankInSource: 2,
+        title: 'TypeScript Handbook Reference Guide Overview',
+        url: 'https://ts.example.com/docs/generics',
+        snippet: 'Generics chapter body.',
+      },
+    ]);
+    expect(candidates).toHaveLength(4);
+    expect(candidates.find((c) => c.url.endsWith('6-3'))?.snippet).toBe(
+      'Details exclusively about release 6.3.',
+    );
+    expect(candidates.find((c) => c.url.endsWith('6-4'))?.snippet).toBe(
+      'Details exclusively about release 6.4.',
+    );
+    const ranked = fuseAndRankCandidates(candidates, {
+      query: 'GPT-6.3-Astra release notes',
+      limit: 5,
+      domainDiversityCap: 2,
+      nowMs: Date.parse('2026-12-27T00:00:00.000Z'),
+      providerWeight: () => 1.0,
+      providerHealthFactor: () => 1.0,
+    });
+    expect(ranked[0]?.url).toBe('https://docs.example.com/models/astra-6-3');
+    expect(tokenizeSearchQuery('GPT-6.3-Astra')).toEqual(tokenizeSearchQuery('gpt6.3 Astra'));
+  });
+  it('keeps document identities, meaningful anchors and functional parameters separate', () => {
+    const paths = [
+      '/chapter/types',
+      '/chapter/classes',
+      '/chapter/classes#members',
+      '/chapter/classes#extends',
+      '/topic?ref=alpha',
+      '/topic?ref=beta',
+      '/topic?lang=de',
+      '/topic?lang=en',
+      '/topic?id=1',
+      '/topic?id=2',
+      '/topic?source=abc',
+      '/topic?source=xyz',
+    ];
+    const documents = paths.map((route, index): RawSourceHit => ({
+      provider: 'bing',
+      rankInSource: index + 1,
+      title: 'Language Handbook Reference Guide',
+      snippet: 'This guide explains the whole reference in detail.',
+      url: 'https://docs.example.org' + route,
+    }));
+    const result = deduplicateAndMergeHits(documents);
+    expect(result.candidates.map((item) => item.url)).toEqual(documents.map((item) => item.url));
+    expect(deduplicateAndMergeHits([...documents].reverse())).toEqual(result);
+  });
+
+  it('selects a single original hit for every displayed title, snippet, URL and date', () => {
+    const duplicates: RawSourceHit[] = [
+      {
+        provider: 'bing',
+        rankInSource: 1,
+        title: 'Guide',
+        snippet: 'Long detailed explanation from a single upstream',
+        url: 'https://docs.example.org/read',
+        publishedAt: '2026-04-10T12:00:00Z',
+      },
+      {
+        provider: 'seznam',
+        rankInSource: 1,
+        title: 'An alternative and much longer title',
+        snippet: 'Brief',
+        url: 'https://docs.example.org/read?utm_source=search',
+        publishedAt: '2025-04-10T12:00:00Z',
+      },
+    ];
+    const { candidates } = deduplicateAndMergeHits(duplicates);
+    expect(candidates).toHaveLength(1);
+    const item = candidates[0];
+    expect(duplicates.find((hit) => hit.provider === item.primaryProvider)).toMatchObject({
+      title: item.title,
+      snippet: item.snippet,
+      publishedAt: item.publishedAt,
+    });
+    expect(item.sources).toHaveLength(2);
+  });
+
+  it.each(['GPT-6.3-Astra', 'gpt6.3 Astra', 'GPT-6.3 Astra', 'v6.3'])(
+    'does not report unrelated documents as evidence for %s',
+    async (query) => {
+      const hits = [
+        {
+          title: 'Home gardening guide',
+          url: 'https://green.example.org/garden',
+          snippet: 'Growing tomatoes',
+        },
+      ];
+      const response = await runSearchCore(
+        { query, providers: ['bing', 'duckduckgo'], noThrottle: true },
+        new AbortController().signal,
+        {
+          homeDir: tempHome,
+          env: {},
+          lookupImpl: publicLookup,
+          fetchImpl: fetchMock(async (url) =>
+            makeResponse(url.includes('bing.com') ? bingRss(hits) : ddgHtml(hits)),
+          ),
+        },
+      );
+      expect(response).toMatchObject({ ok: false, code: 'NO_RESULTS', results: [] });
+      expect(response.gaps?.length).toBeGreaterThan(0);
+    },
+  );
+
+  it('ranks the requested version ahead of a more popular conflicting version', () => {
+    const wrong = {
+      title: 'Astra Language Model 6.4',
+      url: 'https://release.example/6-4',
+      snippet: 'Astra release 6.4',
+      rankInSource: 1,
+    };
+    const versions: RawSourceHit[] = [
+      { provider: 'bing', ...wrong },
+      { provider: 'seznam', ...wrong },
+      { provider: 'yahoo_jp', ...wrong },
+      {
+        provider: 'duckduckgo',
+        title: 'Astra Language Model 6.3',
+        url: 'https://release.example/6-3',
+        snippet: 'Astra release 6.3',
+        rankInSource: 4,
+      },
+    ];
+    for (const query of ['gpt6.3 Astra', 'GPT-6.3-Astra', 'v6.3']) {
+      const results = fuseAndRankCandidates(deduplicateAndMergeHits(versions).candidates, {
+        query,
+        limit: 4,
+        domainDiversityCap: 2,
+        nowMs: 0,
+        providerWeight: () => 1,
+        providerHealthFactor: () => 1,
+      });
+      expect(results[0]).toMatchObject({
+        title: versions[3].title,
+        url: versions[3].url,
+        snippet: versions[3].snippet,
+      });
+    }
   });
 });

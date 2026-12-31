@@ -29,6 +29,7 @@ import type {
 } from './browser-task-types';
 import { appendEventLog } from './event-log';
 import { BrowserTaskRuntime } from './browser-task-helpers';
+import { workflowExecutionContext } from './workflow-store';
 
 const DEFAULT_MAX_PAGES = 8;
 
@@ -49,7 +50,14 @@ export class BrowserTaskDomain extends BrowserTaskRuntime {
     ) {
       return undefined;
     }
-    return { tabId: page.tabId, documentId: page.documentId, url: page.url };
+    return {
+      tabId: page.tabId,
+      documentId: page.documentId,
+      url: page.url,
+      ...(page.pendingDocumentId
+        ? { pendingDocumentId: page.pendingDocumentId, pendingUrl: page.pendingUrl }
+        : {}),
+    };
   }
 
   async updateRecipeRecording(
@@ -110,10 +118,22 @@ export class BrowserTaskDomain extends BrowserTaskRuntime {
       const denyDomains = normalizeTaskDomains(args.denyDomains, '--deny-domain');
       const now = Date.now();
       const id = crypto.randomUUID();
+      const profileScope = this.getProfileScope?.();
+      const workflowLink = workflowExecutionContext.getStore();
       const task: BrowserTask = {
         id,
+        ...(profileScope ? { profileScope } : {}),
         ...(sessionId
           ? { ownerSessionId: sessionId === 'browserpaw-cli:' ? sessionId + id : sessionId }
+          : {}),
+        ...(workflowLink
+          ? {
+              workflowId: workflowLink.workflowId,
+              ...(workflowLink.workflowRunId ? { workflowRunId: workflowLink.workflowRunId } : {}),
+              ...(workflowLink.workflowStepId
+                ? { workflowStepId: workflowLink.workflowStepId }
+                : {}),
+            }
           : {}),
         name,
         ...(optionalString(args.goal) ? { goal: optionalString(args.goal) } : {}),

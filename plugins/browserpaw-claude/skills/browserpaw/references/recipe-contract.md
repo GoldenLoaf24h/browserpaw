@@ -2,9 +2,17 @@
 
 Learned site skills and saved CLI recipes are stored under `~/.browserpaw` (`~/.browserpaw/skills` and `~/.browserpaw/recipes`) and indexed in `~/.browserpaw/learned-index.json`.
 
+## One site, distinct responsibilities
+
+A **capability** is a single operation. The marketplace groups operations by site, not by author. A **site reader** (`kind: skill`) is a structured site-specific extractor; a **workflow** (`kind: recipe`) is a sequence of CLI steps. A marketplace site can have both, including official, learned, custom and third-party entries. The portable Agent Skill is the instruction manual, not an executable site reader. Installing or importing a plugin is not learning.
+
+Use distinct IDs for new operations. For older stores with a shared ID, disambiguate with `--kind skill` or `--kind recipe` on `recipe show`, `recipe run`, `recipe validate`, `recipe rm` or `plugin uninstall`. Do not resolve a conflict by overwriting an installed reader.
+
 ## Discover and Run
 
 For a site read, `browserpaw route URL` previews a match offline. `browserpaw route URL --run` binds declared path/query inputs and calls the existing `recipe run` handler, so the receipt names that command. Quote URLs containing `&`. Supply missing inputs as `KEY=VALUE`; URL-bound values cannot be overridden. Use `--id ID` to disambiguate readers (e.g. X post vs. thread). Verified skills open their own page. Do not rely on them for unsaved UI state.
+
+For an npm package link, preserve the URL-bound package and ask only for the comparison target. For example, `browserpaw route https://www.npmjs.com/package/react right=vue --run`. A missing second input does not mean the package was absent from the registry.
 
 `open`, `nav`, and full `observe` may suggest `matchedRecipes` without executing them. Native actions never require a plugin. If no reader fits, use `open URL --observe`, `text`, or the current tab. Local workflows requiring review remain available through `recipe show` and explicit `recipe run`.
 
@@ -32,6 +40,8 @@ Save a reviewed JSON file with `browserpaw recipe save FILE` (or `-` via stdin).
 {
   "id": "site-search",
   "name": "Example Site Search",
+  "origin": "learned",
+  "curation": { "by": "agent", "summary": "Verify the result region and read only its contents." },
   "description": "Search Example Docs and extract the main result list",
   "domains": ["example.com"],
   "keywords": ["example", "search", "docs"],
@@ -46,6 +56,7 @@ Save a reviewed JSON file with `browserpaw recipe save FILE` (or `-` via stdin).
 }
 ```
 
+- A learned workflow must check an outcome after its last navigation: a positive `find`, a confirmed target/text/URL `wait`, nonempty targeted `text`, or a first-page `observe --hint` with an unblocked, unambiguous, complete match. Merely opening and dumping a page is not verification. A dry run only checks structure.
 - Placeholders inside `http(s)://` URLs are URL-encoded automatically; non-URL arguments keep their literal text.
 - Standalone recipes containing `open` automatically start and clean up a temporary task when called without `--task` or `--tab`. Pass `--task ID` or `--tab ID` to run inside an existing page context. A failure stops at the first failed step and returns its index, command, unexpanded template, completed count, and bounded URL/title/control summary when available.
 - Verified read-only skill definitions (`startUrl`, `inputSchema`, `outputSchema`, `verification`, `tests`) can also be proposed via `browserpaw recipe save FILE` and activated with `browserpaw recipe validate ID`.
@@ -64,9 +75,12 @@ Save a reviewed JSON file with `browserpaw recipe save FILE` (or `-` via stdin).
 ### Optional Local Learning
 
 - **Options:** CLI steps and human clicks are separate and off by default. Changes apply immediately. Exclusions cover the domain and its subdomains; adding an exclusion prunes matching activity and suggestions. Existing exact-host opt-ins remain scoped until explicitly switched. Set the schedule (nightly at 02:00 local, a custom daily time, or off) and retention (1 day, 7 days, 30 days, 365 days, or no limit) here.
-- **CLI commands the agent can run directly:** `browserpaw context learn start --domain HOST` (opts into CLI learning only), `browserpaw context learn stop` (stops that source without deleting retained data), `browserpaw context learn status` (counts), `browserpaw context learn run` (analyze now without driving a tab), `browserpaw context learn suggest` (analysis results), and `browserpaw context learn clear --yes` (delete retained activity and suggestions, not saved recipes or site memory). Direct `browserpaw context learn promote` without Agent curation is disabled (`agent_curation_required`): inspect suggestions, optimize and generalize the workflow as an Agent, save via `browserpaw recipe save` with `origin: "learned"` and `curation: { "by": "agent", "summary": "..." }` (plus optional `suggestionIds` and `analyzedAt`), then validate with `browserpaw recipe validate ID`.
+- **With user consent**, `browserpaw context learn start --domain HOST` opts into CLI learning. `context learn stop` stops collection without deleting data. `context learn status` shows coverage. `context learn clear --yes` deletes local activity and suggestions, not installed capabilities. Never opt a user in just to make a suggestion appear.
+- **Triage:** `browserpaw context learn run` analyzes retained evidence locally, without opening a tab. Use `browserpaw context learn suggest --brief --domain HOST --limit 3`, then `browserpaw context learn suggest --id SUGGESTION_ID --json` for a single brief. It is not executable. Compare `sameSite` and linked `reviews` first. Prefer an existing match over a duplicate.
+- **Interpret:** three distinct tasks can share a prefix without sharing intent. Check the coverage, interrupted traces, alternate continuations and per-action verification. An observed end is not a task finish. A finish, navigation or successful dispatch does not prove the desired effect. Ask about the actual goal for navigation-only traces; do not automate them. Treat numbered slots as missing inputs, not stored values. Re-observe and use fresh semantic locators. Confirm intended side effects with the user.
+- **Curate:** for a missing reusable extraction choose a site reader; for a reusable CLI sequence choose a recipe. Document the scope, parameterization and independent success check. Direct `context learn promote` is disabled. A learned recipe saved through `recipe save` must include `origin: "learned"` and `curation: { "by": "agent", "summary": "What changed and how to check it", "suggestionIds": ["SUGGESTION_ID"] }`. The IDs and ISO `analyzedAt` are optional. An Agent-authored site reader can carry the same review record. Save only a candidate; a review is not verification.
 - Scheduled work needs Chrome running with the host connected; the next connection catches up the latest missed run. **Run now** in Options and `browserpaw context learn run` analyze immediately. Only Agent-curated and independently verified capabilities can be activated; mutating recipes cannot be automatically validated or activated. A safety cap still applies to retention.
-- Eligible CLI learning uses successful direct commands on task-owned pages, starting with `open`. It does not use old logs, batch or Recipe replay steps, numeric refs, or coordinates. URL, locator, search, and input values must be supplied again when using a suggested recipe. User clicks contribute to frequency statistics, not replayable actions.
+- Only eligible direct steps on owned pages, starting at `open`, contribute. The brief can distinguish main-frame flags, focused observation, locator families (including the fact a ref was used), wait conditions, scroll directions and confirmed same-origin navigation. It never contains the actual ref, coordinates, page contents, hints, selectors, URL paths/queries, wait strings, input values or task IDs. Manual clicks are counts, not replay steps. No old logs, batch steps or recipe replays are mined.
 - Run `browserpaw recipe lint FILE` or `browserpaw recipe lint ID` to check a saved CLI recipe offline. Use `./NAME` if a filename also matches a recipe ID. Use `browserpaw recipe validate ID key=value --dry-run` to check typed inputs and command expansion offline. Run validation again without `--dry-run` for a read-only candidate. For candidates with interactive steps, review the actions and use `recipe run` explicitly. An interactive candidate stays outside automatic routing after a successful replay.
 - Export a saved CLI recipe with `browserpaw recipe export ID --out FILE`. Use `--force` to replace an existing file. Import a reviewed local file with `browserpaw recipe install FILE`, then validate a read-only candidate before activation. Use `browserpaw recipe rollback ID` to restore the previous active CLI revision.
 

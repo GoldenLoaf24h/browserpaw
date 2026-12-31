@@ -4,6 +4,8 @@ export interface DomQueryCache {
   subtreeHiddenByFlags: Map<number, WeakMap<Element, boolean>>;
   locatorSubtreeHidden: WeakMap<Element, boolean>;
   labelsByRoot: WeakMap<ParentNode, Map<string, Element[]>>;
+  accessibleNames?: WeakMap<Element, string>;
+  groupNames?: WeakMap<Element, string>;
   visibleText: WeakMap<Element, string>;
 }
 
@@ -14,6 +16,8 @@ export function createDomQueryCache(): DomQueryCache {
     subtreeHiddenByFlags: new Map<number, WeakMap<Element, boolean>>(),
     locatorSubtreeHidden: new WeakMap<Element, boolean>(),
     labelsByRoot: new WeakMap<ParentNode, Map<string, Element[]>>(),
+    accessibleNames: new WeakMap<Element, string>(),
+    groupNames: new WeakMap<Element, string>(),
     visibleText: new WeakMap<Element, string>(),
   };
 }

@@ -4,6 +4,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { TaskLedger, TaskLedgerLoad } from './browser-task-types';
 import { acquireLock, assertNoLinks, ensureDirectory } from './cli-files';
+import { emitOverviewInvalidation } from './overview-events';
+import { publicReaderUrl } from './xiaohongshu/urls';
 
 export const LEDGER_VERSION = 1 as const;
 export const MAX_LEDGER_BYTES = 4 * 1024 * 1024;
@@ -222,12 +224,16 @@ export async function readTaskLedger(
   return { ledger, changed };
 }
 
+function ledgerValue(_key: string, value: unknown): unknown {
+  return typeof value === 'string' ? publicReaderUrl(value) : value;
+}
+
 export async function writeTaskLedger(ledgerFile: string, ledger: TaskLedger): Promise<void> {
   assertNoLinks(ledgerFile);
   pruneTerminalTasks(ledger);
   await fs.promises.mkdir(path.dirname(ledgerFile), { recursive: true, mode: 0o700 });
   const tempFile = `${ledgerFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  const body = `${JSON.stringify(ledger, null, 2)}\n`;
+  const body = `${JSON.stringify(ledger, ledgerValue, 2)}\n`;
   if (Buffer.byteLength(body, 'utf8') > MAX_LEDGER_BYTES) {
     // Refuse to persist a ledger that the next startup would quarantine.
     throw new Error(`Task ledger exceeds the ${MAX_LEDGER_BYTES}-byte limit: ${ledgerFile}`);
@@ -235,6 +241,7 @@ export async function writeTaskLedger(ledgerFile: string, ledger: TaskLedger): P
   try {
     await fs.promises.writeFile(tempFile, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     await renameWithRetry(tempFile, ledgerFile);
+    emitOverviewInvalidation({ reason: 'ledger' });
   } catch (error) {
     await fs.promises.rm(tempFile, { force: true }).catch(() => {});
     throw error;
@@ -250,6 +257,10 @@ export class BrowserTaskLedger {
 
   constructor(storageDir?: string) {
     this.ledgerFile = taskLedgerFile(storageDir);
+  }
+
+  get storageDir(): string {
+    return path.dirname(this.ledgerFile);
   }
 
   get current(): TaskLedger {

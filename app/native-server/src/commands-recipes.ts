@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { parseCommand, type CallToolResult, type ParsedCommand } from 'chrome-mcp-shared';
 import { tryParseCallResult } from './browser-tasks';
 import type { CommandContext, Fields } from './command-context';
-import { commandFailed } from './command-result';
+import { commandFailed, hasStrongHint, hasFindMatches } from './command-result';
 import { argumentCount, CommandError } from './command-utils';
 import { recipeSteps, type BatchDispatch } from './commands-batch';
 import { executeSavedRecipe } from './commands-recipe-runner';
@@ -21,6 +21,7 @@ import {
   parseRecipeKeyValues,
   patchSavedRecipe,
   removeSavedRecipe,
+  resolveWorkflowKind,
   saveRecipeCandidate,
   savedRecipeFilePath,
   savedRecipeInputs,
@@ -32,20 +33,36 @@ import {
   type SavedRecipe,
 } from './learned-recipes';
 
-function emptyFindStepIndexes(result: CallToolResult): number[] {
-  const data = tryParseCallResult(result);
-  const steps = Array.isArray(data?.steps) ? (data.steps as Fields[]) : [];
-  return steps.flatMap((step, index) => {
-    if (step.command !== 'find' || !step.result || typeof step.result !== 'object') return [];
-    const stepData = tryParseCallResult(step.result as CallToolResult) ?? {};
-    const total =
-      typeof stepData.totalMatches === 'number'
-        ? stepData.totalMatches
-        : Array.isArray(stepData.matches)
-          ? stepData.matches.length
-          : undefined;
-    return total === 0 ? [index] : [];
-  });
+function isPostcondition(command: ParsedCommand): boolean {
+  const { name, options, operands } = command;
+  return (
+    (name === 'find' && Boolean(operands[0]?.trim())) ||
+    (name === 'wait' && options.response === undefined) ||
+    (name === 'text' && Boolean(operands[0])) ||
+    (name === 'observe' && Boolean(options.hint) && !Number(options.cursor))
+  );
+}
+
+function hasVerifiedPostcondition(command: ParsedCommand, receipt?: CallToolResult): boolean {
+  const data = receipt && tryParseCallResult(receipt);
+  if (!data || data.partial === true || data.status === 'partial') return false;
+  if (command.name === 'observe') return hasStrongHint(data, command.options.scope !== undefined);
+  if (command.name === 'find') return hasFindMatches(data);
+  if (command.name === 'text') {
+    const extracted = data.extractedData as Fields | undefined;
+    return (
+      data.success === true && typeof extracted?.text === 'string' && Boolean(extracted.text.trim())
+    );
+  }
+  if (command.operands.length) {
+    return (
+      data.success === true &&
+      Array.isArray(data.assertions) &&
+      data.assertions.length === 1 &&
+      data.assertions[0]?.passed === true
+    );
+  }
+  return data.conditionMet === true && data.matched === !command.options.gone;
 }
 
 export async function dispatchRecipe(
@@ -70,7 +87,11 @@ export async function dispatchRecipe(
       }
       let inspected;
       try {
-        inspected = inspectLearnedWorkflow(first, homeDir, undefined, true);
+        const kind =
+          options.kind === undefined
+            ? undefined
+            : resolveWorkflowKind(first, homeDir, options.kind);
+        inspected = inspectLearnedWorkflow(first, homeDir, undefined, true, kind);
       } catch (error) {
         throw new CommandError(error instanceof Error ? error.message : String(error));
       }
@@ -92,6 +113,7 @@ export async function dispatchRecipe(
           );
         }
         const skillResult = await prepareSkillRun(run, first, homeDir, signal);
+        if (commandFailed(skillResult)) return skillResult;
         const skillMeta = tryParseCallResult(skillResult);
         const effectiveStatus = skillMeta?.status ?? inspected.summary.status;
         if (effectiveStatus === 'candidate' || effectiveStatus === 'bundled') {
@@ -107,7 +129,6 @@ export async function dispatchRecipe(
             isError: true,
           };
         }
-        if (commandFailed(skillResult)) return skillResult;
         let coercedInputs: Record<string, unknown>;
         try {
           const inputSchema = (skillMeta?.definition as Fields | undefined)?.inputSchema;
@@ -121,6 +142,12 @@ export async function dispatchRecipe(
         return run('chrome_skill', { action: 'run', id: first, inputs: coercedInputs });
       }
       const definition = inspected.definition as SavedRecipe;
+      if (definition.origin === 'learned' && !isAgentCuratedRecipe(definition)) {
+        throw new CommandError(
+          'Uncurated evidence cannot be replayed as a recipe.',
+          'agent_curation_required',
+        );
+      }
       return executeSavedRecipe(dispatch, first, definition, rawInputs, options, signal);
     }
     case 'recipe save': {
@@ -128,6 +155,16 @@ export async function dispatchRecipe(
       if (!input || typeof input !== 'object' || Array.isArray(input))
         throw new CommandError('Expected a recipe object with id and steps.');
       if (isVerifiedSkillPayload(input)) {
+        const proposedId = (input as Fields).id;
+        if (
+          typeof proposedId === 'string' &&
+          resolveWorkflowKind(proposedId, browserPawHome()) === 'recipe'
+        ) {
+          throw new CommandError(
+            'This ID belongs to a saved workflow. Choose a distinct site reader ID.',
+            'recipe_id_conflict',
+          );
+        }
         const proposed = await run('chrome_skill', { action: 'propose', definition: input });
         if (commandFailed(proposed)) return proposed;
         const data = tryParseCallResult(proposed) ?? {};
@@ -184,8 +221,10 @@ export async function dispatchRecipe(
       const homeDir = browserPawHome();
       let inspected;
       try {
-        inspected = showLearnedWorkflow(first, homeDir);
+        const kind = resolveWorkflowKind(first, homeDir, options.kind);
+        inspected = showLearnedWorkflow(first, homeDir, undefined, kind);
       } catch (error) {
+        if (error instanceof CommandError) throw error;
         throw new CommandError(error instanceof Error ? error.message : String(error));
       }
       if (!inspected) {
@@ -261,8 +300,8 @@ export async function dispatchRecipe(
           isError: true,
         };
       }
-      const readOnly = steps.every((step) => {
-        const parsed = parseCommand(step);
+      const commands = steps.map((step) => parseCommand(step));
+      const readOnly = commands.every((parsed) => {
         return (
           (['open', 'observe', 'text', 'find', 'wait', 'screenshot'].includes(parsed.name) ||
             (parsed.name === 'nav' && /^https?:\/\//i.test(parsed.operands[0] ?? ''))) &&
@@ -284,6 +323,27 @@ export async function dispatchRecipe(
           isError: true,
         };
       }
+      const learned = definition.origin === 'learned';
+      const checkedOutcome = commands.reduce(
+        (checked, step) =>
+          step.name === 'open' || step.name === 'nav' ? false : checked || isPostcondition(step),
+        false,
+      );
+      if (learned && !checkedOutcome) {
+        return {
+          content: [],
+          isError: true,
+          structuredContent: {
+            success: false,
+            status: 'candidate',
+            code: 'recipe_postcondition_required',
+            requestDispatched: false,
+            error:
+              'Add a find, wait for a target, text or URL, targeted text extraction, or observe --hint after the last navigation. A successful page load alone does not verify a learned workflow.',
+            retry: false,
+          },
+        };
+      }
       const result = await executeSavedRecipe(
         dispatch,
         first,
@@ -293,16 +353,20 @@ export async function dispatchRecipe(
         signal,
       );
       if (commandFailed(result)) return result;
-      const emptyMatches = emptyFindStepIndexes(result);
-      if (emptyMatches.length) {
-        const failedStepIndex = emptyMatches[0];
+      const receipts = tryParseCallResult(result)?.steps;
+      const failedStepIndex = commands.findIndex((step, index) => {
+        if (!isPostcondition(step) || (!learned && step.name !== 'find')) return false;
+        const receipt = Array.isArray(receipts) ? receipts[index] : undefined;
+        return receipt?.command !== step.name || !hasVerifiedPostcondition(step, receipt?.result);
+      });
+      if (failedStepIndex >= 0) {
         return {
           content: [],
           structuredContent: {
             success: false,
             status: 'candidate',
             code: 'recipe_verification_empty',
-            error: `Recipe ${first} was not activated: verification step ${failedStepIndex} (find) returned zero matches for ${JSON.stringify(templateSteps?.[failedStepIndex] ?? [])}.`,
+            error: `Recipe ${first} was not activated: step ${failedStepIndex} (${commands[failedStepIndex].name}) returned no conclusive verification. Check the target, scope and expected result.`,
             failedStepIndex,
             retry: false,
           },
@@ -348,24 +412,23 @@ export async function dispatchRecipe(
       } catch (error) {
         throw new CommandError(error instanceof Error ? error.message : String(error));
       }
-      const canonical = showLearnedWorkflow(first, homeDir);
+      const kind = resolveWorkflowKind(first, homeDir, options.kind);
       let removedKind: 'recipe' | 'skill' | undefined;
-      const hadSavedRecipe = existsSync(filePath);
-      const candidatePath = candidateRecipeFilePath(first, homeDir);
-      const hadCandidate = existsSync(candidatePath);
-      if (canonical?.summary.kind === 'skill') {
-        const disabled = await run('chrome_skill', { action: 'disable', id: first });
-        if (commandFailed(disabled)) return disabled;
-        removedKind = 'skill';
-      } else if (hadSavedRecipe || hadCandidate) {
+      if (
+        kind === 'recipe' &&
+        (existsSync(filePath) || existsSync(candidateRecipeFilePath(first, homeDir)))
+      ) {
         removeSavedRecipe(first, homeDir);
         removedKind = 'recipe';
-      } else if (existsSync(join(skillsDirectory(homeDir), `${first}.json`))) {
+      } else if (
+        kind !== 'recipe' &&
+        (existsSync(join(skillsDirectory(homeDir), `${first}.json`)) ||
+          showLearnedWorkflow(first, homeDir, undefined, 'skill'))
+      ) {
         const disabled = await run('chrome_skill', { action: 'disable', id: first });
         if (commandFailed(disabled)) return disabled;
         removedKind = 'skill';
       }
-      if (hadCandidate && removedKind === 'skill') removeSavedRecipe(first, homeDir, true);
       if (removedKind === undefined) {
         throw new CommandError(`Recipe or skill ${first} was not found.`);
       }

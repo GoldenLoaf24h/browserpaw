@@ -27,6 +27,8 @@ export async function prepareSkillRun(
     signal.aborted ||
     failed?.status === 'cancelled' ||
     failed?.status === 'unknown' ||
+    failed?.code === 'profile_not_configured' ||
+    failed?.code === 'profile_unavailable' ||
     failed?.outcome === 'unknown' ||
     failed?.code === 'extension_disconnected';
   return !mustStop && metadata?.status === 'active' && metadata.executionSupported !== false

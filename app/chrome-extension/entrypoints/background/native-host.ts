@@ -1,6 +1,7 @@
 import {
   EXTENSION_NATIVE_CAPABILITIES,
   LEGACY_HOST_NATIVE_CAPABILITIES,
+  NATIVE_CAPABILITIES,
   NATIVE_PROTOCOL_RANGE,
   formatErrorForAgent,
   hasCapability,
@@ -18,9 +19,21 @@ import {
   type NativeConnectionIssue,
   type NativeConnectionStatus,
 } from '@/common/message-types';
-import { readAgentControl } from '@/common/agent-policy';
+import {
+  assertAgentSiteUrl,
+  normalizeAgentSitePolicy,
+  readAgentControl,
+  type AgentSitePolicy,
+} from '@/common/agent-policy';
+import { getBrowserInstanceId, getBrowserProfileScope } from '@/utils/browser-identity';
 import { NATIVE_HOST, STORAGE_KEYS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '@/common/constants';
 import { handleCallTool } from './tools';
+import {
+  getLiveSwarmSnapshot,
+  restoreSwarmSession,
+  restrictSwarmSessions,
+  relayAgentPhase,
+} from './tools/browser/agent-cursor';
 import { acquireKeepalive } from './keepalive-manager';
 import {
   applyLearningSettings,
@@ -42,6 +55,162 @@ const LOG_PREFIX = '[NativeHost]';
 
 let nativePort: chrome.runtime.Port | null = null;
 const activeToolCalls = new Map<string, AbortController>();
+let canvasIdentity: { profileScope: string; browserInstanceId: string } | undefined;
+
+interface CanvasRestriction {
+  at: number;
+  policy: AgentSitePolicy;
+}
+
+const canvasRestrictionsKey = 'pendingCanvasRestrictions';
+let restrictionWrite = Promise.resolve();
+let policyRevision = 0;
+
+async function pendingRestrictions(): Promise<CanvasRestriction[]> {
+  await restrictionWrite;
+  const stored = (await chrome.storage.local.get(canvasRestrictionsKey))[canvasRestrictionsKey];
+  if (!Array.isArray(stored)) return [];
+  return stored.filter((item) => item?.at > Date.now() - 86_400_000);
+}
+
+function recordCanvasRestriction(
+  changes: Record<string, chrome.storage.StorageChange>,
+  area: string,
+) {
+  if (area !== 'local' || !changes.agentSitePolicy) return;
+  policyRevision++;
+  const at = Date.now();
+  const denyAll: AgentSitePolicy = { mode: 'allowlist', hosts: [] };
+  let policy: AgentSitePolicy | undefined;
+  try {
+    policy = normalizeAgentSitePolicy(changes.agentSitePolicy.newValue);
+  } catch {
+    policy = denyAll;
+  }
+  if (!policy || (policy.mode === 'blocklist' && !policy.hosts.length)) return;
+  restrictSwarmSessions((url) => {
+    assertAgentSiteUrl(policy, url);
+    return true;
+  });
+  const restriction = { at, policy };
+  restrictionWrite = pendingRestrictions().then(async (queue) => {
+    if (queue.length >= 16)
+      queue.splice(0, queue.length - 14, { at: queue[queue.length - 15].at, policy: denyAll });
+    await chrome.storage.local.set({ [canvasRestrictionsKey]: [...queue, restriction] });
+  });
+  void restrictionWrite.catch(() => {});
+  const revision = policyRevision;
+  void restrictionWrite.then(() => syncPendingCanvasRestrictions(policy, revision)).catch(() => {});
+}
+
+async function syncPendingCanvasRestrictions(
+  policyOverride?: AgentSitePolicy,
+  expectedRevision = policyRevision,
+): Promise<void> {
+  if (
+    !nativePort ||
+    !currentServerStatus.isRunning ||
+    handshakeTimeoutTimer ||
+    !currentProtocolNegotiation?.ok ||
+    !hasNativeCapability(NATIVE_CAPABILITIES.OVERVIEW_CANVAS_V1)
+  ) {
+    return;
+  }
+  const restrictions = await pendingRestrictions();
+  if (!restrictions.length || expectedRevision !== policyRevision) return;
+  let sitePolicy = policyOverride;
+  if (sitePolicy === undefined) {
+    try {
+      sitePolicy = (await readAgentControl()).sitePolicy;
+    } catch {
+      sitePolicy = { mode: 'allowlist', hosts: [] };
+    }
+  }
+  if (
+    expectedRevision !== policyRevision ||
+    !nativePort ||
+    !currentServerStatus.isRunning ||
+    handshakeTimeoutTimer
+  ) {
+    return;
+  }
+  const response = await requestManagementOperation(
+    'overview_canvas_snapshot',
+    { sitePolicy, restrictions, liveDocuments: [] },
+    4500,
+    false,
+  );
+  if (
+    response.ok &&
+    expectedRevision === policyRevision &&
+    (response.data as { restrictionsApplied?: boolean } | undefined)?.restrictionsApplied === true
+  ) {
+    restrictionWrite = restrictionWrite.then(async () => {
+      if (expectedRevision !== policyRevision) return;
+      await chrome.storage.local.remove(canvasRestrictionsKey);
+    });
+    void restrictionWrite.catch(() => {});
+  }
+}
+
+async function acceptSwarmUrl(url: string) {
+  const control = await readAgentControl();
+  if (control.persistentPaused || control.sessionPaused) return false;
+  if (control.sitePolicy) assertAgentSiteUrl(control.sitePolicy, url);
+  return true;
+}
+
+async function canvasRequestParams(params?: Record<string, unknown>) {
+  await restoreSwarmSession(acceptSwarmUrl);
+  const { sitePolicy } = await readAgentControl();
+  const restrictions = await pendingRestrictions();
+  const documents = await Promise.all(
+    getLiveSwarmSnapshot()
+      .slice(0, 32)
+      .map(async (swarm) => {
+        try {
+          const [tab, frame] = await Promise.all([
+            chrome.tabs.get(swarm.tabId),
+            chrome.webNavigation.getFrame({ tabId: swarm.tabId, frameId: 0 }),
+          ]);
+          if (
+            tab.incognito ||
+            tab.pendingUrl ||
+            !frame?.documentId ||
+            tab.url !== frame.url ||
+            !/^https?:\/\//i.test(frame.url) ||
+            (frame.documentLifecycle && frame.documentLifecycle !== 'active')
+          )
+            return null;
+          if (sitePolicy) assertAgentSiteUrl(sitePolicy, frame.url);
+          return {
+            tabId: swarm.tabId,
+            documentId: frame.documentId,
+            agents: swarm.agents.slice(0, 4).map((agent) => ({
+              agentId: agent.agentId,
+              label: agent.label,
+              color: agent.color,
+              role: agent.role,
+              phase: agent.phase === 'idle' ? 'waiting' : agent.phase,
+              ...(agent.handoffReason ? { handoffReason: agent.handoffReason } : {}),
+              updatedAt: agent.updatedAt,
+            })),
+          };
+        } catch {
+          return null;
+        }
+      }),
+  );
+  return {
+    groupLocalHistory: true,
+    groupSiteTasks: true,
+    protectedTaskIds: params?.protectedTaskIds,
+    sitePolicy,
+    ...(restrictions.length ? { restrictions } : {}),
+    liveDocuments: documents.filter(Boolean),
+  };
+}
+
 const managementCallbacks = new Map<string, (response: any) => void>();
 export const HOST_NAME = NATIVE_HOST.NAME;
 
@@ -105,6 +274,7 @@ function buildExtensionProtocolPayload(port?: number): Record<string, unknown> {
     ...(extensionVersion ? { extensionVersion } : {}),
     ...(extensionBuildId ? { extensionBuildId } : {}),
     ...(extensionId ? { extensionId } : {}),
+    ...(canvasIdentity ? { canvasIdentity } : {}),
   };
 }
 
@@ -596,7 +766,12 @@ export async function ensureNativeConnected(
     }
 
     // Get the port to use
-    const port = await getPreferredPort(portOverride);
+    const [port, identity] = await Promise.all([
+      getPreferredPort(portOverride),
+      Promise.all([getBrowserProfileScope(), getBrowserInstanceId()])
+        .then(([profileScope, browserInstanceId]) => ({ profileScope, browserInstanceId }))
+        .catch(() => undefined),
+    ]);
     if (generation !== connectionGeneration || !autoConnectEnabled || manualDisconnect) {
       console.debug(`${LOG_PREFIX} Ensure cancelled before connect (trigger=${trigger})`);
       return false;
@@ -604,6 +779,7 @@ export async function ensureNativeConnected(
     console.debug(`${LOG_PREFIX} Attempting connection on port ${port} (trigger=${trigger})`);
 
     // Attempt connection
+    canvasIdentity = identity;
     const ok = connectNativeHost(port, generation);
     if (!ok) {
       console.warn(`${LOG_PREFIX} Connection failed (trigger=${trigger})`);
@@ -637,14 +813,27 @@ function dispatchManagementOperation(
   params?: Record<string, unknown>,
   timeoutMs = 15_000,
   onResponse: (response: ManagementResponseEnvelope) => void = () => {},
+  autoConnect = true,
 ): void {
   (async () => {
-    if (!nativePort) await ensureNativeConnected('management_operation');
+    if (!nativePort && autoConnect) await ensureNativeConnected('management_operation');
     if (!nativePort) {
       onResponse({
         ok: false,
         code: 'native_disconnected',
         error: 'BrowserPaw Native Host is disconnected.',
+      });
+      return;
+    }
+    if (
+      action === 'overview_canvas_snapshot' &&
+      currentProtocolNegotiation?.ok &&
+      !hasNativeCapability(NATIVE_CAPABILITIES.OVERVIEW_CANVAS_V1)
+    ) {
+      onResponse({
+        ok: false,
+        code: 'capability_unavailable',
+        error: 'Update the Native Host for task history.',
       });
       return;
     }
@@ -696,9 +885,10 @@ export function requestManagementOperation(
   action: ManagementAction,
   params?: Record<string, unknown>,
   timeoutMs = 15_000,
+  autoConnect = true,
 ): Promise<ManagementResponseEnvelope> {
   return new Promise<ManagementResponseEnvelope>((resolve) => {
-    dispatchManagementOperation(action, params, timeoutMs, resolve);
+    dispatchManagementOperation(action, params, timeoutMs, resolve, autoConnect);
   });
 }
 
@@ -876,6 +1066,7 @@ export function connectNativeHost(
       // Sync learning settings and fire any catch-up scheduled run / prune now
       // that the native host is verified.
       void onNativeHandshake();
+      void syncPendingCanvasRestrictions().catch(() => {});
       void import('./tools/browser/file-upload')
         .then(({ fileBackingLeaseManager }) => fileBackingLeaseManager.reconcile())
         .catch((error) =>
@@ -1022,6 +1213,7 @@ export function connectNativeHost(
           // is never mistaken for user activity.
           beginAgentActivity();
           try {
+            void restoreSwarmSession(acceptSwarmUrl).catch(() => {});
             const result = await handleCallTool(message.payload, {
               signal: controller.signal,
               taskNavigationTarget: message.payload?.taskNavigationTarget,
@@ -1137,6 +1329,49 @@ export function connectNativeHost(
           setTimeout(() => {
             if (isCurrentPort()) chrome.runtime.reload();
           }, 100);
+        } else if (message.type === NativeMessageType.AGENT_PHASE) {
+          if (handshakeConfirmed) {
+            const payload = message.payload;
+            void restoreSwarmSession(acceptSwarmUrl)
+              .then(async () => {
+                const ending =
+                  payload?.phase === 'done' &&
+                  payload.scope === 'agent' &&
+                  typeof payload.agentId === 'string';
+                const targets = ending
+                  ? getLiveSwarmSnapshot()
+                      .filter((snapshot) =>
+                        snapshot.agents.some((agent) => agent.agentId === payload.agentId),
+                      )
+                      .map((item) => item.tabId)
+                  : [payload?.tabId];
+                await Promise.all(
+                  targets.map((tabId) =>
+                    relayAgentPhase({ ...payload, tabId }, async () => {
+                      const [tab, frame] = await Promise.all([
+                        chrome.tabs.get(tabId),
+                        chrome.webNavigation.getFrame({ tabId, frameId: 0 }),
+                      ]);
+                      return (
+                        !tab.incognito &&
+                        !tab.pendingUrl &&
+                        !!frame?.documentId &&
+                        frame.url === tab.url &&
+                        (!payload.documentId || frame.documentId === payload.documentId) &&
+                        /^https?:\/\//i.test(frame.url) &&
+                        (await acceptSwarmUrl(frame.url)) &&
+                        isCurrentPort()
+                      );
+                    }),
+                  ),
+                );
+              })
+              .catch(() => {});
+          }
+        } else if (message.type === NativeMessageType.OVERVIEW_INVALIDATED) {
+          void chrome.runtime
+            .sendMessage({ type: message.type, payload: message.payload })
+            .catch(() => {});
         } else if (message.type === NativeMessageType.MEDIA_INSTALL_PROGRESS) {
           if (managementCallbacks.has(message.responseToRequestId)) {
             void chrome.runtime
@@ -1204,8 +1439,12 @@ export function connectNativeHost(
             const infoPort = normalizePort(message.payload.port);
             const infoInstanceId = normalizeInstanceId(message.payload.instanceId);
             const isRunning = message.payload.isRunning === true;
-            if (message.responseToRequestId === handshakeInfoRequestId) {
+            if (handshakeInfoRequestId && message.responseToRequestId === handshakeInfoRequestId) {
               handshakeInfoRequestId = null;
+              if (!handshakeConfirmed && message.payload.isRunning === false) {
+                scheduleHandshakeWatchdog();
+                return;
+              }
             }
             if (isRunning && infoPort && infoInstanceId) {
               const confirmedInstanceId = verifiedServerInstanceIds.get(infoPort);
@@ -1408,6 +1647,7 @@ export function connectNativeHost(
  * Initialize native host listeners and load initial state
  */
 export const initNativeHostListener = () => {
+  void restoreSwarmSession(acceptSwarmUrl);
   const initialStatus = currentServerStatus;
   // Initialize server status from storage
   loadServerStatus()
@@ -1426,6 +1666,7 @@ export const initNativeHostListener = () => {
   // Opt-in local learning: restore cached settings, reconcile the tick alarm and
   // runtime content-script registration (no global script, capture is off by default).
   initLearningCapture(requestManagementOperation);
+  chrome.storage.onChanged.addListener(recordCanvasRestriction);
 
   // Auto-connect on Chrome browser startup
   chrome.runtime.onStartup.addListener(() => {
@@ -1473,6 +1714,59 @@ export const initNativeHostListener = () => {
       }
 
       const action = message.payload?.action;
+      if (
+        typeof action === 'string' &&
+        (action.startsWith('gateway_') || action.startsWith('learning.')) &&
+        (_sender.tab?.incognito || chrome.extension?.inIncognitoContext)
+      ) {
+        sendResponse({ ok: false, code: 'forbidden' });
+        return false;
+      }
+      if (
+        action === 'overview_canvas_snapshot' ||
+        action === 'site_icon_fetch' ||
+        (typeof action === 'string' && action.startsWith('workflow_'))
+      ) {
+        if (_sender.tab?.incognito || chrome.extension?.inIncognitoContext) {
+          sendResponse({ ok: false, code: 'canvas_access_denied' });
+          return false;
+        }
+        const input = message.payload?.params;
+        const revision = policyRevision;
+        const request =
+          action === 'overview_canvas_snapshot'
+            ? canvasRequestParams(input)
+            : action === 'site_icon_fetch'
+              ? readAgentControl().then(({ sitePolicy }) => ({
+                  domain: input?.domain,
+                  sitePolicy,
+                }))
+              : readAgentControl().then(({ sitePolicy }) => ({ id: input?.id, sitePolicy }));
+        const deny = () => sendResponse({ ok: false, code: 'canvas_access_denied' });
+        void request
+          .then(async (params) => {
+            if (revision !== policyRevision) return deny();
+            const response = await requestManagementOperation(
+              action,
+              params,
+              action === 'workflow_resume' ? 305000 : 4500,
+            );
+            if (revision !== policyRevision) return deny();
+            if (
+              response.ok &&
+              'restrictions' in params &&
+              params.restrictions?.length &&
+              (response.data as { restrictionsApplied?: boolean } | undefined)
+                ?.restrictionsApplied === true
+            ) {
+              restrictionWrite = chrome.storage.local.remove(canvasRestrictionsKey);
+              void restrictionWrite.catch(() => {});
+            }
+            sendResponse(response);
+          })
+          .catch(deny);
+        return true;
+      }
       const timeout =
         action === 'marketplace_install_media' || action === 'marketplace_uninstall_media'
           ? 300_000
@@ -1482,7 +1776,13 @@ export const initNativeHostListener = () => {
               ? 30_000
               : 15_000;
       dispatchManagementOperation(action, message.payload?.params, timeout, (response) => {
-        if (response?.ok && typeof action === 'string' && action.startsWith('learning.')) {
+        if (
+          response?.ok &&
+          typeof action === 'string' &&
+          action.startsWith('learning.') &&
+          action !== 'learning.preview' &&
+          !(action === 'learning.status' && message.payload?.params?.noticeOnly === true)
+        ) {
           const updatedSettings = (response.data as { settings?: unknown } | undefined)?.settings;
           if (updatedSettings) {
             applyLearningSettings(updatedSettings);
