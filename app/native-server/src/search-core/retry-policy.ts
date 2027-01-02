@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { isSearchCoreApiProvider } from 'chrome-mcp-shared';
+import { isSearchCoreApiProvider, isSearchCoreApiProviderId } from 'chrome-mcp-shared';
 import { PROVIDER_ENV_VARS } from './config';
 import {
   envProfileIdentity,
@@ -31,6 +31,8 @@ export async function executeAdapterWithKeyRotation(options: {
   effectiveQuery: string;
   site?: string;
   limit: number;
+  page?: number;
+  offset?: number;
   time?: ProviderSearchContext['time'];
   lang?: string;
   timeoutMs: number;
@@ -45,7 +47,8 @@ export async function executeAdapterWithKeyRotation(options: {
   ignoreCooldown?: boolean;
 }): Promise<AdapterExecutionOutcome> {
   const { adapter, now, homeDir, env } = options;
-  const { provider, kind: sourceKind, envVar } = adapter.capability;
+  const { provider, kind: sourceKind, envVar, requiresKey } = adapter.capability;
+  const needsKey = isSearchCoreApiProviderId(provider) && requiresKey !== false;
   const startedAt = now();
   const elapsed = () => Math.max(0, now() - startedAt);
   const deadline = AbortSignal.timeout(Math.max(1, Math.ceil(options.timeoutMs)));
@@ -89,9 +92,9 @@ export async function executeAdapterWithKeyRotation(options: {
   let lastError: SearchCoreProviderError | undefined;
   for (let index = 0; index < MAX_KEY_ATTEMPTS; index++) {
     if (signal.aborted || elapsed() >= options.timeoutMs) return interrupted();
-    const selection = isSearchCoreApiProvider(provider)
+    const selection = needsKey
       ? selectOrderedApiKeyCandidates({
-          provider,
+          provider: provider as Parameters<typeof selectOrderedApiKeyCandidates>[0]['provider'],
           homeDir,
           env,
           vault: options.vault,
@@ -132,7 +135,9 @@ export async function executeAdapterWithKeyRotation(options: {
       }
       return failure(
         new SearchCoreProviderError(
-          `Provider ${provider} requires an API key in BrowserPaw settings or ${envVar}.`,
+          envVar
+            ? `Provider ${provider} requires an API key in BrowserPaw settings or ${envVar}.`
+            : `Provider ${provider} requires an API key in BrowserPaw settings.`,
           'MISSING_API_KEY',
           provider,
         ),
@@ -155,6 +160,8 @@ export async function executeAdapterWithKeyRotation(options: {
           effectiveQuery: options.effectiveQuery,
           site: options.site,
           limit: options.limit,
+          page: options.page,
+          offset: options.offset,
           time: options.time,
           lang: options.lang,
           timeoutMs: remaining,
@@ -173,6 +180,7 @@ export async function executeAdapterWithKeyRotation(options: {
             homeDir,
             nowMs: now(),
             envIdentity:
+              isSearchCoreApiProvider(candidate.provider) &&
               candidate.secret === env[PROVIDER_ENV_VARS[candidate.provider]]?.trim()
                 ? envProfileIdentity(candidate.provider, env, homeDir)
                 : undefined,
@@ -219,7 +227,10 @@ export async function executeAdapterWithKeyRotation(options: {
         };
         if (candidate.storage === 'os_credential_store')
           recordApiKeyFailure({ ...failed, keyId: candidate.id });
-        if (candidate.secret === env[PROVIDER_ENV_VARS[candidate.provider]]?.trim()) {
+        if (
+          isSearchCoreApiProvider(candidate.provider) &&
+          candidate.secret === env[PROVIDER_ENV_VARS[candidate.provider]]?.trim()
+        ) {
           recordApiKeyFailure({
             ...failed,
             keyId: `env:${candidate.provider}`,

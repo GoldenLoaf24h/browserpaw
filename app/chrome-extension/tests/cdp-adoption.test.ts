@@ -123,6 +123,49 @@ describe('CDP Adoption & Non-Invasive Probe Authentication', () => {
     expect(cdpSessionManager.isAttached(tabId)).toBe(false);
   });
 
+  it('allows an awaited script to finish after the default dispatch timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(chrome.debugger.sendCommand).mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve({}), 22_000)),
+      );
+      const result = cdpSessionManager.sendDebuggerCommand(205, 'Runtime.evaluate', {
+        timeout: 35_000,
+        awaitPromise: true,
+      });
+      await vi.advanceTimersByTimeAsync(22_000);
+      await expect(result).resolves.toEqual({});
+      expect(chrome.debugger.sendCommand).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('honors the caller deadline for a root frame function without replaying it', async () => {
+    const tabId = 211;
+    await cdpSessionManager.attach(tabId, 'root-frame');
+    vi.useFakeTimers();
+    try {
+      vi.mocked(chrome.debugger.sendCommand)
+        .mockClear()
+        .mockReturnValueOnce(new Promise(() => {}));
+      const result = cdpSessionManager.sendFrameCommand(
+        tabId,
+        undefined,
+        'Runtime.callFunctionOn',
+        {},
+        250,
+      );
+      const timedOut = expect(result).rejects.toThrow('no ack within 250ms');
+      await vi.advanceTimersByTimeAsync(250);
+      await timedOut;
+      expect(chrome.debugger.sendCommand).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      await cdpSessionManager.detach(tabId, 'root-frame');
+    }
+  });
+
   it('Case 5: reconnect replays read methods only and refuses mutation replay', async () => {
     const tabId = 205;
     (chrome.debugger.getTargets as any).mockResolvedValue([

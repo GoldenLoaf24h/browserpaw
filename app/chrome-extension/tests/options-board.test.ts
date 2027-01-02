@@ -250,7 +250,15 @@ describe('board rotation and cover retention', () => {
     expect(batch.map(boardKey)).toEqual(
       expect.arrayContaining(['guide:workflow', 'guide:gateway']),
     );
-    expect(rotateBoardSlots(cards, cards, { ...options, mode: 'auto' })).toEqual(cards);
+    const cycled = rotateBoardSlots(cards, cards, { ...options, mode: 'auto' });
+    expect(cycled.every((card, index) => boardKey(card) !== boardKey(cards[index]))).toBe(true);
+    expect(new Set(cycled.map(boardKey)).size).toBe(3);
+    expect(cycled.map((card) => card.slotIndex)).toEqual([0, 1, 2]);
+    const singleFree = [pin, live, history];
+    expect(rotateBoardSlots(singleFree, singleFree, { ...options, mode: 'auto' })).toEqual(
+      singleFree,
+    );
+    expect(rotateBoardSlots(singleFree, singleFree, { ...options, mode: 'auto' })[0]).toBe(pin);
   });
   it('resolves rotations against fresh snapshots and immediately restores protected work', () => {
     const keys = ['guide:gateway', 'guide:team', 'guide:workflow'];
@@ -311,10 +319,12 @@ describe('overview canvas source contracts', () => {
   const canvas = read('OverviewCanvas.vue');
   const preview = read('BoardPreview.vue');
 
-  it('rotates one slot per single-shot 25s timer and never polls', () => {
+  it('rotates one slot per single-shot 7s timer and never polls', () => {
     expect(canvas).not.toMatch(/setInterval/);
-    expect(canvas).toMatch(/window\.setTimeout\([\s\S]*?25_000\)/);
-    expect(canvas).toContain('pendingAutoRotate');
+    expect(canvas).toMatch(/window\.setTimeout\([\s\S]*?7_000\)/);
+    expect(canvas).toContain("window.setTimeout(() => rotate('auto'), 7_000)");
+    expect(canvas).toContain('watch(rotationPaused, scheduleRotation)');
+    expect(canvas).toContain('clearTransientInteraction');
     expect(canvas).toMatch(/class="bp-chip bp-swap"/);
     expect(canvas).toContain("t('boardSwapBatch')");
     expect(canvas).toContain('v-if="!selectedSlot && !loading"');

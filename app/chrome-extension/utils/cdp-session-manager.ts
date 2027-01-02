@@ -47,7 +47,7 @@ const CDP_READ_METHODS = new Set([
   'Target.getTargets',
 ]);
 
-const isReadOnlyCdpMethod = (method: string): boolean => CDP_READ_METHODS.has(method);
+export const isReadOnlyCdpMethod = (method: string): boolean => CDP_READ_METHODS.has(method);
 
 class CDPSessionManager {
   private sessions = new Map<number, TabSessionState>();
@@ -332,8 +332,15 @@ class CDPSessionManager {
     tabId: number,
     method: string,
     params?: object,
-    timeoutMs = 20000,
+    timeoutMs = 20_000,
   ): Promise<T> {
+    // Awaited page scripts may carry a longer, explicit execution budget.
+    if (method === 'Runtime.evaluate' && params && 'timeout' in params) {
+      const budget = params.timeout;
+      if (typeof budget === 'number' && Number.isFinite(budget)) {
+        timeoutMs = Math.max(timeoutMs, Math.min(budget + 500, 120_500));
+      }
+    }
     const activeCount = (this.activeCommands.get(tabId) || 0) + 1;
     this.activeCommands.set(tabId, activeCount);
     let timer: any;
@@ -888,7 +895,12 @@ class CDPSessionManager {
    * If not attached by us, will attempt a one-shot attach around the call.
    * Transparently auto-reconnects and retries once if transiently detached (e.g. cross-domain navigation).
    */
-  async sendCommand<T = any>(tabId: number, method: string, params?: object): Promise<T> {
+  async sendCommand<T = any>(
+    tabId: number,
+    method: string,
+    params?: object,
+    timeoutMs?: number,
+  ): Promise<T> {
     const isDetachedError = (err: any): boolean => {
       const msg = String(err?.message || err || '').toLowerCase();
       return (
@@ -1005,13 +1017,13 @@ class CDPSessionManager {
     const state = this.getState(tabId);
     if (state && state.attachedByUs) {
       try {
-        return (await this.sendDebuggerCommand(tabId, method, params)) as T;
+        return await this.sendDebuggerCommand<T>(tabId, method, params, timeoutMs);
       } catch (err: any) {
         if (isDetachedError(err)) {
           const reconnected = await tryAutoReconnect(state);
           if (reconnected && isReadOnlyCdpMethod(method)) {
             try {
-              return (await this.sendDebuggerCommand(tabId, method, params)) as T;
+              return await this.sendDebuggerCommand<T>(tabId, method, params, timeoutMs);
             } catch (retryErr: any) {
               if (isDetachedError(retryErr)) {
                 this.handleDetachOrRemoved(tabId, `sendCommand retry error (${retryErr?.message})`);
@@ -1030,14 +1042,14 @@ class CDPSessionManager {
     // Fallback: temporary session
     return await this.withSession<T>(tabId, `send:${method}`, async () => {
       try {
-        return (await this.sendDebuggerCommand(tabId, method, params)) as T;
+        return await this.sendDebuggerCommand<T>(tabId, method, params, timeoutMs);
       } catch (err: any) {
         if (isDetachedError(err)) {
           const current = this.getState(tabId);
           const reconnected = await tryAutoReconnect(current);
           if (reconnected && isReadOnlyCdpMethod(method)) {
             try {
-              return (await this.sendDebuggerCommand(tabId, method, params)) as T;
+              return await this.sendDebuggerCommand<T>(tabId, method, params, timeoutMs);
             } catch (retryErr: any) {
               this.handleDetachOrRemoved(
                 tabId,
@@ -1113,10 +1125,10 @@ class CDPSessionManager {
     sessionId: string | undefined,
     method: string,
     params?: object,
-    timeoutMs = 1000,
+    timeoutMs?: number,
   ): Promise<T> {
     if (!sessionId) {
-      return this.sendCommand<T>(tabId, method, params);
+      return this.sendCommand<T>(tabId, method, params, timeoutMs);
     }
 
     if (!this.frames.has(tabId, sessionId)) {

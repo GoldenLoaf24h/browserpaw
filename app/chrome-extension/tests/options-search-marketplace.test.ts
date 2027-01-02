@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { isSearchProviderReady } from '../entrypoints/options/composables/useOptionsCenter';
+import {
+  TOAST_DURATION_MS,
+  formatToastMessage,
+  isSearchProviderReady,
+} from '../entrypoints/options/composables/useOptionsCenter';
 import type {
   MarketplacePluginView,
   SearchKeyHealthState,
@@ -301,9 +305,30 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(searchPanelSource).not.toContain('openLocalManageUrl');
     expect(searchPanelSource).not.toContain('manageUrl');
     expect(searchPanelSource).toContain('search-loopback-note');
+    expect(searchPanelSource).toContain('panelFanProviders');
+    expect(searchPanelSource).toContain('panelFanSites');
+    expect(searchPanelSource).toContain('searchProviderErrors');
+    expect(searchPanelSource).toContain("searchCoreError && activeFamily !== 'api'");
+    expect(searchPanelSource).toContain('currentApiError');
+    expect(searchPanelSource).toContain('canToggleProvider');
+    expect(searchPanelSource).toContain('CUSTOM_SEARCH_API_TEMPLATES');
+    expect(searchPanelSource).toContain('staticQueryParams');
+    expect(searchPanelSource).toContain('headersText');
+    expect(searchPanelSource).toContain('<SiteIcon');
+    expect(searchPanelSource).toContain('plugins: [plugin]');
+    expect(searchPanelSource).not.toContain('<i-lucide-puzzle');
     expect(baseCssSource).toContain("input[type='password']");
     expect(baseCssSource).toContain("[type='password']");
     expect(searchPanelSource).toContain('@media (prefers-reduced-motion: reduce)');
+
+    const gatewaySource = fs.readFileSync(
+      path.join(optionsRoot, 'components/GatewayAccessCard.vue'),
+      'utf8',
+    );
+    expect(gatewaySource).toContain('configureGatewayTailscale');
+    expect(gatewaySource).toContain('gatewayTailscaleTitle');
+    expect(gatewaySource).toContain('tailscaleRemoteApiUrl');
+    expect(gatewaySource).toContain('tailscaleRemoteMcpUrl');
   });
 
   it('keeps AnimatedNumber concurrent with stable width and reduced-motion safety', () => {
@@ -391,6 +416,8 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
       'search_key_remove',
       'search_provider_reset',
       'search_provider_verify',
+      'search_custom_api_save',
+      'search_custom_api_delete',
       'overview_canvas_snapshot',
       'workflow_list',
       'workflow_pin',
@@ -400,6 +427,7 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
       'gateway_client_create',
       'gateway_client_update',
       'gateway_client_revoke',
+      'gateway_tailscale_configure',
       'profiles_list',
       'plugin_profile_set',
       'xhs_qr_handoff_get',
@@ -519,5 +547,37 @@ describe('FX-10 Overview search entry, progressive settings, and stable motion c
     expect(chartsSource).toMatch(/class="mini-segmented compare-metric"[\s\S]*?class="mini-thumb"/);
     expect(chartsSource).toContain('displayHovered');
     expect(chartsSource).toContain('displayHoverCell');
+  });
+
+  it('normalizes toast messages without periods and expires toasts after 3 seconds', () => {
+    expect(TOAST_DURATION_MS).toBe(3_000);
+    expect(formatToastMessage('配置已保存。')).toBe('配置已保存');
+    expect(formatToastMessage('Saved.')).toBe('Saved');
+    expect(formatToastMessage('第一句。第二句。')).toBe('第一句，第二句');
+  });
+
+  it('scopes API verification and key errors to the active provider card', () => {
+    const panelSource = fs.readFileSync(
+      path.join(optionsRoot, 'components/SearchCorePanel.vue'),
+      'utf8',
+    );
+    const composableSource = fs.readFileSync(
+      path.join(optionsRoot, 'composables/useOptionsCenter.ts'),
+      'utf8',
+    );
+    const verifyMatch = composableSource.match(
+      /async function verifySearchProvider[\s\S]*?\n {2}\}/,
+    );
+    expect(verifyMatch?.[0]).toContain('setSearchProviderError');
+    expect(verifyMatch?.[0]).not.toContain('searchCoreError');
+    expect(panelSource).toContain('v-if="searchCoreError && activeFamily !== \'api\'"');
+    expect(panelSource).toContain('const currentApiError = computed(() => {');
+    expect(panelSource).toMatch(
+      /function selectFamily[\s\S]*?selectedApiProvider\.value = null;[\s\S]*?clearSearchCoreError\(\);/,
+    );
+    expect(panelSource).toContain(
+      'toggleSearchApiKey(key.id, !key.enabled, currentApiProvider.provider)',
+    );
+    expect(panelSource).toContain('removeSearchApiKey(key.id, currentApiProvider.provider)');
   });
 });

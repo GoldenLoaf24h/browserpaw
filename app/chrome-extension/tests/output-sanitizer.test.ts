@@ -439,6 +439,19 @@ describe('Output Sanitizer Regression & False-Positive Tests', () => {
       }
       expect(result.redacted).toBe(true);
     });
+
+    it('preserves boolean flags under sensitive-looking keys while still redacting strings', () => {
+      const payload = {
+        requiresAuthorization: true,
+        authorization: 'Bearer secret-token-value',
+      };
+      const result = sanitizeValue(payload);
+      expect(result.redacted).toBe(true);
+      expect(result.value).toEqual({
+        requiresAuthorization: true,
+        authorization: '<redacted>',
+      });
+    });
     it('serializes diamond-shaped DAG references without [Circular] (D-09)', () => {
       const shared = { label: 'shared node' };
       const result = sanitizeValue({ a: shared, b: shared, list: [shared] });

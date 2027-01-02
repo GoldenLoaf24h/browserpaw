@@ -1,18 +1,17 @@
 {
   "id": "hackernews-top-stories",
   "name": "Hacker News top stories",
-  "description": "Read Hacker News top, new, or best stories from the public Firebase API with a visible .athing DOM fallback on news.ycombinator.com.",
+  "description": "Read top, new or best stories from Hacker News pages and follow More links without repeating stories.",
   "source": {
     "type": "builtin",
     "urls": [
       "https://news.ycombinator.com/news",
-      "https://hacker-news.firebaseio.com/v0/topstories.json",
-      "https://hacker-news.firebaseio.com/v0/item/8863.json"
+      "https://news.ycombinator.com/newest",
+      "https://news.ycombinator.com/best"
     ]
   },
   "domains": [
-    "news.ycombinator.com",
-    "hacker-news.firebaseio.com"
+    "news.ycombinator.com"
   ],
   "keywords": [
     "hacker news",
@@ -42,9 +41,13 @@
       "limit": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 30,
-        "default": 10,
+        "maximum": 100,
+        "default": 30,
         "description": "Maximum number of stories to return."
+      },
+      "cursor": {
+        "type": "string",
+        "pattern": "^([0-9]{1,6}|hn:(top|new|best):[0-9]{1,16}(,[0-9]{1,16}){0,999})$"
       }
     },
     "required": [],
@@ -72,7 +75,7 @@
           "stories": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 30,
+            "maxItems": 100,
             "items": {
               "type": "object",
               "properties": {
@@ -120,15 +123,7 @@
             "type": "object",
             "properties": {
               "api": {
-                "oneOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^https://hacker-news\\.firebaseio\\.com/v0/"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "type": "null"
               },
               "page": {
                 "type": "string",
@@ -140,6 +135,32 @@
               "page"
             ],
             "additionalProperties": false
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^([0-9]{1,6}|hn:(top|new|best):[0-9]{1,16}(,[0-9]{1,16}){0,999})$"
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -147,7 +168,11 @@
           "status",
           "feed",
           "stories",
-          "sources"
+          "sources",
+          "requestedCount",
+          "returnedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       },
@@ -177,15 +202,7 @@
             "type": "object",
             "properties": {
               "api": {
-                "oneOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^https://hacker-news\\.firebaseio\\.com/v0/"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "type": "null"
               },
               "page": {
                 "type": "string",
@@ -197,6 +214,32 @@
               "page"
             ],
             "additionalProperties": false
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^([0-9]{1,6}|hn:(top|new|best):[0-9]{1,16}(,[0-9]{1,16}){0,999})$"
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -204,7 +247,11 @@
           "status",
           "feed",
           "stories",
-          "sources"
+          "sources",
+          "requestedCount",
+          "returnedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       }
@@ -214,8 +261,9 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const feed = ['top', 'new', 'best'].includes(String(input.feed || 'top')) ? String(input.feed || 'top') : 'top';\nconst limit = Math.max(1, Math.min(Number(input.limit) || 10, 30));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst onHn = host === 'news.ycombinator.com';\nconst pageSource = onHn && typeof location.href === 'string' && /^https:\\/\\/news\\.ycombinator\\.com\\//.test(location.href) ? location.href : 'https://news.ycombinator.com/news';\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nconst itemUrl = id => 'https://news.ycombinator.com/item?id=' + id;\nconst absolute = value => {\n  const raw = String(value || '').trim();\n  if (!raw) return '';\n  try {\n    return new URL(raw, 'https://news.ycombinator.com/').href;\n  } catch {\n    return '';\n  }\n};\nconst apiUrl = 'https://hacker-news.firebaseio.com/v0/' + feed + 'stories.json';\nlet apiSource = apiUrl;\nlet ids = null;\ntry {\n  const response = await fetch(apiUrl, { credentials: 'omit', headers: { Accept: 'application/json' } });\n  apiSource = response.url || apiUrl;\n  if (response.ok) {\n    const data = await response.json();\n    if (Array.isArray(data)) {\n      ids = data.filter(id => Number.isSafeInteger(Number(id)) && Number(id) > 0).slice(0, limit);\n    } else {\n      apiSource = null;\n    }\n  } else {\n    apiSource = null;\n  }\n} catch {\n  apiSource = null;\n}\nif (ids) {\n  if (!ids.length) {\n    return { success: true, status: 'empty', feed, stories: [], sources: { api: apiSource, page: pageSource } };\n  }\n  const items = await Promise.all(ids.map(async id => {\n    try {\n      const response = await fetch('https://hacker-news.firebaseio.com/v0/item/' + id + '.json', { credentials: 'omit', headers: { Accept: 'application/json' } });\n      if (!response.ok) return null;\n      return await response.json();\n    } catch {\n      return null;\n    }\n  }));\n  const seen = new Set();\n  const stories = [];\n  for (const item of items) {\n    const id = Math.floor(Number(item && item.id) || 0);\n    const title = clean(item && item.title);\n    if (!(id > 0) || !title || seen.has(id)) continue;\n    const hnUrl = itemUrl(id);\n    const url = absolute(item && item.url) || hnUrl;\n    seen.add(id);\n    stories.push({\n      id,\n      title,\n      url,\n      hnUrl,\n      author: clean(item && item.by),\n      score: Math.max(0, Math.floor(Number(item && item.score) || 0)),\n      comments: Math.max(0, Math.floor(Number(item && item.descendants) || 0))\n    });\n    if (stories.length >= limit) break;\n  }\n  if (stories.length) {\n    return { success: true, status: 'ok', feed, stories, sources: { api: apiSource, page: pageSource } };\n  }\n}\nconst feedPaths = { top: '/news', new: '/newest', best: '/best' };\nconst expectedPath = feedPaths[feed] || '/news';\nconst currentPath = onHn && typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname.replace(/\\/+$/, '') || '/' : '';\nconst matchesCurrentFeed = onHn && (currentPath === expectedPath || (feed === 'top' && currentPath === '/'));\nlet fallbackDoc = null;\nlet fallbackSource = pageSource;\nif (matchesCurrentFeed && typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {\n  fallbackDoc = document;\n} else if (onHn && typeof fetch === 'function' && typeof DOMParser === 'function') {\n  const feedUrl = 'https://news.ycombinator.com' + expectedPath;\n  fallbackSource = feedUrl;\n  let feedRes;\n  try {\n    feedRes = await fetch(feedUrl, { credentials: 'omit', headers: { Accept: 'text/html' } });\n  } catch {\n    return { success: false, status: 'fetch_error', feed, message: 'Failed to fetch Hacker News feed page', source: feedUrl };\n  }\n  fallbackSource = feedRes.url || feedUrl;\n  if (feedRes.status === 429) {\n    return { success: false, status: 'rate_limited', feed, httpStatus: 429, message: 'Hacker News rate limited the feed request', source: fallbackSource };\n  }\n  if (!feedRes.ok) {\n    return { success: false, status: 'http_error', feed, httpStatus: feedRes.status, message: 'Hacker News returned HTTP ' + feedRes.status, source: fallbackSource };\n  }\n  try {\n    const html = await feedRes.text();\n    const parsed = new DOMParser().parseFromString(html, 'text/html');\n    if (parsed && typeof parsed.querySelectorAll === 'function') {\n      fallbackDoc = parsed;\n    }\n  } catch {\n    return { success: false, status: 'fetch_error', feed, message: 'Failed to parse Hacker News feed page', source: fallbackSource };\n  }\n}\nif (!fallbackDoc) {\n  return { success: false, status: 'fetch_error', feed, message: 'Hacker News feed page is unavailable for ' + feed, source: fallbackSource };\n}\nconst fallbackRows = Array.from(fallbackDoc.querySelectorAll('.athing'));\nconst fallback = [];\nconst seenFallback = new Set();\nfor (const row of fallbackRows) {\n  const id = Math.floor(Number(row && typeof row.getAttribute === 'function' ? (row.getAttribute('id') || row.getAttribute('data-id')) : 0) || 0);\n  if (!(id > 0) || seenFallback.has(id)) continue;\n  const titleLink = row.querySelector('.titleline a') || row.querySelector('a.storylink') || row.querySelector('.title a');\n  if (!titleLink) continue;\n  const title = clean(titleLink.innerText || titleLink.textContent);\n  if (!title) continue;\n  const rawHref = typeof titleLink.getAttribute === 'function' ? titleLink.getAttribute('href') : '';\n  const hnUrl = itemUrl(id);\n  const resolved = absolute(rawHref) || hnUrl;\n  const subtext = row.querySelector('.subtext') || (row.nextElementSibling && typeof row.nextElementSibling.querySelector === 'function' ? row.nextElementSibling.querySelector('.subtext') : null);\n  const authorEl = subtext && typeof subtext.querySelector === 'function' ? subtext.querySelector('.hnuser') : null;\n  const scoreEl = subtext && typeof subtext.querySelector === 'function' ? subtext.querySelector('.score') : null;\n  const commentLinks = subtext && typeof subtext.querySelectorAll === 'function' ? Array.from(subtext.querySelectorAll('a[href*=\"item?id=\"]')) : [];\n  const commentLink = commentLinks.length ? commentLinks[commentLinks.length - 1] : null;\n  const commentMatch = clean(commentLink && (commentLink.innerText || commentLink.textContent)).match(/[0-9]+/);\n  const scoreMatch = clean(scoreEl && (scoreEl.innerText || scoreEl.textContent)).match(/[0-9]+/);\n  seenFallback.add(id);\n  fallback.push({\n    id,\n    title,\n    url: /^https?:\\/\\/news\\.ycombinator\\.com\\/item\\?id=/.test(resolved) ? hnUrl : resolved,\n    hnUrl,\n    author: clean(authorEl && (authorEl.innerText || authorEl.textContent)),\n    score: scoreMatch ? Math.max(0, Math.floor(Number(scoreMatch[0]) || 0)) : 0,\n    comments: commentMatch ? Math.max(0, Math.floor(Number(commentMatch[0]) || 0)) : 0\n  });\n  if (fallback.length >= limit) break;\n}\nif (fallback.length) {\n  return { success: true, status: 'ok', feed, stories: fallback, sources: { api: null, page: fallbackSource } };\n}\nif (onHn && fallbackDoc.body && /no stories|no such item/i.test(String(fallbackDoc.body.innerText || fallbackDoc.body.textContent || ''))) {\n  return { success: true, status: 'empty', feed, stories: [], sources: { api: null, page: fallbackSource } };\n}\nreturn { success: false, status: 'unreadable', feed, message: 'Hacker News stories were not readable from the API or page', source: fallbackSource };",
-        "timeoutMs": 30000
+        "code": "const pagination = (returnedCount, next, reason = 'end_of_results') => ({\n  requestedCount: limit,\n  returnedCount,\n  hasMore: Boolean(next),\n  ...(next ? { nextCursor: String(next) } : {}),\n  stopReason: next && returnedCount === limit ? 'limit' : reason\n});\nconst feed = ['top', 'new', 'best'].includes(String(input.feed || 'top')) ? String(input.feed || 'top') : 'top';\nconst limit = Math.max(1, Math.min(Math.floor(Number(input.limit) || 30), 100));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst onHn = host === 'news.ycombinator.com';\nconst pageSource = onHn && typeof location.href === 'string' && /^https:\\/\\/news\\.ycombinator\\.com\\//.test(location.href) ? location.href : 'https://news.ycombinator.com/news';\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nconst itemUrl = id => 'https://news.ycombinator.com/item?id=' + id;\nconst absolute = value => {\n  const raw = String(value || '').trim();\n  if (!raw) return '';\n  try {\n    const url = new URL(raw, 'https://news.ycombinator.com/');\n    return ['http:', 'https:'].includes(url.protocol) ? url.href : '';\n  } catch {\n    return '';\n  }\n};\nconst cursor = String(input.cursor || '');\nconst prefix = 'hn:' + feed + ':';\nif (cursor.startsWith('hn:') && !cursor.startsWith(prefix)) return { success: false, status: 'invalid_cursor', feed };\nconst offset = cursor.startsWith(prefix) ? 0 : Number(cursor);\nconst seen = new Set(cursor.startsWith(prefix) ? cursor.slice(prefix.length).split(',').map(Number) : []);\nconst feedPaths = { top: '/news', new: '/newest', best: '/best' };\nconst expectedPath = feedPaths[feed] || '/news';\nconst currentPath = onHn && typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname.replace(/\\/+$/, '') || '/' : '';\nconst matchesCurrentFeed = onHn && (currentPath === expectedPath || (feed === 'top' && currentPath === '/'));\nlet feedDoc = null;\nlet feedSource = pageSource;\nif (matchesCurrentFeed && typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {\n  feedDoc = document;\n} else if (onHn && typeof fetch === 'function' && typeof DOMParser === 'function') {\n  const feedUrl = 'https://news.ycombinator.com' + expectedPath;\n  feedSource = feedUrl;\n  let feedRes;\n  try {\n    feedRes = await fetch(feedUrl, { credentials: 'omit', headers: { Accept: 'text/html' } });\n  } catch {\n    return { success: false, status: 'fetch_error', feed, message: 'Failed to fetch Hacker News feed page', source: feedUrl };\n  }\n  feedSource = feedRes.url || feedUrl;\n  if (feedRes.status === 429) {\n    return { success: false, status: 'rate_limited', feed, httpStatus: 429, message: 'Hacker News rate limited the feed request', source: feedSource };\n  }\n  if (!feedRes.ok) {\n    return { success: false, status: 'http_error', feed, httpStatus: feedRes.status, message: 'Hacker News returned HTTP ' + feedRes.status, source: feedSource };\n  }\n  try {\n    const html = await feedRes.text();\n    const parsed = new DOMParser().parseFromString(html, 'text/html');\n    if (parsed && typeof parsed.querySelectorAll === 'function') {\n      feedDoc = parsed;\n    }\n  } catch {\n    return { success: false, status: 'fetch_error', feed, message: 'Failed to parse Hacker News feed page', source: feedSource };\n  }\n}\nif (!feedDoc) {\n  return { success: false, status: 'fetch_error', feed, message: 'Hacker News feed page is unavailable for ' + feed, source: feedSource };\n}\nconst stories = [];\nconst readRow = (row) => {\n  const id = Math.floor(Number(row && typeof row.getAttribute === 'function' ? (row.getAttribute('id') || row.getAttribute('data-id')) : 0) || 0);\n  if (!(id > 0) || seen.has(id)) return;\n  const titleLink = row.querySelector('.titleline a') || row.querySelector('a.storylink') || row.querySelector('.title a');\n  if (!titleLink) return;\n  const title = clean(titleLink.innerText || titleLink.textContent);\n  if (!title) return;\n  const rawHref = typeof titleLink.getAttribute === 'function' ? titleLink.getAttribute('href') : '';\n  const hnUrl = itemUrl(id);\n  const resolved = absolute(rawHref) || hnUrl;\n  const subtext = row.querySelector('.subtext') || (row.nextElementSibling && typeof row.nextElementSibling.querySelector === 'function' ? row.nextElementSibling.querySelector('.subtext') : null);\n  const authorEl = subtext && typeof subtext.querySelector === 'function' ? subtext.querySelector('.hnuser') : null;\n  const scoreEl = subtext && typeof subtext.querySelector === 'function' ? subtext.querySelector('.score') : null;\n  const commentLinks = subtext && typeof subtext.querySelectorAll === 'function' ? Array.from(subtext.querySelectorAll('a[href*=\"item?id=\"]')) : [];\n  const commentLink = commentLinks.length ? commentLinks[commentLinks.length - 1] : null;\n  const commentMatch = clean(commentLink && (commentLink.innerText || commentLink.textContent)).match(/[0-9]+/);\n  const scoreMatch = clean(scoreEl && (scoreEl.innerText || scoreEl.textContent)).match(/[0-9]+/);\n  seen.add(id);\n  if (seen.size <= offset) return;\n  stories.push({\n    id,\n    title,\n    url: /^https?:\\/\\/news\\.ycombinator\\.com\\/item\\?id=/.test(resolved) ? hnUrl : resolved,\n    hnUrl,\n    author: clean(authorEl && (authorEl.innerText || authorEl.textContent)),\n    score: scoreMatch ? Math.max(0, Math.floor(Number(scoreMatch[0]) || 0)) : 0,\n    comments: commentMatch ? Math.max(0, Math.floor(Number(commentMatch[0]) || 0)) : 0\n  });\n};\nconst visited = new Set([feedSource]);\nconst deadline = Date.now() + 18000;\nlet page = feedDoc;\nlet more = false;\nlet stalled = false;\nwhile (page) {\n  const rows = Array.from(page.querySelectorAll('.athing'));\n  const next = page.querySelector?.('a.morelink');\n  for (const row of rows) {\n    readRow(row);\n    if (stories.length === limit) {\n      more = Boolean(next) || row !== rows.at(-1);\n      break;\n    }\n  }\n  if (stories.length === limit || !next) break;\n  stalled = true;\n  if (Date.now() >= deadline) break;\n  const url = new URL(next.getAttribute('href'), feedSource);\n  if (url.origin !== 'https://news.ycombinator.com' || url.pathname !== expectedPath || visited.has(url.href)) break;\n  visited.add(url.href);\n  try {\n    const response = await fetch(url.href, { signal: AbortSignal.timeout(5000) });\n    if (!response.ok) break;\n    page = new DOMParser().parseFromString(await response.text(), 'text/html');\n    if (!page.querySelector('.athing')) break;\n    stalled = false;\n  } catch { break; }\n}\nif (stories.length) {\n  const next = (more || stalled) && seen.size <= 1000 && prefix + [...seen].join(',');\n  return { success: true, status: 'ok', feed, ...pagination(stories.length, next, stalled ? 'loading_stalled' : 'end_of_results'), stories, sources: { api: null, page: feedSource } };\n}\nif ((cursor && !stalled && feedDoc.querySelector?.('.athing')) || (onHn && feedDoc.body && /no stories|no such item/i.test(String(feedDoc.body.innerText || feedDoc.body.textContent || '')))) {\n  return { success: true, status: 'empty', ...pagination(0), feed, stories: [], sources: { api: null, page: feedSource } };\n}\nreturn { success: false, status: 'unreadable', feed, message: 'Hacker News stories were not readable from the page', source: feedSource };",
+        "timeoutMs": 35000,
+        "maxOutputBytes": 393216
       },
       "resultPath": "/result"
     }

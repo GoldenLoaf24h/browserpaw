@@ -6,13 +6,19 @@ import { resetThrottleRegistry } from '../webfetch/throttle-registry';
 import {
   InMemoryCredentialVault,
   addApiKeyProfile,
+  computeProviderCredentialHash,
   deduplicateAndMergeHits,
   fuseAndRankCandidates,
   getSearchCoreConfigView,
+  loadSearchCoreConfig,
   resetSearchCoreStateForTests,
   runSearchCore,
+  updateProviderVerificationMetadata,
   updateSearchCoreSettings,
+  updateSearchProviderSettings,
+  upsertCustomSearchApi,
 } from './index';
+import { saveSearchCoreConfig } from './config';
 import { canonicalizeSearchUrl } from './dedupe';
 import { normalizePublicationDate } from './constraints';
 import { tokenizeSearchQuery } from './rank-fusion';
@@ -71,6 +77,16 @@ function ddgHtml(items: Array<{ title: string; url: string; snippet: string }>) 
 describe('Search Core multi-source aggregation (Phase 1)', () => {
   let tempHome: string;
 
+  function enableApi(provider: Parameters<typeof computeProviderCredentialHash>[0], key?: string) {
+    updateProviderVerificationMetadata({
+      provider,
+      status: 'verified',
+      credentialHash: computeProviderCredentialHash(provider, loadSearchCoreConfig(tempHome), key),
+      homeDir: tempHome,
+    });
+    updateSearchProviderSettings(provider, { enabled: true }, tempHome);
+  }
+
   beforeEach(() => {
     resetSearchCoreStateForTests();
     resetThrottleRegistry();
@@ -82,6 +98,8 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
   });
 
   it('enforces domain and publication windows before fusion and forwards structured site constraints', async () => {
+    enableApi('exa', 'test-key-only');
+    enableApi('tavily', 'test-key-only');
     const payloads: Record<string, unknown>[] = [];
     const now = Date.parse('2026-12-23T12:00:00Z');
     const fetchImpl = fetchMock(async (url, init) => {
@@ -166,6 +184,15 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
   it('reuses partial searches briefly while preserving source diagnostics, then tries again', async () => {
     let clock = Date.now();
     let calls = 0;
+    // Simulate an API provider that was verified and enabled with an env key now absent.
+    const baseline = loadSearchCoreConfig(tempHome);
+    updateProviderVerificationMetadata({
+      provider: 'exa',
+      status: 'verified',
+      credentialHash: computeProviderCredentialHash('exa', baseline, 'prev-env-key'),
+      homeDir: tempHome,
+    });
+    updateSearchProviderSettings('exa', { enabled: true }, tempHome);
     const deps = {
       homeDir: tempHome,
       env: {},
@@ -285,6 +312,29 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
     );
   });
 
+  it('checks verification, credentials and the switch even for explicit providers', async () => {
+    const fetchImpl = jest.fn();
+    const deps = { homeDir: tempHome, env: { EXA_API_KEY: 'sample' }, fetchImpl };
+    const search = () =>
+      runSearchCore({ query: 'docs', provider: 'exa' }, new AbortController().signal, deps);
+    expect((await search()).code).toBe('UNVERIFIED_API');
+    expect(() => updateSearchProviderSettings('exa', { enabled: true }, tempHome)).toThrow(
+      /verify/i,
+    );
+    enableApi('exa', 'sample');
+    updateSearchProviderSettings('exa', { enabled: false }, tempHome);
+    expect((await search()).code).toBe('DISABLED_API');
+    deps.env.EXA_API_KEY = 'changed';
+    const result = await runSearchCore(
+      { query: 'docs', providers: ['exa'] },
+      new AbortController().signal,
+      deps,
+    );
+    expect(result.code).toBe('UNVERIFIED_API');
+    expect(result.escalation).toBeUndefined();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('does not escalate an entirely unconfigured provider list to a browser', async () => {
     const result = await runSearchCore(
       { query: 'docs', providers: ['brave', 'tavily', 'serper'] },
@@ -297,6 +347,7 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
 
   it('distinguishes malformed API data from empty results and discards echoed credentials', async () => {
     const secret = 'fixture-echo-value';
+    enableApi('exa', secret);
     const run = (body: unknown) =>
       runSearchCore(
         { query: 'docs', provider: 'exa', noThrottle: true },
@@ -545,6 +596,16 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
       homeDir: tempHome,
       vault,
     });
+    const loaded = loadSearchCoreConfig(tempHome);
+    for (const provider of ['brave', 'exa'] as const) {
+      updateProviderVerificationMetadata({
+        provider,
+        status: 'verified',
+        credentialHash: computeProviderCredentialHash(provider, loaded),
+        homeDir: tempHome,
+      });
+      updateSearchProviderSettings(provider, { enabled: true }, tempHome);
+    }
 
     const fetchImpl = fetchMock(async (url) => {
       if (url.includes('api.search.brave.com')) {
@@ -1196,5 +1257,143 @@ describe('Search Core multi-source aggregation (Phase 1)', () => {
         snippet: versions[3].snippet,
       });
     }
+  });
+
+  it('defaults limit to 30, migrates legacy defaultLimit 8, and paginates with cursor', async () => {
+    fs.writeFileSync(
+      path.join(tempHome, 'search-core.json'),
+      JSON.stringify({
+        version: 1,
+        defaultLimit: 8,
+        providers: { exa: { enabled: true } },
+        keys: [],
+      }),
+    );
+    const migrated = loadSearchCoreConfig(tempHome);
+    expect(migrated.defaultLimit).toBe(30);
+    expect(migrated.providers.exa.enabled).toBe(false);
+    const migratedOnDisk = JSON.parse(
+      fs.readFileSync(path.join(tempHome, 'search-core.json'), 'utf8'),
+    ) as { defaultLimit: number; providers: { exa: { enabled: boolean } } };
+    expect(migratedOnDisk.defaultLimit).toBe(30);
+    expect(migratedOnDisk.providers.exa.enabled).toBe(false);
+    const migratedStat = fs.statSync(path.join(tempHome, 'search-core.json')).mtimeMs;
+    loadSearchCoreConfig(tempHome);
+    expect(fs.statSync(path.join(tempHome, 'search-core.json')).mtimeMs).toBe(migratedStat);
+
+    saveSearchCoreConfig(
+      {
+        ...migrated,
+        providers: {
+          ...migrated.providers,
+          exa: { ...migrated.providers.exa, enabled: true },
+        },
+      },
+      tempHome,
+    );
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(tempHome, 'search-core.json'), 'utf8'),
+    ) as { providers: { exa: { enabled: boolean } } };
+    expect(persisted.providers.exa.enabled).toBe(false);
+
+    const items = Array.from({ length: 12 }, (_, idx) => ({
+      title: `Pagination item ${idx + 1}`,
+      url: `https://page${idx + 1}.example.org/doc`,
+      snippet: `Result snippet ${idx + 1}`,
+    }));
+    const fetchImpl = fetchMock(async (url) =>
+      url.includes('bing.com')
+        ? makeResponse(bingRss(items), 200, { 'content-type': 'application/rss+xml' })
+        : makeResponse('challenge', 202),
+    );
+    const first = await runSearchCore(
+      { query: 'pagination item', provider: 'bing', limit: 5, noThrottle: true },
+      new AbortController().signal,
+      { fetchImpl, lookupImpl: publicLookup, env: {}, homeDir: tempHome },
+    );
+    expect(first.ok).toBe(true);
+    expect(first.requestedCount).toBe(5);
+    expect(first.returnedCount).toBe(5);
+    expect(first.hasMore).toBe(true);
+    expect(first.nextCursor).toBeTruthy();
+    expect(first.stopReason).toBe('limit_reached');
+
+    const second = await runSearchCore(
+      {
+        query: 'pagination item',
+        provider: 'bing',
+        limit: 5,
+        cursor: first.nextCursor,
+        noThrottle: true,
+      },
+      new AbortController().signal,
+      { fetchImpl, lookupImpl: publicLookup, env: {}, homeDir: tempHome },
+    );
+    expect(second.ok).toBe(true);
+    expect(second.results).toHaveLength(5);
+    expect(second.results[0].url).not.toBe(first.results[0].url);
+    expect(second.hasMore).toBe(true);
+  });
+
+  it('supports custom POST search APIs with templates and field mapping', async () => {
+    const vault = new InMemoryCredentialVault();
+    const { definition } = upsertCustomSearchApi(
+      {
+        name: 'Acme Search',
+        templateId: 'blank',
+        icon: { kind: 'preset', value: 'sparkles' },
+        endpointUrl: 'https://search.acme.example/v1/query',
+        method: 'POST',
+        authMode: 'bearer',
+        bodyTemplate: '{"q":"{{query}}","top_k":{{limit}}}',
+        mapping: {
+          resultsPath: 'data.items',
+          titlePath: 'heading',
+          urlPath: 'href',
+          snippetPath: 'summary',
+        },
+      },
+      tempHome,
+    );
+    addApiKeyProfile({
+      provider: definition.id,
+      label: 'Acme Key',
+      secret: 'acme-secret-9988',
+      homeDir: tempHome,
+      vault,
+    });
+    enableApi(definition.id);
+    const fetchImpl = fetchMock(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer acme-secret-9988');
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      expect(body).toEqual({ q: 'acme docs', top_k: 10 });
+      return makeResponse(
+        JSON.stringify({
+          data: {
+            items: [
+              {
+                heading: 'Acme API Guide',
+                href: 'https://docs.acme.example/guide',
+                summary: 'Official Acme API reference',
+              },
+            ],
+          },
+        }),
+        200,
+        { 'content-type': 'application/json' },
+      );
+    });
+    const result = await runSearchCore(
+      { query: 'acme docs', provider: definition.id, limit: 5, noThrottle: true },
+      new AbortController().signal,
+      { fetchImpl, lookupImpl: publicLookup, env: {}, homeDir: tempHome, credentialVault: vault },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.results[0]).toMatchObject({
+      title: 'Acme API Guide',
+      url: 'https://docs.acme.example/guide',
+      snippet: 'Official Acme API reference',
+    });
   });
 });

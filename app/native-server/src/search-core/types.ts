@@ -1,5 +1,10 @@
 import type {
+  CustomSearchApiDefinition,
+  CustomSearchApiFieldMapping,
+  CustomSearchApiIcon,
+  CustomSearchProviderId,
   SearchCoreApiProvider,
+  SearchCoreApiProviderId,
   SearchCoreCitation,
   SearchCoreConfigView,
   SearchCoreCoverage,
@@ -11,6 +16,7 @@ import type {
   SearchCoreKeylessProvider,
   SearchCorePluginCapabilityRef,
   SearchCorePluginCandidatePolicy,
+  SearchCoreProviderId,
   SearchCoreProviderName,
   SearchCoreProviderSelection,
   SearchCoreRequest,
@@ -36,7 +42,12 @@ import type {
 } from '../webfetch';
 
 export type {
+  CustomSearchApiDefinition,
+  CustomSearchApiFieldMapping,
+  CustomSearchApiIcon,
+  CustomSearchProviderId,
   SearchCoreApiProvider,
+  SearchCoreApiProviderId,
   SearchCoreCitation,
   SearchCoreConfigView,
   SearchCoreCoverage,
@@ -48,6 +59,7 @@ export type {
   SearchCoreKeylessProvider,
   SearchCorePluginCapabilityRef,
   SearchCorePluginCandidatePolicy,
+  SearchCoreProviderId,
   SearchCoreProviderName,
   SearchCoreProviderSelection,
   SearchCoreRequest,
@@ -67,7 +79,7 @@ export class SearchCoreProviderError extends Error {
   constructor(
     message: string,
     readonly code: SearchCoreErrorCode,
-    readonly provider: SearchCoreProviderName,
+    readonly provider: SearchCoreProviderId,
     readonly retryAfterMs?: number,
     readonly keyProfileId?: string,
     readonly retryScope?: 'transport' | 'key' | 'service',
@@ -83,7 +95,7 @@ export interface RawSourceHit {
   url: string;
   snippet: string;
   publishedAt?: string;
-  provider: SearchCoreProviderName;
+  provider: SearchCoreProviderId;
   rankInSource?: number;
   keyProfileId?: string;
 }
@@ -108,6 +120,8 @@ export interface ProviderSearchContext {
   effectiveQuery: string;
   site?: string;
   limit: number;
+  page?: number;
+  offset?: number;
   time?: SearchCoreTimeRange;
   lang?: string;
   timeoutMs: number;
@@ -121,10 +135,11 @@ export interface ProviderSearchContext {
 }
 
 export interface SearchProviderCapability {
-  provider: SearchCoreProviderName;
+  provider: SearchCoreProviderId;
   kind: 'keyless' | 'api';
   label: string;
   envVar?: string;
+  requiresKey?: boolean;
   defaultWeight: number;
   defaultTimeoutMs: number;
   nativeTimeRanges: readonly SearchCoreTimeRange[];
@@ -160,6 +175,7 @@ export interface SearchCoreDeps extends FetchDeps {
   disableCircuitBreaker?: boolean;
   enableCircuitBreaker?: boolean;
   ignoreCooldown?: boolean;
+  verificationTarget?: SearchCoreProviderId;
   totalFetchBudgetMs?: number;
   credentialVault?: OsCredentialVault;
 }

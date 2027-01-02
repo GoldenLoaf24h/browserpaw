@@ -13,8 +13,9 @@ import {
   GITHUB_REPO_OWNER,
   NativeMessageType,
   TOOL_NAMES,
+  isCustomSearchProviderId,
   isSearchCoreApiProvider,
-  isSearchCoreProviderName,
+  isSearchCoreApiProviderId,
   normalizeLearningHost,
   pluginMediaToolsFor,
   resolveMarketplaceSourceLabel,
@@ -28,6 +29,10 @@ import {
   type CapabilityChoiceRecord,
   type CapabilityStableSource,
   type CapabilityUserChoiceState,
+  type CustomSearchApiAuthMode,
+  type CustomSearchApiFieldMapping,
+  type CustomSearchApiIcon,
+  type CustomSearchApiTemplateId,
   type DiagnosticNodeProbe,
   type DiagnosticsCacheClearPayload,
   type DiagnosticsCachePreviewPayload,
@@ -122,10 +127,18 @@ import { buildUnifiedCapabilitySummary } from './host-presentation';
 import {
   buildGatewayStatusPayload,
   configureGatewayAccess,
+  configureGatewayTailscale,
   createGatewayClientRecord,
+  getGatewayTailscaleConfig,
   revokeGatewayClientRecord,
   updateGatewayClientRecord,
 } from './gateway-clients';
+import {
+  buildGatewayTailscaleStatus,
+  isGatewayTailscaleMode,
+  probeTailscaleRuntime,
+  type TailscaleProbeFn,
+} from './gateway-tailscale';
 import { buildOverviewCanvasSnapshot } from './overview-canvas';
 import { canvasKey, canvasSiteCheck, profileHome } from './canvas-state';
 import {
@@ -145,21 +158,27 @@ import {
   buildEffectiveProviderEnv,
   computeProviderCredentialHash,
   defaultProviderSettings,
+  deleteCustomSearchApi,
   getSearchCoreConfigView,
   invalidateLiveEnvCache,
+  invalidateProviderVerification,
+  isRegisteredSearchProvider,
   loadSearchCoreConfig,
   redactSearchSecrets,
   removeApiKeyProfile,
   removeProviderKeyProfiles,
   runSearchCore,
   runWebfetchCapability,
+  selectOrderedApiKeyCandidates,
   toggleApiKeyProfile,
   toggleResearchPluginCandidate,
   updateProviderVerificationMetadata,
   updateSearchCoreSettings,
   updateSearchProviderSettings,
+  upsertCustomSearchApi,
   type LiveEnvLookupFn,
   type OsCredentialVault,
+  type SearchCoreDeps,
   type WebfetchCapabilityRequest,
 } from './search-core';
 import {
@@ -308,6 +327,7 @@ interface SkillRecordLike {
 
 interface SkillVersionLike {
   version?: unknown;
+  catalogVersion?: unknown;
   status?: unknown;
   verifiedAt?: unknown;
   userDisabled?: unknown;
@@ -579,13 +599,22 @@ function readCatalog(homeDir: string, override?: string, localOnly = false): Mar
   const { catalog: local, bundled } = readLocalCatalogSource(homeDir, override);
   const cached = !override && !localOnly && cachedCatalog(homeDir, 'catalog.json');
   if (!cached) return local;
-  const localIds = new Set(local.entries.map((entry) => entry.id));
-  const staleSubsetOfLocal =
-    bundled &&
-    !isNewerAppVersion(cached.appVersion, local.appVersion) &&
-    cached.entries.length <= local.entries.length &&
-    cached.entries.every((entry) => localIds.has(entry.id));
-  return staleSubsetOfLocal ? local : cached;
+  if (!bundled || isNewerAppVersion(cached.appVersion, local.appVersion)) return cached;
+  const merged = new Map<string, ExtendedCatalogEntry>(
+    local.entries.map((entry) => [entry.id, entry]),
+  );
+  for (const entry of cached.entries) {
+    const existing = merged.get(entry.id);
+    if (!existing || isNewerAppVersion(entry.version, existing.version)) {
+      merged.set(entry.id, entry);
+    }
+  }
+  return {
+    ...(local.version !== undefined ? { version: local.version } : {}),
+    ...(local.appVersion ? { appVersion: local.appVersion } : {}),
+    ...(cached.updatedAt !== undefined ? { updatedAt: cached.updatedAt } : {}),
+    entries: [...merged.values()],
+  };
 }
 
 function readCommunityCatalog(homeDir: string, override?: string): MarketplaceCatalog {
@@ -653,6 +682,39 @@ function readVerifiedBundledCatalogDefinition(
   }
 }
 
+function verifiedCachedRecipePath(homeDir: string, id: string): string {
+  return path.join(homeDir, 'marketplace-cache', 'recipes', `${id}.json`);
+}
+
+function writeVerifiedCachedRecipe(homeDir: string, id: string, body: Buffer): void {
+  const target = verifiedCachedRecipePath(homeDir, id);
+  ensureDirectory(path.dirname(target));
+  atomicWrite(target, body.toString('utf8'));
+}
+
+function readVerifiedCatalogDefinition(
+  homeDir: string,
+  entry: ExtendedCatalogEntry,
+  bundledDir?: string,
+): unknown {
+  const bundled = readVerifiedBundledCatalogDefinition(homeDir, entry, bundledDir);
+  if (isRecord(bundled)) return bundled;
+  if (!entry.sha256 || !/^[0-9a-f]{64}$/i.test(entry.sha256)) return undefined;
+  const cachedPath = verifiedCachedRecipePath(homeDir, entry.id);
+  try {
+    const stat = fs.lstatSync(cachedPath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_SKILL_BYTES) {
+      return undefined;
+    }
+    const bytes = fs.readFileSync(cachedPath);
+    if (sha256(bytes) !== entry.sha256.toLowerCase()) return undefined;
+    const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
+    return isRecord(parsed) && parsed.id === entry.id ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isExactOfficialCatalogCandidate(
   homeDir: string,
   entry: ExtendedCatalogEntry,
@@ -666,7 +728,7 @@ function isExactOfficialCatalogCandidate(
   if (!record || record.userDisabled === true) return false;
   const latestCandidate = pendingSkillCandidate(record);
   if (!latestCandidate || !isRecord(latestCandidate.definition)) return false;
-  const bundled = readVerifiedBundledCatalogDefinition(homeDir, entry, bundledDir);
+  const bundled = readVerifiedCatalogDefinition(homeDir, entry, bundledDir);
   if (!isRecord(bundled)) return false;
   return JSON.stringify(latestCandidate.definition) === JSON.stringify(bundled);
 }
@@ -680,10 +742,15 @@ function isExactOfficialCatalogActiveDefinition(
 ): boolean {
   if (trustTier !== 'official' || !state.installed || state.sourceType === 'recipe') return false;
   const record = readSkillRecord(homeDir, entry.id);
-  if (!record || typeof record.activeVersion !== 'number') return false;
-  const activeVersion = skillVersions(record).find((item) => item.version === record.activeVersion);
+  if (!record) return false;
+  const activeVersion =
+    typeof record.activeVersion === 'number'
+      ? skillVersions(record).find((item) => item.version === record.activeVersion)
+      : record.userDisabled === true
+        ? latestSkillVersion(record)
+        : undefined;
   if (!activeVersion || !isRecord(activeVersion.definition)) return false;
-  const bundled = readVerifiedBundledCatalogDefinition(homeDir, entry, bundledDir);
+  const bundled = readVerifiedCatalogDefinition(homeDir, entry, bundledDir);
   if (!isRecord(bundled)) return false;
   return JSON.stringify(activeVersion.definition) === JSON.stringify(bundled);
 }
@@ -975,6 +1042,7 @@ function pluginView(
   lifecycle?: ReturnType<typeof inspectCapabilityLifecycle>,
   officialCatalogMatch?: boolean,
   activeOfficialCatalogMatch?: boolean,
+  installedVersion?: string,
 ): MarketplacePluginView {
   const trustTier = entry.trustTier ?? defaultTrustTier;
   const mediaTools = pluginMediaToolsFor(entry.id, entry.category);
@@ -989,6 +1057,12 @@ function pluginView(
   const selectedProfileDirectory = profileRequired
     ? profileSelections[normalizeProfileSiteKey(entry.id)]?.profileDirectory
     : undefined;
+  const resolvedInstalledVersion = activeOfficialCatalogMatch ? entry.version : installedVersion;
+  const updateAvailable =
+    trustTier === 'official' &&
+    state.installed &&
+    sourceType !== 'recipe' &&
+    Boolean(officialCatalogMatch || !activeOfficialCatalogMatch);
   const verificationState: MarketplacePluginView['verificationState'] = state.installed
     ? state.active
       ? 'verified'
@@ -1014,6 +1088,8 @@ function pluginView(
     iconKey: entry.iconKey,
     domains: [...entry.domains],
     version: entry.version,
+    ...(resolvedInstalledVersion ? { installedVersion: resolvedInstalledVersion } : {}),
+    ...(updateAvailable ? { updateAvailable: true } : {}),
     sha256: entry.sha256,
     installed: state.installed,
     active: state.active,
@@ -1258,6 +1334,19 @@ function marketplaceState(
       state,
       bundledDir,
     );
+    const installedRecord =
+      state.installed && state.sourceType !== 'recipe'
+        ? readSkillRecord(homeDir, entry.id)
+        : undefined;
+    const installedChosen = installedRecord
+      ? (skillVersions(installedRecord).find(
+          (item) => item.version === installedRecord.activeVersion,
+        ) ?? latestSkillVersion(installedRecord))
+      : undefined;
+    const installedVersion =
+      typeof installedChosen?.catalogVersion === 'string' && installedChosen.catalogVersion.trim()
+        ? installedChosen.catalogVersion.trim()
+        : undefined;
     return pluginView(
       entry,
       state,
@@ -1268,6 +1357,7 @@ function marketplaceState(
       lifecycle,
       officialCatalogMatch,
       activeOfficialCatalogMatch,
+      installedVersion,
     );
   };
   const plugins: MarketplacePluginView[] = catalog.entries.map((entry) =>
@@ -1328,6 +1418,7 @@ function unusedSkillBrowser() {
 async function validateAndStoreSkillDefinition(
   homeDir: string,
   definition: SkillDefinition,
+  catalogVersion?: string,
 ): Promise<void> {
   if (!definition || typeof definition !== 'object' || Array.isArray(definition))
     throw new ManagementError('Skill definition must be an object.', 'invalid_definition');
@@ -1353,22 +1444,32 @@ async function validateAndStoreSkillDefinition(
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
-  activateStoredSkill(homeDir, id, serialized);
+  activateStoredSkill(homeDir, id, serialized, catalogVersion);
 }
 
-function activateStoredSkill(homeDir: string, id: string, serializedDefinition: string): void {
+function activateStoredSkill(
+  homeDir: string,
+  id: string,
+  serializedDefinition: string,
+  catalogVersion?: string,
+): void {
   const file = path.join(skillsDirectory(homeDir), `${id}.json`);
   const raw = readJsonRegular(file, 4 * 1024 * 1024);
   if (!isRecord(raw) || !Array.isArray(raw.versions) || !raw.versions.length)
     throw new ManagementError(`Skill ${id} record is missing or invalid.`, 'install_failed');
   const record = raw as Record<string, unknown> & SkillRecordLike;
-  const selected = skillVersions(record)
+  const versions = skillVersions(record);
+  const selected = [...versions]
     .reverse()
     .find((item) => JSON.stringify(item.definition) === serializedDefinition);
   if (!selected)
     throw new ManagementError(`Skill ${id} conflicts with a local version.`, 'install_failed');
+  for (const version of versions) {
+    if (version !== selected && version.status === 'active') version.status = 'verified';
+  }
   selected.status = 'active';
   selected.verifiedAt = new Date().toISOString();
+  if (catalogVersion) selected.catalogVersion = catalogVersion;
   delete selected.userDisabled;
   delete selected.degraded;
   delete selected.lastError;
@@ -1600,7 +1701,7 @@ async function fetchVerifiedCandidate(
   candidate: MirrorCandidate,
   entry: MarketplaceCatalogEntry,
   signal?: AbortSignal,
-): Promise<{ definition: SkillDefinition; candidate: MirrorCandidate }> {
+): Promise<{ definition: SkillDefinition; candidate: MirrorCandidate; rawBody: Buffer }> {
   const { body } =
     candidate.source === 'github'
       ? await downloadGitHubFile(candidate.url, MAX_MIRROR_BYTES, signal)
@@ -1617,14 +1718,16 @@ async function fetchVerifiedCandidate(
   if (!definition || definition.id !== entry.id) {
     throw new Error(`Mirror returned a different plugin than ${entry.id}`);
   }
-  return { definition, candidate };
+  return { definition, candidate, rawBody: body };
 }
 
 async function raceMirrorCandidates(
   candidates: MirrorCandidate[],
   entry: MarketplaceCatalogEntry,
   warnings: string[],
-): Promise<{ definition: SkillDefinition; candidate: MirrorCandidate } | undefined> {
+): Promise<
+  { definition: SkillDefinition; candidate: MirrorCandidate; rawBody: Buffer } | undefined
+> {
   if (!candidates.length) return undefined;
   const controllers = candidates.map(() => new AbortController());
   return new Promise((resolve) => {
@@ -1677,7 +1780,8 @@ async function installPlugin(
     if (customCandidate) {
       try {
         const winner = await fetchVerifiedCandidate(customCandidate, entry);
-        await validateAndStoreSkillDefinition(homeDir, winner.definition);
+        await validateAndStoreSkillDefinition(homeDir, winner.definition, entry.version);
+        writeVerifiedCachedRecipe(homeDir, entry.id, winner.rawBody);
         return { installSource: winner.candidate.source, warnings };
       } catch (error) {
         const msg = errorMessage(error);
@@ -1698,7 +1802,8 @@ async function installPlugin(
         try {
           const winner = await fetchVerifiedCandidate(preferred, entry);
           recentMirrorWinner = { routeKey: preferred.routeKey, at: Date.now() };
-          await validateAndStoreSkillDefinition(homeDir, winner.definition);
+          await validateAndStoreSkillDefinition(homeDir, winner.definition, entry.version);
+          writeVerifiedCachedRecipe(homeDir, entry.id, winner.rawBody);
           return { installSource: winner.candidate.source, warnings };
         } catch (error) {
           recentMirrorWinner = undefined;
@@ -1716,7 +1821,8 @@ async function installPlugin(
     const raced = await raceMirrorCandidates(toRace, entry, warnings);
     if (raced) {
       recentMirrorWinner = { routeKey: raced.candidate.routeKey, at: Date.now() };
-      await validateAndStoreSkillDefinition(homeDir, raced.definition);
+      await validateAndStoreSkillDefinition(homeDir, raced.definition, entry.version);
+      writeVerifiedCachedRecipe(homeDir, entry.id, raced.rawBody);
       return { installSource: raced.candidate.source, warnings };
     }
   }
@@ -1736,7 +1842,7 @@ async function installPlugin(
         'plugin_unavailable',
       );
     }
-    const { definition } = await fetchVerifiedCandidate(
+    const { definition, rawBody } = await fetchVerifiedCandidate(
       {
         url: `${GITHUB_RAW_BASE}${entry.recipePath}`,
         source: 'github',
@@ -1744,7 +1850,8 @@ async function installPlugin(
       },
       entry,
     );
-    await validateAndStoreSkillDefinition(homeDir, definition);
+    await validateAndStoreSkillDefinition(homeDir, definition, entry.version);
+    writeVerifiedCachedRecipe(homeDir, entry.id, rawBody);
     return { installSource: 'github', warnings };
   }
   if (!isRecord(bundled)) {
@@ -1759,7 +1866,7 @@ async function installPlugin(
       `Bundled recipe for ${entry.id} is missing or invalid.`,
       'plugin_unavailable',
     );
-  await validateAndStoreSkillDefinition(homeDir, definition);
+  await validateAndStoreSkillDefinition(homeDir, definition, entry.version);
   return { installSource: 'bundled', warnings };
 }
 
@@ -1791,6 +1898,9 @@ function togglePlugin(
           `Candidate ${id} requires independent verification before activation. Run: ${verificationCommand(homeDir, id, 'skill')}`,
           'verification_required',
         );
+      }
+      for (const version of skillVersions(record)) {
+        if (version !== selected && version.status === 'active') version.status = 'verified';
       }
       selected.status = 'active';
       delete selected.userDisabled;
@@ -3671,8 +3781,20 @@ export interface ManagementContext {
   vault?: OsCredentialVault;
   envLookup?: LiveEnvLookupFn;
   searchFetchImpl?: typeof fetch;
+  searchLookupImpl?: SearchCoreDeps['lookupImpl'];
+  tailscaleProbe?: TailscaleProbeFn;
   chromeUserDataDir?: string;
   xhsHandoffStore?: XiaohongshuQrHandoffStore;
+}
+
+function offlineTailscaleStatus(homeDir: string, context: ManagementContext) {
+  const config = getGatewayTailscaleConfig(homeDir);
+  return buildGatewayTailscaleStatus({
+    config,
+    port: 0,
+    running: false,
+    probe: (context.tailscaleProbe ?? probeTailscaleRuntime)(0, config.servePort),
+  });
 }
 
 async function installBundledForRestore(
@@ -5457,8 +5579,24 @@ const managementHandlers: Record<string, ManagementHandler> = {
     };
   },
   search_provider_set: (params, homeDir, context) => {
-    if (!isSearchCoreProviderName(params.provider)) {
+    const stored = loadSearchCoreConfig(homeDir);
+    if (!isRegisteredSearchProvider(params.provider, stored)) {
       throw new ManagementError('Valid search provider is required.', 'invalid_params');
+    }
+    if (isSearchCoreApiProviderId(params.provider) && params.enabled === true) {
+      const view = getSearchCoreConfigView({
+        homeDir,
+        vault: context.vault,
+        envLookup: context.envLookup,
+        freshEnv: true,
+      });
+      const current = view.providers.find((item) => item.provider === params.provider);
+      if (!current?.canEnable) {
+        throw new ManagementError(
+          'Verify connection with a real search that parses at least one valid result before enabling this API provider.',
+          'verification_required',
+        );
+      }
     }
     const patch: Parameters<typeof updateSearchProviderSettings>[1] = {};
     if (typeof params.enabled === 'boolean') patch.enabled = params.enabled;
@@ -5476,7 +5614,11 @@ const managementHandlers: Record<string, ManagementHandler> = {
     };
   },
   search_key_add: (params, homeDir, context) => {
-    if (!isSearchCoreApiProvider(params.provider)) {
+    const stored = loadSearchCoreConfig(homeDir);
+    if (
+      !isSearchCoreApiProviderId(params.provider) ||
+      !isRegisteredSearchProvider(params.provider, stored)
+    ) {
       throw new ManagementError('Valid API search provider is required.', 'invalid_params');
     }
     if (typeof params.secret !== 'string' || params.secret.trim().length < 4) {
@@ -5490,6 +5632,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       homeDir,
       vault: context.vault,
     });
+    invalidateProviderVerification(params.provider, homeDir);
     invalidateLiveEnvCache();
     return {
       ok: true,
@@ -5514,11 +5657,14 @@ const managementHandlers: Record<string, ManagementHandler> = {
     if (!keyId || typeof params.enabled !== 'boolean') {
       throw new ManagementError('Key id and enabled boolean are required.', 'invalid_params');
     }
+    let updatedProvider: Parameters<typeof invalidateProviderVerification>[0] | undefined;
     try {
-      toggleApiKeyProfile({ keyId, enabled: params.enabled, homeDir });
+      const updated = toggleApiKeyProfile({ keyId, enabled: params.enabled, homeDir });
+      updatedProvider = updated.provider;
     } catch (error) {
       throw new ManagementError(errorMessage(error), 'key_not_found');
     }
+    if (updatedProvider) invalidateProviderVerification(updatedProvider, homeDir);
     invalidateLiveEnvCache();
     return {
       ok: true,
@@ -5542,7 +5688,10 @@ const managementHandlers: Record<string, ManagementHandler> = {
     if (!keyId) {
       throw new ManagementError('Key id is required.', 'invalid_params');
     }
+    const before = loadSearchCoreConfig(homeDir);
+    const targetProvider = before.keys.find((item) => item.id === keyId)?.provider;
     const removed = removeApiKeyProfile({ keyId, homeDir, vault: context.vault });
+    if (removed && targetProvider) invalidateProviderVerification(targetProvider, homeDir);
     invalidateLiveEnvCache();
     return {
       ok: true,
@@ -5558,7 +5707,8 @@ const managementHandlers: Record<string, ManagementHandler> = {
     };
   },
   search_provider_verify: async (params, homeDir, context) => {
-    if (!isSearchCoreProviderName(params.provider)) {
+    const configSnapshot = loadSearchCoreConfig(homeDir);
+    if (!isRegisteredSearchProvider(params.provider, configSnapshot)) {
       throw new ManagementError('Valid search provider is required.', 'invalid_params');
     }
     const provider = params.provider;
@@ -5567,13 +5717,20 @@ const managementHandlers: Record<string, ManagementHandler> = {
       fresh: true,
       lookup: context.envLookup,
     });
-    const configSnapshot = loadSearchCoreConfig(homeDir);
-    const isApi = isSearchCoreApiProvider(provider);
-    const envValue = isApi ? resolvedEnv.env[PROVIDER_ENV_VARS[provider]] : undefined;
+    const isBuiltInApi = isSearchCoreApiProvider(provider);
+    const isCustomApi = isCustomSearchProviderId(provider);
+    const customDef = isCustomApi
+      ? configSnapshot.customApis.find((item) => item.id === provider)
+      : undefined;
+    const isApi = isBuiltInApi || isCustomApi;
+    const requiresKey = isBuiltInApi || (isCustomApi && customDef?.authMode !== 'none');
+    const envValue = isBuiltInApi ? resolvedEnv.env[PROVIDER_ENV_VARS[provider]] : undefined;
     const hasSavedKey =
       isApi && configSnapshot.keys.some((item) => item.provider === provider && item.enabled);
-    if (isApi && !hasSavedKey && resolvedEnv.statuses[provider] !== 'present') {
-      const status = resolvedEnv.statuses[provider] === 'unknown' ? 'unknown' : 'unconfigured';
+    const envPresent = isBuiltInApi && resolvedEnv.statuses[provider] === 'present';
+    if (requiresKey && !hasSavedKey && !envPresent) {
+      const status =
+        isBuiltInApi && resolvedEnv.statuses[provider] === 'unknown' ? 'unknown' : 'unconfigured';
       const message =
         status === 'unknown'
           ? 'Unable to inspect environment variable state for this provider.'
@@ -5598,7 +5755,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       {
         query: 'OpenAI documentation',
         provider,
-        limit: 1,
+        limit: 3,
         fetchCount: 0,
         noCache: true,
         noThrottle: true,
@@ -5611,17 +5768,34 @@ const managementHandlers: Record<string, ManagementHandler> = {
         envLookup: context.envLookup,
         credentialVault: context.vault,
         fetchImpl: context.searchFetchImpl,
+        lookupImpl: context.searchLookupImpl,
         disableCache: true,
         disableCircuitBreaker: true,
         ignoreCooldown: true,
+        verificationTarget: provider,
       },
     );
     const attempt = result.attemptedSources[0];
-    const verified = result.ok === true || attempt?.code === 'NO_RESULTS';
-    const rawError = result.error || attempt?.reason || 'Verification failed.';
+    const verified = result.ok === true && result.results.length > 0;
+    const rawError =
+      attempt?.code === 'NO_RESULTS' || (result.ok && result.results.length === 0)
+        ? 'Real search returned 0 parseable results; verify endpoint and response field mapping.'
+        : result.error || attempt?.reason || 'Verification failed.';
+    const secretsToRedact: string[] = [];
+    if (envValue) secretsToRedact.push(envValue);
+    if (isApi && requiresKey) {
+      const selected = selectOrderedApiKeyCandidates({
+        provider: provider as Parameters<typeof selectOrderedApiKeyCandidates>[0]['provider'],
+        homeDir,
+        env: resolvedEnv.env,
+        vault: context.vault,
+        ignoreCooldown: true,
+      });
+      secretsToRedact.push(...selected.allSecrets);
+    }
     const safeError = verified
       ? undefined
-      : redactSearchSecrets(rawError, envValue ? [envValue] : []).slice(0, 240);
+      : redactSearchSecrets(rawError, secretsToRedact).slice(0, 240);
     const failureStatus =
       attempt?.code === 'AUTH_FAILED'
         ? 'auth_failed'
@@ -5631,7 +5805,11 @@ const managementHandlers: Record<string, ManagementHandler> = {
             ? 'timeout'
             : attempt?.code === 'NETWORK_ERROR'
               ? 'network_error'
-              : 'failed';
+              : attempt?.code === 'PARSE_ERROR'
+                ? 'parse_error'
+                : attempt?.code === 'NO_RESULTS' || (result.ok && result.results.length === 0)
+                  ? 'no_results'
+                  : 'failed';
     updateProviderVerificationMetadata({
       provider,
       status: verified ? 'verified' : 'failed',
@@ -5644,6 +5822,7 @@ const managementHandlers: Record<string, ManagementHandler> = {
       data: {
         verified,
         status: verified ? 'verified' : failureStatus,
+        resultCount: result.results.length,
         ...(safeError ? { error: safeError } : {}),
         config: getSearchCoreConfigView({
           homeDir,
@@ -5655,7 +5834,11 @@ const managementHandlers: Record<string, ManagementHandler> = {
     };
   },
   search_provider_reset: (params, homeDir, context) => {
-    if (!isSearchCoreApiProvider(params.provider)) {
+    const stored = loadSearchCoreConfig(homeDir);
+    if (
+      !isSearchCoreApiProviderId(params.provider) ||
+      !isRegisteredSearchProvider(params.provider, stored)
+    ) {
       throw new ManagementError('Valid API search provider is required.', 'invalid_params');
     }
     if (params.confirm !== true) {
@@ -5674,11 +5857,135 @@ const managementHandlers: Record<string, ManagementHandler> = {
       defaultProviderSettings(params.provider),
       homeDir,
     );
+    invalidateProviderVerification(params.provider, homeDir);
     invalidateLiveEnvCache();
     return {
       ok: true,
       data: {
         removedKeys,
+        config: getSearchCoreConfigView({
+          homeDir,
+          vault: context.vault,
+          envLookup: context.envLookup,
+          freshEnv: true,
+        }),
+      },
+    };
+  },
+  search_custom_api_save: (params, homeDir, context) => {
+    const rawMapping =
+      params.mapping && typeof params.mapping === 'object'
+        ? (params.mapping as Record<string, unknown>)
+        : {};
+    const mapping: CustomSearchApiFieldMapping = {
+      resultsPath: typeof rawMapping.resultsPath === 'string' ? rawMapping.resultsPath : '',
+      titlePath: typeof rawMapping.titlePath === 'string' ? rawMapping.titlePath : '',
+      urlPath: typeof rawMapping.urlPath === 'string' ? rawMapping.urlPath : '',
+      ...(typeof rawMapping.snippetPath === 'string'
+        ? { snippetPath: rawMapping.snippetPath }
+        : {}),
+      ...(typeof rawMapping.publishedAtPath === 'string'
+        ? { publishedAtPath: rawMapping.publishedAtPath }
+        : {}),
+    };
+    let saved;
+    try {
+      saved = upsertCustomSearchApi(
+        {
+          ...(typeof params.id === 'string' && params.id.trim() ? { id: params.id.trim() } : {}),
+          name: typeof params.name === 'string' ? params.name : '',
+          ...(typeof params.templateId === 'string'
+            ? { templateId: params.templateId as CustomSearchApiTemplateId }
+            : {}),
+          ...(params.icon && typeof params.icon === 'object'
+            ? { icon: params.icon as CustomSearchApiIcon }
+            : {}),
+          endpointUrl: typeof params.endpointUrl === 'string' ? params.endpointUrl : '',
+          method: params.method === 'POST' ? 'POST' : 'GET',
+          authMode: (typeof params.authMode === 'string'
+            ? params.authMode
+            : 'none') as CustomSearchApiAuthMode,
+          ...(typeof params.authHeaderName === 'string'
+            ? { authHeaderName: params.authHeaderName }
+            : {}),
+          ...(typeof params.authQueryParam === 'string'
+            ? { authQueryParam: params.authQueryParam }
+            : {}),
+          ...(typeof params.authBodyField === 'string'
+            ? { authBodyField: params.authBodyField }
+            : {}),
+          ...(typeof params.authPrefix === 'string' ? { authPrefix: params.authPrefix } : {}),
+          ...(typeof params.queryParamName === 'string'
+            ? { queryParamName: params.queryParamName }
+            : {}),
+          ...(typeof params.limitParamName === 'string'
+            ? { limitParamName: params.limitParamName }
+            : {}),
+          ...(typeof params.pageParamName === 'string'
+            ? { pageParamName: params.pageParamName }
+            : {}),
+          ...(params.staticQueryParams && typeof params.staticQueryParams === 'object'
+            ? { staticQueryParams: params.staticQueryParams as Record<string, string> }
+            : {}),
+          ...(params.headers && typeof params.headers === 'object'
+            ? { headers: params.headers as Record<string, string> }
+            : {}),
+          ...(typeof params.bodyTemplate === 'string' ? { bodyTemplate: params.bodyTemplate } : {}),
+          mapping,
+        },
+        homeDir,
+      );
+    } catch (error) {
+      throw new ManagementError(errorMessage(error), 'invalid_params');
+    }
+    if (typeof params.secret === 'string' && params.secret.trim().length > 0) {
+      if (params.secret.trim().length < 4) {
+        throw new ManagementError('API key must be at least 4 characters long.', 'invalid_params');
+      }
+      const keyLabel =
+        typeof params.keyLabel === 'string' && params.keyLabel.trim()
+          ? params.keyLabel.trim()
+          : `${saved.definition.name} key`;
+      addApiKeyProfile({
+        provider: saved.definition.id,
+        label: keyLabel,
+        secret: params.secret,
+        homeDir,
+        vault: context.vault,
+      });
+      invalidateProviderVerification(saved.definition.id, homeDir);
+    }
+    invalidateLiveEnvCache();
+    return {
+      ok: true,
+      data: {
+        provider: saved.definition,
+        config: getSearchCoreConfigView({
+          homeDir,
+          vault: context.vault,
+          envLookup: context.envLookup,
+          freshEnv: true,
+        }),
+      },
+    };
+  },
+  search_custom_api_delete: (params, homeDir, context) => {
+    const id =
+      typeof params.provider === 'string'
+        ? params.provider.trim()
+        : typeof params.id === 'string'
+          ? params.id.trim()
+          : '';
+    if (!isCustomSearchProviderId(id)) {
+      throw new ManagementError('Valid custom API provider id is required.', 'invalid_params');
+    }
+    removeProviderKeyProfiles({ provider: id, homeDir, vault: context.vault });
+    const { deleted } = deleteCustomSearchApi(id, homeDir);
+    invalidateLiveEnvCache();
+    return {
+      ok: true,
+      data: {
+        deleted,
         config: getSearchCoreConfigView({
           homeDir,
           vault: context.vault,
@@ -5759,8 +6066,12 @@ const managementHandlers: Record<string, ManagementHandler> = {
         'invalid_params',
       );
     }
+    if (params.pluginInputs !== undefined && (!pluginId || !isRecord(params.pluginInputs))) {
+      throw new ManagementError('Specify pluginId and a pluginInputs object.', 'invalid_params');
+    }
     const request: WebfetchCapabilityRequest = {
       ...parseSourceOptions(params, (message) => new ManagementError(message, 'invalid_params')),
+      ...(isRecord(params.pluginInputs) ? { pluginInputs: params.pluginInputs } : {}),
       ...(typeof params.crawl === 'number' ? { crawl: params.crawl } : {}),
       ...(typeof params.depth === 'number' ? { depth: params.depth } : {}),
       ...(typeof params.timeoutMs === 'number' ? { timeoutMs: params.timeoutMs } : {}),
@@ -6032,21 +6343,79 @@ const managementHandlers: Record<string, ManagementHandler> = {
   gateway_status: (_params, homeDir, context) => {
     const port = context.server?.port ?? 0;
     const scope = context.host?.getCanvasIdentity?.()?.profileScope;
+    const tailscale = context.server
+      ? context.server.getTailscaleStatus(homeDir, {
+          fresh: true,
+          probeImpl: context.tailscaleProbe,
+        })
+      : offlineTailscaleStatus(homeDir, context);
     return {
       ok: true,
       data: {
-        ...buildGatewayStatusPayload(homeDir, port, port > 0),
+        ...buildGatewayStatusPayload(homeDir, port, port > 0, { tailscale }),
         ...(scope ? { currentProfileScope: canvasKey(scope) } : {}),
       },
     };
   },
-  gateway_configure: (params, homeDir, context) => {
+  gateway_configure: async (params, homeDir, context) => {
     if (typeof params.enabled !== 'boolean')
       throw new ManagementError('Set enabled to true or false.', 'invalid_params');
     const port = context.server?.port ?? 0;
     configureGatewayAccess(homeDir, params.enabled);
     if (!params.enabled) context.server?.abortGatewayClientRequests?.();
-    return { ok: true, data: buildGatewayStatusPayload(homeDir, port, port > 0) };
+    const tailscale = context.server
+      ? await context.server.syncTailscaleListener(homeDir, {
+          probeImpl: context.tailscaleProbe,
+        })
+      : offlineTailscaleStatus(homeDir, context);
+    return { ok: true, data: buildGatewayStatusPayload(homeDir, port, port > 0, { tailscale }) };
+  },
+  gateway_tailscale_configure: async (params, homeDir, context) => {
+    const mode = params.mode;
+    if (!isGatewayTailscaleMode(mode)) {
+      throw new ManagementError(
+        'Tailscale mode must be disabled, tailnet_ip, or serve.',
+        'invalid_params',
+      );
+    }
+    let servePort: number | undefined;
+    if (params.servePort !== undefined && params.servePort !== null && params.servePort !== '') {
+      const parsed =
+        typeof params.servePort === 'number'
+          ? params.servePort
+          : typeof params.servePort === 'string' && /^\d+$/.test(params.servePort)
+            ? Number(params.servePort)
+            : NaN;
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 65535) {
+        throw new ManagementError(
+          'Tailscale serve port must be an integer between 1 and 65535.',
+          'invalid_params',
+        );
+      }
+      servePort = parsed;
+    }
+    try {
+      configureGatewayTailscale(homeDir, { mode, servePort });
+    } catch (error) {
+      throw new ManagementError(errorMessage(error), 'invalid_params');
+    }
+    const port = context.server?.port ?? 0;
+    const tailscale = context.server
+      ? await context.server.syncTailscaleListener(homeDir, {
+          probeImpl: context.tailscaleProbe,
+        })
+      : offlineTailscaleStatus(homeDir, context);
+    if (mode === 'disabled') {
+      context.server?.abortGatewayClientRequests?.();
+    }
+    const scope = context.host?.getCanvasIdentity?.()?.profileScope;
+    return {
+      ok: true,
+      data: {
+        ...buildGatewayStatusPayload(homeDir, port, port > 0, { tailscale }),
+        ...(scope ? { currentProfileScope: canvasKey(scope) } : {}),
+      },
+    };
   },
   gateway_client_create: (params, homeDir, context) => {
     const name = typeof params.name === 'string' ? params.name.trim() : '';

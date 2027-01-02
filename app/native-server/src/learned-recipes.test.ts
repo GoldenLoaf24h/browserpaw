@@ -1011,10 +1011,10 @@ describe('~/.browserpaw self-learning, CLI execution, and auto-routing', () => {
   });
 
   it.each([
-    ['x-search-thread', 8, 20],
-    ['youtube-search-videos', 5, 15],
-    ['github-repo-search', 5, 10],
-    ['mdn-search', 5, 10],
+    ['x-search-thread', 30, 100],
+    ['youtube-search-videos', 30, 100],
+    ['github-repo-search', 30, 100],
+    ['mdn-search', 30, 100],
   ])('shows bounds for the bundled %s search limit', (id, defaultLimit, maximum) => {
     const bundledDir = path.resolve(__dirname, '../../../skills/browserpaw/assets/recipes');
     expect(showLearnedWorkflow(id, homeDir, bundledDir)?.summary.inputs.limit).toMatchObject({

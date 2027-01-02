@@ -1,10 +1,11 @@
 {
   "id": "npm-compare",
   "name": "npm package comparison",
-  "description": "Compare two npm packages using official registry metadata and last-week download metrics, issuing all requests without retries and distinguishing 404 from API failures.",
+  "description": "Compare npm package metadata and weekly downloads from the npm documentation page using browser requests to the official registry and download service.",
   "source": {
     "type": "builtin",
     "urls": [
+      "https://docs.npmjs.com/cli/v11/commands/npm-view",
       "https://registry.npmjs.org/react/latest",
       "https://api.npmjs.org/downloads/point/last-week/react",
       "https://www.npmjs.com/package/react",
@@ -13,6 +14,7 @@
     ]
   },
   "domains": [
+    "docs.npmjs.com",
     "registry.npmjs.org",
     "api.npmjs.org"
   ],
@@ -27,7 +29,7 @@
     "包对比",
     "依赖对比"
   ],
-  "startUrl": "https://registry.npmjs.org/{{left}}/latest",
+  "startUrl": "https://docs.npmjs.com/cli/v11/commands/npm-view",
   "inputSchema": {
     "type": "object",
     "properties": {

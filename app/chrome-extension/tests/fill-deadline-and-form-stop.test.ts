@@ -44,6 +44,8 @@ describe('fill-core deadline consumption', () => {
   });
 
   it('does not auto-submit after a slow fill completes beyond its deadline', async () => {
+    const startedAt = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt);
     vi.spyOn(engine, 'executeInPage').mockImplementation(async (_target, fnName) => {
       if (fnName === 'inPageGetElementCoordinates') {
         return [
@@ -69,7 +71,7 @@ describe('fill-core deadline consumption', () => {
         return [{ result: { isFocused: true } }] as any;
       }
       if (fnName === 'inPageVerifyInputCommitment') {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        clock.mockReturnValue(startedAt + 250);
         return [
           {
             result: {
@@ -93,7 +95,7 @@ describe('fill-core deadline consumption', () => {
       clear: true,
       submit: true,
       submitTarget: { index: 2 },
-      deadlineAt: Date.now() + 180,
+      deadlineAt: startedAt + 180,
     });
 
     expect(result.success).toBe(false);

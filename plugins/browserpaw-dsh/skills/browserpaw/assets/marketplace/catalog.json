@@ -14,8 +14,8 @@
         "x.com",
         "twitter.com"
       ],
-      "version": "5.2.0",
-      "sha256": "84f31f1ad7d536d979890f23b62d5e293ee0758dad25c2b2f9d78f08f3b54d01",
+      "version": "5.2.1",
+      "sha256": "0428a249c0241a2104325049e185671fb06841f8d1e1f43024a016c4fc5b1515",
       "recipePath": "skills/browserpaw/assets/recipes/x-search-thread.json"
     },
     {
@@ -30,8 +30,8 @@
         "x.com",
         "twitter.com"
       ],
-      "version": "5.2.0",
-      "sha256": "8ed81024f85a30e759995a51567ba4a6cd60d954fb3232cd531d860f22ba12f6",
+      "version": "5.2.1",
+      "sha256": "c13494a54f18372016bef98e49554dc2793ca24d0cccc7a9243f8fcbc3da27a6",
       "recipePath": "skills/browserpaw/assets/recipes/x-post-detail.json"
     },
     {
@@ -46,8 +46,8 @@
         "x.com",
         "twitter.com"
       ],
-      "version": "5.2.0",
-      "sha256": "c3f905ae384551d7c64a1cbcd5a0e899c3b40967baa045eb6146cf865d5aea8f",
+      "version": "5.2.1",
+      "sha256": "d78a83fbce4f9b6e3eb88b5d3fead05a80448e0dc07c7823ec76aacd22a4d003",
       "recipePath": "skills/browserpaw/assets/recipes/x-visible-thread.json"
     },
     {
@@ -62,24 +62,24 @@
         "x.com",
         "twitter.com"
       ],
-      "version": "5.2.0",
-      "sha256": "d6cd3c192a2124d56fbe16591c753426096aa0145df964fbc7f79f6bb0520722",
+      "version": "5.2.1",
+      "sha256": "92debabc29e8b1a2a631639a3ad4f2f09534a8862f23f867f9ed437ee671d82b",
       "recipePath": "skills/browserpaw/assets/recipes/x-profile-posts.json"
     },
     {
       "id": "xiaohongshu-visible-search",
       "name": "Xiaohongshu visible notes",
       "nameZh": "小红书笔记搜索",
-      "description": "Read up to 50 distinct notes from a Xiaohongshu search. Filter unrelated titles, return clean source links, author identities and engagement counts, and explain short results.",
-      "descriptionZh": "按笔记 ID 去重，默认返回 15 条，最多 50 条。过滤不相关的标题，保留作者、互动数和来源。",
+      "description": "Read up to 100 distinct notes from a Xiaohongshu search. Filter unrelated titles, return clean source links, author identities and engagement counts, and explain short results.",
+      "descriptionZh": "按笔记 ID 去重，默认返回 30 条，每页最多 100 条。过滤不相关的标题，保留作者、互动数和来源。",
       "category": "social",
       "iconKey": "cat-social",
       "domains": [
         "www.xiaohongshu.com",
         "xiaohongshu.com"
       ],
-      "version": "5.2.0",
-      "sha256": "68c711d6c887f1d66db9902c8063c392413db14d384d2df5574fe52d3acbaf2f",
+      "version": "5.2.1",
+      "sha256": "f7163bbed4d7069d263035d4bf3aa8af61bff7ea0e3f53981b57f8f2ba3d7153",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-visible-search.json"
     },
     {
@@ -94,40 +94,40 @@
         "www.xiaohongshu.com",
         "xiaohongshu.com"
       ],
-      "version": "5.2.0",
-      "sha256": "a565c00e0b931b56453ba53d8c7ed408811c1278fa2e384943e4650e790fc9e4",
+      "version": "5.2.1",
+      "sha256": "3149d5eacf4f6084f3c63eb9c44461a871653932556f6e8c81c7ebd7bd518f63",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-dots-search.json"
     },
     {
       "id": "xiaohongshu-note-detail",
       "name": "Xiaohongshu note detail",
       "nameZh": "小红书笔记详情",
-      "description": "Read the complete Xiaohongshu note from a matching source card, including author, publication time, tags, statistics and up to 30 comments.",
-      "descriptionZh": "从搜索或主页定位原笔记，提取正文、图集、标签、作者、时间、互动统计及最多 30 条评论。",
+      "description": "Read the complete Xiaohongshu note from a matching source card, including author, publication time, tags, statistics and up to 100 comments per page.",
+      "descriptionZh": "从搜索或主页定位原笔记，提取正文、图集、标签、作者、时间、互动统计及每页最多 100 条评论。",
       "category": "social",
       "iconKey": "cat-social",
       "domains": [
         "www.xiaohongshu.com",
         "xiaohongshu.com"
       ],
-      "version": "5.2.0",
-      "sha256": "49f42f608ce5743d2e6ffd1b3086346a94758eca9ab0a94a89e620f2b2960389",
+      "version": "5.2.1",
+      "sha256": "df2a033b6c25fe2c966c40ab11af4a531386554d79575f01644c1bdc4dede336",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-note-detail.json"
     },
     {
       "id": "xiaohongshu-author-summary",
       "name": "Xiaohongshu author summary",
       "nameZh": "小红书博主主页",
-      "description": "Read a public Xiaohongshu profile, engagement totals and up to 50 distinct notes, with pagination and explicit stop reasons.",
-      "descriptionZh": "读取博主简介、关注和互动统计，按需翻页，默认返回 15 条笔记，最多 50 条。",
+      "description": "Read a public Xiaohongshu profile, engagement totals and up to 100 distinct notes, with pagination and explicit stop reasons.",
+      "descriptionZh": "读取博主简介、关注和互动统计，按需翻页，默认返回 30 条笔记，每页最多 100 条。",
       "category": "social",
       "iconKey": "cat-social",
       "domains": [
         "www.xiaohongshu.com",
         "xiaohongshu.com"
       ],
-      "version": "5.2.0",
-      "sha256": "4daa49680b7cccdd5c879543c16257036cc14cb336b8f737e9b408a8665877bf",
+      "version": "5.2.1",
+      "sha256": "a58527aef9702db0e3f49d379106e2eb13c39e9ccac47f7ce6d94ce052f09f98",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-author-summary.json"
     },
     {
@@ -142,8 +142,8 @@
         "www.xiaohongshu.com",
         "xiaohongshu.com"
       ],
-      "version": "5.2.0",
-      "sha256": "69aacafa3af0c0f7a3b683ec79ffc851c14d3c066f83d193f90df85f4d716b46",
+      "version": "5.2.1",
+      "sha256": "41200661f76cbeb79652d0df5618ff5f69d3850f2abc92f2ae2776c056b53ef9",
       "recipePath": "skills/browserpaw/assets/recipes/xiaohongshu-media-discovery.json"
     },
     {
@@ -158,8 +158,8 @@
         "zhihu.com",
         "www.zhihu.com"
       ],
-      "version": "5.2.0",
-      "sha256": "99f79ebb3394c84087c19daaa0f27ce5b3eb4b2b3b907d5eaae10d8c529bcf8b",
+      "version": "5.2.1",
+      "sha256": "5fa864f194a4c09c5eccc6dc1ca182467d06745ac522c20bcc19de46a3811de8",
       "recipePath": "skills/browserpaw/assets/recipes/zhihu-public-search.json"
     },
     {
@@ -174,8 +174,8 @@
         "github.com",
         "api.github.com"
       ],
-      "version": "5.2.0",
-      "sha256": "b5e71a1488e46a457de631cc7c85d30440244a1b68cf6f76661fd6ed4a353544",
+      "version": "5.2.1",
+      "sha256": "929cebc9dc463d10ca5b92faee0bb6c0d2c0448fae1aebd915cee1d4bd31a93f",
       "recipePath": "skills/browserpaw/assets/recipes/github-repo-search.json"
     },
     {
@@ -190,7 +190,7 @@
         "github.com",
         "api.github.com"
       ],
-      "version": "5.2.0",
+      "version": "5.2.1",
       "sha256": "a06fc1ed45fed965d8f426348855f654d04377b8fd6c2291de3b0e8ec1bfe1ba",
       "recipePath": "skills/browserpaw/assets/recipes/github-repo-readme.json"
     },
@@ -205,15 +205,15 @@
       "domains": [
         "github.com"
       ],
-      "version": "5.2.0",
-      "sha256": "f8ff3c49d1ae4f661e3901b9b63994f5cc388c5398b7874fa5c46eb7e11cd072",
+      "version": "5.2.1",
+      "sha256": "9ed61ba60ad2911ce724e364fe6cf20ce27438eeeae4385af5237114d87fc4df",
       "recipePath": "skills/browserpaw/assets/recipes/github-releases.json"
     },
     {
       "id": "github-issue-thread",
       "name": "GitHub issue or PR thread reader",
       "nameZh": "GitHub Issue/PR 讨论读取",
-      "description": "Read a public GitHub issue or pull request discussion and its bounded comments via the official GitHub REST API.",
+      "description": "Open a public GitHub issue or pull request and read the discussion with paginated browser requests.",
       "descriptionZh": "读取公开 GitHub Issue 或 PR 讨论及有限数量的评论。",
       "category": "code",
       "iconKey": "cat-code",
@@ -221,24 +221,25 @@
         "github.com",
         "api.github.com"
       ],
-      "version": "5.2.0",
-      "sha256": "a8d3cc4a6a334c914cdf077e5774fc5f4bbcf7e6ddab51741192f5f5893a42b2",
+      "version": "5.2.1",
+      "sha256": "01f80fbd6b188322988c7ba8b67195c80afb2d3ec9e514a83ecf14b757dc59b2",
       "recipePath": "skills/browserpaw/assets/recipes/github-issue-thread.json"
     },
     {
       "id": "npm-compare",
       "name": "npm package comparison",
       "nameZh": "npm 包对比",
-      "description": "Compare two npm packages using official registry metadata and last-week download metrics, issuing all requests without retries and distinguishing 404 from API failures.",
+      "description": "Compare npm package metadata and weekly downloads from the npm documentation page using browser requests to the official registry and download service.",
       "descriptionZh": "对比两个 npm 包的官方元数据与周下载量，并发无重试且区分 404 与接口故障。",
       "category": "code",
       "iconKey": "cat-code",
       "domains": [
+        "docs.npmjs.com",
         "registry.npmjs.org",
         "api.npmjs.org"
       ],
-      "version": "5.2.0",
-      "sha256": "14e07d1b0c3c5f542247a37dc71696bc22a26683366515d4efb3256e5014d9ac",
+      "version": "5.2.1",
+      "sha256": "105fe3326b2bbd2eb73b258100e0d37486890c850b41b3fb9d6833a219485ed3",
       "recipePath": "skills/browserpaw/assets/recipes/npm-compare.json"
     },
     {
@@ -255,8 +256,8 @@
         "bilibili.com",
         "api.bilibili.com"
       ],
-      "version": "5.2.0",
-      "sha256": "2252fb5b088902ec30ad9ff7dad36cc7b116ca6e62d175f87bb914757a65d233",
+      "version": "5.2.1",
+      "sha256": "d36adf9843410961760f837c88f4e63ae5624cde3ccf48331f5d09a248f2465b",
       "recipePath": "skills/browserpaw/assets/recipes/bilibili-popular-videos.json"
     },
     {
@@ -273,7 +274,7 @@
         "bilibili.com",
         "api.bilibili.com"
       ],
-      "version": "5.2.0",
+      "version": "5.2.1",
       "sha256": "829027dbaacc89c1d90d23d8b5d139baad36cd4cd88569245b41c913a558f2b4",
       "recipePath": "skills/browserpaw/assets/recipes/bilibili-video-detail.json"
     },
@@ -290,15 +291,15 @@
         "m.youtube.com",
         "youtube.com"
       ],
-      "version": "5.2.0",
-      "sha256": "22e7084c223a5bf88b0a664893987c18de3dba05174ab163899693cfc053c0d5",
+      "version": "5.2.1",
+      "sha256": "d2cea2732249e750772741c9e072548bc1b7c1a49d80f0f9c124b10a06e6add5",
       "recipePath": "skills/browserpaw/assets/recipes/youtube-search-videos.json"
     },
     {
       "id": "youtube-video-read",
       "name": "YouTube video metadata and subtitles reader",
       "nameZh": "YouTube 视频元数据与字幕读取",
-      "description": "Read a YouTube video metadata, timestamped subtitle segments (with origin+pathname sanitized source URL), and optional visible comments and replies.",
+      "description": "Read YouTube video metadata, timed subtitles or the visible transcript, and optional comments and visible replies.",
       "descriptionZh": "读取 YouTube 视频元数据、分段时间戳字幕（来源链接去除签名参数）及可选可见评论。",
       "category": "video",
       "iconKey": "cat-video",
@@ -308,8 +309,8 @@
         "youtube.com",
         "youtu.be"
       ],
-      "version": "5.2.0",
-      "sha256": "1ef3b17d4962d1545117564c11309eb86b9040e0d0b5256cc7f36ceb2e73d180",
+      "version": "5.2.1",
+      "sha256": "47b7a0c4a88c89a00ae074a5acd3ee5010f5f828952defae723f564154fbe860",
       "recipePath": "skills/browserpaw/assets/recipes/youtube-video-read.json"
     },
     {
@@ -327,15 +328,15 @@
         "movie.douban.com",
         "book.douban.com"
       ],
-      "version": "5.2.0",
-      "sha256": "353cdbcf89921d0c4c3dd74550a1af04d4cb6ee6d95a9641d84ae787bf2b50de",
+      "version": "5.2.1",
+      "sha256": "4712a8652f4a72f1e5e4e8915148b4c2498d1568a1d4a8ff887fe11211ac10b0",
       "recipePath": "skills/browserpaw/assets/recipes/douban-subject-search.json"
     },
     {
       "id": "reddit-subreddit-posts",
       "name": "Reddit subreddit posts reader",
       "nameZh": "Reddit 版块帖子读取",
-      "description": "Read posts in a Reddit subreddit using Chrome session via same-origin JSON (with time window and after cursor pagination) and visible DOM fallback.",
+      "description": "Read paginated subreddit posts in Chrome, with sort and time window filters.",
       "descriptionZh": "读取 Reddit 版块帖子（支持时间窗口与 after 游标分页），并提供页面 DOM 兜底。",
       "category": "community",
       "iconKey": "cat-community",
@@ -344,8 +345,8 @@
         "reddit.com",
         "old.reddit.com"
       ],
-      "version": "5.2.0",
-      "sha256": "99a0bb11026acc4c1dd5aa7a3477bd48b0a1dba0cb2dc59ea1bc7fa304145c48",
+      "version": "5.2.1",
+      "sha256": "a8d6a111fd786bef02cbb74f5b3e6222af243ab836494060d8a3b341cfe3f2c8",
       "recipePath": "skills/browserpaw/assets/recipes/reddit-subreddit-posts.json"
     },
     {
@@ -361,15 +362,15 @@
         "reddit.com",
         "old.reddit.com"
       ],
-      "version": "5.2.0",
-      "sha256": "5aa3b580bbd463f479517c26dc2cf058ab65471a785c9deba9c2026b6b30d0ad",
+      "version": "5.2.1",
+      "sha256": "8f26468249c99a7e31d58376a35d3b7552b582b6c7b3e46c0a930b55324129d9",
       "recipePath": "skills/browserpaw/assets/recipes/reddit-post-read.json"
     },
     {
       "id": "v2ex-node-topics",
       "name": "V2EX hot or node topics reader",
       "nameZh": "V2EX 节点主题读取",
-      "description": "Read V2EX hot topics, latest topics, or topics in a specific node via V2EX's same-origin public JSON API.",
+      "description": "Read V2EX hot, latest or node topics from paginated browser pages with a public JSON fallback.",
       "descriptionZh": "读取 V2EX 热门、最新或指定节点主题。",
       "category": "community",
       "iconKey": "cat-community",
@@ -377,15 +378,15 @@
         "www.v2ex.com",
         "v2ex.com"
       ],
-      "version": "5.2.0",
-      "sha256": "910081a2963f94401c3d5de153687ff0ca67c01c76c6543b41834e0a12ded5e7",
+      "version": "5.2.1",
+      "sha256": "e30a1c4f5214b183dce5692a6f9c32f2d2f4dcc72fdb02d157203eab0fc31e21",
       "recipePath": "skills/browserpaw/assets/recipes/v2ex-node-topics.json"
     },
     {
       "id": "v2ex-topic-read",
       "name": "V2EX topic and replies reader",
       "nameZh": "V2EX 主题与回复读取",
-      "description": "Read a V2EX topic and its first-page replies (page=1 only; replies beyond page 1 are not paginated) via V2EX's same-origin public JSON API.",
+      "description": "Open a V2EX topic and read its replies in the browser with deduplication and cursor pagination.",
       "descriptionZh": "读取 V2EX 主题与第一页回复。",
       "category": "community",
       "iconKey": "cat-community",
@@ -393,24 +394,23 @@
         "www.v2ex.com",
         "v2ex.com"
       ],
-      "version": "5.2.0",
-      "sha256": "a760a2c86296087ecf0542a3cc06802b5082c9cb2e6545bff064787d225edbb8",
+      "version": "5.2.1",
+      "sha256": "8db7d9a545bb591e71f6602d0579034d9cec136831ac193de5357e1b6f34ae56",
       "recipePath": "skills/browserpaw/assets/recipes/v2ex-topic-read.json"
     },
     {
       "id": "hackernews-top-stories",
       "name": "Hacker News top stories",
       "nameZh": "Hacker News 热门故事",
-      "description": "Read Hacker News top, new, or best stories from the public Firebase API with a visible .athing DOM fallback on news.ycombinator.com.",
-      "descriptionZh": "读取 Hacker News 热门、最新或最佳故事，API 失败时使用页面列表兜底。",
+      "description": "Read top, new or best stories from Hacker News pages and follow More links without repeating stories.",
+      "descriptionZh": "从 Hacker News 网页读取热门、最新或最佳故事，支持翻页去重。",
       "category": "community",
       "iconKey": "cat-community",
       "domains": [
-        "news.ycombinator.com",
-        "hacker-news.firebaseio.com"
+        "news.ycombinator.com"
       ],
-      "version": "5.2.0",
-      "sha256": "aca4e6736080d4efa1d13a480c2f3594753a15c65041779b12eb696a7e6c04e4",
+      "version": "5.2.1",
+      "sha256": "d96cf48bdca3aa82f061c8c7b936d7b98dd4215e8f415d9c8ef96a83fe7095c5",
       "recipePath": "skills/browserpaw/assets/recipes/hackernews-top-stories.json"
     },
     {
@@ -424,8 +424,8 @@
       "domains": [
         "developer.mozilla.org"
       ],
-      "version": "5.2.0",
-      "sha256": "9b1ac84fedf86f53a7a76c786efa519e02052650696ab3ba91a94d41aba82477",
+      "version": "5.2.1",
+      "sha256": "0eace5643ec28c350d7bef9b1508256670c277f9dcd880e46ed2427e2e53172d",
       "recipePath": "skills/browserpaw/assets/recipes/mdn-search.json"
     },
     {
@@ -440,15 +440,15 @@
         "arxiv.org",
         "export.arxiv.org"
       ],
-      "version": "5.2.0",
-      "sha256": "6eb766ebc21b281e6647567429ee78c1be792cf23b73aed8487cc9209b5b23ab",
+      "version": "5.2.1",
+      "sha256": "2779b8b38c78481dc2a8dd776157f4703d84b113719837852629557d69c1f2f0",
       "recipePath": "skills/browserpaw/assets/recipes/arxiv-paper-search.json"
     },
     {
       "id": "reddit-search",
       "name": "Reddit site and subreddit search",
       "nameZh": "Reddit 站内搜索",
-      "description": "Search Reddit globally or inside a subreddit using Chrome session JSON API with sort, time window, pagination cursor, and DOM fallback.",
+      "description": "Search Reddit globally or inside a subreddit in Chrome, with sorting, time windows and pagination.",
       "descriptionZh": "在 Reddit 全站或指定版块搜索帖子，支持排序、时间范围、分页游标与 DOM 兜底。",
       "category": "community",
       "iconKey": "cat-community",
@@ -457,8 +457,8 @@
         "reddit.com",
         "old.reddit.com"
       ],
-      "version": "5.2.0",
-      "sha256": "213097cf28d303ebe381333fc46bc55e7ba60b1b015ded133363ca886cc10ea8",
+      "version": "5.2.1",
+      "sha256": "e48f3e7ded1435d7e3e009b58963c882cb49377dfee95f52f84ba0e74d2c290f",
       "recipePath": "skills/browserpaw/assets/recipes/reddit-search.json"
     },
     {
@@ -473,7 +473,7 @@
         "www.linkedin.com",
         "linkedin.com"
       ],
-      "version": "5.2.0",
+      "version": "5.2.1",
       "sha256": "61436839b4f3c65762bdb85d2d4c79dd5d7b66e57b8cba4707c381c1e4940c39",
       "recipePath": "skills/browserpaw/assets/recipes/linkedin-profile-read.json"
     },
@@ -489,7 +489,7 @@
         "www.linkedin.com",
         "linkedin.com"
       ],
-      "version": "5.2.0",
+      "version": "5.2.1",
       "sha256": "94746c250122d26cbe842f78b27f1aa74c74b1260aa4cd983e36b26910cb7cda",
       "recipePath": "skills/browserpaw/assets/recipes/linkedin-company-read.json"
     },
@@ -505,8 +505,8 @@
         "www.linkedin.com",
         "linkedin.com"
       ],
-      "version": "5.2.0",
-      "sha256": "c21fb2f41a0fcd54acd45568b5d51223ade33fd1aeedc976a205556f71facc7b",
+      "version": "5.2.1",
+      "sha256": "ef9528d41584d2f56eae0b73e670ec499de61f70f023e93f82bdf626a00f861b",
       "recipePath": "skills/browserpaw/assets/recipes/linkedin-job-search.json"
     },
     {
@@ -521,7 +521,7 @@
         "www.linkedin.com",
         "linkedin.com"
       ],
-      "version": "5.2.0",
+      "version": "5.2.1",
       "sha256": "24ccd68b9d460b8755b8e9980d8f2c24f3bc49c9add31a0c328e34e578b54c68",
       "recipePath": "skills/browserpaw/assets/recipes/linkedin-job-detail.json"
     },
@@ -538,8 +538,8 @@
         "www.google.com",
         "google.com"
       ],
-      "version": "5.2.0",
-      "sha256": "4eeb13f411f97ccd256486bbbbf5aa9a04c02821d498923af2fb41a819ae30b9",
+      "version": "5.2.1",
+      "sha256": "400f9f111566a66eb1a6c8b6f9c7728e8512a11485dca82e0069f4c98bd2eb60",
       "recipePath": "skills/browserpaw/assets/recipes/google-maps-place-search.json"
     },
     {
@@ -555,7 +555,7 @@
         "www.google.com",
         "google.com"
       ],
-      "version": "5.2.0",
+      "version": "5.2.1",
       "sha256": "028fcfa29c29147fb792de5ff0c76549c8f858bfd4cea953b5a7af14672169da",
       "recipePath": "skills/browserpaw/assets/recipes/google-maps-place-detail.json"
     },
@@ -572,8 +572,8 @@
         "www.google.com",
         "google.com"
       ],
-      "version": "5.2.0",
-      "sha256": "fc2c5174b3ce6ae57d5946e2f4cb0c487a11e8537e16b6e9492dfbe8085e21a5",
+      "version": "5.2.1",
+      "sha256": "0a3871129f5ca8ae56d3a567674ebc1a9a50d897a07ab09e2106668ba2f73969",
       "recipePath": "skills/browserpaw/assets/recipes/google-maps-place-reviews.json"
     }
   ]

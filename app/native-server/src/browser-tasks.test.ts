@@ -5492,6 +5492,27 @@ describe('BrowserTaskManager', () => {
     expect(call.mock.calls.filter(([name]) => name === 'chrome_close_tabs')).toHaveLength(0);
   });
 
+  it('confirms transient frame errors without opening a second tab', async () => {
+    const url = 'https://example.org/';
+    const snapshots = [
+      { ...tab(77, 'about:blank'), pendingUrl: url },
+      { ...tab(77, url), navigationError: true },
+      { ...tab(77, url), status: 'loading', navigationError: true },
+    ];
+    const call = jest.fn<BrowserCall>(async (name: string) => {
+      if (name === 'get_windows_and_tabs')
+        return live([snapshots.shift() ?? tab(77, url, true, 'doc-final')]);
+      if (name === 'chrome_navigate') return opened(77, url);
+      throw new Error(`unexpected ${name}`);
+    });
+    const manager = new BrowserTaskManager({ call, storageDir: testDir('transient-frame-error') });
+    const { task } = await manager.execute({ action: 'start', name: 'Transient error' });
+    const result = await manager.execute({ action: 'open', taskId: task!.id, url });
+    expect(result.ok).toBe(true);
+    expect(result.task?.pages[0]).toMatchObject({ tabId: 77, documentId: 'doc-final' });
+    expect(call.mock.calls.filter(([name]) => name === 'chrome_navigate')).toHaveLength(1);
+  });
+
   it('retains the created page for cleanup when Chrome commits a navigation error', async () => {
     const url = 'https://unavailable.example/';
     const call = jest.fn<BrowserCall>(async (name: string) => {

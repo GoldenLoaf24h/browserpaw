@@ -1241,7 +1241,16 @@ function handleImportFile(event: Event) {
                   <i v-if="plugin.active"></i>{{ pluginStatus(plugin) }}
                 </span>
               </div>
-              <code class="plugin-meta">{{ plugin.id }} · v{{ plugin.version }}</code>
+              <code class="plugin-meta">
+                {{ plugin.id }} ·
+                {{
+                  plugin.installed &&
+                  plugin.installedVersion &&
+                  plugin.installedVersion !== plugin.version
+                    ? `v${plugin.installedVersion} → v${plugin.version}`
+                    : `v${plugin.version}`
+                }}
+              </code>
               <p class="muted-copy">{{ pluginDescription(plugin) }}</p>
               <p
                 v-if="!plugin.installed && plugin.userChoice === 'uninstalled'"

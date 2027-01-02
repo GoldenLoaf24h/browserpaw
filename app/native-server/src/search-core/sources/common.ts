@@ -1,7 +1,18 @@
-import { isSearchCoreApiProvider } from 'chrome-mcp-shared';
-import { parseRetryAfterMs } from 'chrome-mcp-shared';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import {
+  isPrivateOrLoopbackIp,
+  isPublicHostnameForFakeIp,
+  isSearchCoreApiProviderId,
+  parseRetryAfterMs,
+} from 'chrome-mcp-shared';
 import { decodeResponseBody } from '../../webfetch/decode';
-import { fetchWebPage, transportFailure, WebfetchError } from '../../webfetch/fetch';
+import {
+  assertStaticSafeUrl,
+  fetchWebPage,
+  transportFailure,
+  WebfetchError,
+} from '../../webfetch/fetch';
 import {
   notifyHostBackoff,
   normalizeThrottleHost,
@@ -11,7 +22,7 @@ import { redactSearchSecrets } from '../credentials';
 import {
   SearchCoreProviderError,
   type ProviderSearchContext,
-  type SearchCoreProviderName,
+  type SearchCoreProviderId,
 } from '../types';
 
 export const DEFAULT_SEARCH_USER_AGENT =
@@ -20,7 +31,7 @@ export const SEARCH_MAX_BYTES = 1024 * 1024;
 export const MAX_BACKOFF_MS = 60_000;
 
 function transportError(
-  provider: SearchCoreProviderName,
+  provider: SearchCoreProviderId,
   error: unknown,
   context: ProviderSearchContext,
 ) {
@@ -40,7 +51,7 @@ function transportError(
 }
 
 export function parseApiEntries(
-  provider: SearchCoreProviderName,
+  provider: SearchCoreProviderId,
   text: string,
   context: ProviderSearchContext,
 ): Record<string, unknown>[] {
@@ -127,7 +138,7 @@ async function runSourceThrottle<T>(
 }
 
 export async function fetchSourceGet(
-  provider: SearchCoreProviderName,
+  provider: SearchCoreProviderId,
   url: string,
   headers: Record<string, string>,
   context: ProviderSearchContext,
@@ -153,12 +164,12 @@ export async function fetchSourceGet(
             maxBytes: SEARCH_MAX_BYTES,
             signal: context.signal,
             allowPrivateNetwork: false,
-            perKeyRateLimit: isSearchCoreApiProvider(provider),
+            perKeyRateLimit: isSearchCoreApiProviderId(provider),
           },
           {
             ...context.deps,
             validateUrl(target, signal) {
-              if (isSearchCoreApiProvider(provider) && parsed.origin !== target.origin) {
+              if (isSearchCoreApiProviderId(provider) && parsed.origin !== target.origin) {
                 throw new WebfetchError('API redirect outside provider origin.', 'RESTRICTED_URL');
               }
               return context.deps.validateUrl?.(target, signal);
@@ -200,7 +211,7 @@ export async function fetchSourceGet(
 
 async function readBoundedText(
   response: Response,
-  provider: SearchCoreProviderName,
+  provider: SearchCoreProviderId,
   keyProfileId?: string,
 ): Promise<string> {
   const body = response.body;
@@ -245,8 +256,52 @@ async function readBoundedText(
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
 }
 
+async function assertSafePostUrl(
+  provider: SearchCoreProviderId,
+  parsed: URL,
+  context: ProviderSearchContext,
+  signal: AbortSignal,
+): Promise<void> {
+  try {
+    const hostname = assertStaticSafeUrl(parsed, false);
+    await context.deps.validateUrl?.(parsed, signal);
+    if ((!context.deps.fetchImpl || context.deps.lookupImpl) && isIP(hostname) === 0) {
+      const lookupImpl = context.deps.lookupImpl ?? dnsLookup;
+      const rawAddresses = await lookupImpl(hostname, { all: true });
+      const addresses = Array.isArray(rawAddresses) ? rawAddresses : [rawAddresses];
+      if (!addresses.length) {
+        throw new WebfetchError(
+          `DNS resolution returned no addresses for ${hostname}.`,
+          'DNS_RESOLUTION',
+        );
+      }
+      const allowBenchmarkRange = isPublicHostnameForFakeIp(hostname, {
+        strictBenchmarkIp: process.env.BROWSERPAW_STRICT_BENCHMARK_IP === '1',
+      });
+      for (const address of addresses) {
+        if (isPrivateOrLoopbackIp(address.address, { allowBenchmarkRange })) {
+          throw new WebfetchError(
+            `DNS address for ${hostname} resolves to a private, loopback, or link-local address.`,
+            'PRIVATE_NETWORK',
+          );
+        }
+      }
+    }
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error);
+    const safe = redactSearchSecrets(raw, context.secretsToRedact);
+    throw new SearchCoreProviderError(
+      safe,
+      'NETWORK_ERROR',
+      provider,
+      undefined,
+      context.keyProfileId,
+    );
+  }
+}
+
 export async function fetchSourcePostJson(
-  provider: SearchCoreProviderName,
+  provider: SearchCoreProviderId,
   url: string,
   headers: Record<string, string>,
   payload: Record<string, unknown>,
@@ -267,6 +322,7 @@ export async function fetchSourcePostJson(
     else context.signal.addEventListener('abort', onAbort, { once: true });
 
     try {
+      await assertSafePostUrl(provider, parsed, context, controller.signal);
       const response = await fetchImpl(url, {
         method: 'POST',
         redirect: 'manual',
@@ -337,7 +393,7 @@ export async function fetchSourcePostJson(
 }
 
 export function assertSourceHttpSuccess(
-  provider: SearchCoreProviderName,
+  provider: SearchCoreProviderId,
   status: number,
   headers: Record<string, string>,
   body: string,
@@ -366,7 +422,7 @@ export function assertSourceHttpSuccess(
       status,
     );
   }
-  if ((status === 401 || status === 403) && isSearchCoreApiProvider(provider)) {
+  if ((status === 401 || status === 403) && isSearchCoreApiProviderId(provider)) {
     throw new SearchCoreProviderError(
       `Provider ${provider} authentication failed (HTTP ${status}): <redacted>`,
       'AUTH_FAILED',

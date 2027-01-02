@@ -33,8 +33,8 @@
       "limit": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 10,
-        "default": 5,
+        "maximum": 100,
+        "default": 30,
         "description": "Maximum number of results to return."
       },
       "locale": {
@@ -71,6 +71,10 @@
         "minLength": 1,
         "maxLength": 128,
         "description": "Optional heading text or anchor. Checks the table of contents of up to three matching documents."
+      },
+      "cursor": {
+        "type": "string",
+        "pattern": "^[0-9]{1,6}$"
       }
     },
     "required": [
@@ -96,7 +100,7 @@
           "documents": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 10,
+            "maxItems": 100,
             "items": {
               "type": "object",
               "properties": {
@@ -163,12 +167,12 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 10
+            "maximum": 100
           },
           "returnedCount": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 10
+            "maximum": 100
           },
           "locale": {
             "type": "string",
@@ -181,6 +185,27 @@
           "dedupedCount": {
             "type": "integer",
             "minimum": 0
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^[0-9]{1,6}$"
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -195,7 +220,10 @@
           "returnedCount",
           "locale",
           "section",
-          "dedupedCount"
+          "dedupedCount",
+          "requestedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       },
@@ -245,7 +273,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 10
+            "maximum": 100
           },
           "returnedCount": {
             "const": 0
@@ -261,6 +289,27 @@
           "dedupedCount": {
             "type": "integer",
             "minimum": 0
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^[0-9]{1,6}$"
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -275,7 +324,10 @@
           "returnedCount",
           "locale",
           "section",
-          "dedupedCount"
+          "dedupedCount",
+          "requestedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       }
@@ -285,7 +337,9 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 5, 10));\nconst rawLocale = String((input && input.locale) || 'en-US').trim();\nconst locale = /^[a-z]{2}(?:-[A-Za-z]{2,4})?$/.test(rawLocale) ? rawLocale : 'en-US';\nconst rawSection = String((input && input.section) || 'all').trim().toLowerCase();\nconst allowedSections = ['all', 'web', 'api', 'css', 'html', 'javascript', 'http', 'svg', 'mathml', 'learn', 'guides'];\nconst section = allowedSections.includes(rawSection) ? rawSection : 'all';\nconst dedupeTranslations = input.dedupeTranslations !== false;\nconst heading = String(input.heading || '').trim().replace(/^#/, '');\nconst fallbackPage = 'https://developer.mozilla.org/' + locale + '/search?q=' + encodeURIComponent(query);\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/developer\\.mozilla\\.org$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', query, limit, locale, section, message: 'MDN page origin is not ready', source: fallbackPage };\n}\nconst endpoint = new URL('/api/v1/search', origin);\nendpoint.searchParams.set('q', query);\nendpoint.searchParams.set('locale', locale);\nif (section !== 'all' || heading) endpoint.searchParams.set('size', '20');\nconst pageUrl = typeof location.href === 'string' && location.href.startsWith(origin) ? location.href : fallbackPage;\nlet response;\ntry {\n  response = await fetch(endpoint.href, { credentials: 'omit', signal: AbortSignal.timeout(6000), headers: { Accept: 'application/json' } });\n} catch (error) {\n  return { success: false, status: 'fetch_error', query, limit, locale, section, message: String(error && error.message || error), source: endpoint.href };\n}\nif (response.status === 429) {\n  return { success: false, status: 'rate_limited', query, limit, locale, section, httpStatus: 429, source: response.url || endpoint.href };\n}\nif (!response.ok) return { success: false, status: 'http_error', query, limit, locale, section, httpStatus: response.status, source: response.url || endpoint.href };\nlet data;\ntry {\n  data = await response.json();\n} catch {\n  return { success: false, status: 'invalid_json', query, limit, locale, section, source: response.url || endpoint.href };\n}\nif (!data || typeof data !== 'object' || !Array.isArray(data.documents)) {\n  return { success: false, status: 'schema_changed', query, limit, locale, section, message: 'MDN search response did not include a documents array', source: response.url || endpoint.href };\n}\nconst matchesSection = pathname => {\n  if (section === 'all') return true;\n  const sub = pathname.replace(/^\\/[a-z]{2}(?:-[A-Za-z]{2,4})?\\/docs\\//i, '').toLowerCase();\n  if (section === 'api') return sub.startsWith('web/api/');\n  if (section === 'css') return sub.startsWith('web/css/');\n  if (section === 'html') return sub.startsWith('web/html/');\n  if (section === 'javascript') return sub.startsWith('web/javascript/');\n  if (section === 'http') return sub.startsWith('web/http/');\n  if (section === 'svg') return sub.startsWith('web/svg/');\n  if (section === 'mathml') return sub.startsWith('web/mathml/');\n  if (section === 'learn') return sub.startsWith('learn/') || sub.startsWith('learn_web_development/');\n  if (section === 'web') return sub.startsWith('web/');\n  if (section === 'guides') return sub.includes('/guide') || sub.startsWith('web/guide/');\n  return true;\n};\nconst reportedTotal = data.metadata?.total;\nlet resultRows = data.documents;\nif (dedupeTranslations && locale.toLowerCase() !== 'en-us' && resultRows.length) {\n  const fallback = new URL(endpoint.href);\n  fallback.searchParams.set('locale','en-US');\n  try {\n    const english = await fetch(fallback.href, {credentials:'omit',headers:{Accept:'application/json'}, signal:AbortSignal.timeout(2500)});\n    const originals = english.ok && (await english.json())?.documents;\n    const translated = new Set(resultRows.map(row => String(row?.mdn_url || '').replace(/^\\/[^/]+\\/docs\\//, '').toLowerCase()));\n    if (Array.isArray(originals)) resultRows = resultRows.concat(originals.filter(row => typeof row?.mdn_url==='string' && row.mdn_url.startsWith('/en-US/docs/') && translated.has(row.mdn_url.slice(12).toLowerCase())));\n  } catch {}\n}\nconst candidates = resultRows\n  .filter(item => item && typeof item.mdn_url === 'string' && item.mdn_url.startsWith('/'))\n  .flatMap(item => {\n    try {\n      const fullUrl = new URL(item.mdn_url, origin);\n      if (fullUrl.origin !== origin || fullUrl.username || fullUrl.password) return [];\n      const locMatch = fullUrl.pathname.match(/^\\/([a-z]{2}(?:-[A-Za-z]{2,4})?)\\/docs\\/(.+)$/i);\n      if (!locMatch) return [];\n      const docLocale = locMatch[1];\n      const canonicalPath = locMatch[2].toLowerCase();\n      if (!matchesSection(fullUrl.pathname)) return [];\n      return [{\n        title: String(item.title || '').replace(/<[^>]*>/g, '').trim(),\n        url: fullUrl.href,\n        summary: String(item.summary || '').replace(/<[^>]*>/g, '').trim(),\n        docLocale,\n        canonicalPath\n      }];\n    } catch {\n      return [];\n    }\n  })\n  .filter(item => item.title && /^https:\\/\\/developer\\.mozilla\\.org\\/[a-z]{2}(?:-[A-Za-z]{2,4})?\\/docs\\//.test(item.url));\nlet dedupedCount = 0;\nlet documents;\nif (dedupeTranslations) {\n  const byKey = new Map();\n  for (const doc of candidates) {\n    const existing = byKey.get(doc.canonicalPath);\n    if (!existing) {\n      byKey.set(doc.canonicalPath, { ...doc, alternateUrls: [] });\n    } else {\n      if (existing.url === doc.url || existing.alternateUrls.includes(doc.url)) continue;\n      dedupedCount += 1;\n      const preferIncoming = doc.docLocale.toLowerCase() === locale.toLowerCase() && existing.docLocale.toLowerCase() !== locale.toLowerCase();\n      if (preferIncoming) {\n        existing.alternateUrls.push(existing.url);\n        byKey.set(doc.canonicalPath, { ...doc, alternateUrls: existing.alternateUrls.slice(0, 8) });\n      } else if (existing.alternateUrls.length < 8 && !existing.alternateUrls.includes(doc.url)) {\n        existing.alternateUrls.push(doc.url);\n      }\n    }\n  }\n  documents = Array.from(byKey.values()).slice(0, limit).map(({ title, url, summary, docLocale, alternateUrls }) => ({\n    title,\n    url,\n    summary,\n    locale: docLocale,\n    alternateUrls\n  }));\n} else {\n  documents = candidates.slice(0, limit).map(({ title, url, summary, docLocale }) => ({\n    title,\n    url,\n    summary,\n    locale: docLocale,\n    alternateUrls: []\n  }));\n}\nconst key = value => String(value || '').trim().toLowerCase().replace(/[\\s_-]+/g, ' ');\nfor (const result of documents) {\n  const parts = new URL(result.url).pathname.split('/');\n  result.section = (parts[3] === 'Web' && parts[4] ? parts[4] : parts[3]).toLowerCase();\n}\nif (heading && documents.length) {\n  await Promise.all(documents.slice(0,3).map(async result => {\n    const page = new URL(result.url);\n    const index = new URL(page.pathname.replace(/\\/$/, '') + '/index.json', origin);\n    try {\n      const res = await fetch(index.href, { credentials: 'omit', signal: AbortSignal.timeout(3000) });\n      if (!res.ok) return;\n      const doc = (await res.json())?.doc;\n      if (doc?.mdn_url !== page.pathname || !Array.isArray(doc.toc)) return;\n      const hit = doc.toc.find(row => typeof row?.id === 'string' && row.id && (key(row.id) === key(heading) || key(row.text) === key(heading)));\n      if (!hit) return;\n      page.hash = hit.id;\n      result.heading = String(hit.text || hit.id).slice(0,160);\n      result.url = page.href;\n    } catch {}\n  }));\n  documents.sort((a,b) => Number(!!b.heading)-Number(!!a.heading));\n}\nif ((!data.documents.length && reportedTotal?.value === 0 && (reportedTotal.relation === undefined || reportedTotal.relation === 'eq')) || (data.documents.length > 0 && section !== 'all' && !documents.length)) {\n  return {\n    success: true,\n    status: 'empty',\n    coverage: 'api_page',\n    query,\n    limit,\n    locale,\n    section,\n    dedupedCount,\n    returnedCount: 0,\n    documents: [],\n    sources: { api: response.url || endpoint.href, page: pageUrl },\n    total: 0\n  };\n}\nif (!documents.length) {\n  return { success: false, status: 'schema_changed', query, limit, locale, section, message: 'MDN search did not return readable documents or an explicit empty result', source: response.url || endpoint.href };\n}\nreturn {\n  success: true,\n  status: 'ok',\n  coverage: 'api_page',\n  query,\n  limit,\n  locale,\n  section,\n  dedupedCount,\n  returnedCount: documents.length,\n  documents,\n  sources: { api: response.url || endpoint.href, page: pageUrl },\n  total: Math.max(documents.length, Math.floor(Number(reportedTotal?.value) || documents.length))\n};"
+        "code": "const pagination = (returnedCount, next, reason = 'end_of_results') => ({\n  requestedCount: limit,\n  returnedCount,\n  hasMore: Boolean(next),\n  ...(next ? { nextCursor: String(next) } : {}),\n  stopReason: next && returnedCount === limit ? 'limit' : reason\n});\nconst query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Math.floor(Number(input.limit) || 30), 100));\nconst rawLocale = String((input && input.locale) || 'en-US').trim();\nconst locale = /^[a-z]{2}(?:-[A-Za-z]{2,4})?$/.test(rawLocale) ? rawLocale : 'en-US';\nconst rawSection = String((input && input.section) || 'all').trim().toLowerCase();\nconst allowedSections = ['all', 'web', 'api', 'css', 'html', 'javascript', 'http', 'svg', 'mathml', 'learn', 'guides'];\nconst section = allowedSections.includes(rawSection) ? rawSection : 'all';\nconst dedupeTranslations = input.dedupeTranslations !== false;\nconst heading = String(input.heading || '').trim().replace(/^#/, '');\nconst fallbackPage = 'https://developer.mozilla.org/' + locale + '/search?q=' + encodeURIComponent(query);\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/developer\\.mozilla\\.org$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', query, limit, locale, section, message: 'MDN page origin is not ready', source: fallbackPage };\n}\nconst endpoint = new URL('/api/v1/search', origin);\nendpoint.searchParams.set('q', query);\nendpoint.searchParams.set('locale', locale);\nconst offset = Number(input.cursor || 0);\nconst firstPage = Math.floor(offset / 10) + 1;\nif (firstPage > 1) endpoint.searchParams.set('page', String(firstPage));\nconst pageUrl = typeof location.href === 'string' && location.href.startsWith(origin) ? location.href : fallbackPage;\nlet response;\ntry {\n  response = await fetch(endpoint.href, { credentials: 'omit', signal: AbortSignal.timeout(6000), headers: { Accept: 'application/json' } });\n} catch (error) {\n  return { success: false, status: 'fetch_error', query, limit, locale, section, message: String(error && error.message || error), source: endpoint.href };\n}\nif (response.status === 429) {\n  return { success: false, status: 'rate_limited', query, limit, locale, section, httpStatus: 429, source: response.url || endpoint.href };\n}\nif (!response.ok) return { success: false, status: 'http_error', query, limit, locale, section, httpStatus: response.status, source: response.url || endpoint.href };\nlet data;\ntry {\n  data = await response.json();\n} catch {\n  return { success: false, status: 'invalid_json', query, limit, locale, section, source: response.url || endpoint.href };\n}\nif (!data || typeof data !== 'object' || !Array.isArray(data.documents)) {\n  return { success: false, status: 'schema_changed', query, limit, locale, section, message: 'MDN search response did not include a documents array', source: response.url || endpoint.href };\n}\nconst matchesSection = pathname => {\n  if (section === 'all') return true;\n  const sub = pathname.replace(/^\\/[a-z]{2}(?:-[A-Za-z]{2,4})?\\/docs\\//i, '').toLowerCase();\n  if (section === 'api') return sub.startsWith('web/api/');\n  if (section === 'css') return sub.startsWith('web/css/');\n  if (section === 'html') return sub.startsWith('web/html/');\n  if (section === 'javascript') return sub.startsWith('web/javascript/');\n  if (section === 'http') return sub.startsWith('web/http/');\n  if (section === 'svg') return sub.startsWith('web/svg/');\n  if (section === 'mathml') return sub.startsWith('web/mathml/');\n  if (section === 'learn') return sub.startsWith('learn/') || sub.startsWith('learn_web_development/');\n  if (section === 'web') return sub.startsWith('web/');\n  if (section === 'guides') return sub.includes('/guide') || sub.startsWith('web/guide/');\n  return true;\n};\nconst reportedTotal = data.metadata?.total;\nconst started = Date.now();\nlet resultRows = data.documents.slice(offset % 10);\nconst total = Number(reportedTotal?.value);\nconst matched = new Set();\nlet scanned = offset;\nlet exhausted = false;\nfor (let page = firstPage; page < firstPage + 20; page++) {\n  let rows = resultRows;\n  if (page > firstPage) {\n    if (Date.now() - started > 20000) break;\n    const next = new URL(endpoint.href);\n    next.searchParams.set('page', String(page));\n    try {\n      const res = await fetch(next.href, { credentials: 'omit', signal: AbortSignal.timeout(4000) });\n      if (!res.ok) break;\n      const batch = await res.json();\n      if (!Array.isArray(batch?.documents) || batch.metadata?.page !== page) break;\n      rows = batch.documents;\n    } catch { break; }\n  }\n  let count = 0;\n  for (const row of rows) {\n    count++;\n    scanned++;\n    const url = row?.mdn_url;\n    if (typeof url === 'string' && row.title && matchesSection(url)) {\n      matched.add(dedupeTranslations ? url.replace(/^\\/[^/]+\\/docs\\//, '').toLowerCase() : url);\n    }\n    if (matched.size >= limit) break;\n  }\n  if (page === firstPage) resultRows = rows.slice(0, count);\n  else resultRows.push(...rows.slice(0, count));\n  exhausted = !rows.length || scanned >= total || data.metadata?.size !== 10;\n  if (matched.size >= limit || exhausted || data.metadata?.size !== 10) break;\n}\nconst hasMore = !exhausted && scanned > offset && scanned < 10000;\nif (dedupeTranslations && locale.toLowerCase() !== 'en-us' && resultRows.length) {\n  const fallback = new URL(endpoint.href);\n  fallback.searchParams.set('locale','en-US');\n  try {\n    const english = await fetch(fallback.href, {credentials:'omit',headers:{Accept:'application/json'}, signal:AbortSignal.timeout(2500)});\n    const originals = english.ok && (await english.json())?.documents;\n    const translated = new Set(resultRows.map(row => String(row?.mdn_url || '').replace(/^\\/[^/]+\\/docs\\//, '').toLowerCase()));\n    if (Array.isArray(originals)) resultRows = resultRows.concat(originals.filter(row => typeof row?.mdn_url==='string' && row.mdn_url.startsWith('/en-US/docs/') && translated.has(row.mdn_url.slice(12).toLowerCase())));\n  } catch {}\n}\nconst candidates = resultRows\n  .filter(item => item && typeof item.mdn_url === 'string' && item.mdn_url.startsWith('/'))\n  .flatMap(item => {\n    try {\n      const fullUrl = new URL(item.mdn_url, origin);\n      if (fullUrl.origin !== origin || fullUrl.username || fullUrl.password) return [];\n      const locMatch = fullUrl.pathname.match(/^\\/([a-z]{2}(?:-[A-Za-z]{2,4})?)\\/docs\\/(.+)$/i);\n      if (!locMatch) return [];\n      const docLocale = locMatch[1];\n      const canonicalPath = locMatch[2].toLowerCase();\n      if (!matchesSection(fullUrl.pathname)) return [];\n      return [{\n        title: String(item.title || '').replace(/<[^>]*>/g, '').trim(),\n        url: fullUrl.href,\n        summary: String(item.summary || '').replace(/<[^>]*>/g, '').trim(),\n        docLocale,\n        canonicalPath\n      }];\n    } catch {\n      return [];\n    }\n  })\n  .filter(item => item.title && /^https:\\/\\/developer\\.mozilla\\.org\\/[a-z]{2}(?:-[A-Za-z]{2,4})?\\/docs\\//.test(item.url));\nlet dedupedCount = 0;\nlet documents;\nif (dedupeTranslations) {\n  const byKey = new Map();\n  for (const doc of candidates) {\n    const existing = byKey.get(doc.canonicalPath);\n    if (!existing) {\n      byKey.set(doc.canonicalPath, { ...doc, alternateUrls: [] });\n    } else {\n      if (existing.url === doc.url || existing.alternateUrls.includes(doc.url)) continue;\n      dedupedCount += 1;\n      const preferIncoming = doc.docLocale.toLowerCase() === locale.toLowerCase() && existing.docLocale.toLowerCase() !== locale.toLowerCase();\n      if (preferIncoming) {\n        existing.alternateUrls.push(existing.url);\n        byKey.set(doc.canonicalPath, { ...doc, alternateUrls: existing.alternateUrls.slice(0, 8) });\n      } else if (existing.alternateUrls.length < 8 && !existing.alternateUrls.includes(doc.url)) {\n        existing.alternateUrls.push(doc.url);\n      }\n    }\n  }\n  documents = Array.from(byKey.values()).slice(0, limit).map(({ title, url, summary, docLocale, alternateUrls }) => ({\n    title,\n    url,\n    summary,\n    locale: docLocale,\n    alternateUrls\n  }));\n} else {\n  documents = candidates.slice(0, limit).map(({ title, url, summary, docLocale }) => ({\n    title,\n    url,\n    summary,\n    locale: docLocale,\n    alternateUrls: []\n  }));\n}\nconst key = value => String(value || '').trim().toLowerCase().replace(/[\\s_-]+/g, ' ');\nfor (const result of documents) {\n  const parts = new URL(result.url).pathname.split('/');\n  result.section = (parts[3] === 'Web' && parts[4] ? parts[4] : parts[3]).toLowerCase();\n}\nif (heading && documents.length) {\n  await Promise.all(documents.slice(0,3).map(async result => {\n    const page = new URL(result.url);\n    const index = new URL(page.pathname.replace(/\\/$/, '') + '/index.json', origin);\n    try {\n      const res = await fetch(index.href, { credentials: 'omit', signal: AbortSignal.timeout(3000) });\n      if (!res.ok) return;\n      const doc = (await res.json())?.doc;\n      if (doc?.mdn_url !== page.pathname || !Array.isArray(doc.toc)) return;\n      const hit = doc.toc.find(row => typeof row?.id === 'string' && row.id && (key(row.id) === key(heading) || key(row.text) === key(heading)));\n      if (!hit) return;\n      page.hash = hit.id;\n      result.heading = String(hit.text || hit.id).slice(0,160);\n      result.url = page.href;\n    } catch {}\n  }));\n  documents.sort((a,b) => Number(!!b.heading)-Number(!!a.heading));\n}\nif ((!data.documents.length && reportedTotal?.value === 0 && (reportedTotal.relation === undefined || reportedTotal.relation === 'eq')) || (data.documents.length > 0 && section !== 'all' && !documents.length)) {\n  return {\n    success: true,\n    status: 'empty',\n    coverage: 'api_page',\n    query,\n    limit,\n    locale,\n    section,\n    dedupedCount,\n    ...pagination(0, hasMore && scanned, hasMore ? 'loading_stalled' : 'end_of_results'),\n    documents: [],\n    sources: { api: response.url || endpoint.href, page: pageUrl },\n    total: 0\n  };\n}\nif (!documents.length) {\n  return { success: false, status: 'schema_changed', query, limit, locale, section, message: 'MDN search did not return readable documents or an explicit empty result', source: response.url || endpoint.href };\n}\nreturn {\n  success: true,\n  status: 'ok',\n  coverage: 'api_page',\n  query,\n  limit,\n  locale,\n  section,\n  dedupedCount,\n  ...pagination(documents.length, hasMore && scanned, hasMore ? 'loading_stalled' : 'end_of_results'),\n  documents,\n  sources: { api: response.url || endpoint.href, page: pageUrl },\n  total: Math.max(documents.length, Math.floor(Number(reportedTotal?.value) || documents.length))\n};",
+        "timeoutMs": 35000,
+        "maxOutputBytes": 393216
       },
       "resultPath": "/result"
     }

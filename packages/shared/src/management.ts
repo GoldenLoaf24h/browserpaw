@@ -122,6 +122,8 @@ export interface MarketplacePluginView {
   iconKey: string;
   domains: string[];
   version: string;
+  installedVersion?: string;
+  updateAvailable?: boolean;
   sha256?: string;
   installed: boolean;
   active: boolean;
@@ -915,16 +917,39 @@ export interface GatewayClientView {
   revokedAt?: string;
 }
 
+export type GatewayTailscaleMode = 'disabled' | 'tailnet_ip' | 'serve';
+
+export interface GatewayTailscaleStatus {
+  enabled: boolean;
+  mode: GatewayTailscaleMode;
+  cliAvailable: boolean;
+  connected: boolean;
+  backendState?: string;
+  tailscaleIp?: string;
+  dnsName?: string;
+  bindAddress?: string;
+  activeListenHost?: string;
+  remoteApiBaseUrl?: string;
+  remoteMcpEndpointUrl?: string;
+  serveHttpsUrl?: string;
+  restartRequired?: boolean;
+  firewallHint?: string;
+  warning?: string;
+  error?: string;
+  requireClientToken: true;
+}
+
 export interface GatewayStatusPayload {
-  listenHost: '127.0.0.1';
+  listenHost: string;
   port: number;
   externalEnabled?: boolean;
   currentProfileScope?: string;
   running: boolean;
   apiBaseUrl: string;
   mcpEndpointUrl: string;
-  remoteTransportEnabled: false;
-  remoteTransportInterface: 'reserved_v1';
+  remoteTransportEnabled: boolean;
+  remoteTransportInterface: 'reserved_v1' | 'tailscale_v1';
+  tailscale?: GatewayTailscaleStatus;
   clients: GatewayClientView[];
 }
 
@@ -973,6 +998,8 @@ export type ManagementAction =
   | 'search_key_remove'
   | 'search_provider_reset'
   | 'search_provider_verify'
+  | 'search_custom_api_save'
+  | 'search_custom_api_delete'
   | 'search_execute'
   | 'search_cancel'
   | 'webfetch_execute'
@@ -990,6 +1017,7 @@ export type ManagementAction =
   | 'workflow_delete'
   | 'gateway_status'
   | 'gateway_configure'
+  | 'gateway_tailscale_configure'
   | 'gateway_client_create'
   | 'gateway_client_update'
   | 'gateway_client_revoke';

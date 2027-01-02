@@ -302,10 +302,19 @@ export function checkPackageVersions(repoRoot) {
         }
         const entries = Array.isArray(catalog?.plugins) ? catalog.plugins : [];
         for (const entry of entries) {
-          if (entry?.version !== canonicalVersion) {
+          const pluginVersionMatch =
+            typeof entry?.version === 'string'
+              ? /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(entry.version)
+              : null;
+          if (!pluginVersionMatch) {
             results.matched = false;
             results.errors.push(
-              `Version mismatch in ${catalogFile}: plugin ${entry?.id ?? '<unknown>'} version is ${entry?.version ?? 'missing'}, expected ${canonicalVersion}`,
+              `Invalid version in ${catalogFile}: plugin ${entry?.id ?? '<unknown>'} version is ${entry?.version ?? 'missing'}, expected semantic version X.Y.Z`,
+            );
+          } else if (Number.parseInt(pluginVersionMatch[1], 10) > 9) {
+            results.matched = false;
+            results.errors.push(
+              `Invalid version in ${catalogFile}: plugin ${entry?.id ?? '<unknown>'} version ${entry.version} uses a double-digit major; keep MAJOR single-digit (0-9) per docs/VERSIONING.md`,
             );
           }
         }

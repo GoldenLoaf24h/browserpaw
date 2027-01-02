@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from 'vue';
 import GatewayDevice from './GatewayDevice.vue';
+import SettingsSelect from './SettingsSelect.vue';
 import {
   GATEWAY_PERMISSION_SCOPES,
   type GatewayClientView,
   type GatewayPermissionScope,
+  type GatewayTailscaleMode,
 } from 'chrome-mcp-shared';
 import { useOptionsCenterContext } from '../composables/useOptionsCenter';
 
@@ -25,6 +27,7 @@ const {
   copyCliCommand,
   copyText,
   configureGatewayAccess,
+  configureGatewayTailscale,
   marketplace,
   workflows,
   readySearchSourceCount,
@@ -46,6 +49,83 @@ const limits = ref({ domains: '', profile: '', tasks: '', workflows: '' });
 const confirmRevoke = ref(false);
 const dirty = ref(false);
 const isClosed = computed(() => gatewayStatus.value?.externalEnabled === false);
+const tailscaleStatus = computed(() => gatewayStatus.value?.tailscale);
+const tailscaleMode = ref<GatewayTailscaleMode>('disabled');
+const tailscaleServePort = ref('');
+const tailscaleDirty = ref(false);
+watch(
+  () => [
+    tailscaleStatus.value?.mode,
+    tailscaleStatus.value?.serveHttpsUrl,
+    gatewayStatus.value?.port,
+  ],
+  () => {
+    if (tailscaleDirty.value) return;
+    tailscaleMode.value = tailscaleStatus.value?.mode ?? 'disabled';
+    let detectedPort = '';
+    if (tailscaleStatus.value?.serveHttpsUrl) {
+      try {
+        const parsed = new URL(tailscaleStatus.value.serveHttpsUrl);
+        detectedPort = parsed.port || '443';
+      } catch {
+        detectedPort = '';
+      }
+    }
+    tailscaleServePort.value = detectedPort || String(gatewayStatus.value?.port || 12307);
+  },
+  { immediate: true },
+);
+const tailscaleModeOptions = computed(
+  () =>
+    [
+      { value: 'disabled', label: t('gatewayTailscaleDisabled') },
+      { value: 'serve', label: t('gatewayTailscaleServe') },
+      { value: 'tailnet_ip', label: t('gatewayTailscaleIp') },
+    ] as const,
+);
+const tailscaleBadgeState = computed<'online' | 'offline'>(() =>
+  tailscaleStatus.value?.cliAvailable && tailscaleStatus.value?.connected ? 'online' : 'offline',
+);
+const tailscaleBadgeText = computed(() => {
+  if (!tailscaleStatus.value?.cliAvailable) return t('gatewayTailscaleCliMissing');
+  return tailscaleStatus.value.connected
+    ? t('gatewayTailscaleOnline')
+    : t('gatewayTailscaleOffline');
+});
+const tailscaleIdentity = computed(() =>
+  [tailscaleStatus.value?.dnsName, tailscaleStatus.value?.tailscaleIp].filter(Boolean).join(' · '),
+);
+const tailscaleRemoteApiUrl = computed(() =>
+  isLive.value && tailscaleStatus.value?.enabled
+    ? tailscaleStatus.value.remoteApiBaseUrl || ''
+    : '',
+);
+const tailscaleRemoteMcpUrl = computed(() =>
+  isLive.value && tailscaleStatus.value?.enabled
+    ? tailscaleStatus.value.remoteMcpEndpointUrl || ''
+    : '',
+);
+const tailscaleSetupCmd = computed(() =>
+  tailscaleStatus.value?.enabled ? tailscaleStatus.value.firewallHint || '' : '',
+);
+function updateTailscaleMode(mode: GatewayTailscaleMode) {
+  tailscaleMode.value = mode;
+  tailscaleDirty.value = true;
+}
+function updateTailscalePort(value: string) {
+  tailscaleServePort.value = value;
+  tailscaleDirty.value = true;
+}
+const invalidServePort = computed(() => {
+  const port = Number(tailscaleServePort.value);
+  return tailscaleMode.value === 'serve' && (!Number.isInteger(port) || port < 1 || port > 65535);
+});
+async function applyTailscaleConfig() {
+  if (invalidServePort.value) return;
+  const servePort = tailscaleMode.value === 'serve' ? Number(tailscaleServePort.value) : undefined;
+  const ok = await configureGatewayTailscale(tailscaleMode.value, servePort);
+  if (ok) tailscaleDirty.value = false;
+}
 const currentProfile = computed(() => gatewayStatus.value?.currentProfileScope);
 const splitList = (value: string) => [...new Set(value.split(/[,，\s]+/).filter(Boolean))];
 const restrictions = computed(() => ({
@@ -253,7 +333,16 @@ async function submitNewClient() {
 }
 
 async function handleCopyUrl(value: string) {
-  if (!isLive.value || !value || (value !== apiUrl.value && value !== mcpUrl.value)) return;
+  const allowedValues = new Set(
+    [
+      apiUrl.value,
+      mcpUrl.value,
+      tailscaleRemoteApiUrl.value,
+      tailscaleRemoteMcpUrl.value,
+      tailscaleSetupCmd.value,
+    ].filter(Boolean),
+  );
+  if (!value || !allowedValues.has(value)) return;
   copyFailedTarget.value = '';
   if (!(await copyCliCommand(value))) {
     copyFailedTarget.value = value;
@@ -461,8 +550,121 @@ function onCardClick(event: MouseEvent) {
                 @focus="($event.target as HTMLInputElement).select()"
               />
             </label>
+            <div v-if="tailscaleStatus" class="gw-tailscale-box">
+              <div class="gw-tailscale-head">
+                <strong>{{ t('gatewayTailscaleTitle') }}</strong>
+                <span class="bp-signal" :data-state="tailscaleBadgeState">{{
+                  tailscaleBadgeText
+                }}</span>
+              </div>
+              <small v-if="tailscaleIdentity" class="muted-copy">{{ tailscaleIdentity }}</small>
+              <div class="gw-tailscale-controls">
+                <SettingsSelect
+                  :id="rigId + '-tailscale-mode'"
+                  :label="t('gatewayTailscaleMode')"
+                  :model-value="tailscaleMode"
+                  :options="tailscaleModeOptions"
+                  :disabled="gatewayBusy || isOffline"
+                  @update:model-value="updateTailscaleMode"
+                />
+                <input
+                  v-if="tailscaleMode === 'serve'"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  class="text-input gw-tailscale-port"
+                  :value="tailscaleServePort"
+                  :placeholder="t('gatewayTailscaleServePort')"
+                  :aria-label="t('gatewayTailscaleServePort')"
+                  :disabled="gatewayBusy || isOffline"
+                  @input="updateTailscalePort(($event.target as HTMLInputElement).value)"
+                />
+                <button
+                  type="button"
+                  class="primary-button small"
+                  :disabled="gatewayBusy || isOffline || !tailscaleDirty || invalidServePort"
+                  @click="applyTailscaleConfig"
+                >
+                  {{ t('gatewayTailscaleApply') }}
+                </button>
+              </div>
+              <div
+                v-if="tailscaleStatus.enabled && (tailscaleRemoteApiUrl || tailscaleRemoteMcpUrl)"
+                class="gw-endpoint-grid"
+              >
+                <div
+                  v-for="item in [
+                    { name: t('gatewayTailscaleRemoteApi'), url: tailscaleRemoteApiUrl },
+                    { name: t('gatewayTailscaleRemoteMcp'), url: tailscaleRemoteMcpUrl },
+                  ]"
+                  :key="item.name"
+                  class="gw-url-block"
+                >
+                  <div class="gw-url-label">
+                    <small>{{ item.name }}</small>
+                  </div>
+                  <div class="gw-url-row">
+                    <div class="gw-url-copy">
+                      <code>{{ item.url || t('gatewayUrlUnset') }}</code>
+                    </div>
+                    <button
+                      type="button"
+                      class="icon-button"
+                      :disabled="!item.url"
+                      :aria-label="t('gatewayCopyUrl') + ' · ' + item.name"
+                      @click="handleCopyUrl(item.url)"
+                    >
+                      <Transition name="icon-swap" mode="out-in">
+                        <i-lucide-check
+                          v-if="item.url && copiedCommand === item.url"
+                          key="ok"
+                          aria-hidden="true"
+                        />
+                        <i-lucide-copy v-else key="cp" aria-hidden="true" />
+                      </Transition>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div v-if="tailscaleSetupCmd" class="gw-url-block">
+                <div class="gw-url-label">
+                  <small>{{ t('gatewayTailscaleSetupCmd') }}</small>
+                </div>
+                <div class="gw-url-row">
+                  <div class="gw-url-copy">
+                    <code>{{ tailscaleSetupCmd }}</code>
+                  </div>
+                  <button
+                    type="button"
+                    class="icon-button"
+                    :aria-label="t('gatewayCopyUrl') + ' · ' + t('gatewayTailscaleSetupCmd')"
+                    @click="handleCopyUrl(tailscaleSetupCmd)"
+                  >
+                    <Transition name="icon-swap" mode="out-in">
+                      <i-lucide-check
+                        v-if="copiedCommand === tailscaleSetupCmd"
+                        key="ok"
+                        aria-hidden="true"
+                      />
+                      <i-lucide-copy v-else key="cp" aria-hidden="true" />
+                    </Transition>
+                  </button>
+                </div>
+              </div>
+              <p v-if="tailscaleStatus.restartRequired" class="muted-copy">{{
+                t('gatewayTailscaleRestartHint')
+              }}</p>
+              <p v-if="tailscaleStatus.warning" class="muted-copy">{{ tailscaleStatus.warning }}</p>
+              <p v-if="tailscaleStatus.error" class="form-error" role="alert">{{
+                tailscaleStatus.error
+              }}</p>
+            </div>
             <p class="bp-detail-note"
-              ><i-lucide-shield-check aria-hidden="true" />{{ t('gatewayRemoteReserved') }}</p
+              ><i-lucide-shield-check aria-hidden="true" />{{
+                tailscaleStatus?.enabled
+                  ? t('gatewayTailscaleActiveNote')
+                  : t('gatewayRemoteReserved')
+              }}</p
             >
           </div>
           <div
@@ -1626,6 +1828,38 @@ function onCardClick(event: MouseEvent) {
 .gw-url-copy {
   min-height: 28px;
   align-items: center;
+}
+.gw-tailscale-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--line);
+}
+.gw-tailscale-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.gw-tailscale-head strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.gw-tailscale-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.gw-tailscale-controls > :first-child {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.gw-tailscale-port {
+  width: 96px;
 }
 .gw-rights {
   container: rights / inline-size;

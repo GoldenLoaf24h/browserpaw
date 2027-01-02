@@ -290,24 +290,28 @@ const rotationPaused = computed(
     !canSwap.value,
 );
 let rotationTimer: number | undefined;
-let pendingAutoRotate = false;
+let lastAutoRotatedSlot: number | undefined;
 function scheduleRotation() {
   window.clearTimeout(rotationTimer);
-  pendingAutoRotate = false;
-  if (rotationPaused.value) return;
-  rotationTimer = window.setTimeout(() => {
-    if (rotationPaused.value) return;
-    if (playingGuide.value === 'team') pendingAutoRotate = true;
-    else rotate('auto');
-  }, 25_000);
+  if (!rotationPaused.value) rotationTimer = window.setTimeout(() => rotate('auto'), 7_000);
 }
 function rotate(mode: 'manual' | 'auto') {
   if (selectedKey.value || loading.value || (mode === 'auto' && rotationPaused.value)) return;
+  if (mode === 'manual') clearTransientInteraction();
   overflowOpen.value = false;
-  rotatedKeys.value = rotateBoardSlots(slots.value, [...snapshotCards.value, ...guides], {
+  const previousKeys = slots.value.map(cardGroupKey);
+  const nextKeys = rotateBoardSlots(slots.value, [...snapshotCards.value, ...guides], {
     mode,
     pinnedWorkflowId: pinnedWorkflowId.value,
+    lastSlotIndex: mode === 'auto' ? lastAutoRotatedSlot : undefined,
   }).map(cardGroupKey);
+  if (mode === 'auto') {
+    const changedIndex = nextKeys.findIndex((key, index) => key !== previousKeys[index]);
+    lastAutoRotatedSlot = changedIndex >= 0 ? changedIndex : undefined;
+  } else {
+    lastAutoRotatedSlot = undefined;
+  }
+  rotatedKeys.value = nextKeys;
   scheduleRotation();
 }
 watch(rotationPaused, scheduleRotation);
@@ -327,10 +331,9 @@ function seekChapter(index: number) {
 }
 watch(
   playingGuide,
-  (active) => {
+  () => {
     demoFrame.value = 0;
     stillChapter.value = paused.value;
-    if (pendingAutoRotate && active !== 'team') scheduleRotation();
   },
   { flush: 'sync' },
 );
@@ -347,15 +350,7 @@ watch(
     const delay = frameRemaining ?? duration;
     const deadline = performance.now() + delay;
     const timer = window.setTimeout(() => {
-      const next = (frame + 1) % frames;
-      demoFrame.value = next;
-      if (
-        pendingAutoRotate &&
-        active === 'team' &&
-        teamScenes[frame].chapter !== teamScenes[next].chapter
-      ) {
-        rotate('auto');
-      }
+      demoFrame.value = (frame + 1) % frames;
     }, delay);
     onCleanup(() => {
       window.clearTimeout(timer);
@@ -872,12 +867,21 @@ function updateVisibility() {
   quiet.value = reduced.matches;
   hidden.value = document.hidden;
   systemDark.value = darkQuery.matches;
+  if (hidden.value) clearTransientInteraction();
 }
+function clearTransientInteraction() {
+  hoveredSlot.value = undefined;
+  focusedSlot.value = undefined;
+}
+watch([inView, overviewPanel], ([isInView, panel]) => {
+  if (!isInView || panel) clearTransientInteraction();
+});
 let visibilityObserver: IntersectionObserver | undefined;
 onMounted(() => {
   if (board.value && typeof IntersectionObserver !== 'undefined') {
-    visibilityObserver = new IntersectionObserver(([entry]) => {
-      inView.value = entry.isIntersecting;
+    visibilityObserver = new IntersectionObserver((entries) => {
+      const latest = entries[entries.length - 1];
+      if (latest) inView.value = latest.isIntersecting;
     });
     visibilityObserver.observe(board.value);
   }
@@ -887,6 +891,7 @@ onMounted(() => {
   document.addEventListener('visibilitychange', updateVisibility);
   document.addEventListener('click', handleDocumentClick);
   window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('blur', clearTransientInteraction);
 });
 onBeforeUnmount(() => {
   window.clearTimeout(rotationTimer);
@@ -896,6 +901,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', updateVisibility);
   document.removeEventListener('click', handleDocumentClick);
   window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('blur', clearTransientInteraction);
   stopFlights();
   setProtectedCanvasTaskIds([]);
 });
@@ -973,7 +979,7 @@ onBeforeUnmount(() => {
         </ul>
       </div>
     </div>
-    <div class="bp-space">
+    <div class="bp-space" @pointerleave="hoveredSlot = undefined">
       <div
         v-for="slot in visibleCards"
         :key="slot.slotIndex"
@@ -990,6 +996,7 @@ onBeforeUnmount(() => {
         :style="siteStyle(slot)"
         @pointerenter="hoveredSlot = $event.pointerType === 'touch' ? undefined : slot.slotIndex"
         @pointerleave="hoveredSlot = undefined"
+        @pointercancel="hoveredSlot = undefined"
         :data-slot="slot.slotIndex"
         :data-task-id="slot.taskId"
         :data-guide="slot.guide"

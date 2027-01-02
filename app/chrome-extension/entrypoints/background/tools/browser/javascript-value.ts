@@ -62,7 +62,8 @@ export function encodeEvaluationValue(value: unknown) {
         const length = Math.min(input.length, 200);
         if (length < input.length) caps.add('array');
         for (let index = 0; index < length && nodesRemaining >= 0; index++) {
-          output.push(walk(input[index], depth - 1, true) ?? null);
+          // Page scripts can intercept Array.prototype.push in the main world.
+          output[index] = walk(input[index], depth - 1, true) ?? null;
         }
         return output;
       }
@@ -71,7 +72,9 @@ export function encodeEvaluationValue(value: unknown) {
         const tag = Object.prototype.toString.call(input).slice(8, -1);
         const type = ['Map', 'Set', 'Date', 'RegExp', 'Error'].includes(tag)
           ? tag
-          : typeof Node !== 'undefined' && input instanceof Node ? 'DOM node' : 'non-plain object';
+          : typeof Node !== 'undefined' && input instanceof Node
+            ? 'DOM node'
+            : 'non-plain object';
         if (!nested) valueType = type;
         unsupported(type);
         if (type === 'Date') {
@@ -117,11 +120,18 @@ export function encodeEvaluationValue(value: unknown) {
   };
 }
 
-export function decodeEvaluationValue(value: unknown): { value: unknown; meta?: EvaluationResultMeta } {
+export function decodeEvaluationValue(value: unknown): {
+  value: unknown;
+  meta?: EvaluationResultMeta;
+} {
   if (
-    value && typeof value === 'object' &&
-    '__browserpawEvaluationValue' in value && value.__browserpawEvaluationValue === 1 &&
-    'resultMeta' in value && value.resultMeta && typeof value.resultMeta === 'object' &&
+    value &&
+    typeof value === 'object' &&
+    '__browserpawEvaluationValue' in value &&
+    value.__browserpawEvaluationValue === 1 &&
+    'resultMeta' in value &&
+    value.resultMeta &&
+    typeof value.resultMeta === 'object' &&
     'value' in value
   ) {
     return { value: value.value, meta: value.resultMeta as EvaluationResultMeta };

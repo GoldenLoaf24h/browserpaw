@@ -118,6 +118,8 @@ export const bingAdapter: SearchProviderAdapter = {
       format: 'rss',
       q: context.effectiveQuery,
     });
+    const startFirst = Math.max(1, (context.offset ?? 0) + 1);
+    if (startFirst > 1) params.set('first', String(startFirst));
     if (context.lang) params.set('setlang', context.lang);
     if (context.time === 'day') params.set('filters', 'ex1:"ez1"');
     else if (context.time === 'week') params.set('filters', 'ex1:"ez2"');
@@ -192,6 +194,47 @@ export const bingAdapter: SearchProviderAdapter = {
         'NO_RESULTS',
         'bing',
       );
+    }
+    const targetLimit = Math.min(100, Math.max(1, context.limit));
+    if (targetLimit > hits.length && hits.length >= 8 && !context.signal.aborted) {
+      const seenUrls = new Set(hits.map((item) => item.url));
+      const maxExtraPages = Math.min(4, Math.ceil((targetLimit - hits.length) / 10));
+      for (let page = 1; page <= maxExtraPages && hits.length < targetLimit; page += 1) {
+        if (context.signal.aborted) break;
+        const pageParams = new URLSearchParams(params);
+        pageParams.set('first', String(startFirst + page * 10));
+        try {
+          const pageResponse = await fetchSourceGet(
+            'bing',
+            `https://www.bing.com/search?${pageParams.toString()}`,
+            {
+              'User-Agent': DEFAULT_SEARCH_USER_AGENT,
+              Accept: 'application/rss+xml,application/xml,text/xml;q=0.9,*/*;q=0.8',
+              'Accept-Language': acceptLang,
+            },
+            context,
+          );
+          if (pageResponse.status < 200 || pageResponse.status >= 300) break;
+          const pageHits =
+            /<rss\b/i.test(pageResponse.text) && /<channel\b/i.test(pageResponse.text)
+              ? parseBingRssXml(pageResponse.text)
+              : /<li\b[^>]*\bb_algo\b/i.test(pageResponse.text)
+                ? parseBingHtml(pageResponse.text)
+                : [];
+          let added = 0;
+          for (const item of pageHits) {
+            if (seenUrls.has(item.url)) continue;
+            seenUrls.add(item.url);
+            hits.push({ ...item, rankInSource: hits.length + 1 });
+            added += 1;
+            if (hits.length >= targetLimit) break;
+          }
+          if (added < 5) break;
+        } catch (error) {
+          if (context.signal.aborted) throw error;
+          break;
+        }
+      }
     }
     return hits;
   },

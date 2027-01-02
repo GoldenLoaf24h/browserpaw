@@ -124,6 +124,7 @@ export function inPageGetElementCoordinates(refOrIndex: number | string): {
 
 export type ActionableResult = ReturnType<typeof inPageGetElementCoordinates> & {
   actionable: boolean;
+  controlIndex?: number;
   reason?: string;
   stableFrames?: number;
   durationMs?: number;
@@ -234,6 +235,21 @@ export function inPageWaitForActionable(
       notFound: false,
       reason: 'stale_ref',
       error: 'The observed control changed in place. ' + DIAGNOSTIC_REFRESH_GUIDANCE,
+    });
+  }
+  if (action === 'fill' && el instanceof HTMLLabelElement && el.control) {
+    const control = el.control;
+    const controlIndex = indexElement(control);
+    return inPageWaitForActionable(controlIndex, action, timeoutMs).then((result) => {
+      if (!el.isConnected || el.control !== control || !matchesObservedIdentity(index, el)) {
+        return {
+          success: false,
+          actionable: false,
+          reason: 'stale_ref',
+          error: DIAGNOSTIC_REFRESH_GUIDANCE,
+        };
+      }
+      return { ...result, controlIndex };
     });
   }
   let blockReason = getActionableBlockReason(el, action, { checkClipping: false });

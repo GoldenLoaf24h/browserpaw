@@ -17,6 +17,7 @@ import {
   runSearchCore,
   searchCoreConfigPath,
   updateProviderVerificationMetadata,
+  updateSearchProviderSettings,
 } from './index';
 
 const publicLookup: NonNullable<FetchDeps['lookupImpl']> = async () => [
@@ -34,6 +35,23 @@ function fetchMock(
 
 describe('Search Core credential profiles, rotation, cooldown & redaction (Phase 1)', () => {
   let tempHome: string;
+
+  function verifyAndEnable(
+    provider: Parameters<typeof computeProviderCredentialHash>[0],
+    envValue?: string,
+  ) {
+    updateProviderVerificationMetadata({
+      provider,
+      status: 'verified',
+      credentialHash: computeProviderCredentialHash(
+        provider,
+        loadSearchCoreConfig(tempHome),
+        envValue,
+      ),
+      homeDir: tempHome,
+    });
+    updateSearchProviderSettings(provider, { enabled: true }, tempHome);
+  }
 
   beforeEach(() => {
     resetSearchCoreStateForTests();
@@ -63,6 +81,7 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
       homeDir: tempHome,
       vault,
     });
+    verifyAndEnable('exa', env.EXA_API_KEY);
     expect((await run()).code).toBe('RATE_LIMITED');
     now += 610_000;
     expect((await run()).code).toBe('KEY_COOLDOWN');
@@ -81,6 +100,8 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
     }).providers.find((item) => item.provider === 'exa');
     expect(provider?.keys.find((item) => item.id === saved.id)?.health).toBe('auth_failed');
     env.EXA_API_KEY = 'fixture-second';
+    expect((await run()).code).toBe('UNVERIFIED_API');
+    verifyAndEnable('exa', env.EXA_API_KEY);
     fetchImpl.mockResolvedValueOnce(
       Response.json({
         results: [{ title: 'Success', url: 'https://example.com/document', text: 'Text' }],
@@ -99,6 +120,7 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
       homeDir: tempHome,
       vault,
     });
+    verifyAndEnable('exa', 'account-second');
     const fetchImpl = jest.fn(
       async () =>
         new Response('Account quota exceeded', { status: 429, headers: { 'Retry-After': '180' } }),
@@ -129,6 +151,7 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
       homeDir: tempHome,
       vault,
     });
+    verifyAndEnable('exa');
     vault.deleteSecret(tempHome, profile.id);
     const fetchImpl = jest.fn(async () => new Response(null, { status: 401 }));
     const view = getSearchCoreConfigView({ homeDir: tempHome, vault, env: {} }).providers.find(
@@ -164,6 +187,7 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
       vault,
       now: () => nowMs + 1,
     });
+    verifyAndEnable('exa');
 
     const usedKeys: string[] = [];
     const fetchImpl = fetchMock(async (_url, init) => {
@@ -216,6 +240,7 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
 
   it('retries a transient connection reset once without rotating keys or following API redirects', async () => {
     const env = { EXA_API_KEY: 'first-env-profile' };
+    verifyAndEnable('exa', env.EXA_API_KEY);
     const fetchImpl = jest.fn(async (_url: string, init?: RequestInit) => {
       expect(init?.redirect).toBe('manual');
       if (fetchImpl.mock.calls.length === 1)
@@ -248,6 +273,7 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
 
   it('cools the environment key only for that credential and restores health after expiry', async () => {
     const env = { EXA_API_KEY: 'test-limited-key' };
+    verifyAndEnable('exa', env.EXA_API_KEY);
     let clock = Date.now();
     const fetchImpl = jest.fn(
       async () => new Response(null, { status: 429, headers: { 'retry-after': '55' } }),
@@ -303,6 +329,7 @@ describe('Search Core credential profiles, rotation, cooldown & redaction (Phase
     const fetchImpl = fetchMock(
       async () => new Response(`Unauthorized token ${secret} Bearer other-secret`, { status: 401 }),
     );
+    verifyAndEnable('exa');
     const failed = await runSearchCore(
       { query: 'leak check', provider: 'exa', noThrottle: true },
       new AbortController().signal,

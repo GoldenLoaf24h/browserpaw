@@ -1,14 +1,23 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import {
-  isSearchCoreApiProvider,
-  type SearchCoreProviderName,
+  CUSTOM_SEARCH_API_ICON_PRESETS,
+  CUSTOM_SEARCH_API_TEMPLATES,
+  isSearchCoreApiProviderId,
+  type CustomSearchApiAuthMode,
+  type CustomSearchApiDefinition,
+  type CustomSearchApiIcon,
+  type CustomSearchApiIconPreset,
+  type CustomSearchApiTemplateId,
+  type SearchCoreProviderId,
   type SearchKeyHealthState,
   type SearchProviderConfigView,
 } from 'chrome-mcp-shared';
 import { isSearchProviderReady, useOptionsCenterContext } from '../composables/useOptionsCenter';
-import { groupPlugins, pluginSourceLabel } from '../plugin-sites';
+import { groupPlugins, pluginSite, pluginSourceLabel } from '../plugin-sites';
 import ProviderBrandIcon from './ProviderBrandIcon.vue';
+import SettingsSelect from './SettingsSelect.vue';
+import SiteIcon from './SiteIcon.vue';
 import SourceFan from './SourceFan.vue';
 
 withDefaults(defineProps<{ mode?: 'card' | 'panel' }>(), {
@@ -23,17 +32,21 @@ const {
   searchCoreConfig,
   searchCoreLoading,
   searchCoreError,
+  searchProviderErrors,
   verifyingProvider,
   overviewOffline: isOffline,
   overviewPanel,
   marketplace,
   pluginDisplayName,
+  clearSearchCoreError,
   toggleSearchProvider,
   addSearchApiKey,
   toggleSearchApiKey,
   removeSearchApiKey,
   resetSearchProvider,
   verifySearchProvider,
+  saveCustomSearchApi,
+  deleteCustomSearchApi,
   setAutoAddResearchPlugins,
   toggleResearchPlugin,
   openOverviewPanel,
@@ -41,9 +54,39 @@ const {
 
 const activeFamily = ref<SourceFamily>('native');
 const selectedApiProvider = ref<string | null>(null);
+const customEditorOpen = ref(false);
+const customEditorError = ref('');
+const customSaving = ref(false);
+const armedDeleteCustom = ref(false);
 const armedReset = reactive<Record<string, boolean>>({});
 const keyDraftLabel = reactive<Record<string, string>>({});
 const keyDraftSecret = reactive<Record<string, string>>({});
+const customForm = reactive({
+  id: '' as string,
+  templateId: 'blank' as CustomSearchApiTemplateId,
+  name: '',
+  iconKind: 'preset' as CustomSearchApiIcon['kind'],
+  iconPreset: 'globe' as CustomSearchApiIconPreset,
+  iconValue: '',
+  endpointUrl: '',
+  method: 'GET' as 'GET' | 'POST',
+  authMode: 'bearer' as CustomSearchApiAuthMode,
+  authHeaderName: '',
+  authQueryParam: '',
+  authBodyField: '',
+  authPrefix: '',
+  queryParamName: 'q',
+  limitParamName: 'limit',
+  pageParamName: '',
+  staticQueryParamsText: '',
+  headersText: '',
+  bodyTemplate: '',
+  resultsPath: 'results',
+  titlePath: 'title',
+  urlPath: 'url',
+  snippetPath: 'snippet',
+  publishedAtPath: 'publishedAt',
+});
 const tabsRef = ref<HTMLElement | null>(null);
 const slideStyle = ref<{ transform: string; width: string }>({
   transform: 'translateX(3px)',
@@ -82,6 +125,7 @@ const activeResearchPlugins = computed(() =>
 );
 const enabledResearchCount = computed(() => activeResearchPlugins.value.length);
 const pluginSites = computed(() => groupPlugins(activeResearchPlugins.value));
+const allPluginSites = computed(() => groupPlugins(researchPlugins.value));
 const readyWebCount = computed(
   () => allProviders.value.filter((item) => item.enabled && isSearchProviderReady(item)).length,
 );
@@ -89,6 +133,20 @@ const pileProviders = computed(() => {
   return [...apiProviders.value, ...keylessProviders.value]
     .filter(isSearchProviderReady)
     .slice(0, 3);
+});
+const panelFanProviders = computed(() => {
+  if (activeFamily.value === 'plugins') return [];
+  if (activeFamily.value === 'api') {
+    if (currentApiProvider.value) return [currentApiProvider.value];
+    const ready = apiProviders.value.filter(isSearchProviderReady);
+    return (ready.length ? ready : apiProviders.value).slice(0, 3);
+  }
+  const ready = keylessProviders.value.filter(isSearchProviderReady);
+  return (ready.length ? ready : keylessProviders.value).slice(0, 3);
+});
+const panelFanSites = computed(() => {
+  if (activeFamily.value !== 'plugins') return [];
+  return pluginSites.value.length ? pluginSites.value : allPluginSites.value;
 });
 
 const cardSummary = computed(() => {
@@ -108,8 +166,64 @@ const currentApiProvider = computed<SearchProviderConfigView | null>(() => {
   return apiProviders.value.find((item) => item.provider === selectedApiProvider.value) ?? null;
 });
 
-function providerName(id: string): string {
-  return providerLabels[id] ?? id;
+const currentApiError = computed(() => {
+  const provider = currentApiProvider.value;
+  if (!provider) return '';
+  return (
+    searchProviderErrors.value[provider.provider] ||
+    (provider.verificationStatus === 'failed' ? provider.lastVerificationError || '' : '')
+  );
+});
+
+const templateOptions = computed(() =>
+  CUSTOM_SEARCH_API_TEMPLATES.map((tpl) => ({ value: tpl.id, label: tpl.label })),
+);
+const methodOptions = [
+  { value: 'GET', label: 'GET' },
+  { value: 'POST', label: 'POST' },
+] as const;
+const authModeOptions = computed(
+  () =>
+    [
+      { value: 'none', label: t('searchCustomAuthNone') },
+      { value: 'bearer', label: t('searchCustomAuthBearer') },
+      { value: 'header', label: t('searchCustomAuthHeader') },
+      { value: 'query', label: t('searchCustomAuthQuery') },
+      { value: 'body', label: t('searchCustomAuthBody') },
+    ] as const,
+);
+const iconKindOptions = computed(
+  () =>
+    [
+      { value: 'preset', label: t('searchCustomIconPreset') },
+      { value: 'emoji', label: t('searchCustomIconEmoji') },
+      { value: 'image_url', label: t('searchCustomIconImage') },
+    ] as const,
+);
+const iconPresetOptions = CUSTOM_SEARCH_API_ICON_PRESETS.map((preset) => ({
+  value: preset,
+  label: preset,
+}));
+const previewCustomIcon = computed<CustomSearchApiIcon>(() => {
+  if (customForm.iconKind === 'emoji' && customForm.iconValue.trim()) {
+    return { kind: 'emoji', value: customForm.iconValue.trim() };
+  }
+  if (customForm.iconKind === 'image_url' && customForm.iconValue.trim()) {
+    return { kind: 'image_url', value: customForm.iconValue.trim() };
+  }
+  return { kind: 'preset', value: customForm.iconPreset };
+});
+
+function providerName(itemOrId: SearchProviderConfigView | string): string {
+  if (typeof itemOrId !== 'string') {
+    return itemOrId.displayName || providerLabels[itemOrId.provider] || itemOrId.provider;
+  }
+  const match = allProviders.value.find((item) => item.provider === itemOrId);
+  return match?.displayName || providerLabels[itemOrId] || itemOrId;
+}
+
+function canToggleProvider(item: SearchProviderConfigView): boolean {
+  return item.enabled || item.canEnable !== false;
 }
 
 function providerTone(item: SearchProviderConfigView): 'ready' | 'off' | 'warn' | 'error' {
@@ -178,6 +292,180 @@ function updateSlide() {
 function selectFamily(family: SourceFamily) {
   activeFamily.value = family;
   selectedApiProvider.value = null;
+  customEditorOpen.value = false;
+  customEditorError.value = '';
+  armedDeleteCustom.value = false;
+  clearSearchCoreError();
+}
+
+function openApiProvider(provider: string | null) {
+  selectedApiProvider.value = provider;
+  customEditorOpen.value = false;
+  customEditorError.value = '';
+  armedDeleteCustom.value = false;
+  clearSearchCoreError();
+}
+
+function formatKeyValueLines(
+  record: Record<string, string> | undefined,
+  separator: '=' | ':',
+): string {
+  if (!record) return '';
+  return Object.entries(record)
+    .map(([key, value]) => `${key}${separator === ':' ? ': ' : '='}${value}`)
+    .join('\n');
+}
+
+function parseKeyValueLines(
+  raw: string,
+  separator: '=' | ':',
+): { ok: true; value?: Record<string, string> } | { ok: false } {
+  const result: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const index = trimmed.indexOf(separator);
+    if (index <= 0) return { ok: false };
+    const key = trimmed.slice(0, index).trim();
+    const value = trimmed.slice(index + 1).trim();
+    if (!key) return { ok: false };
+    result[key] = value;
+  }
+  return { ok: true, value: Object.keys(result).length ? result : undefined };
+}
+
+function applyCustomTemplate(templateId: CustomSearchApiTemplateId, preserveName = true) {
+  const tpl =
+    CUSTOM_SEARCH_API_TEMPLATES.find((item) => item.id === templateId) ??
+    CUSTOM_SEARCH_API_TEMPLATES[0];
+  customForm.templateId = tpl.id;
+  if (!preserveName) customForm.name = '';
+  customForm.iconKind = tpl.icon.kind;
+  customForm.iconPreset = tpl.icon.kind === 'preset' ? tpl.icon.value : 'globe';
+  customForm.iconValue = tpl.icon.kind === 'preset' ? '' : tpl.icon.value;
+  customForm.endpointUrl = tpl.endpointUrl;
+  customForm.method = tpl.method;
+  customForm.authMode = tpl.authMode;
+  customForm.authHeaderName = tpl.authHeaderName ?? '';
+  customForm.authQueryParam = tpl.authQueryParam ?? '';
+  customForm.authBodyField = tpl.authBodyField ?? '';
+  customForm.authPrefix = tpl.authPrefix ?? '';
+  customForm.queryParamName = tpl.queryParamName ?? 'q';
+  customForm.limitParamName = tpl.limitParamName ?? 'limit';
+  customForm.pageParamName = tpl.pageParamName ?? '';
+  customForm.staticQueryParamsText = formatKeyValueLines(tpl.staticQueryParams, '=');
+  customForm.headersText = formatKeyValueLines(tpl.headers, ':');
+  customForm.bodyTemplate = tpl.bodyTemplate ?? '';
+  customForm.resultsPath = tpl.mapping.resultsPath;
+  customForm.titlePath = tpl.mapping.titlePath;
+  customForm.urlPath = tpl.mapping.urlPath;
+  customForm.snippetPath = tpl.mapping.snippetPath ?? '';
+  customForm.publishedAtPath = tpl.mapping.publishedAtPath ?? '';
+}
+
+function openCustomEditor(existing?: CustomSearchApiDefinition) {
+  customEditorError.value = '';
+  armedDeleteCustom.value = false;
+  if (existing) {
+    customForm.id = existing.id;
+    customForm.templateId = existing.templateId ?? 'blank';
+    customForm.name = existing.name;
+    customForm.iconKind = existing.icon?.kind ?? 'preset';
+    customForm.iconPreset = existing.icon?.kind === 'preset' ? existing.icon.value : 'globe';
+    customForm.iconValue =
+      existing.icon && existing.icon.kind !== 'preset' ? existing.icon.value : '';
+    customForm.endpointUrl = existing.endpointUrl;
+    customForm.method = existing.method;
+    customForm.authMode = existing.authMode;
+    customForm.authHeaderName = existing.authHeaderName ?? '';
+    customForm.authQueryParam = existing.authQueryParam ?? '';
+    customForm.authBodyField = existing.authBodyField ?? '';
+    customForm.authPrefix = existing.authPrefix ?? '';
+    customForm.queryParamName = existing.queryParamName ?? 'q';
+    customForm.limitParamName = existing.limitParamName ?? '';
+    customForm.pageParamName = existing.pageParamName ?? '';
+    customForm.staticQueryParamsText = formatKeyValueLines(existing.staticQueryParams, '=');
+    customForm.headersText = formatKeyValueLines(existing.headers, ':');
+    customForm.bodyTemplate = existing.bodyTemplate ?? '';
+    customForm.resultsPath = existing.mapping.resultsPath;
+    customForm.titlePath = existing.mapping.titlePath;
+    customForm.urlPath = existing.mapping.urlPath;
+    customForm.snippetPath = existing.mapping.snippetPath ?? '';
+    customForm.publishedAtPath = existing.mapping.publishedAtPath ?? '';
+  } else {
+    customForm.id = '';
+    applyCustomTemplate('blank', false);
+  }
+  customEditorOpen.value = true;
+}
+
+async function submitCustomApi() {
+  if (customSaving.value) return;
+  const parsedParams = parseKeyValueLines(customForm.staticQueryParamsText, '=');
+  const parsedHeaders = parseKeyValueLines(customForm.headersText, ':');
+  if (!parsedParams.ok || !parsedHeaders.ok) {
+    customEditorError.value = t('searchCustomInvalidPairs');
+    return;
+  }
+  customSaving.value = true;
+  customEditorError.value = '';
+  const result = await saveCustomSearchApi({
+    ...(customForm.id ? { id: customForm.id } : {}),
+    name: customForm.name.trim(),
+    templateId: customForm.templateId,
+    icon: previewCustomIcon.value,
+    endpointUrl: customForm.endpointUrl.trim(),
+    method: customForm.method,
+    authMode: customForm.authMode,
+    ...(customForm.authHeaderName.trim()
+      ? { authHeaderName: customForm.authHeaderName.trim() }
+      : {}),
+    ...(customForm.authQueryParam.trim()
+      ? { authQueryParam: customForm.authQueryParam.trim() }
+      : {}),
+    ...(customForm.authBodyField.trim() ? { authBodyField: customForm.authBodyField.trim() } : {}),
+    ...(customForm.authPrefix.trim() ? { authPrefix: customForm.authPrefix.trim() } : {}),
+    ...(customForm.queryParamName.trim()
+      ? { queryParamName: customForm.queryParamName.trim() }
+      : {}),
+    ...(customForm.limitParamName.trim()
+      ? { limitParamName: customForm.limitParamName.trim() }
+      : {}),
+    ...(customForm.pageParamName.trim() ? { pageParamName: customForm.pageParamName.trim() } : {}),
+    ...(parsedParams.value ? { staticQueryParams: parsedParams.value } : {}),
+    ...(parsedHeaders.value ? { headers: parsedHeaders.value } : {}),
+    ...(customForm.method === 'POST' && customForm.bodyTemplate.trim()
+      ? { bodyTemplate: customForm.bodyTemplate.trim() }
+      : {}),
+    mapping: {
+      resultsPath: customForm.resultsPath.trim(),
+      titlePath: customForm.titlePath.trim(),
+      urlPath: customForm.urlPath.trim(),
+      ...(customForm.snippetPath.trim() ? { snippetPath: customForm.snippetPath.trim() } : {}),
+      ...(customForm.publishedAtPath.trim()
+        ? { publishedAtPath: customForm.publishedAtPath.trim() }
+        : {}),
+    },
+  });
+  customSaving.value = false;
+  if (result.ok) {
+    customEditorOpen.value = false;
+    selectedApiProvider.value = result.provider;
+  } else {
+    customEditorError.value = result.error;
+  }
+}
+
+async function handleDeleteCustomApi(provider: string) {
+  if (!armedDeleteCustom.value) {
+    armedDeleteCustom.value = true;
+    return;
+  }
+  armedDeleteCustom.value = false;
+  if (await deleteCustomSearchApi(provider)) {
+    selectedApiProvider.value = null;
+    customEditorOpen.value = false;
+  }
 }
 const families = computed(
   () =>
@@ -212,8 +500,8 @@ function moveFamily(event: KeyboardEvent) {
     [next]?.focus({ preventScroll: true });
 }
 
-async function submitAddKey(provider: SearchCoreProviderName) {
-  if (!isSearchCoreApiProvider(provider)) return;
+async function submitAddKey(provider: SearchCoreProviderId) {
+  if (!isSearchCoreApiProviderId(provider)) return;
   const secret = (keyDraftSecret[provider] ?? '').trim();
   const label = (keyDraftLabel[provider] ?? '').trim() || `${provider} key`;
   if (!secret) return;
@@ -222,8 +510,8 @@ async function submitAddKey(provider: SearchCoreProviderName) {
   if (ok) keyDraftLabel[provider] = '';
 }
 
-async function handleResetProvider(provider: SearchCoreProviderName) {
-  if (!isSearchCoreApiProvider(provider)) return;
+async function handleResetProvider(provider: SearchCoreProviderId) {
+  if (!isSearchCoreApiProviderId(provider)) return;
   if (!armedReset[provider]) {
     armedReset[provider] = true;
     return;
@@ -296,7 +584,7 @@ onUnmounted(() => {
 
     <div class="sources-layout">
       <div class="sources-visual">
-        <SourceFan :providers="pileProviders" :sites="pluginSites" />
+        <SourceFan :providers="panelFanProviders" :sites="panelFanSites" />
         <div aria-live="polite" aria-atomic="true">
           <strong>{{
             searchCoreConfig
@@ -338,9 +626,11 @@ onUnmounted(() => {
           id="active-source-settings"
           role="tabpanel"
           :aria-labelledby="'source-tab-' + activeFamily"
-          :key="selectedApiProvider || activeFamily"
+          :key="customEditorOpen ? 'custom-editor' : selectedApiProvider || activeFamily"
         >
-          <p v-if="searchCoreError" class="form-error" role="alert">{{ searchCoreError }}</p>
+          <p v-if="searchCoreError && activeFamily !== 'api'" class="form-error" role="alert">
+            {{ searchCoreError }}
+          </p>
           <p v-if="searchCoreLoading && !searchCoreConfig" class="muted-copy">{{ t('loading') }}</p>
 
           <template v-else-if="searchCoreConfig">
@@ -373,11 +663,253 @@ onUnmounted(() => {
             </div>
 
             <div v-else-if="activeFamily === 'api'" class="bp-api-pane">
-              <div v-if="currentApiProvider" class="bp-key-section">
+              <form
+                v-if="customEditorOpen"
+                class="bp-custom-form"
+                @submit.prevent="submitCustomApi"
+              >
                 <div class="bp-keys-title">
-                  <ProviderBrandIcon :provider="currentApiProvider.provider" :size="35" />
+                  <ProviderBrandIcon
+                    provider="custom_preview"
+                    :icon="previewCustomIcon"
+                    :size="35"
+                  />
                   <span class="bp-short-copy">
-                    <strong>{{ providerName(currentApiProvider.provider) }}</strong>
+                    <strong>{{
+                      customForm.id ? t('searchEditCustomApi') : t('searchAddCustomApi')
+                    }}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    class="secondary-button small"
+                    @click="customEditorOpen = false"
+                  >
+                    {{ t('searchCustomCancel') }}
+                  </button>
+                </div>
+
+                <p v-if="customEditorError" class="form-error" role="alert">{{
+                  customEditorError
+                }}</p>
+
+                <div class="bp-custom-grid">
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomTemplate') }}</span>
+                    <SettingsSelect
+                      id="custom-api-template"
+                      :label="t('searchCustomTemplate')"
+                      :model-value="customForm.templateId"
+                      :options="templateOptions"
+                      @update:model-value="(v) => applyCustomTemplate(v, true)"
+                    />
+                  </label>
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomName') }}</span>
+                    <input
+                      v-model="customForm.name"
+                      type="text"
+                      class="text-input"
+                      required
+                      :placeholder="t('searchCustomNamePlaceholder')"
+                    />
+                  </label>
+                  <label class="bp-field bp-field-wide">
+                    <span>{{ t('searchCustomEndpoint') }}</span>
+                    <input
+                      v-model="customForm.endpointUrl"
+                      type="url"
+                      class="text-input"
+                      required
+                      placeholder="https://api.example.com/search"
+                    />
+                  </label>
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomMethod') }}</span>
+                    <SettingsSelect
+                      id="custom-api-method"
+                      :label="t('searchCustomMethod')"
+                      :model-value="customForm.method"
+                      :options="methodOptions"
+                      @update:model-value="(v) => (customForm.method = v)"
+                    />
+                  </label>
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomAuth') }}</span>
+                    <SettingsSelect
+                      id="custom-api-auth"
+                      :label="t('searchCustomAuth')"
+                      :model-value="customForm.authMode"
+                      :options="authModeOptions"
+                      @update:model-value="(v) => (customForm.authMode = v)"
+                    />
+                  </label>
+                  <label v-if="customForm.authMode === 'header'" class="bp-field">
+                    <span>{{ t('searchCustomAuthHeaderName') }}</span>
+                    <input
+                      v-model="customForm.authHeaderName"
+                      type="text"
+                      class="text-input"
+                      placeholder="X-API-Key"
+                    />
+                  </label>
+                  <label v-if="customForm.authMode === 'query'" class="bp-field">
+                    <span>{{ t('searchCustomAuthQueryParam') }}</span>
+                    <input
+                      v-model="customForm.authQueryParam"
+                      type="text"
+                      class="text-input"
+                      placeholder="api_key"
+                    />
+                  </label>
+                  <label v-if="customForm.authMode === 'body'" class="bp-field">
+                    <span>{{ t('searchCustomAuthBodyField') }}</span>
+                    <input
+                      v-model="customForm.authBodyField"
+                      type="text"
+                      class="text-input"
+                      placeholder="api_key"
+                    />
+                  </label>
+                  <label
+                    v-if="customForm.authMode === 'header' || customForm.authMode === 'bearer'"
+                    class="bp-field"
+                  >
+                    <span>{{ t('searchCustomAuthPrefix') }}</span>
+                    <input
+                      v-model="customForm.authPrefix"
+                      type="text"
+                      class="text-input"
+                      placeholder="Bearer "
+                    />
+                  </label>
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomIconKind') }}</span>
+                    <SettingsSelect
+                      id="custom-api-icon-kind"
+                      :label="t('searchCustomIconKind')"
+                      :model-value="customForm.iconKind"
+                      :options="iconKindOptions"
+                      @update:model-value="(v) => (customForm.iconKind = v)"
+                    />
+                  </label>
+                  <label v-if="customForm.iconKind === 'preset'" class="bp-field">
+                    <span>{{ t('searchCustomIconValue') }}</span>
+                    <SettingsSelect
+                      id="custom-api-icon-preset"
+                      :label="t('searchCustomIconValue')"
+                      :model-value="customForm.iconPreset"
+                      :options="iconPresetOptions"
+                      @update:model-value="(v) => (customForm.iconPreset = v)"
+                    />
+                  </label>
+                  <label v-else class="bp-field">
+                    <span>{{ t('searchCustomIconValue') }}</span>
+                    <input
+                      v-model="customForm.iconValue"
+                      :type="customForm.iconKind === 'image_url' ? 'url' : 'text'"
+                      class="text-input"
+                      :placeholder="
+                        customForm.iconKind === 'image_url' ? 'https://example.com/icon.png' : '🔎'
+                      "
+                    />
+                  </label>
+                  <template v-if="customForm.method === 'GET'">
+                    <label class="bp-field">
+                      <span>{{ t('searchCustomQueryParam') }}</span>
+                      <input v-model="customForm.queryParamName" type="text" class="text-input" />
+                    </label>
+                    <label class="bp-field">
+                      <span>{{ t('searchCustomLimitParam') }}</span>
+                      <input v-model="customForm.limitParamName" type="text" class="text-input" />
+                    </label>
+                    <label class="bp-field">
+                      <span>{{ t('searchCustomPageParam') }}</span>
+                      <input v-model="customForm.pageParamName" type="text" class="text-input" />
+                    </label>
+                  </template>
+                  <label v-else class="bp-field bp-field-wide">
+                    <span>{{ t('searchCustomBodyTemplate') }}</span>
+                    <textarea
+                      v-model="customForm.bodyTemplate"
+                      class="text-input bp-textarea"
+                      rows="4"
+                      placeholder='{"query":"{{query}}","limit":"{{limit}}"}'
+                    ></textarea>
+                  </label>
+                  <label class="bp-field bp-field-wide">
+                    <span>{{ t('searchCustomStaticParams') }}</span>
+                    <textarea
+                      v-model="customForm.staticQueryParamsText"
+                      class="text-input bp-textarea"
+                      rows="2"
+                      placeholder="format=json"
+                    ></textarea>
+                  </label>
+                  <label class="bp-field bp-field-wide">
+                    <span>{{ t('searchCustomHeaders') }}</span>
+                    <textarea
+                      v-model="customForm.headersText"
+                      class="text-input bp-textarea"
+                      rows="2"
+                      placeholder="X-Client: browserpaw"
+                    ></textarea>
+                  </label>
+                </div>
+
+                <strong class="bp-section-label">{{ t('searchCustomMapping') }}</strong>
+                <div class="bp-custom-grid">
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomResultsPath') }}</span>
+                    <input
+                      v-model="customForm.resultsPath"
+                      type="text"
+                      class="text-input"
+                      required
+                    />
+                  </label>
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomTitlePath') }}</span>
+                    <input v-model="customForm.titlePath" type="text" class="text-input" required />
+                  </label>
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomUrlPath') }}</span>
+                    <input v-model="customForm.urlPath" type="text" class="text-input" required />
+                  </label>
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomSnippetPath') }}</span>
+                    <input v-model="customForm.snippetPath" type="text" class="text-input" />
+                  </label>
+                  <label class="bp-field">
+                    <span>{{ t('searchCustomPublishedAtPath') }}</span>
+                    <input v-model="customForm.publishedAtPath" type="text" class="text-input" />
+                  </label>
+                </div>
+
+                <div class="bp-custom-actions">
+                  <button
+                    type="submit"
+                    class="primary-button small"
+                    :disabled="
+                      customSaving ||
+                      !customForm.name.trim() ||
+                      !customForm.endpointUrl.trim() ||
+                      !customForm.resultsPath.trim()
+                    "
+                  >
+                    {{ t('searchCustomSave') }}
+                  </button>
+                </div>
+              </form>
+
+              <div v-else-if="currentApiProvider" class="bp-key-section">
+                <div class="bp-keys-title">
+                  <ProviderBrandIcon
+                    :provider="currentApiProvider.provider"
+                    :icon="currentApiProvider.customApi?.icon"
+                    :size="35"
+                  />
+                  <span class="bp-short-copy">
+                    <strong>{{ providerName(currentApiProvider) }}</strong>
                     <small>
                       {{ providerBriefState(currentApiProvider) }}
                       <template
@@ -406,6 +938,25 @@ onUnmounted(() => {
                   </span>
                   <button
                     type="button"
+                    class="bp-sw"
+                    role="switch"
+                    :aria-label="providerName(currentApiProvider)"
+                    :aria-checked="currentApiProvider.enabled"
+                    :disabled="!canToggleProvider(currentApiProvider)"
+                    :title="
+                      !canToggleProvider(currentApiProvider)
+                        ? t('searchVerifyRequiredHint')
+                        : undefined
+                    "
+                    @click="
+                      canToggleProvider(currentApiProvider) &&
+                      toggleSearchProvider(currentApiProvider.provider, !currentApiProvider.enabled)
+                    "
+                  >
+                    <span class="bp-switch"></span>
+                  </button>
+                  <button
+                    type="button"
                     class="secondary-button small"
                     :disabled="verifyingProvider === currentApiProvider.provider"
                     @click="verifySearchProvider(currentApiProvider.provider)"
@@ -417,26 +968,49 @@ onUnmounted(() => {
                     }}
                   </button>
                   <button
+                    v-if="currentApiProvider.isCustom && currentApiProvider.customApi"
                     type="button"
                     class="secondary-button small"
-                    @click="selectedApiProvider = null"
+                    @click="openCustomEditor(currentApiProvider.customApi)"
+                  >
+                    {{ t('searchEditCustomApi') }}
+                  </button>
+                  <button
+                    v-if="currentApiProvider.isCustom"
+                    type="button"
+                    class="secondary-button small"
+                    @click="handleDeleteCustomApi(currentApiProvider.provider)"
+                  >
+                    {{
+                      armedDeleteCustom
+                        ? t('searchConfirmDeleteCustomApi')
+                        : t('searchDeleteCustomApi')
+                    }}
+                  </button>
+                  <button
+                    type="button"
+                    class="secondary-button small"
+                    @click="openApiProvider(null)"
                   >
                     <i-lucide-arrow-left aria-hidden="true" />
                     {{ t('searchCardBackToApi') }}
                   </button>
                 </div>
 
+                <p v-if="currentApiError" class="form-error" role="alert">
+                  {{ currentApiError }}
+                </p>
                 <p
-                  v-if="
-                    currentApiProvider.verificationStatus === 'failed' &&
-                    currentApiProvider.lastVerificationError
-                  "
-                  class="form-error"
+                  v-if="!currentApiProvider.canEnable && !currentApiError"
+                  class="muted-copy bp-verify-hint"
                 >
-                  {{ currentApiProvider.lastVerificationError }}
+                  {{ t('searchVerifyRequiredHint') }}
                 </p>
 
-                <div class="bp-key-group">
+                <p v-if="currentApiProvider.requiresKey === false" class="muted-copy">
+                  {{ t('searchCustomAuthNoneHint') }}
+                </p>
+                <div v-else class="bp-key-group">
                   <div v-if="envStatusText(currentApiProvider)" class="bp-key-line">
                     <span class="bp-short-copy">
                       <strong>{{ envStatusText(currentApiProvider) }}</strong>
@@ -494,14 +1068,14 @@ onUnmounted(() => {
                       role="switch"
                       :aria-label="key.label"
                       :aria-checked="key.enabled"
-                      @click="toggleSearchApiKey(key.id, !key.enabled)"
+                      @click="toggleSearchApiKey(key.id, !key.enabled, currentApiProvider.provider)"
                     >
                       <span class="bp-switch"></span>
                     </button>
                     <button
                       type="button"
                       class="secondary-button small"
-                      @click="removeSearchApiKey(key.id)"
+                      @click="removeSearchApiKey(key.id, currentApiProvider.provider)"
                     >
                       {{ t('searchHubRemoveKey') }}
                     </button>
@@ -509,6 +1083,7 @@ onUnmounted(() => {
                 </div>
 
                 <form
+                  v-if="currentApiProvider.requiresKey !== false"
                   class="bp-key-form"
                   @submit.prevent="submitAddKey(currentApiProvider.provider)"
                 >
@@ -550,15 +1125,24 @@ onUnmounted(() => {
               </div>
 
               <div v-else class="bp-prefs">
+                <div class="bp-api-toolbar">
+                  <button type="button" class="secondary-button small" @click="openCustomEditor()">
+                    <i-lucide-plus aria-hidden="true" />
+                    {{ t('searchAddCustomApi') }}
+                  </button>
+                </div>
                 <div v-for="provider in apiProviders" :key="provider.provider" class="bp-key-row">
                   <button
                     type="button"
                     class="bp-pref bp-pref-link"
-                    @click="selectedApiProvider = provider.provider"
+                    @click="openApiProvider(provider.provider)"
                   >
-                    <ProviderBrandIcon :provider="provider.provider" />
+                    <ProviderBrandIcon
+                      :provider="provider.provider"
+                      :icon="provider.customApi?.icon"
+                    />
                     <span class="bp-svc">
-                      <strong>{{ providerName(provider.provider) }}</strong>
+                      <strong>{{ providerName(provider) }}</strong>
                       <small :data-tone="providerTone(provider)">
                         {{ providerBriefState(provider) }}
                         <template
@@ -585,9 +1169,16 @@ onUnmounted(() => {
                     type="button"
                     class="bp-sw"
                     role="switch"
-                    :aria-label="providerName(provider.provider)"
+                    :aria-label="providerName(provider)"
                     :aria-checked="provider.enabled"
-                    @click="toggleSearchProvider(provider.provider, !provider.enabled)"
+                    :disabled="!canToggleProvider(provider)"
+                    :title="
+                      !canToggleProvider(provider) ? t('searchVerifyRequiredHint') : undefined
+                    "
+                    @click="
+                      canToggleProvider(provider) &&
+                      toggleSearchProvider(provider.provider, !provider.enabled)
+                    "
                   >
                     <span class="bp-switch"></span>
                   </button>
@@ -612,7 +1203,10 @@ onUnmounted(() => {
 
               <div v-if="researchPlugins.length" class="bp-prefs">
                 <div v-for="plugin in researchPlugins" :key="plugin.id" class="bp-pref">
-                  <span class="bp-signet" aria-hidden="true"><i-lucide-puzzle /></span>
+                  <SiteIcon
+                    :site="{ ...pluginSite(plugin), plugins: [plugin] }"
+                    class="bp-plugin-site-icon"
+                  />
                   <span class="bp-svc">
                     <strong>{{ pluginDisplayName(plugin) }}</strong>
                     <small
@@ -1026,6 +1620,65 @@ onUnmounted(() => {
   padding: 4px 0;
   cursor: pointer;
   flex: none;
+}
+
+.bp-sw:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.bp-plugin-site-icon {
+  --site-icon-size: 29px;
+}
+
+.bp-api-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding-bottom: 6px;
+}
+
+.bp-verify-hint {
+  font-size: 12px;
+  margin: 0;
+}
+
+.bp-custom-form {
+  display: grid;
+  gap: 10px;
+}
+
+.bp-custom-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 10px;
+}
+
+.bp-field {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.bp-field-wide {
+  grid-column: 1 / -1;
+}
+
+.bp-textarea {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  resize: vertical;
+  min-height: 76px;
+}
+
+.bp-section-label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.bp-custom-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .bp-switch {

@@ -67,33 +67,36 @@ function inputs(
 
 // Reviewed inputSchema projections. No recipe files or execution steps are needed for discovery.
 const officialInputs: Record<string, OfficialDiscoveryInputSpec[]> = {
-  'arxiv-paper-search': inputs(['query'], { limit: 8 }),
-  'bilibili-popular-videos': inputs([], { limit: 10, page: 1 }),
+  'arxiv-paper-search': inputs(['query'], { cursor: undefined, page: 1, limit: 30 }),
+  'bilibili-popular-videos': inputs([], { cursor: undefined, limit: 30, page: 1 }),
   'bilibili-video-detail': inputs(['bvid']),
-  'douban-subject-search': inputs(['query'], { limit: 8, category: 'all' }),
-  'github-issue-thread': inputs(['owner', 'repo', 'number'], { limit: 15 }),
-  'github-releases': inputs(['owner', 'repo'], { limit: 5 }),
+  'douban-subject-search': inputs(['query'], { cursor: undefined, limit: 30, category: 'all' }),
+  'github-issue-thread': inputs(['owner', 'repo', 'number'], { limit: 30, cursor: undefined }),
+  'github-releases': inputs(['owner', 'repo'], { cursor: undefined, page: 1, limit: 30 }),
   'github-repo-readme': inputs(['owner', 'repo'], { maxReadmeChars: 8000 }),
-  'github-repo-search': inputs(['query'], { limit: 5, page: 1 }),
-  'google-maps-place-search': inputs(['query'], { city: undefined, limit: 10 }),
+  'github-repo-search': inputs(['query'], { cursor: undefined, limit: 30, page: 1 }),
+  'google-maps-place-search': inputs(['query'], { cursor: undefined, city: undefined, limit: 30 }),
   'google-maps-place-detail': inputs(['query'], { placeId: undefined }),
   'google-maps-place-reviews': inputs(['query'], {
+    cursor: undefined,
     placeId: undefined,
     sort: 'relevant',
-    limit: 10,
+    limit: 30,
   }),
-  'hackernews-top-stories': inputs([], { feed: 'top', limit: 10 }),
+  'hackernews-top-stories': inputs([], { cursor: undefined, feed: 'top', limit: 30 }),
   'linkedin-company-read': inputs(['companySlug']),
   'linkedin-job-detail': inputs(['jobId']),
   'linkedin-job-search': inputs(['keywords'], {
+    cursor: undefined,
     location: undefined,
     timeWindow: 'any',
     start: 0,
-    limit: 10,
+    limit: 30,
   }),
   'linkedin-profile-read': inputs(['profileHandle'], { authorized: false }),
   'mdn-search': inputs(['query'], {
-    limit: 5,
+    cursor: undefined,
+    limit: 30,
     locale: 'en-US',
     section: 'all',
     dedupeTranslations: true,
@@ -101,44 +104,58 @@ const officialInputs: Record<string, OfficialDiscoveryInputSpec[]> = {
   }),
   'npm-compare': inputs(['left', 'right']),
   'reddit-post-read': inputs(['subreddit', 'postId'], {
-    limit: 15,
+    limit: 30,
+    cursor: undefined,
+    treeCursor: undefined,
     commentId: undefined,
     sort: 'confidence',
     depth: 4,
   }),
   'reddit-search': inputs(['query'], {
+    cursor: undefined,
     subreddit: undefined,
     sort: 'relevance',
     t: 'all',
     after: undefined,
-    limit: 8,
+    limit: 30,
   }),
   'reddit-subreddit-posts': inputs(['subreddit'], {
+    cursor: undefined,
     sort: 'hot',
-    limit: 8,
+    limit: 30,
     t: undefined,
     after: undefined,
   }),
-  'v2ex-node-topics': inputs([], { node: 'hot', limit: 10 }),
-  'v2ex-topic-read': inputs(['topicId'], { limit: 15 }),
+  'v2ex-node-topics': inputs([], { cursor: undefined, node: 'hot', limit: 30 }),
+  'v2ex-topic-read': inputs(['topicId'], { limit: 30, cursor: undefined }),
   'x-post-detail': inputs(['author', 'postId']),
-  'x-profile-posts': inputs(['username'], { limit: 8 }),
-  'x-search-thread': inputs(['query'], { limit: 8 }),
-  'x-visible-thread': inputs(['author', 'postId'], { limit: 8 }),
-  'xiaohongshu-author-summary': inputs(['userId'], { limit: 15 }),
-  'xiaohongshu-dots-search': inputs(['query'], { maxSources: 12, maxWaitMs: 25000 }),
+  'x-profile-posts': inputs(['username'], { limit: 30, cursor: undefined }),
+  'x-search-thread': inputs(['query'], { limit: 30, cursor: undefined }),
+  'x-visible-thread': inputs(['author', 'postId'], { limit: 30, cursor: undefined }),
+  'xiaohongshu-author-summary': inputs(['userId'], { limit: 30, cursor: undefined }),
+  'xiaohongshu-dots-search': inputs(['query'], {
+    cursor: undefined,
+    maxSources: 30,
+    maxWaitMs: 25000,
+  }),
   'xiaohongshu-media-discovery': inputs(['noteId'], {
-    maxItems: 12,
+    cursor: undefined,
+    maxItems: 30,
     authorId: undefined,
     fromQuery: undefined,
   }),
   'xiaohongshu-note-detail': inputs(['noteId'], {
-    maxComments: 10,
+    cursor: undefined,
+    maxComments: 30,
     authorId: undefined,
     fromQuery: undefined,
   }),
-  'xiaohongshu-visible-search': inputs(['query'], { limit: 15, match: 'related' }),
-  'youtube-search-videos': inputs(['query'], { limit: 5 }),
+  'xiaohongshu-visible-search': inputs(['query'], {
+    limit: 30,
+    cursor: undefined,
+    match: 'related',
+  }),
+  'youtube-search-videos': inputs(['query'], { cursor: undefined, limit: 30 }),
   'youtube-video-read': inputs(['videoId'], {
     includeSubtitles: true,
     lang: 'zh-Hans,zh,en',
@@ -148,11 +165,12 @@ const officialInputs: Record<string, OfficialDiscoveryInputSpec[]> = {
     subtitleSegmentOffset: 0,
     subtitleSegmentLimit: 100,
     includeComments: false,
-    commentLimit: 20,
+    commentLimit: 30,
     includeReplies: false,
     replyLimit: 5,
+    cursor: undefined,
   }),
-  'zhihu-public-search': inputs(['query'], { limit: 8 }),
+  'zhihu-public-search': inputs(['query'], { cursor: undefined, limit: 30 }),
 };
 
 function reviewedMetadata(entry: MarketplaceCatalogEntry): OfficialDiscoveryMetadata | undefined {
@@ -203,18 +221,22 @@ function readCachedCatalog(homeDir: string) {
       raw?.version !== 1 ||
       !Number.isFinite(raw.updatedAt) ||
       typeof raw.appVersion !== 'string' ||
-      !isNewerVersion(raw.appVersion, bundledCatalog.appVersion) ||
       !Array.isArray(raw.plugins) ||
       !raw.plugins.length ||
       raw.plugins.length > 500
     )
       return;
+    const sameAppVersion = raw.appVersion === bundledCatalog.appVersion;
+    if (!sameAppVersion && !isNewerVersion(raw.appVersion, bundledCatalog.appVersion)) return;
     const ids = new Set<string>();
     for (const item of raw.plugins) {
       if (typeof item?.id !== 'string' || ids.has(item.id)) return;
       const known = reviewedById.get(item.id);
       if (!known) continue;
       if (
+        (sameAppVersion &&
+          typeof item.version === 'string' &&
+          isNewerVersion(known.version, item.version)) ||
         item.recipePath !== known.recipePath ||
         item.sha256 !== known.sha256 ||
         JSON.stringify(item.domains) !== JSON.stringify(known.domains) ||

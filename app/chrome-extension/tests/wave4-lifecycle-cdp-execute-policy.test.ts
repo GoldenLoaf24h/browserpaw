@@ -140,7 +140,7 @@ describe('Wave 4 lifecycle: chrome_cdp_execute site-policy enforcement', () => {
     );
 
     expect(res.isError).toBe(false);
-    expect(send).toHaveBeenCalledWith(1, 'Network.getResponseBody', params);
+    expect(send).toHaveBeenCalledWith(1, 'Network.getResponseBody', params, 10000);
   });
 
   it('fails closed when stored agent policy cannot be read', async () => {
@@ -239,6 +239,11 @@ describe('Wave 4 lifecycle: chrome_cdp_execute site-policy enforcement', () => {
       allowExample,
     );
     expect(res.isError).toBe(false);
-    expect(send).toHaveBeenCalledWith(1, 'Page.navigate', { url: 'https://example.com/next' });
+    expect(send).toHaveBeenCalledWith(
+      1,
+      'Page.navigate',
+      { url: 'https://example.com/next' },
+      10000,
+    );
   });
 });

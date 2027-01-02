@@ -64,6 +64,7 @@ export interface SkillBrowser {
 
 interface SkillVersion {
   version: number;
+  catalogVersion?: string;
   definition: SkillDefinition;
   hash: string;
   status: 'candidate' | 'active' | 'disabled' | 'verified';
@@ -305,7 +306,16 @@ function readSkillResult(result: CallToolResult): unknown {
       result,
     });
   }
-  if (state.truncated === true) throw new SkillContractError('output was truncated');
+  const meta = state.resultMeta;
+  if (
+    state.truncated === true ||
+    (meta &&
+      typeof meta === 'object' &&
+      'structuralTruncated' in meta &&
+      meta.structuralTruncated === true)
+  ) {
+    throw new SkillContractError('output was truncated');
+  }
   return decoded;
 }
 

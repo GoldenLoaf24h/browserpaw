@@ -29,7 +29,7 @@ export const exaAdapter: SearchProviderAdapter = {
     const payload: Record<string, unknown> = {
       query: context.effectiveQuery,
       ...(context.site ? { includeDomains: [context.site] } : {}),
-      numResults: Math.min(20, Math.max(1, context.limit)),
+      numResults: Math.min(100, Math.max(1, context.limit)),
       contents: { text: { maxCharacters: 400 } },
     };
     if (context.time) {

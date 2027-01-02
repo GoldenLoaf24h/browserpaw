@@ -6,7 +6,7 @@ async function readX(input, mode, doc, page) {
   const query = String(input.query || '').trim();
   const username = String(input.username || input.author || '').replace(/^@/, '');
   const postId = String(input.postId || '');
-  const limit = Math.max(1, Math.min(20, Number(input.limit) || 8));
+  const limit = Math.max(1, Math.min(100, Number(input.limit) || 30));
   const validOrigin = /^https:\/\/(?:(?:mobile|www)\.)?(?:x|twitter)\.com$/i;
   const origin = validOrigin.test(page?.origin)
     ? page.origin.replace(/\/\/(mobile|www)\./, '//')
@@ -28,6 +28,21 @@ async function readX(input, mode, doc, page) {
     source: source.href,
   });
   if (!origin || !doc) return failure('page_not_ready', 'X page origin is not ready.');
+  const prefix =
+    (search
+      ? 'search:' + encodeURIComponent(query)
+      : profile
+        ? 'profile:' + username
+        : (detail ? 'detail:' : 'thread:') + username + ':' + postId) + ':';
+  const prior = input.cursor ? input.cursor.slice(prefix.length).split(',') : [];
+  if (
+    input.cursor &&
+    (!input.cursor.startsWith(prefix) ||
+      prior.length > 300 ||
+      prior.some((value) => !/^[0-9]{1,24}$/.test(value)))
+  ) {
+    return failure('invalid_cursor', 'Use the cursor returned for this timeline.');
+  }
   const all = (root, selector) => Array.from(root?.querySelectorAll?.(selector) || []);
   const first = (root, selector) => root?.querySelector?.(selector);
   const textOf = (node) => String(node?.innerText ?? node?.textContent ?? '').trim();
@@ -212,7 +227,11 @@ async function readX(input, mode, doc, page) {
       coverage: 'visible_only',
       posts: [],
       sources,
-      ...(search ? { query, limit, returnedCount: 0 } : { profile: readProfile() }),
+      requestedCount: limit,
+      returnedCount: 0,
+      hasMore: false,
+      stopReason: 'end_of_results',
+      ...(search ? { query, limit } : { profile: readProfile() }),
     };
   };
   const readDetail = (article, identity) => {
@@ -229,7 +248,6 @@ async function readX(input, mode, doc, page) {
       '[data-testid=tweetPhoto] img, [id$="-attachments"] img, a[href*="/photo/"] img, video',
     )
       .filter((node) => own(article, node) && visible(node))
-      .slice(0, 12)
       .map((node) => ({
         kind: node.localName === 'video' ? 'video' : 'image',
         description: node.getAttribute('alt') || node.getAttribute('aria-label') || '',
@@ -247,10 +265,15 @@ async function readX(input, mode, doc, page) {
       sources,
     };
   };
+  const timeline = [];
+  const timelineIds = new Set(prior);
   const readPosts = (articles) => {
-    const posts = [];
-    const seen = new Set();
+    const posts = thread ? [] : timeline;
+    const seen = thread ? new Set() : timelineIds;
+    const priorIds = new Set(prior);
+    const emittedIds = thread ? [...priorIds] : [];
     let focalSection;
+    let focalPost;
     for (const article of articles) {
       const identity = identityOf(article);
       if (!identity || seen.has(identity.postId)) continue;
@@ -271,7 +294,13 @@ async function readX(input, mode, doc, page) {
       if (thread) seen.add(identity.postId);
       if (!text || (thread && !identity.publishedAt)) continue;
       seen.add(identity.postId);
-      if (thread) posts.push({ ...identity, parentId, text });
+      if (thread) {
+        const entry = { ...identity, parentId, text };
+        if (!focalPost) focalPost = entry;
+        if (priorIds.has(identity.postId)) continue;
+        posts.push(entry);
+        emittedIds.push(identity.postId);
+      }
       else {
         const name = profile
           ? textOf(select(article, '[data-testid="User-Name"]', '[id$="-author"]')).split('\n')[0]
@@ -285,19 +314,46 @@ async function readX(input, mode, doc, page) {
       }
       if (posts.length >= limit) break;
     }
-    if (!posts.length) return undefined;
+    if (!posts.length && !(thread && focalPost && priorIds.size)) return undefined;
     const context = search
       ? { query, limit, returnedCount: posts.length }
       : profile
         ? { profile: readProfile() }
-        : { focal: posts[0] };
-    return { success: true, status: 'ok', coverage: 'visible_only', ...context, posts, sources };
+        : { focal: focalPost || posts[0] };
+    const result = {
+      success: true,
+      status: 'ok',
+      coverage: 'visible_only',
+      ...context,
+      posts,
+      sources,
+    };
+    const cursorIds = thread ? emittedIds : [...seen];
+    result.requestedCount = limit;
+    result.returnedCount = posts.length;
+    result.hasMore =
+      posts.length === limit &&
+      cursorIds.length <= 300 &&
+      (prefix + cursorIds.join(',')).length <= 10000;
+    const atEnd = all(doc, '[data-testid="emptyState"], [data-testid="timelineEnd"]').some(visible);
+    result.stopReason = posts.length === limit
+      ? 'limit'
+      : atEnd || (thread && priorIds.size && !posts.length)
+        ? 'end_of_results'
+        : 'loading_stalled';
+    if (result.hasMore) result.nextCursor = prefix + cursorIds.join(',');
+    return result;
   };
   let ready = false;
   let unreadable = false;
   let bestThreadResult;
   let stableThreadAttempts = 0;
-  for (let attempt = 0; attempt < 40; attempt++) {
+  let lastCount = 0;
+  let stalled = 0;
+  const listing = search || profile;
+  const attempts = listing ? 120 : 40;
+  const deadline = Date.now() + 17_000;
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (
       /^\/(?:i\/flow\/login|login)(?:\/|$)/.test(page.pathname) ||
       all(doc, 'form').some(
@@ -323,29 +379,43 @@ async function readX(input, mode, doc, page) {
           ? emptyState()
           : undefined;
       if (result) {
-        if (!thread || result.posts.length >= limit) return result;
-        if (!bestThreadResult || result.posts.length > bestThreadResult.posts.length) {
-          bestThreadResult = result;
-          stableThreadAttempts = 0;
-        } else if (result.posts.length === bestThreadResult.posts.length) {
-          stableThreadAttempts++;
-          if (stableThreadAttempts >= 6) return bestThreadResult;
+        if (detail || result.status !== 'ok' || result.posts.length >= limit) return result;
+        if (!thread) {
+          if (!doc.scrollingElement || stalled >= 32 || attempt === attempts - 1) return result;
+          stalled = lastCount === timeline.length ? stalled + 1 : 0;
+          lastCount = timeline.length;
+        } else {
+          if (!bestThreadResult || result.posts.length > bestThreadResult.posts.length) {
+            bestThreadResult = result;
+            stableThreadAttempts = 0;
+          } else if (result.posts.length === bestThreadResult.posts.length) {
+            stableThreadAttempts++;
+            if (stableThreadAttempts >= 6) return bestThreadResult;
+          }
         }
+      }
+      if ((search || profile) && articles.length && doc.scrollingElement) {
+        const scroller = doc.scrollingElement;
+        // Advance through rendered cards before X recycles them on long timelines.
+        const lastTop = articles.at(-1).getBoundingClientRect?.().top ?? 0;
+        scroller.scrollTop += Math.max(400, Math.floor(scroller.clientHeight * 0.8), lastTop);
       }
       unreadable =
         articles.length > 0 &&
         (search || profile || articles.some((article) => identityOf(article)?.postId === postId));
     }
-    if (attempt < 39) await new Promise((resolve) => setTimeout(resolve, 250));
+    if (listing && Date.now() >= deadline) break;
+    if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, listing ? 125 : 250));
   }
   if (!ready) return failure('page_not_ready', 'X did not reach the requested page.');
   if (bestThreadResult) return bestThreadResult;
+  if (timeline.length) return readPosts([]);
   return unreadable
     ? failure(
         'unreadable',
         'Visible X posts did not expose readable content and matching status links.',
       )
-    : failure('loading_timeout', 'Requested X posts did not become visible within 10 seconds.');
+    : failure('loading_timeout', 'Requested X posts did not become visible within the timeout window.');
 }
 
 export function xReaderProgram(id) {

@@ -33,6 +33,7 @@ test('selectFastChecks maps changed files to affected modules without claiming f
   const targetedNative = selectFastChecks(['app/native-server/src/management-service.test.ts']);
   assert.deepEqual(targetedNative.scopes, ['native']);
   const nativeCheck = targetedNative.checks.find((check) => check.id === 'native-tests');
+  assert.equal(nativeCheck.args.includes('--runInBand'), false);
   assert.equal(nativeCheck.args.includes('src/management-service.test.ts'), true);
 });
 

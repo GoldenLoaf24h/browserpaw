@@ -244,13 +244,25 @@ test('checkPackageVersions enforces single-digit major and ecosystem version par
     JSON.stringify({
       version: 1,
       appVersion: '5.2.0',
-      plugins: [{ id: 'demo', version: '5.2.0' }],
+      plugins: [{ id: 'demo', version: 'not-a-semver' }],
     }),
   );
   res = checkPackageVersions(root);
   assert.equal(res.matched, false);
   assert.ok(res.errors.some((error) => error.includes('appVersion')));
   assert.ok(res.errors.some((error) => error.includes('plugin demo version')));
+
+  writeVersionFixture(root, '5.3.0');
+  fs.writeFileSync(
+    path.join(root, 'skills/browserpaw/assets/marketplace/catalog.json'),
+    JSON.stringify({
+      version: 1,
+      appVersion: '5.3.0',
+      plugins: [{ id: 'demo', version: '5.4.1' }],
+    }),
+  );
+  res = checkPackageVersions(root);
+  assert.equal(res.matched, true, res.errors.join('\n'));
 });
 
 test('checkPackageVersions rejects runtime constant and plugin README drift', (t) => {

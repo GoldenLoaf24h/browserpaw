@@ -819,6 +819,7 @@
     "webfetch": {
       "allow-search": false,
       "crawl": true,
+      "cursor": true,
       "depth": true,
       "format": true,
       "header": true,
@@ -839,6 +840,7 @@
       "timeout": true
     },
     "websearch": {
+      "cursor": true,
       "fetch": true,
       "fetch-chars": true,
       "format": true,

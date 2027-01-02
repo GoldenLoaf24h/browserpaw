@@ -103,11 +103,40 @@ describe('CdpExecuteTool (Industrial 1:1 Parity with Official CDP Engine)', () =
 
     expect(res.isError).toBe(true);
     expect((res.content[0] as any).text).toContain('Timed out after 40ms');
+    expect((res.content[0] as any).text).toContain('outcome unknown');
     // Verifies official anti-hang guard detached the frozen session
     expect(detachSpy).toHaveBeenCalledWith(
       1,
       'timeout-guard',
       expect.stringMatching(/^cdp-execute:1:Page\.navigate:/),
     );
+  });
+
+  it('forwards timeoutMs to cdpSessionManager.sendCommand', async () => {
+    vi.spyOn(cdpSessionManager, 'attach').mockResolvedValueOnce();
+    const sendSpy = vi.spyOn(cdpSessionManager, 'sendCommand').mockResolvedValueOnce({ ok: true });
+
+    const res = await tool.execute({
+      tabId: 1,
+      method: 'DOM.getDocument',
+      params: {},
+      timeoutMs: 45_000,
+    });
+
+    expect(res.isError).toBe(false);
+    expect(sendSpy).toHaveBeenCalledWith(1, 'DOM.getDocument', {}, 45_000);
+  });
+
+  it('marks non-read-only out-of-process target send failure as outcome unknown', async () => {
+    (chrome.debugger.sendCommand as any).mockRejectedValueOnce(new Error('Target closed'));
+
+    const res = await tool.execute({
+      target: { targetId: 'target-worker-2' },
+      method: 'Runtime.evaluate',
+      params: { expression: '1+1' },
+    });
+
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as any).text).toContain('outcome unknown');
   });
 });

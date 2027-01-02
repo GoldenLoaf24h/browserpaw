@@ -18,6 +18,8 @@ import {
   handleManagementOperation,
   parseInstallerProgress,
 } from './management-service';
+import { getGatewayTailscaleConfig } from './gateway-clients';
+import { buildGatewayTailscaleStatus } from './gateway-tailscale';
 import { NativeMessagingHost } from './native-messaging-host';
 import { BrowserType, getBrowserConfig } from './scripts/browser-config';
 import { manageInstallation } from './cli-setup';
@@ -707,6 +709,30 @@ describe('Native management backend', () => {
         (plugin) => plugin.id,
       );
       expect(newerIds).not.toContain('xiaohongshu-dots-search');
+
+      fs.writeFileSync(
+        path.join(cacheDir, 'catalog.json'),
+        JSON.stringify({
+          ...fullCatalog,
+          updatedAt: Date.now(),
+          plugins: fullCatalog.plugins.map((entry) =>
+            entry.id === 'x-search-thread'
+              ? { ...entry, version: '5.2.2', sha256: '2'.repeat(64) }
+              : entry,
+          ),
+        }),
+      );
+      const independentUpgrade = await handleManagementOperation(
+        { action: 'marketplace_list' },
+        { homeDir },
+      );
+      const upgradedEntry = (
+        independentUpgrade.data as {
+          plugins: Array<{ id: string; version: string; sha256: string }>;
+        }
+      ).plugins.find((entry) => entry.id === 'x-search-thread');
+      expect(upgradedEntry?.version).toBe('5.2.2');
+      expect(upgradedEntry?.sha256).toBe('2'.repeat(64));
     });
 
     it('keeps the selected release active when a newer candidate exists', async () => {
@@ -3507,6 +3533,101 @@ describe('Native management backend', () => {
     expect(exaAfter?.verificationStatus).toBe('unverified');
   });
 
+  it('blocks enabling unverified APIs, requires parseable results on verify, and manages custom APIs', async () => {
+    const vault = new InMemoryCredentialVault();
+    const noLookup = () => ({ status: 'missing' as const });
+    const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+    const blockedEnable = await handleManagementOperation(
+      { action: 'search_provider_set', params: { provider: 'brave', enabled: true } },
+      { homeDir, vault, envLookup: noLookup },
+    );
+    expect(blockedEnable).toMatchObject({ ok: false, code: 'verification_required' });
+
+    const saved = await handleManagementOperation(
+      {
+        action: 'search_custom_api_save',
+        params: {
+          name: 'My Custom Engine',
+          endpointUrl: 'https://api.custom-search.example/search',
+          method: 'GET',
+          authMode: 'header',
+          authHeaderName: 'X-Api-Key',
+          queryParamName: 'q',
+          limitParamName: 'count',
+          secret: 'custom-secret-5566',
+          mapping: {
+            resultsPath: 'items',
+            titlePath: 'title',
+            urlPath: 'link',
+            snippetPath: 'desc',
+          },
+        },
+      },
+      { homeDir, vault, envLookup: noLookup },
+    );
+    const customId = (saved.data as { provider: { id: string } }).provider.id;
+    expect(customId).toMatch(/^custom_/);
+
+    // Empty results must fail verification.
+    const emptyVerify = await handleManagementOperation(
+      { action: 'search_provider_verify', params: { provider: customId } },
+      {
+        homeDir,
+        vault,
+        envLookup: noLookup,
+        searchLookupImpl: publicDns,
+        searchFetchImpl: (async () =>
+          new Response(JSON.stringify({ items: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })) as typeof fetch,
+      },
+    );
+    expect(emptyVerify).toMatchObject({
+      ok: true,
+      data: { verified: false, status: 'no_results' },
+    });
+
+    // Valid parseable result verifies and unlocks enabling.
+    const okVerify = await handleManagementOperation(
+      { action: 'search_provider_verify', params: { provider: customId } },
+      {
+        homeDir,
+        vault,
+        envLookup: noLookup,
+        searchLookupImpl: publicDns,
+        searchFetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              items: [{ title: 'Result 1', link: 'https://example.org/r1', desc: 'valid' }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as typeof fetch,
+      },
+    );
+    expect(okVerify).toMatchObject({
+      ok: true,
+      data: { verified: true, status: 'verified', resultCount: 1 },
+    });
+
+    const enabledRes = await handleManagementOperation(
+      { action: 'search_provider_set', params: { provider: customId, enabled: true } },
+      { homeDir, vault, envLookup: noLookup },
+    );
+    const enabledCustom = (
+      enabledRes.data as {
+        providers: Array<{ provider: string; enabled: boolean; canEnable?: boolean }>;
+      }
+    ).providers.find((item) => item.provider === customId);
+    expect(enabledCustom).toMatchObject({ enabled: true, canEnable: true });
+
+    const deleted = await handleManagementOperation(
+      { action: 'search_custom_api_delete', params: { provider: customId } },
+      { homeDir, vault, envLookup: noLookup },
+    );
+    expect(deleted).toMatchObject({ ok: true, data: { deleted: true } });
+  });
+
   it('distinguishes exact official catalog candidates from drifted, forged, and disabled candidates', async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-official-cand-'));
     try {
@@ -3777,6 +3898,8 @@ describe('Native management backend', () => {
       ) as { activeVersion: number; versions: Array<{ version: number; status: string }> };
       expect(record.activeVersion).toBe(3);
       expect(record.versions.find((item) => item.version === 3)?.status).toBe('active');
+      expect(record.versions.filter((item) => item.status === 'active')).toHaveLength(1);
+      expect(record.versions.find((item) => item.version === 2)?.status).toBe('verified');
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true });
     }
@@ -3834,6 +3957,98 @@ describe('Native management backend', () => {
         active: true,
         verificationState: 'verified',
         activeOfficialCatalogMatch: true,
+      });
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('configures Tailscale gateway modes, validates serve ports, and reports status', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'browserpaw-tailscale-mgmt-'));
+    try {
+      const mockProbe = (port: number) => ({
+        cliAvailable: true,
+        connected: true,
+        backendState: 'Running',
+        tailscaleIp: '100.64.0.10',
+        dnsName: 'desktop.example.ts.net',
+        serveHttpsUrl: port > 0 ? 'https://desktop.example.ts.net:8443' : undefined,
+        servePort: 8443,
+      });
+      const resolveStatus = (probeImpl = mockProbe) =>
+        buildGatewayTailscaleStatus({
+          config: getGatewayTailscaleConfig(homeDir),
+          port: 12307,
+          running: true,
+          probe: probeImpl(12307),
+        });
+      const fakeServer = {
+        port: 12307,
+        getTailscaleStatus: (_dir?: string, opts?: { probeImpl?: typeof mockProbe }) =>
+          resolveStatus(opts?.probeImpl),
+        syncTailscaleListener: async (_dir?: string, opts?: { probeImpl?: typeof mockProbe }) =>
+          resolveStatus(opts?.probeImpl),
+        abortGatewayClientRequests: () => 0,
+      };
+      const context = {
+        homeDir,
+        tailscaleProbe: mockProbe,
+        nativeOptions: true,
+        server: fakeServer as never,
+      };
+
+      const untrusted = await handleManagementOperation(
+        { action: 'gateway_tailscale_configure', params: { mode: 'serve', servePort: 8443 } },
+        { homeDir, tailscaleProbe: mockProbe, server: fakeServer as never },
+      );
+      expect(untrusted.ok).toBe(false);
+      expect(untrusted.code).toBe('forbidden');
+
+      const badMode = await handleManagementOperation(
+        { action: 'gateway_tailscale_configure', params: { mode: 'funnel' } },
+        context,
+      );
+      expect(badMode.ok).toBe(false);
+      expect(badMode.code).toBe('invalid_params');
+
+      for (const servePort of [70000, '443x', '443.5', [443]]) {
+        const badPort = await handleManagementOperation(
+          { action: 'gateway_tailscale_configure', params: { mode: 'serve', servePort } },
+          context,
+        );
+        expect(badPort.ok).toBe(false);
+        expect(badPort.code).toBe('invalid_params');
+      }
+
+      const serveRes = await handleManagementOperation(
+        { action: 'gateway_tailscale_configure', params: { mode: 'serve', servePort: '8443' } },
+        context,
+      );
+      expect(serveRes.ok).toBe(true);
+      expect(serveRes.data).toMatchObject({
+        remoteTransportEnabled: true,
+        remoteTransportInterface: 'tailscale_v1',
+        tailscale: {
+          enabled: true,
+          mode: 'serve',
+          connected: true,
+          remoteApiBaseUrl: 'https://desktop.example.ts.net:8443/v1',
+          remoteMcpEndpointUrl: 'https://desktop.example.ts.net:8443/mcp',
+        },
+      });
+
+      const disabledRes = await handleManagementOperation(
+        { action: 'gateway_tailscale_configure', params: { mode: 'disabled' } },
+        context,
+      );
+      expect(disabledRes.ok).toBe(true);
+      expect(disabledRes.data).toMatchObject({
+        remoteTransportEnabled: false,
+        remoteTransportInterface: 'reserved_v1',
+        tailscale: {
+          enabled: false,
+          mode: 'disabled',
+        },
       });
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true });

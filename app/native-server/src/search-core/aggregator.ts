@@ -4,7 +4,7 @@ import {
   SEARCH_CORE_MAX_QUERY_LENGTH,
   SEARCH_CORE_PROVIDERS,
   isSearchCoreApiProvider,
-  isSearchCoreProviderName,
+  isSearchCoreApiProviderId,
 } from 'chrome-mcp-shared';
 import { resolveSiteMemoryHome, runWebfetch } from '../webfetch';
 import { WebfetchError, type WebfetchErrorCode } from '../webfetch/fetch';
@@ -28,6 +28,7 @@ import {
   DEFAULT_SEARCH_TIMEOUT_MS,
   buildSearchCoreConfigView,
   buildEffectiveProviderEnv,
+  isRegisteredSearchProvider,
   loadSearchCoreConfig,
   resolveSearchCoreHome,
   type LiveEnvLookupFn,
@@ -49,7 +50,7 @@ import {
   type SearchCoreErrorCode,
   type SearchCoreFallbackHint,
   type SearchCoreIntent,
-  type SearchCoreProviderName,
+  type SearchCoreProviderId,
   type SearchCoreRequest,
   type SearchCoreResponse,
   type SearchCoreResultItem,
@@ -57,7 +58,7 @@ import {
   type SearchFetchedPage,
 } from './types';
 
-export const SEARCH_CORE_MAX_LIMIT = 20;
+export const SEARCH_CORE_MAX_LIMIT = 100;
 export const SEARCH_CORE_MAX_FETCH = 8;
 export const SEARCH_CORE_DEFAULT_FETCH_CHARS = 4000;
 export const SEARCH_CORE_MAX_FETCH_CHARS = 32_768;
@@ -134,12 +135,34 @@ function classifyDefaultIntent(request: SearchCoreRequest): SearchCoreIntent {
   return 'research';
 }
 
+function parseSearchCursor(cursor: string | undefined): number | null {
+  if (cursor === undefined || cursor === '') return 0;
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as { o?: unknown };
+    if (
+      typeof parsed?.o === 'number' &&
+      Number.isSafeInteger(parsed.o) &&
+      parsed.o >= 0 &&
+      parsed.o <= 500
+    ) {
+      return parsed.o;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function encodeSearchCursor(offset: number): string {
+  return Buffer.from(JSON.stringify({ o: offset }), 'utf8').toString('base64url');
+}
+
 function buildCacheKey(
   request: SearchCoreRequest,
   effectiveQuery: string,
   limit: number,
   timeoutMs: number,
-  providers: readonly SearchCoreProviderName[],
+  providers: readonly SearchCoreProviderId[],
 ): string {
   return JSON.stringify({
     query: effectiveQuery,
@@ -147,6 +170,7 @@ function buildCacheKey(
     escalation: request.browserEscalationPolicy ?? 'auto',
     intent: request.intent ?? 'auto',
     limit,
+    cursor: request.cursor ?? null,
     providers,
     sourcePolicy: request.sourcePolicy ?? 'auto',
     time: request.time ?? null,
@@ -313,7 +337,11 @@ export async function runSearchCore(
     request.provider && request.provider !== 'auto'
       ? [request.provider, ...(request.providers ?? [])]
       : (request.providers ?? []);
-  const invalidProvider = explicitProviders.find((provider) => !isSearchCoreProviderName(provider));
+  const invalidProvider = explicitProviders.find(
+    (provider) => !isRegisteredSearchProvider(provider, config),
+  );
+  const cursorOffset = parseSearchCursor(request.cursor);
+  const invalidCursor = cursorOffset === null;
   const invalidLimits = [
     request.fetchCount,
     request.limit,
@@ -322,14 +350,15 @@ export async function runSearchCore(
   ].some((value) => value !== undefined && !Number.isSafeInteger(value));
   const conflictingProviders = request.provider && request.provider !== 'auto' && request.providers;
   if (
+    invalidCursor ||
     invalidLimits ||
     conflictingProviders ||
     request.providers?.length === 0 ||
     invalidProvider !== undefined ||
     explicitProviders.some(
       (provider) =>
-        (request.sourcePolicy === 'api_only' && !isSearchCoreApiProvider(provider)) ||
-        (request.sourcePolicy === 'keyless_only' && isSearchCoreApiProvider(provider)) ||
+        (request.sourcePolicy === 'api_only' && !isSearchCoreApiProviderId(provider)) ||
+        (request.sourcePolicy === 'keyless_only' && isSearchCoreApiProviderId(provider)) ||
         request.sourcePolicy === 'plugin_only',
     )
   ) {
@@ -354,19 +383,21 @@ export async function runSearchCore(
       cached: false,
       dedupedCount: 0,
       code: 'INVALID_INPUT',
-      error: invalidLimits
-        ? 'Search and extraction limits and timeout must be integers.'
-        : conflictingProviders || request.providers?.length === 0
-          ? 'Specify a single provider or a non-empty list of providers, not both.'
-          : invalidProvider !== undefined
-            ? `Unsupported search provider "${String(invalidProvider)}". Supported providers: ${SEARCH_CORE_PROVIDERS.join(', ')}.`
-            : 'Provider conflicts with the selected source policy.',
+      error: invalidCursor
+        ? 'Invalid search pagination cursor.'
+        : invalidLimits
+          ? 'Search and extraction limits and timeout must be integers.'
+          : conflictingProviders || request.providers?.length === 0
+            ? 'Specify a single provider or a non-empty list of providers, not both.'
+            : invalidProvider !== undefined
+              ? `Unsupported search provider "${String(invalidProvider)}". Supported providers: ${[...SEARCH_CORE_PROVIDERS, ...config.customApis.map((item) => item.id)].join(', ')}.`
+              : 'Provider conflicts with the selected source policy.',
     };
   }
 
   const useApi =
     request.sourcePolicy !== 'keyless_only' &&
-    (!explicitProviders.length || explicitProviders.some(isSearchCoreApiProvider));
+    (!explicitProviders.length || explicitProviders.some(isSearchCoreApiProviderId));
   const env =
     deps.env ??
     (useApi
@@ -376,6 +407,7 @@ export async function runSearchCore(
     SEARCH_CORE_MAX_LIMIT,
     Math.max(1, request.limit ?? config.defaultLimit ?? DEFAULT_SEARCH_LIMIT),
   );
+  const offset = cursorOffset;
   const fetchCount = Math.min(SEARCH_CORE_MAX_FETCH, Math.max(0, request.fetchCount ?? 0));
   const fetchChars = Math.min(
     SEARCH_CORE_MAX_FETCH_CHARS,
@@ -389,10 +421,11 @@ export async function runSearchCore(
   const effectiveQuery = buildEffectiveQuery(normalizedQuery, site);
   const focus = searchFocus(normalizedQuery);
   const deadline = startedAt + timeoutMs;
-  const missingKeys: SearchCoreProviderName[] = [];
+  const skippedSources: NonNullable<SearchCoreResponse['skippedSources']> = [];
 
   const eligibleProviders = resolveEligibleProviders({
-    missingKeys,
+    skippedSources,
+    verificationTarget: deps.verificationTarget,
     provider: request.provider,
     providers: request.providers,
     sourcePolicy: request.sourcePolicy,
@@ -400,11 +433,6 @@ export async function runSearchCore(
     env,
     time: request.time,
   });
-
-  const skippedSources = missingKeys.map((provider) => ({
-    provider,
-    code: 'MISSING_API_KEY' as const,
-  }));
 
   const customFetchInjected = deps.fetchImpl !== undefined || deps.runWebfetch !== undefined;
   const useCache =
@@ -426,12 +454,13 @@ export async function runSearchCore(
     config.domainDiversityCap,
     config.maxConcurrentSources,
     config.providers,
+    config.customApis,
     config.keys.filter((key) => key.enabled).map((key) => key.id),
     eligibleProviders
       .filter(isSearchCoreApiProvider)
       .map((provider) => envProfileIdentity(provider, env, deps.homeDir)),
     explicitProviders,
-    missingKeys,
+    skippedSources,
     buildCacheKey(request, effectiveQuery, limit, timeoutMs, eligibleProviders),
   ]);
   let baseResponse: SearchCoreResponse | undefined;
@@ -448,15 +477,15 @@ export async function runSearchCore(
   if (!baseResponse) {
     const rawHits: RawSourceHit[] = [];
     const attemptedSources: SearchCoreSourceAttempt[] = [];
-    const providersToRun: SearchCoreProviderName[] = [];
+    const providersToRun: SearchCoreProviderId[] = [];
 
     for (const provider of eligibleProviders) {
-      const note = providerTimeSupportNote(provider, request.time);
+      const note = providerTimeSupportNote(provider, request.time, config);
       if (useCircuitBreaker) {
         const openMs = runtimeCircuitBreaker.openRemainingMs(provider, now());
         if (openMs > 0) {
           attemptedSources.push({
-            sourceKind: getProviderAdapter(provider).capability.kind,
+            sourceKind: getProviderAdapter(provider, config).capability.kind,
             provider,
             ok: false,
             code: 'CIRCUIT_OPEN',
@@ -478,20 +507,20 @@ export async function runSearchCore(
     const primary = providersToRun.filter((provider) => !reserves.includes(provider));
     const searchDeadline =
       deadline - (fetchCount > 0 ? Math.min(2000, Math.floor(timeoutMs / 4)) : 0);
-    const runBatch = async (providers: SearchCoreProviderName[], deadline: number) => {
+    const runBatch = async (providers: SearchCoreProviderId[], deadline: number) => {
       const enoughResults = new AbortController();
       const batchSignal = AbortSignal.any([signal, enoughResults.signal]);
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
       let graceDeadline = deadline;
       const available = [...rawHits];
       const contributing = new Set(available.map((hit) => hit.provider));
-      const completedProviders = new Set<SearchCoreProviderName>();
+      const completedProviders = new Set<SearchCoreProviderId>();
       const scheduleAdaptiveAbort = () => {
         if (!adaptive || providers.length < 2) return;
         const { candidates } = deduplicateAndMergeHits(available);
-        if (candidates.length < limit || !focus.satisfied(candidates)) return;
+        if (candidates.length < offset + limit || !focus.satisfied(candidates)) return;
         const hasInFlightApi = providers.some(
-          (candidate) => isSearchCoreApiProvider(candidate) && !completedProviders.has(candidate),
+          (candidate) => isSearchCoreApiProviderId(candidate) && !completedProviders.has(candidate),
         );
         const grace =
           contributing.size > 1
@@ -535,7 +564,7 @@ export async function runSearchCore(
         providers,
         config.maxConcurrentSources,
         async (provider): Promise<AdapterExecutionOutcome> => {
-          const adapter = getProviderAdapter(provider);
+          const adapter = getProviderAdapter(provider, config);
           const providerTimeout = Math.min(
             deadline - now(),
             config.providers[provider]?.timeoutMs ?? adapter.capability.defaultTimeoutMs,
@@ -562,6 +591,14 @@ export async function runSearchCore(
               },
             };
           }
+          const providerTargetLimit =
+            offset > 0
+              ? Math.min(SEARCH_CORE_MAX_LIMIT, Math.max(10, offset + limit + 5))
+              : Math.min(SEARCH_CORE_MAX_LIMIT, Math.max(10, limit * 2));
+          const providerPage =
+            offset + limit > SEARCH_CORE_MAX_LIMIT
+              ? Math.floor(offset / Math.max(1, limit)) + 1
+              : 1;
           const outcome = await executeAdapterWithKeyRotation({
             adapter,
             effectiveQuery:
@@ -569,7 +606,9 @@ export async function runSearchCore(
                 ? normalizedQuery.replace(/\bsite:\S+/gi, '').trim() || site
                 : effectiveQuery,
             site,
-            limit: Math.min(SEARCH_CORE_MAX_LIMIT, Math.max(10, limit * 2)),
+            limit: providerTargetLimit,
+            page: providerPage,
+            offset: providerPage > 1 ? offset : 0,
             time: request.time,
             lang: request.lang,
             timeoutMs: providerTimeout,
@@ -580,7 +619,7 @@ export async function runSearchCore(
             vault: deps.credentialVault,
             deps,
             now,
-            note: providerTimeSupportNote(provider, request.time),
+            note: providerTimeSupportNote(provider, request.time, config),
             ignoreCooldown: deps.ignoreCooldown,
           });
           completedProviders.add(provider);
@@ -619,7 +658,7 @@ export async function runSearchCore(
     };
 
     if (site && reserves.length) {
-      const first: SearchCoreProviderName[] = primary.filter(isSearchCoreApiProvider).slice(0, 1);
+      const first: SearchCoreProviderId[] = primary.filter(isSearchCoreApiProviderId).slice(0, 1);
       await runBatch(
         [...first, ...reserves, ...primary.filter((provider) => !first.includes(provider))],
         searchDeadline,
@@ -637,16 +676,16 @@ export async function runSearchCore(
         !signal.aborted &&
         (usable < 2 ||
           !focus.satisfied(firstResults) ||
-          uniqueCount < Math.min(limit, 2) ||
-          (attemptedSources.some((attempt) => !attempt.ok) && uniqueCount < limit))
+          uniqueCount < Math.min(offset + limit, 2) ||
+          (attemptedSources.some((attempt) => !attempt.ok) && uniqueCount < offset + limit))
       ) {
         await runBatch(reserves, searchDeadline);
       }
     }
     attemptedSources.sort(
       (left, right) =>
-        eligibleProviders.indexOf(left.provider as SearchCoreProviderName) -
-        eligibleProviders.indexOf(right.provider as SearchCoreProviderName),
+        eligibleProviders.indexOf(left.provider as SearchCoreProviderId) -
+        eligibleProviders.indexOf(right.provider as SearchCoreProviderId),
     );
 
     const providersUsed = attemptedSources
@@ -670,23 +709,39 @@ export async function runSearchCore(
       : [];
     const relevant =
       focus.versioned && !candidates.some((item) => focus.assess(item).related) ? [] : candidates;
-    const rankedResults = fuseAndRankCandidates(relevant, {
+    const rankPoolLimit = Math.min(200, offset + limit + 1);
+    const rankedPool = fuseAndRankCandidates(relevant, {
       query: normalizedQuery,
       lang: request.lang,
-      limit,
+      limit: rankPoolLimit,
       domainDiversityCap: config.domainDiversityCap,
       explicitSite: site,
       nowMs: now(),
       providerWeight: (providerId) =>
-        isSearchCoreProviderName(providerId)
+        isRegisteredSearchProvider(providerId, config)
           ? (config.providers[providerId]?.weight ??
-            getProviderAdapter(providerId).capability.defaultWeight)
+            getProviderAdapter(providerId, config).capability.defaultWeight)
           : 1.0,
       providerHealthFactor: (providerId) =>
-        isSearchCoreProviderName(providerId)
+        isRegisteredSearchProvider(providerId, config)
           ? runtimeCircuitBreaker.healthFactor(providerId, now())
           : 1.0,
     });
+    const rankedResults = rankedPool.slice(offset, offset + limit).map((item, index) => ({
+      ...item,
+      rank: index + 1,
+    }));
+    const hasMore = rankedPool.length > offset + limit;
+    const nextCursor = hasMore ? encodeSearchCursor(offset + rankedResults.length) : undefined;
+    const stopReason: SearchCoreResponse['stopReason'] = aborted
+      ? 'aborted'
+      : timedOut
+        ? 'timeout'
+        : rankedResults.length >= limit
+          ? 'limit_reached'
+          : failedSourcesCount > 0
+            ? 'partial_sources'
+            : 'exhausted';
 
     const stale =
       useCache &&
@@ -730,15 +785,21 @@ export async function runSearchCore(
               code: 'NO_RESULTS' as const,
               error: 'Search results do not match the requested subject or version.',
             }
-          : !aborted && !attemptedSources.length && missingKeys.length
+          : !aborted && !attemptedSources.length && skippedSources.length
             ? {
-                code: 'MISSING_API_KEY' as const,
-                error: 'No enabled API provider has a configured key.',
+                code: skippedSources[0].code,
+                error: {
+                  MISSING_API_KEY: 'Configure an API key before searching.',
+                  UNVERIFIED_API: 'Verify the API provider with a real search first.',
+                  DISABLED_API: 'Enable the API provider before searching.',
+                }[skippedSources[0].code],
               }
             : summarizeAllFailedError(attemptedSources, aborted, timedOut);
       const suppressEscalation =
         request.browserEscalationPolicy === 'never' ||
         code === 'MISSING_API_KEY' ||
+        code === 'UNVERIFIED_API' ||
+        code === 'DISABLED_API' ||
         code === 'CREDENTIAL_UNAVAILABLE' ||
         code === 'AUTH_FAILED' ||
         code === 'INVALID_INPUT' ||
@@ -757,6 +818,10 @@ export async function runSearchCore(
         attemptedProviders: attemptedSources,
         results: [],
         citations: [],
+        requestedCount: limit,
+        returnedCount: 0,
+        hasMore: false,
+        stopReason,
         fetchedCount: 0,
         fallbackUrls: [],
         durationMs: Math.max(0, now() - startedAt),
@@ -796,6 +861,11 @@ export async function runSearchCore(
         attemptedSources,
         attemptedProviders: attemptedSources,
         results: rankedResults,
+        requestedCount: limit,
+        returnedCount: rankedResults.length,
+        hasMore,
+        ...(nextCursor ? { nextCursor } : {}),
+        stopReason,
         ...(gaps.length ? { gaps } : {}),
         depthTier: reserves.some((provider) => providersUsed.includes(provider))
           ? 'adaptive_deep'

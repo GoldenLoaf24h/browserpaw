@@ -38,9 +38,10 @@ export function resolveProviderOrder(
   env: NodeJS.ProcessEnv,
   time?: WebsearchTimeRange,
 ): WebsearchProviderName[] {
+  const config = createDefaultSearchCoreConfig();
   return resolveEligibleProviders({
     provider: selection,
-    config: createDefaultSearchCoreConfig(),
+    config,
     env,
     time,
   });

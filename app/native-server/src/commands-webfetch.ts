@@ -1,5 +1,6 @@
 import type { CallToolResult, ParsedCommand, SearchCoreIntent } from 'chrome-mcp-shared';
 import { argumentCount, CommandError, integer } from './command-utils';
+import { SEARCH_CORE_MAX_LIMIT } from './search-core/aggregator';
 import { runWebfetchCapability } from './search-core/plugin-bridge';
 import { gatewayRequestPolicy } from './server/gateway-auth';
 import * as webfetchModule from './webfetch';
@@ -102,7 +103,10 @@ export async function dispatchWebfetch(
   const limit =
     command.options.limit === undefined
       ? undefined
-      : integer(command.options.limit, 'Result limit', 1, 20);
+      : integer(command.options.limit, 'Result limit', 1, SEARCH_CORE_MAX_LIMIT);
+  const cursor = command.options.cursor;
+  if (cursor !== undefined && (typeof cursor !== 'string' || !cursor.trim()))
+    throw new CommandError('--cursor requires a non-empty token.');
   const headers = parseHeaders(command.options.header);
   const target = command.operands.join(' ').trim();
   const gwPolicy = gatewayRequestPolicy.getStore();
@@ -134,6 +138,7 @@ export async function dispatchWebfetch(
         ...(site === undefined ? {} : { site }),
         ...(pluginId === undefined ? {} : { pluginId }),
         ...(pluginInputs === undefined ? {} : { pluginInputs }),
+        ...(typeof cursor === 'string' ? { cursor: cursor.trim() } : {}),
         ...(limit === undefined ? {} : { limit }),
         ...(maxChars === undefined ? {} : { maxChars }),
         ...(timeoutMs === undefined ? {} : { timeoutMs }),

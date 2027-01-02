@@ -463,14 +463,28 @@ describe('Xiaohongshu hydrated pages', () => {
     });
     expect(await search('unrelated', items, { match: 'site' })).toMatchObject({ returnedCount: 4 });
   });
-  it('supports one, fifteen and fifty notes, distinguishes cold loading and a settled empty feed', async () => {
-    const items = Array.from({ length: 55 }, (_, index) => card(index, 'Coffee ' + index));
-    for (const limit of [1, undefined, 50])
+  it('continues a search without duplicates and rejects cursors from another query', async () => {
+    const items = Array.from({ length: 35 }, (_, index) => card(index, 'Coffee ' + index));
+    const first = await search('coffee', items);
+    expect(first).toMatchObject({ returnedCount: 30, hasMore: true });
+    const cursor = first.nextCursor;
+    const last = await search('coffee', items, { cursor });
+    expect(last).toMatchObject({ returnedCount: 5, hasMore: false });
+    expect(last.nextCursor).toBeUndefined();
+    expect(last.notes).toMatchObject(items.slice(30).map(({ id }) => ({ noteId: id })));
+    expect(await search('tea', items, { cursor })).toMatchObject({
+      success: false,
+      status: 'invalid_cursor',
+    });
+  });
+  it('supports up to 100 notes and distinguishes cold loading from a settled empty feed', async () => {
+    const items = Array.from({ length: 105 }, (_, index) => card(index, 'Coffee ' + index));
+    for (const limit of [1, undefined, 50, 100])
       expect(await search('coffee', items, { limit })).toMatchObject({
-        requestedCount: limit ?? 15,
-        returnedCount: limit ?? 15,
+        requestedCount: limit ?? 30,
+        returnedCount: limit ?? 30,
       });
-    expect(await search('coffee', items, { limit: 51 })).toMatchObject({
+    expect(await search('coffee', items, { limit: 101 })).toMatchObject({
       success: false,
       status: 'invalid_limit',
     });
@@ -642,10 +656,16 @@ describe('Xiaohongshu hydrated pages', () => {
       content: prefix,
       contentTruncated: true,
       imageCount: 21,
-      images: imageList.slice(0, 20).map((image) => image.urlDefault),
+      images: imageList.map((image) => image.urlDefault),
       comments: [{ content: 'first' }],
       commentStatus: 'limit',
     });
+    const next = await read('note-detail', { noteId, maxComments: 1, cursor: '1' }, url, {
+      note: { noteDetailMap: { [noteId]: entry } },
+    });
+    expect(next).toMatchObject({ imageCount: 21, comments: [{ content: 'second' }] });
+    expect(next).not.toHaveProperty('images');
+    expect(next).not.toHaveProperty('tags');
     expect(
       await read('note-detail', { noteId, maxComments: 0 }, url, {
         note: { noteDetailMap: { [noteId]: { note: { ...note, desc: 'Short', imageList: [] } } } },
@@ -756,6 +776,41 @@ describe('Xiaohongshu hydrated pages', () => {
       illustrations: [{ relation: 'illustration', id: 'c'.repeat(24) }],
     });
     expect(JSON.stringify(output)).not.toContain('PRIVATE');
+  });
+
+  it('continues Dots after loading more cards and reopening in a different order', async () => {
+    const definition = loadRecipe('xiaohongshu-dots-search');
+    const page = (titles: string[], cursor?: string) => {
+      let count = 1;
+      const panel = {
+        querySelector: () => (count < titles.length ? { click: () => count++ } : null),
+      };
+      const cards = titles.map((title) => ({
+        querySelector: (selector: string) =>
+          selector.includes('__title') ? { textContent: title } : null,
+        querySelectorAll: () => [],
+        closest: () => panel,
+      }));
+      const message = { querySelectorAll: () => cards.slice(0, count) };
+      const rounds = [
+        { userMessage: { text: 'coffee' }, aiMessage: { text: 'Answer', isFinished: true } },
+      ];
+      return executeRecipeCode(
+        definition.steps[0].args.code,
+        { query: 'coffee', maxSources: 2, cursor },
+        home + '/ai_chat_tab?searchKeyWord=coffee',
+        {
+          querySelector: () => null,
+          querySelectorAll: (selector: string) => (selector === '.ai-message' ? [message] : []),
+        },
+        { conversation: { activeConversation: { rounds } } },
+      );
+    };
+    const first = await page(['A', 'B', 'C']);
+    expect(validator.getValidator(definition.outputSchema)(first).valid).toBe(true);
+    expect(first).toMatchObject({ hasMore: true, sourceCards: [{ title: 'A' }, { title: 'B' }] });
+    const next = await page(['C', 'A', 'D', 'B'], String(first.nextCursor));
+    expect(next).toMatchObject({ hasMore: false, sourceCards: [{ title: 'C' }, { title: 'D' }] });
   });
   it('collects already-visible scoped Dots source cards when no progress toggle exists', async () => {
     const definition = loadRecipe('xiaohongshu-dots-search');

@@ -3,7 +3,7 @@ import {
   isCloudMetadataUrl,
   isPrivateOrLoopbackIp,
   isRestrictedChromeUrl,
-  isSearchCoreApiProvider,
+  isSearchCoreApiProviderId,
 } from 'chrome-mcp-shared';
 import type { RawSourceHit, SearchCoreSourceIdentity } from './types';
 
@@ -124,7 +124,7 @@ export interface MergedSearchCandidate {
 
 function makeSourceIdentity(hit: RawSourceHit): SearchCoreSourceIdentity {
   return {
-    kind: isSearchCoreApiProvider(hit.provider) ? 'api' : 'keyless',
+    kind: isSearchCoreApiProviderId(hit.provider) ? 'api' : 'keyless',
     id: hit.provider,
     label: hit.provider,
     ...(hit.rankInSource !== undefined ? { rankInSource: hit.rankInSource } : {}),
@@ -174,8 +174,8 @@ export function deduplicateAndMergeHits(hits: readonly RawSourceHit[]): {
     const leftHttps = left.canonical.url.startsWith('https:') ? 0 : 1;
     const rightHttps = right.canonical.url.startsWith('https:') ? 0 : 1;
     if (leftHttps !== rightHttps) return leftHttps - rightHttps;
-    const leftApi = isSearchCoreApiProvider(left.hit.provider) ? 0 : 1;
-    const rightApi = isSearchCoreApiProvider(right.hit.provider) ? 0 : 1;
+    const leftApi = isSearchCoreApiProviderId(left.hit.provider) ? 0 : 1;
+    const rightApi = isSearchCoreApiProviderId(right.hit.provider) ? 0 : 1;
     if (leftApi !== rightApi) return leftApi - rightApi;
     const leftRank = left.hit.rankInSource ?? 999;
     const rightRank = right.hit.rankInSource ?? 999;

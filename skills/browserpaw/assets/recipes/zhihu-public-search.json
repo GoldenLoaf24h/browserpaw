@@ -37,9 +37,13 @@
       "limit": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 20,
-        "default": 8,
+        "maximum": 100,
+        "default": 30,
         "description": "Maximum number of public search results to return."
+      },
+      "cursor": {
+        "type": "string",
+        "pattern": "^[0-9]{1,6}$"
       }
     },
     "required": [
@@ -65,7 +69,7 @@
           "items": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 20,
+            "maxItems": 100,
             "items": {
               "type": "object",
               "properties": {
@@ -112,6 +116,32 @@
               "page"
             ],
             "additionalProperties": false
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^[0-9]{1,6}$"
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -119,7 +149,11 @@
           "status",
           "query",
           "items",
-          "sources"
+          "sources",
+          "requestedCount",
+          "returnedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       },
@@ -153,6 +187,32 @@
               "page"
             ],
             "additionalProperties": false
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^[0-9]{1,6}$"
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -160,7 +220,11 @@
           "status",
           "query",
           "items",
-          "sources"
+          "sources",
+          "requestedCount",
+          "returnedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       }
@@ -170,8 +234,9 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst fallback = 'https://www.zhihu.com/search?type=content&q=' + encodeURIComponent(query);\nif (host !== 'zhihu.com' && host !== 'www.zhihu.com') {\n  return { success: false, status: 'page_not_ready', query, limit, message: 'Zhihu page origin is not ready', source: fallback };\n}\nconst pageSource = typeof location.href === 'string' && /^https:\\/\\/(?:www\\.)?zhihu\\.com\\/search/.test(location.href) ? location.href : fallback;\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nif (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst resolve = value => {\n  try {\n    const parsed = new URL(String(value || ''), pageSource);\n    if (parsed.protocol === 'https:' && (parsed.hostname === 'zhihu.com' || parsed.hostname.endsWith('.zhihu.com'))) return parsed.href;\n  } catch {}\n  return '';\n};\nconst typeFor = (href, card) => {\n  let className = '';\n  try { className = String(card.className || ''); } catch {}\n  const hint = clean(className) + ' ' + clean(card.querySelector('.ContentItem-type, .SearchItem-type'));\n  if (/\\/answer\\//.test(href) || /回答/.test(hint)) return 'answer';\n  if (/zhuanlan|\\/p\\//.test(href) || /文章/.test(hint)) return 'article';\n  if (/\\/question\\//.test(href) || /问题/.test(hint)) return 'question';\n  if (/zvideo|\\/video\\//.test(href) || /视频/.test(hint)) return 'video';\n  return 'content';\n};\nlet cards = [];\ntry {\n  cards = Array.from(document.querySelectorAll('div.SearchResult-Card'));\n} catch {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst seen = new Set();\nconst items = [];\nfor (const card of cards) {\n  if (!card || typeof card.querySelector !== 'function') continue;\n  const link = card.querySelector('h2.ContentItem-title a') || card.querySelector('h2 a');\n  if (!link) continue;\n  const title = clean(link.innerText || link.textContent);\n  const href = typeof link.getAttribute === 'function' ? link.getAttribute('href') : '';\n  const url = resolve(href);\n  if (!title || !url || seen.has(url)) continue;\n  const excerptEl = card.querySelector('.RichText') || card.querySelector('.SearchItem-meta') || card.querySelector('.ContentItem-meta');\n  seen.add(url);\n  items.push({\n    title,\n    url,\n    excerpt: clean(excerptEl && (excerptEl.innerText || excerptEl.textContent)).slice(0, 500),\n    type: typeFor(url, card)\n  });\n  if (items.length >= limit) break;\n}\nif (items.length) {\n  return { success: true, status: 'ok', query, items, sources: { page: pageSource } };\n}\nconst bodyText = clean(document.body && (document.body.innerText || document.body.textContent));\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst hasLoginForm = Boolean(\n  document.querySelector('form[action*=\"signin\"]') ||\n  document.querySelector('form[action*=\"login\"]') ||\n  document.querySelector('.SignFlow') ||\n  document.querySelector('#login-form')\n);\nconst hasCaptcha = Boolean(\n  document.querySelector('.Captcha') ||\n  document.querySelector('[class*=\"Captcha\"]') ||\n  document.querySelector('[id*=\"captcha\"]') ||\n  document.querySelector('#captcha')\n);\nif (hasCaptcha || /安全验证|验证码|人机验证|异常请求|访问过于频繁|captcha/i.test(bodyText)) {\n  return { success: false, status: 'blocked', query, limit, requiresLogin: false, message: 'Zhihu requires human verification for this search', source: pageSource };\n}\nif (/^\\/(?:signin|login)(?:\\/|$)/i.test(pathname) || hasLoginForm || /登录知乎|立即登录|请先登录|sign in/i.test(bodyText)) {\n  return { success: false, status: 'requires_auth', query, limit, requiresLogin: true, message: 'Zhihu search requires authentication', source: pageSource };\n}\nif (cards.length) {\n  return { success: false, status: 'unreadable', query, limit, message: 'Visible Zhihu search cards did not expose readable titles and links', source: pageSource };\n}\nif (/没有找到|未找到|暂无|无相关|no results/i.test(bodyText)) {\n  return { success: true, status: 'empty', query, items: [], sources: { page: pageSource } };\n}\nreturn { success: false, status: 'loading_timeout', query, limit, message: 'Zhihu public search results did not become visible', source: pageSource };",
-        "timeoutMs": 25000
+        "code": "const pagination = (returnedCount, next, reason = 'end_of_results') => ({\n  requestedCount: limit,\n  returnedCount,\n  hasMore: Boolean(next),\n  ...(next ? { nextCursor: String(next) } : {}),\n  stopReason: next && returnedCount === limit ? 'limit' : reason\n});\nconst query = String(input.query || '').trim();\nconst limit = Math.max(1, Math.min(Math.floor(Number(input.limit) || 30), 100));\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst fallback = 'https://www.zhihu.com/search?type=content&q=' + encodeURIComponent(query);\nif (host !== 'zhihu.com' && host !== 'www.zhihu.com') {\n  return { success: false, status: 'page_not_ready', query, limit, message: 'Zhihu page origin is not ready', source: fallback };\n}\nconst pageSource = typeof location.href === 'string' && /^https:\\/\\/(?:www\\.)?zhihu\\.com\\/search/.test(location.href) ? location.href : fallback;\nconst clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\nif (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst resolve = value => {\n  try {\n    const parsed = new URL(String(value || ''), pageSource);\n    if (parsed.protocol === 'https:' && (parsed.hostname === 'zhihu.com' || parsed.hostname.endsWith('.zhihu.com'))) return parsed.href;\n  } catch {}\n  return '';\n};\nconst typeFor = (href, card) => {\n  let className = '';\n  try { className = String(card.className || ''); } catch {}\n  const hint = clean(className) + ' ' + clean(card.querySelector('.ContentItem-type, .SearchItem-type'));\n  if (/\\/answer\\//.test(href) || /回答/.test(hint)) return 'answer';\n  if (/zhuanlan|\\/p\\//.test(href) || /文章/.test(hint)) return 'article';\n  if (/\\/question\\//.test(href) || /问题/.test(hint)) return 'question';\n  if (/zvideo|\\/video\\//.test(href) || /视频/.test(hint)) return 'video';\n  return 'content';\n};\nconst offset = Number(input.cursor || 0);\nlet cards = [];\ntry {\n  for (let attempt = 0; attempt < 40; attempt++) {\n    cards = Array.from(document.querySelectorAll('div.SearchResult-Card'));\n    if (cards.length >= offset + limit || /未搜索到相关内容/.test(document.body?.innerText || '') || !document.defaultView || document.querySelector?.('.Captcha, #captcha, form[action*=\"login\"]')) break;\n    cards.at(-1)?.scrollIntoView?.({ block: 'end' });\n    await new Promise(resolve => setTimeout(resolve, 350));\n  }\n} catch {\n  return { success: false, status: 'invalid_page', query, limit, source: pageSource };\n}\nconst seen = new Set();\nconst items = [];\nfor (const card of cards) {\n  if (!card || typeof card.querySelector !== 'function') continue;\n  const link = card.querySelector('h2.ContentItem-title a') || card.querySelector('h2 a');\n  if (!link) continue;\n  const title = clean(link.innerText || link.textContent);\n  const href = typeof link.getAttribute === 'function' ? link.getAttribute('href') : '';\n  const url = resolve(href);\n  if (!title || !url || seen.has(url)) continue;\n  const excerptEl = card.querySelector('.RichText') || card.querySelector('.SearchItem-meta') || card.querySelector('.ContentItem-meta');\n  seen.add(url);\n  if (seen.size <= offset) continue;\n  items.push({\n    title,\n    url,\n    excerpt: clean(excerptEl && (excerptEl.innerText || excerptEl.textContent)).slice(0, 500),\n    type: typeFor(url, card)\n  });\n  if (items.length >= limit) break;\n}\nif (items.length) {\n  return { success: true, status: 'ok', query, ...pagination(items.length, items.length === limit && offset + items.length, 'loading_stalled'), items, sources: { page: pageSource } };\n}\nconst bodyText = clean(document.body && (document.body.innerText || document.body.textContent));\nconst pathname = typeof location.pathname === 'string' ? location.pathname : '';\nconst hasLoginForm = Boolean(\n  document.querySelector('form[action*=\"signin\"]') ||\n  document.querySelector('form[action*=\"login\"]') ||\n  document.querySelector('.SignFlow') ||\n  document.querySelector('#login-form')\n);\nconst hasCaptcha = Boolean(\n  document.querySelector('.Captcha') ||\n  document.querySelector('[class*=\"Captcha\"]') ||\n  document.querySelector('[id*=\"captcha\"]') ||\n  document.querySelector('#captcha')\n);\nif (hasCaptcha || /安全验证|验证码|人机验证|异常请求|访问过于频繁|captcha/i.test(bodyText)) {\n  return { success: false, status: 'blocked', query, limit, requiresLogin: false, message: 'Zhihu requires human verification for this search', source: pageSource };\n}\nif (/^\\/(?:signin|login)(?:\\/|$)/i.test(pathname) || hasLoginForm || /登录知乎|登录\\s*[/／]\\s*注册|立即登录|请先登录|sign in/i.test(bodyText)) {\n  return { success: false, status: 'requires_auth', query, limit, requiresLogin: true, message: 'Zhihu search requires authentication', source: pageSource };\n}\nif (cards.length) {\n  return { success: false, status: 'unreadable', query, limit, message: 'Visible Zhihu search cards did not expose readable titles and links', source: pageSource };\n}\nif (/未搜索到相关内容|没有找到|未找到|暂无|无相关|no results/i.test(bodyText)) {\n  return { success: true, status: 'empty', ...pagination(0), query, items: [], sources: { page: pageSource } };\n}\nreturn { success: false, status: 'loading_timeout', query, limit, message: 'Zhihu public search results did not become visible', source: pageSource };",
+        "timeoutMs": 35000,
+        "maxOutputBytes": 393216
       },
       "resultPath": "/result"
     }

@@ -233,7 +233,7 @@ export const COMMANDS = {
   },
   webfetch: {
     usage:
-      'webfetch TARGET... [--task ID] [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--crawl N] [--depth N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-cache] [--no-throttle] [--no-memory]',
+      'webfetch TARGET... [--task ID] [--intent auto|url|research|site|download] [--site DOMAIN] [--plugin ID] [--input JSON] [--limit N] [--cursor TOKEN] [--crawl N] [--depth N] [--format markdown|text|html] [--max-chars N] [--timeout MS] [--raw] [--header KEY:VALUE]... [--allow-search] [--no-plugin] [--no-cache] [--no-throttle] [--no-memory]',
     summary:
       'Fetch content, crawl up to 8 public same-origin pages (--crawl N, --depth 0..3), or route research through Search Core and validated site plugins.',
     keywords: [
@@ -254,6 +254,7 @@ export const COMMANDS = {
         plugin: 'value',
         input: 'value',
         limit: 'value',
+        cursor: 'value',
         crawl: 'value',
         depth: 'value',
         format: 'value',
@@ -271,7 +272,7 @@ export const COMMANDS = {
   },
   websearch: {
     usage:
-      'websearch QUERY... [--task ID] [--limit N] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-cache] [--no-throttle] [--no-memory]',
+      'websearch QUERY... [--task ID] [--limit N] [--cursor TOKEN] [--provider NAME] [--providers LIST] [--sources auto|keyless_only|api_only|all_enabled] [--intent auto|research|site|url|download] [--site DOMAIN] [--time day|week|month|year] [--lang CODE] [--fetch N] [--fetch-chars N] [--format markdown|text] [--timeout MS] [--no-cache] [--no-throttle] [--no-memory]',
     summary:
       'Aggregate multi-source web search locally with deduplication, rank fusion, API key rotation, and optional parallel webfetch extraction.',
     keywords: [
@@ -287,6 +288,7 @@ export const COMMANDS = {
       { task: true },
       {
         limit: 'value',
+        cursor: 'value',
         provider: 'value',
         providers: 'value',
         sources: 'value',

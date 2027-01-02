@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { closeTabsTool } from '../entrypoints/background/tools/browser/common';
 import { sessionTabAffinity } from '../utils/session-tab-affinity';
 import { tabGroupManager } from '../entrypoints/background/tools/browser/tab-group-manager';
+import { tabFaviconManager } from '../entrypoints/background/tools/browser/tab-favicon';
 import * as browserIdentity from '../utils/browser-identity';
 import { cdpSessionManager } from '../utils/cdp-session-manager';
 
@@ -193,6 +194,28 @@ describe('CloseTabsTool (chrome_close_tabs)', () => {
       const res = await pending;
       expect(res.isError).toBe(true);
       expect(res.content[0].text).toContain('Timed out closing tab(s) 502');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds hanging restoreFavicon and debugger detach when closing zombie tabs', async () => {
+    vi.useFakeTimers();
+    try {
+      (chrome.tabs as any).get = vi.fn().mockResolvedValue({ id: 503, url: '' });
+      (chrome.tabs as any).remove = vi.fn().mockImplementation(() => new Promise(() => {}));
+      vi.spyOn(tabFaviconManager, 'restoreFavicon').mockImplementation(() => new Promise(() => {}));
+      vi.spyOn(cdpSessionManager, 'isAttached').mockReturnValue(false);
+      (chrome.debugger as any).attach = vi.fn().mockResolvedValue(undefined);
+      (chrome.debugger as any).sendCommand = vi.fn().mockResolvedValue({});
+      (chrome.debugger as any).detach = vi.fn().mockImplementation(() => new Promise(() => {}));
+
+      const pending = closeTabsTool.execute({ tabIds: [503] });
+      await vi.advanceTimersByTimeAsync(6200);
+      const res = await pending;
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toContain('Timed out closing tab(s) 503');
+      expect((chrome.debugger as any).detach).toHaveBeenCalledWith({ tabId: 503 });
     } finally {
       vi.useRealTimers();
     }

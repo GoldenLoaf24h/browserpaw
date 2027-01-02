@@ -34,7 +34,8 @@ export const serperAdapter: SearchProviderAdapter = {
     };
     const payload: Record<string, unknown> = {
       q: context.effectiveQuery,
-      num: Math.min(20, Math.max(1, context.limit)),
+      num: Math.min(100, Math.max(1, context.limit)),
+      ...(context.page && context.page > 1 ? { page: context.page } : {}),
     };
     if (context.time) payload.tbs = tbsMap[context.time];
     if (context.lang) payload.hl = context.lang.split('-')[0].toLowerCase();

@@ -16,7 +16,7 @@ import {
   type SearchCoreEscalationPolicy,
   type SearchCoreIntent,
   type SearchCorePluginCapabilityRef,
-  type SearchCoreProviderName,
+  type SearchCoreProviderId,
   type SearchCoreResponse,
   type SearchCoreSelectedPath,
   type SearchCoreSourcePolicy,
@@ -234,7 +234,8 @@ export interface WebfetchCapabilityRequest extends WebfetchOptions {
   pluginId?: string;
   pluginInputs?: Record<string, unknown>;
   limit?: number;
-  providers?: SearchCoreProviderName[];
+  cursor?: string;
+  providers?: SearchCoreProviderId[];
   sourcePolicy?: SearchCoreSourcePolicy;
   browserEscalationPolicy?: SearchCoreEscalationPolicy;
 }
@@ -1540,6 +1541,7 @@ function classifyPluginStatusEscalation(
 export async function invokePluginThroughBridge(options: {
   definition: BridgeSkillDefinition;
   inputs: Record<string, unknown>;
+  cursor?: string;
   targetUrl?: string;
   format: WebfetchFormat;
   maxChars?: number;
@@ -1553,9 +1555,12 @@ export async function invokePluginThroughBridge(options: {
 }): Promise<WebfetchCapabilityResponse> {
   const now = options.now ?? Date.now;
   const startedAt = now();
+  if (options.cursor && options.inputs.cursor && options.cursor !== options.inputs.cursor) {
+    throw new WebfetchError('Conflicting plugin cursors.', 'INVALID_URL');
+  }
   const validatedInputs = validateBridgePluginInputs(
     options.definition.inputSchema,
-    options.inputs,
+    options.cursor ? { ...options.inputs, cursor: options.cursor } : options.inputs,
   );
   const pageUrl =
     (options.targetUrl && publicReaderUrl(options.targetUrl)) ||
@@ -1837,6 +1842,7 @@ export async function runWebfetchCapability(
       request.site ||
       request.allowSearch ||
       request.limit !== undefined ||
+      request.cursor ||
       request.providers ||
       request.sourcePolicy ||
       (request.intent && !['auto', 'url'].includes(request.intent)) ||
@@ -1911,6 +1917,7 @@ export async function runWebfetchCapability(
     return invokePluginThroughBridge({
       definition: preflight.matchedPlugin,
       inputs: preflight.derivedInputs,
+      cursor: request.cursor,
       targetUrl: classified.parsedUrl?.href,
       format,
       maxChars: request.maxChars,
@@ -1939,6 +1946,7 @@ export async function runWebfetchCapability(
       return invokePluginThroughBridge({
         definition: preflightResult.matchedPlugin,
         inputs: preflightResult.derivedInputs,
+        cursor: request.cursor,
         targetUrl: classified.parsedUrl?.href,
         format,
         maxChars: request.maxChars,
@@ -2050,6 +2058,7 @@ export async function runWebfetchCapability(
       intent: classified.intent === 'url' ? 'research' : classified.intent,
       ...(request.site || classified.intent === 'site' ? { site: classified.targetHost } : {}),
       ...(request.limit ? { limit: request.limit } : {}),
+      ...(request.cursor ? { cursor: request.cursor } : {}),
       ...(request.providers ? { providers: request.providers } : {}),
       ...(request.sourcePolicy ? { sourcePolicy: request.sourcePolicy } : {}),
       ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}),

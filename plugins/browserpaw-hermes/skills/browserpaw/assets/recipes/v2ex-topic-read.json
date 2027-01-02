@@ -1,10 +1,11 @@
 {
   "id": "v2ex-topic-read",
   "name": "V2EX topic and replies reader",
-  "description": "Read a V2EX topic and its first-page replies (page=1 only; replies beyond page 1 are not paginated) via V2EX's same-origin public JSON API.",
+  "description": "Open a V2EX topic and read its replies in the browser with deduplication and cursor pagination.",
   "source": {
     "type": "builtin",
     "urls": [
+      "https://www.v2ex.com/t/1",
       "https://www.v2ex.com/api/topics/show.json?id=1",
       "https://www.v2ex.com/api/replies/show.json?topic_id=1&page=1"
     ]
@@ -27,7 +28,7 @@
     "V2EX回复",
     "V2EX主题"
   ],
-  "startUrl": "https://www.v2ex.com/api/topics/show.json?id={{topicId}}",
+  "startUrl": "https://www.v2ex.com/t/{{topicId}}",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -39,8 +40,12 @@
       "limit": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 30,
-        "default": 15
+        "maximum": 100,
+        "default": 30
+      },
+      "cursor": {
+        "type": "string",
+        "pattern": "^[0-9]{1,6}$"
       }
     },
     "required": [
@@ -58,7 +63,10 @@
         "const": "ok"
       },
       "coverage": {
-        "const": "first_page_only"
+        "enum": [
+          "partial",
+          "thread"
+        ]
       },
       "topic": {
         "type": "object",
@@ -111,7 +119,7 @@
       },
       "replies": {
         "type": "array",
-        "maxItems": 30,
+        "maxItems": 100,
         "items": {
           "type": "object",
           "properties": {
@@ -161,6 +169,31 @@
           "page"
         ],
         "additionalProperties": false
+      },
+      "requestedCount": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "returnedCount": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100
+      },
+      "hasMore": {
+        "type": "boolean"
+      },
+      "nextCursor": {
+        "type": "string",
+        "pattern": "^[0-9]{1,6}$"
+      },
+      "stopReason": {
+        "enum": [
+          "limit",
+          "end_of_results",
+          "loading_stalled",
+          "visible_cards"
+        ]
       }
     },
     "required": [
@@ -169,7 +202,11 @@
       "coverage",
       "topic",
       "replies",
-      "sources"
+      "sources",
+      "requestedCount",
+      "returnedCount",
+      "hasMore",
+      "stopReason"
     ],
     "additionalProperties": false
   },
@@ -177,20 +214,22 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const topicId = Math.max(1, Math.floor(Number(input.topicId) || 0));\nconst limit = Math.max(1, Math.min(Number(input.limit) || 15, 30));\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/(?:www\\.)?v2ex\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', topicId, message: 'V2EX page origin is not ready', source: 'https://www.v2ex.com/t/' + topicId };\n}\nconst topicUrl = new URL('/api/topics/show.json?id=' + topicId, origin).href;\nconst repliesUrl = new URL('/api/replies/show.json?topic_id=' + topicId + '&page=1', origin).href;\nlet topicRes;\nlet repliesRes;\ntry {\n  [topicRes, repliesRes] = await Promise.all([\n    fetch(topicUrl, { credentials: 'include', headers: { Accept: 'application/json' } }),\n    fetch(repliesUrl, { credentials: 'include', headers: { Accept: 'application/json' } })\n  ]);\n} catch (error) {\n  return { success: false, status: 'fetch_error', topicId, message: String(error && error.message || error), source: topicUrl };\n}\nif (topicRes.status === 403 || repliesRes.status === 403) {\n  const blocked = topicRes.status === 403 ? topicRes : repliesRes;\n  return { success: false, status: 'requires_auth', topicId, requiresLogin: true, httpStatus: 403, message: 'V2EX topic requires authentication or is restricted', source: blocked.url || topicUrl };\n}\nif (topicRes.status === 429 || repliesRes.status === 429) {\n  const limited = topicRes.status === 429 ? topicRes : repliesRes;\n  return { success: false, status: 'rate_limited', topicId, httpStatus: 429, source: limited.url || topicUrl };\n}\nif (topicRes.status === 404 || repliesRes.status === 404) {\n  const missing = topicRes.status === 404 ? topicRes : repliesRes;\n  return { success: false, status: 'not_found', topicId, httpStatus: 404, source: missing.url || topicUrl };\n}\nif (!topicRes.ok) {\n  return { success: false, status: 'http_error', topicId, httpStatus: topicRes.status, source: topicRes.url || topicUrl };\n}\nif (!repliesRes.ok) {\n  return { success: false, status: 'http_error', topicId, httpStatus: repliesRes.status, source: repliesRes.url || repliesUrl };\n}\nlet topicList;\nlet replyList;\ntry {\n  topicList = await topicRes.json();\n  replyList = await repliesRes.json();\n} catch {\n  return { success: false, status: 'invalid_json', topicId, source: topicRes.url || topicUrl };\n}\nif (!Array.isArray(topicList) || !Array.isArray(replyList)) {\n  return { success: false, status: 'schema_changed', topicId, source: topicRes.url || topicUrl };\n}\nif (topicList.length === 0) {\n  return { success: false, status: 'not_found', topicId, source: topicRes.url || topicUrl };\n}\nconst item = topicList[0];\nconst id = Math.floor(Number(item && item.id) || 0);\nconst title = String((item && item.title) || '').trim();\nconst page = String((item && item.url) || (id > 0 ? 'https://www.v2ex.com/t/' + id : '')).trim();\nif (!id || !title || !/^https:\\/\\/(?:www\\.)?v2ex\\.com\\/t\\/\\d+/.test(page)) {\n  return { success: false, status: 'schema_changed', topicId, source: topicRes.url || topicUrl };\n}\nconst replies = replyList\n  .map(reply => ({\n    id: Math.floor(Number(reply && reply.id) || 0),\n    author: String((reply && reply.member && reply.member.username) || '').trim(),\n    created: Math.max(0, Math.floor(Number(reply && reply.created) || 0)),\n    content: String((reply && reply.content) || '').trim().slice(0, 1500)\n  }))\n  .filter(reply => reply.id > 0)\n  .slice(0, limit);\nreturn {\n  success: true,\n  status: 'ok',\n  coverage: 'first_page_only',\n  topic: {\n    id,\n    title,\n    url: page,\n    node: String((item && item.node && item.node.name) || '').trim(),\n    nodeTitle: String((item && item.node && item.node.title) || '').trim(),\n    author: String((item && item.member && item.member.username) || '').trim(),\n    repliesCount: Math.max(replies.length, Math.floor(Number(item && item.replies) || 0)),\n    created: Math.max(0, Math.floor(Number(item && item.created) || 0)),\n    content: String((item && item.content) || '').trim().slice(0, 6000)\n  },\n  replies,\n  sources: {\n    api: topicRes.url || topicUrl,\n    repliesApi: repliesRes.url || repliesUrl,\n    page\n  }\n};",
+        "code": "const pagination = (returnedCount, next, reason = 'end_of_results') => ({\n  requestedCount: limit,\n  returnedCount,\n  hasMore: Boolean(next),\n  ...(next ? { nextCursor: String(next) } : {}),\n  stopReason: next && returnedCount === limit ? 'limit' : reason\n});\nconst offset = Number(input.cursor || 0);\nconst topicId = Math.max(1, Math.floor(Number(input.topicId) || 0));\nconst limit = Math.max(1, Math.min(Number(input.limit) || 30, 100));\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/(?:www\\.)?v2ex\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', topicId, message: 'V2EX page origin is not ready', source: 'https://www.v2ex.com/t/' + topicId };\n}\nconst topicUrl = new URL('/api/topics/show.json?id=' + topicId, origin).href;\nconst repliesUrl = new URL('/api/replies/show.json?topic_id=' + topicId + '&page=1', origin).href;\nlet topicRes;\nlet repliesRes;\ntry {\n  [topicRes, repliesRes] = await Promise.all([\n    fetch(topicUrl, { credentials: 'include', headers: { Accept: 'application/json' } }),\n    fetch(repliesUrl, { credentials: 'include', headers: { Accept: 'application/json' } })\n  ]);\n} catch (error) {\n  return { success: false, status: 'fetch_error', topicId, message: String(error && error.message || error), source: topicUrl };\n}\nif (topicRes.status === 403 || repliesRes.status === 403) {\n  const blocked = topicRes.status === 403 ? topicRes : repliesRes;\n  return { success: false, status: 'requires_auth', topicId, requiresLogin: true, httpStatus: 403, message: 'V2EX topic requires authentication or is restricted', source: blocked.url || topicUrl };\n}\nif (topicRes.status === 429 || repliesRes.status === 429) {\n  const limited = topicRes.status === 429 ? topicRes : repliesRes;\n  return { success: false, status: 'rate_limited', topicId, httpStatus: 429, source: limited.url || topicUrl };\n}\nif (topicRes.status === 404 || repliesRes.status === 404) {\n  const missing = topicRes.status === 404 ? topicRes : repliesRes;\n  return { success: false, status: 'not_found', topicId, httpStatus: 404, source: missing.url || topicUrl };\n}\nif (!topicRes.ok) {\n  return { success: false, status: 'http_error', topicId, httpStatus: topicRes.status, source: topicRes.url || topicUrl };\n}\nif (!repliesRes.ok) {\n  return { success: false, status: 'http_error', topicId, httpStatus: repliesRes.status, source: repliesRes.url || repliesUrl };\n}\nlet topicList;\nlet replyList;\ntry {\n  topicList = await topicRes.json();\n  replyList = await repliesRes.json();\n} catch {\n  return { success: false, status: 'invalid_json', topicId, source: topicRes.url || topicUrl };\n}\nif (!Array.isArray(topicList) || !Array.isArray(replyList)) {\n  return { success: false, status: 'schema_changed', topicId, source: topicRes.url || topicUrl };\n}\nif (topicList.length === 0) {\n  return { success: false, status: 'not_found', topicId, source: topicRes.url || topicUrl };\n}\nconst item = topicList[0];\nconst id = Math.floor(Number(item && item.id) || 0);\nconst title = String((item && item.title) || '').trim();\nconst page = String((item && item.url) || (id > 0 ? 'https://www.v2ex.com/t/' + id : '')).trim();\nif (id !== topicId || !title || !/^https:\\/\\/(?:www\\.)?v2ex\\.com\\/t\\/\\d+/.test(page)) {\n  return { success: false, status: 'schema_changed', topicId, source: topicRes.url || topicUrl };\n}\n// The public endpoint can repeat the entire thread for every page parameter.\nconst seen = new Set();\nconst available = replyList\n  .map(reply => ({\n    id: Math.floor(Number(reply && reply.id) || 0),\n    author: String((reply && reply.member && reply.member.username) || '').trim(),\n    created: Math.max(0, Math.floor(Number(reply && reply.created) || 0)),\n    content: String((reply && reply.content) || '').trim().slice(0, 1500)\n  }))\n  .filter(reply => reply.id > 0 && !seen.has(reply.id) && seen.add(reply.id));\nconst replies = available.slice(offset, offset + limit);\nconst partial = Number(item.replies) > available.length;\nconst end = offset + replies.length;\nreturn {\n  success: true,\n  status: 'ok',\n  coverage: partial ? 'partial' : 'thread',\n  ...pagination(replies.length, end < available.length && end, partial ? 'loading_stalled' : 'end_of_results'),\n  topic: {\n    id,\n    title,\n    url: page,\n    node: String((item && item.node && item.node.name) || '').trim(),\n    nodeTitle: String((item && item.node && item.node.title) || '').trim(),\n    author: String((item && item.member && item.member.username) || '').trim(),\n    repliesCount: Math.max(available.length, Math.floor(Number(item && item.replies) || 0)),\n    created: Math.max(0, Math.floor(Number(item && item.created) || 0)),\n    content: String((item && item.content) || '').trim().slice(0, 6000)\n  },\n  replies,\n  sources: {\n    api: topicRes.url || topicUrl,\n    repliesApi: repliesRes.url || repliesUrl,\n    page\n  }\n};",
         "timeoutMs": 30000
       },
       "resultPath": "/result"
     }
   ],
   "verification": {
-    "tool": "chrome_network_request",
+    "tool": "chrome_read_dom",
     "args": {
-      "url": "https://www.v2ex.com/api/topics/show.json?id={{topicId}}",
-      "method": "GET",
-      "timeout": 30000
+      "format": "compact",
+      "selector": "#Main .header",
+      "activeViewportOnly": false,
+      "limit": 90,
+      "maxTextLength": 220
     },
-    "resultPath": "/response/body"
+    "resultPath": "/treeString"
   },
   "tests": [
     {
@@ -237,24 +276,8 @@
         ]
       },
       "observe": {
-        "type": "array",
-        "minItems": 1,
-        "items": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "const": 1
-            },
-            "title": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "id",
-            "title"
-          ]
-        }
+        "type": "string",
+        "pattern": "Babel 2\\.0"
       }
     },
     {
@@ -301,24 +324,8 @@
         ]
       },
       "observe": {
-        "type": "array",
-        "minItems": 1,
-        "items": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "const": 2
-            },
-            "title": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "id",
-            "title"
-          ]
-        }
+        "type": "string",
+        "pattern": "访问速度"
       }
     }
   ]

@@ -415,7 +415,7 @@ export function sanitizeValue(
     const len = Math.min(keys.length, maxObjectKeys);
     for (let i = 0; i < len; i++) {
       const key = keys[i];
-      if (isSensitiveKey(key)) {
+      if (typeof obj[key] !== 'boolean' && isSensitiveKey(key)) {
         out[key] = '<redacted>';
         redacted = true;
         continue;

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   fastSnapshot,
+  getPawFastCache,
   inPageValidateObservedGuard,
 } from '../entrypoints/background/tools/browser/fast-snapshot';
 import { assertObservedTarget } from '../utils/observed-target-guard';
@@ -9,6 +10,7 @@ import {
   INDEX_NAMESPACE_SIZE,
   findIndexedElement,
   getIsolatedIndexMap,
+  indexElement,
 } from '../entrypoints/background/tools/browser/dom-indexer';
 
 describe('observed target guard', () => {
@@ -58,6 +60,18 @@ describe('observed target guard', () => {
     expect(inPageValidateObservedGuard(index, guard)).toBe(true);
     changePage();
     expect(inPageValidateObservedGuard(index, guard)).toBe(false);
+  });
+
+  it('binds a guarded label fill to its original control', () => {
+    document.body.innerHTML = '<label for="a">Name</label><input id="a"><input id="b">';
+    fastSnapshot();
+    const label = document.querySelector('label')!;
+    const labelIndex = indexElement(label);
+    const index = indexElement(label.control!);
+    const guard = getPawFastCache().guard!(label)!;
+    expect(inPageValidateObservedGuard(index, guard, null, labelIndex)).toBe(true);
+    label.htmlFor = 'b';
+    expect(inPageValidateObservedGuard(index, guard, null, labelIndex)).toBe(false);
   });
 
   it('rechecks native visibility on every validation of the same snapshot', () => {

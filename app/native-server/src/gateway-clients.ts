@@ -5,8 +5,11 @@ import {
   type GatewayClientView,
   type GatewayPermissionScope,
   type GatewayStatusPayload,
+  type GatewayTailscaleMode,
+  type GatewayTailscaleStatus,
 } from 'chrome-mcp-shared';
 import { atomicWrite, ensureDirectory, readJson } from './cli-files';
+import { isGatewayTailscaleMode, type StoredGatewayTailscaleConfig } from './gateway-tailscale';
 
 const STORE_VERSION = 1 as const;
 const MAX_CLIENTS = 64;
@@ -39,6 +42,7 @@ interface GatewayClientsStore {
   version: typeof STORE_VERSION;
   clients: StoredGatewayClient[];
   externalEnabled?: boolean;
+  tailscale?: StoredGatewayTailscaleConfig;
 }
 
 const lastUsedMemory = new Map<string, number>();
@@ -196,7 +200,26 @@ function readStore(homeDir: string): GatewayClientsStore {
         continue;
       }
     }
-    return { version: STORE_VERSION, externalEnabled: raw.externalEnabled !== false, clients };
+    let tailscale: StoredGatewayTailscaleConfig | undefined;
+    if (isPlainRecord(raw.tailscale) && isGatewayTailscaleMode(raw.tailscale.mode)) {
+      const servePort =
+        typeof raw.tailscale.servePort === 'number' &&
+        Number.isSafeInteger(raw.tailscale.servePort) &&
+        raw.tailscale.servePort >= 1 &&
+        raw.tailscale.servePort <= 65535
+          ? raw.tailscale.servePort
+          : undefined;
+      tailscale = {
+        mode: raw.tailscale.mode,
+        ...(servePort ? { servePort } : {}),
+      };
+    }
+    return {
+      version: STORE_VERSION,
+      externalEnabled: raw.externalEnabled !== false,
+      ...(tailscale ? { tailscale } : {}),
+      clients,
+    };
   } catch {
     return { version: STORE_VERSION, clients: [] };
   }
@@ -210,6 +233,7 @@ function writeStore(homeDir: string, store: GatewayClientsStore): void {
       {
         version: STORE_VERSION,
         externalEnabled: store.externalEnabled !== false,
+        ...(store.tailscale ? { tailscale: store.tailscale } : {}),
         clients: store.clients.slice(0, MAX_CLIENTS),
       },
       null,
@@ -243,10 +267,15 @@ export function buildGatewayStatusPayload(
   homeDir: string,
   port: number,
   running: boolean,
+  options?: { tailscale?: GatewayTailscaleStatus },
 ): GatewayStatusPayload {
   const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
   const live = running && safePort > 0;
   const store = readStore(homeDir);
+  const tailscale = options?.tailscale;
+  const remoteActive = Boolean(
+    live && tailscale?.remoteApiBaseUrl && store.externalEnabled !== false,
+  );
   return {
     listenHost: '127.0.0.1',
     port: safePort,
@@ -254,10 +283,47 @@ export function buildGatewayStatusPayload(
     externalEnabled: store.externalEnabled !== false,
     apiBaseUrl: live ? `http://127.0.0.1:${safePort}/v1` : '',
     mcpEndpointUrl: live ? `http://127.0.0.1:${safePort}/mcp` : '',
-    remoteTransportEnabled: false,
-    remoteTransportInterface: 'reserved_v1',
+    remoteTransportEnabled: remoteActive,
+    remoteTransportInterface: remoteActive ? 'tailscale_v1' : 'reserved_v1',
+    ...(tailscale ? { tailscale } : {}),
     clients: store.clients.map(toClientView),
   };
+}
+
+export function isGatewayExternalEnabled(homeDir: string): boolean {
+  return readStore(homeDir).externalEnabled !== false;
+}
+
+export function getGatewayTailscaleConfig(homeDir: string): StoredGatewayTailscaleConfig {
+  return readStore(homeDir).tailscale ?? { mode: 'disabled' };
+}
+
+export function configureGatewayTailscale(
+  homeDir: string,
+  input: { mode: GatewayTailscaleMode; servePort?: number },
+): StoredGatewayTailscaleConfig {
+  if (!isGatewayTailscaleMode(input.mode)) {
+    throw new Error('Unsupported Tailscale gateway mode.');
+  }
+  let servePort: number | undefined;
+  if (input.servePort !== undefined) {
+    if (
+      typeof input.servePort !== 'number' ||
+      !Number.isSafeInteger(input.servePort) ||
+      input.servePort < 1 ||
+      input.servePort > 65535
+    ) {
+      throw new Error('Tailscale serve port must be an integer between 1 and 65535.');
+    }
+    servePort = input.servePort;
+  }
+  const store = readStore(homeDir);
+  store.tailscale = {
+    mode: input.mode,
+    ...(servePort ? { servePort } : {}),
+  };
+  writeStore(homeDir, store);
+  return store.tailscale;
 }
 
 export function configureGatewayAccess(homeDir: string, enabled: boolean) {

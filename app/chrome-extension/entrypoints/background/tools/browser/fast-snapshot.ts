@@ -150,11 +150,22 @@ export function inPageValidateObservedGuard(
   // Optional, additive metadata only: a remounted node with the same semantic
   // signature still fails the strict guard here. Semantic recovery is a separate
   // explicit path; relaxing this check would let a replacement node slip through.
-  semanticRef?: string,
+  semanticRef?: string | null,
+  labelIndex?: number,
 ): boolean {
   void semanticRef;
   const cache = getPawFastCache();
-  const actual = cache.guard?.(findIndexedElement(index));
+  const observed = findIndexedElement(labelIndex ?? index);
+  if (labelIndex !== undefined) {
+    if (
+      !(observed instanceof HTMLLabelElement) ||
+      !observed.control ||
+      observed.control !== findIndexedElement(index)
+    ) {
+      return false;
+    }
+  }
+  const actual = cache.guard?.(observed);
   return (
     Array.isArray(expected) &&
     expected.length >= 3 &&

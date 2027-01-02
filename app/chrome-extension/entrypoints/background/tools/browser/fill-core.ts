@@ -1,5 +1,5 @@
 import { executeInPage } from './in-page-engine';
-import type { inPageFillIndex } from './dom-indexer/inpage-interactions';
+import type { ActionableResult, inPageFillIndex } from './dom-indexer/inpage-interactions';
 import type { inPageVerifyInputCommitment } from './dom-indexer/input-commitment';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
 import {
@@ -344,13 +344,16 @@ async function runPhysicalFill(
       ? executeInPage<R>(target, fnName, args)
       : executeInPage<R>(target, fnName, args, timeout);
   };
+  let labelIndex: number | undefined;
+  const assertFillTarget = (index: number | undefined, frameId: number) =>
+    assertObservedTarget(tabId, index, frameId, options.expectedGuard, undefined, labelIndex);
   const fillIndexedControl = async (
     index: number,
     frameId: number,
     enter: boolean,
     selectValues?: string[],
   ): Promise<IndexedFillReceipt> => {
-    await assertObservedTarget(tabId, index, frameId, options.expectedGuard);
+    await assertFillTarget(index, frameId);
     throwIfAborted(signal, 'before indexed fill');
     assertBudget(deadlineAt, 'before indexed fill');
     const scope =
@@ -699,7 +702,7 @@ async function runPhysicalFill(
 
   if (coords?.success && typeof numericIndex === 'number') {
     const readiness = (
-      await executeWithBudget(
+      await executeWithBudget<ActionableResult>(
         targetFrameId ? { tabId, frameIds: [targetFrameId] } : { tabId },
         'inPageWaitForActionable',
         [numericIndex, 'fill'],
@@ -716,7 +719,13 @@ async function runPhysicalFill(
         error: ready?.error || 'Target is not actionable',
       };
     }
-    coords = { ...coords, ...ready };
+    if (typeof ready.controlIndex === 'number') {
+      labelIndex = numericIndex;
+      numericIndex = ready.controlIndex;
+      coords = ready;
+    } else {
+      coords = { ...coords, ...ready };
+    }
     if (options.recordLocator && !options.coordinate && targetFrameId === 0) {
       recordingDocumentId = readiness?.documentId;
       recordedLocator = await captureRecordedLocator(
@@ -738,7 +747,7 @@ async function runPhysicalFill(
   }
 
   // 2. Special widget handling (select, custom combobox/listbox, color, date, range, time, checkbox, radio, file)
-  await assertObservedTarget(tabId, numericIndex, targetFrameId, options.expectedGuard);
+  await assertFillTarget(numericIndex, targetFrameId);
   const tagName = coords?.tagName?.toLowerCase();
   const isNativeSelect = tagName === 'select';
   const inputType = coords?.inputType || coords?.attributes?.type;
@@ -1084,7 +1093,7 @@ async function runPhysicalFill(
         await dispatchActionPress(
           async (eventParams) => {
             if (eventParams.type === 'mousePressed') {
-              await assertObservedTarget(tabId, numericIndex, targetFrameId, options.expectedGuard);
+              await assertFillTarget(numericIndex, targetFrameId);
               throwIfAborted(signal, 'after observed fill target validation');
               focusPressDispatched = true;
             }

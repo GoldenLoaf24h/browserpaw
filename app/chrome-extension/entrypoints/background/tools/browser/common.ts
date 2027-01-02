@@ -1172,9 +1172,23 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
 
   private async removeTabsCleanly(target: number | number[], preservePage = false): Promise<void> {
     const tabIds = Array.isArray(target) ? target : [target];
+    const settleBestEffort = (promise: Promise<unknown>, ms: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        promise.then(
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+        );
+      });
     if (!preservePage)
-      for (const tid of tabIds) await tabFaviconManager.restoreFavicon(tid).catch(() => {});
-    await tabGroupManager.detachManagedTabsBeforeClose(tabIds).catch(() => {});
+      for (const tid of tabIds) await settleBestEffort(tabFaviconManager.restoreFavicon(tid), 500);
+    await settleBestEffort(tabGroupManager.detachManagedTabsBeforeClose(tabIds), 1000);
 
     const tabSet = new Set(tabIds);
     const acceptBeforeUnload = (tid: number, sessionId?: string) => {
@@ -1203,12 +1217,14 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
 
     let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
     const attachedForClose: number[] = [];
     try {
       const removePromise = Promise.resolve(chrome.tabs.remove(target as any));
       const timeoutPromise = new Promise<never>((_, reject) => {
         fallbackTimer = setTimeout(async () => {
           for (const tid of tabIds) {
+            if (settled) return;
             if (cdpSessionManager.isAttached(tid)) {
               acceptBeforeUnload(tid);
               continue;
@@ -1216,6 +1232,15 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
             if (typeof chrome?.debugger?.attach !== 'function') continue;
             try {
               await chrome.debugger.attach({ tabId: tid }, '1.3');
+              if (settled) {
+                if (typeof chrome?.debugger?.detach === 'function') {
+                  await settleBestEffort(
+                    Promise.resolve(chrome.debugger.detach({ tabId: tid })),
+                    500,
+                  );
+                }
+                return;
+              }
               attachedForClose.push(tid);
               await chrome.debugger.sendCommand({ tabId: tid }, 'Page.enable', {}).catch(() => {});
               await chrome.debugger
@@ -1234,12 +1259,13 @@ class CloseTabsTool extends BaseBrowserToolExecutor {
       });
       await Promise.race([removePromise, timeoutPromise]);
     } finally {
+      settled = true;
       if (fallbackTimer) clearTimeout(fallbackTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       cdpSessionManager.removeCdpEventObserver(observer);
       for (const tid of attachedForClose) {
         if (typeof chrome?.debugger?.detach === 'function') {
-          await Promise.resolve(chrome.debugger.detach({ tabId: tid })).catch(() => {});
+          await settleBestEffort(Promise.resolve(chrome.debugger.detach({ tabId: tid })), 500);
         }
       }
     }

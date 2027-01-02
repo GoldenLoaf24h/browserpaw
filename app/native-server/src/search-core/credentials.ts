@@ -4,8 +4,10 @@ import { chmodSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   isSearchCoreApiProvider,
+  isSearchCoreApiProviderId,
   maskSecretHint,
   type SearchCoreApiProvider,
+  type SearchCoreApiProviderId,
   type SearchCoreErrorCode,
   type SearchKeyProfileView,
 } from 'chrome-mcp-shared';
@@ -33,10 +35,11 @@ const envCooldowns = new Map<
 >();
 
 export function envProfileIdentity(
-  provider: SearchCoreApiProvider,
+  provider: SearchCoreApiProviderId,
   env: NodeJS.ProcessEnv,
   homeDir?: string,
 ): string | undefined {
+  if (!isSearchCoreApiProvider(provider)) return undefined;
   const key = env[PROVIDER_ENV_VARS[provider]]?.trim();
   return key
     ? `${resolveSearchCoreHome(homeDir)}:${provider}:${createHash('sha256').update(key).digest('hex')}`
@@ -223,7 +226,7 @@ export function listAvailableKeyIds(homeDir?: string, vault?: OsCredentialVault)
 
 export interface ResolvedApiKeyCandidate {
   id: string;
-  provider: SearchCoreApiProvider;
+  provider: SearchCoreApiProviderId;
   label: string;
   storage: 'os_credential_store' | 'env_fallback';
   secret: string;
@@ -247,14 +250,14 @@ export function redactSearchSecrets(message: string, secrets: readonly string[])
 }
 
 export function addApiKeyProfile(options: {
-  provider: SearchCoreApiProvider;
+  provider: SearchCoreApiProviderId;
   label: string;
   secret: string;
   homeDir?: string;
   vault?: OsCredentialVault;
   now?: () => number;
 }): SearchKeyProfileView {
-  if (!isSearchCoreApiProvider(options.provider)) {
+  if (!isSearchCoreApiProviderId(options.provider)) {
     throw new Error(`Unsupported API search provider: ${String(options.provider)}`);
   }
   const secret = options.secret.trim();
@@ -328,7 +331,7 @@ export function removeApiKeyProfile(options: {
 }
 
 export function removeProviderKeyProfiles(options: {
-  provider: SearchCoreApiProvider;
+  provider: SearchCoreApiProviderId;
   homeDir?: string;
   vault?: OsCredentialVault;
 }): number {
@@ -346,7 +349,7 @@ export function removeProviderKeyProfiles(options: {
 }
 
 export function selectOrderedApiKeyCandidates(options: {
-  provider: SearchCoreApiProvider;
+  provider: SearchCoreApiProviderId;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   vault?: OsCredentialVault;
@@ -430,8 +433,10 @@ export function selectOrderedApiKeyCandidates(options: {
     if (options.firstOnly) break;
   }
 
-  const envVar = PROVIDER_ENV_VARS[options.provider];
-  const envSecret = typeof env[envVar] === 'string' ? env[envVar]!.trim() : '';
+  const envVar = isSearchCoreApiProvider(options.provider)
+    ? PROVIDER_ENV_VARS[options.provider]
+    : undefined;
+  const envSecret = envVar && typeof env[envVar] === 'string' ? env[envVar]!.trim() : '';
   if (envSecret && !secrets.has(envSecret) && (!options.firstOnly || !candidates.length)) {
     const envId = `env:${options.provider}`;
     const health = options.ignoreCooldown

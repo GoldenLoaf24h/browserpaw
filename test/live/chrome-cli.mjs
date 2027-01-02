@@ -708,14 +708,21 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
     const dotField = await settings(`(async () => {
       const field = document.querySelector('.welcome-field');
       const toggle = document.querySelector('.welcome-motion-toggle');
-      const animation = () => getComputedStyle(field, '::before');
-      const running = animation().animationName !== 'none' && animation().animationPlayState === 'running';
+      const canvas = field.querySelector('canvas');
+      const moving = async () => {
+        await new Promise(requestAnimationFrame);
+        const before = canvas.toDataURL();
+        await new Promise(resolve => setTimeout(resolve, 180));
+        await new Promise(requestAnimationFrame);
+        return before !== canvas.toDataURL();
+      };
+      const running = field.dataset.paused === 'false' && await moving();
       toggle.click();
       await new Promise(requestAnimationFrame);
-      const paused = toggle.getAttribute('aria-pressed') === 'true' && animation().animationPlayState === 'paused';
+      const paused = toggle.getAttribute('aria-pressed') === 'true' && !(await moving());
       toggle.click();
       await new Promise(requestAnimationFrame);
-      const resumed = toggle.getAttribute('aria-pressed') === 'false' && animation().animationPlayState === 'running';
+      const resumed = toggle.getAttribute('aria-pressed') === 'false' && await moving();
       return { running, paused, resumed };
     })()`);
     assert.deepEqual(dotField, { running: true, paused: true, resumed: true });
@@ -750,10 +757,12 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
       while (document.querySelector('.welcome-motion-toggle') && performance.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      const field = document.querySelector('.welcome-field');
+      const canvas = document.querySelector('.welcome-field canvas');
+      const before = canvas.toDataURL();
+      await new Promise(resolve => setTimeout(resolve, 180));
       const scenes = document.querySelector('.welcome-scenes');
       return {
-        still: getComputedStyle(field, '::before').animationName === 'none',
+        still: before === canvas.toDataURL(),
         toggleHidden: !document.querySelector('.welcome-motion-toggle'),
         travel: getComputedStyle(scenes).getPropertyValue('--step-travel').trim(),
       };
@@ -825,8 +834,8 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
       })()`);
       const syncedToOptions = await settings(`(async () => {
         for (let attempt = 0; attempt < 30; attempt++) {
-          const cursor = document.querySelector('#agent-control-settings .segmented:not(.two) .segment-label')?.dataset.position;
-          const win = document.querySelector('#agent-control-settings .segmented.two .segment-label')?.dataset.position;
+          const cursor = document.querySelector('.control-visual-grid .segmented:not(.two) .segment-label')?.dataset.position;
+          const win = document.querySelector('.control-visual-grid .segmented.two .segment-label')?.dataset.position;
           const control = document.querySelector('#agent-control-toggle')?.getAttribute('aria-checked');
           if (cursor === 'auto' && win === 'window' && control === 'false') {
             return { cursor, win, control };
@@ -834,15 +843,15 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
           await new Promise((r) => setTimeout(r, 50));
         }
         return {
-          cursor: document.querySelector('#agent-control-settings .segmented:not(.two) .segment-label')?.dataset.position,
-          win: document.querySelector('#agent-control-settings .segmented.two .segment-label')?.dataset.position,
+          cursor: document.querySelector('.control-visual-grid .segmented:not(.two) .segment-label')?.dataset.position,
+          win: document.querySelector('.control-visual-grid .segmented.two .segment-label')?.dataset.position,
           control: document.querySelector('#agent-control-toggle')?.getAttribute('aria-checked'),
         };
       })()`);
       assert.deepEqual(syncedToOptions, { cursor: 'auto', win: 'window', control: 'false' });
       await settings(`(async () => {
-        document.querySelectorAll('#agent-control-settings .segmented:not(.two) button')[2].click();
-        document.querySelectorAll('#agent-control-settings .segmented.two button')[0].click();
+        document.querySelectorAll('.control-visual-grid .segmented:not(.two) button')[2].click();
+        document.querySelectorAll('.control-visual-grid .segmented.two button')[0].click();
         document.querySelector('#agent-control-toggle').click();
       })()`);
       const syncedToPopup = await popupEval(`(async () => {
@@ -865,6 +874,9 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
       await loaded.request('Target.closeTarget', { targetId: popupTarget }).catch(() => {});
     }
     const menus = await settings(`(async () => {
+      const toggle = document.querySelector('[aria-controls="site-policy-drawer"]');
+      if (toggle.getAttribute('aria-expanded') === 'false') toggle.click();
+      await new Promise(requestAnimationFrame);
       const mode = document.querySelector('#site-policy-mode');
       const list = document.getElementById(mode.getAttribute('aria-controls'));
       mode.focus();
@@ -905,7 +917,7 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
       host.dispatchEvent(new Event('input', { bubbles: true }));
       host.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       await Promise.resolve();
-      const submit = document.querySelector('button[type="submit"][form="site-policy"]');
+      const submit = document.querySelector('#site-policy button[type="submit"]');
       submit.click();
       for (let attempt = 0; attempt < 25; attempt++) {
         const { agentSitePolicy } = await chrome.storage.local.get('agentSitePolicy');
@@ -1424,7 +1436,13 @@ async function runAcceptance({ url, loaded, setup, build, firstHost }) {
     ),
     'A missing frame-scoped link target must fail instead of returning main-document links.',
   );
-  await task('frame-fill', ['fill', lookup('Frame input'), '--frame', frameId, 'Child frame']);
+  await task('frame-fill', [
+    'fill',
+    lookup('Frame input'),
+    '--frame',
+    frameId,
+    'Child frame',
+  ]);
   const frameValue = await task('frame-verify', [
     'eval',
     'document.querySelector("iframe").contentDocument.querySelector("#inner").value',

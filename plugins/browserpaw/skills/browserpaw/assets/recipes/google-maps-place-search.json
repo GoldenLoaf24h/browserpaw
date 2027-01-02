@@ -38,8 +38,13 @@
       "limit": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 20,
-        "default": 10
+        "maximum": 100,
+        "default": 30
+      },
+      "cursor": {
+        "type": "string",
+        "pattern": "^(?:[0-9]{1,6}|m:[0-9a-z,]+)$",
+        "maxLength": 10000
       }
     },
     "required": [
@@ -71,7 +76,7 @@
       },
       "places": {
         "type": "array",
-        "maxItems": 20,
+        "maxItems": 100,
         "items": {
           "type": "object",
           "properties": {
@@ -137,6 +142,18 @@
                 "string",
                 "null"
               ]
+            },
+            "openingStatus": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "phone": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -167,6 +184,33 @@
           "page"
         ],
         "additionalProperties": false
+      },
+      "requestedCount": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "returnedCount": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100
+      },
+      "hasMore": {
+        "type": "boolean"
+      },
+      "nextCursor": {
+        "type": "string",
+        "pattern": "^(?:[0-9]{1,6}|m:[0-9a-z,]+)$",
+        "maxLength": 10000
+      },
+      "stopReason": {
+        "enum": [
+          "limit",
+          "end_of_results",
+          "loading_stalled",
+          "filtered",
+          "visible_cards"
+        ]
       }
     },
     "required": [
@@ -175,7 +219,11 @@
       "query",
       "city",
       "places",
-      "sources"
+      "sources",
+      "requestedCount",
+      "returnedCount",
+      "hasMore",
+      "stopReason"
     ],
     "additionalProperties": false
   },
@@ -183,8 +231,9 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const query = String(input.query || '').trim();\nconst city = String((input && input.city) || '').trim();\nconst fullQuery = city && !query.toLowerCase().includes(city.toLowerCase()) ? query + ' ' + city : query;\nconst limit = Math.max(1, Math.min(Math.floor(Number((input && input.limit) || 10)), 20));\nconst fallbackUrl = 'https://www.google.com/maps/search/' + encodeURIComponent(fullQuery) + '/';\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst pathname = typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname : '';\nif (/^\\/sorry(?:\\/|$)/i.test(pathname) || host.startsWith('consent.')) {\n  return { success: false, status: host.startsWith('consent.') ? 'consent_required' : 'bot_check', query, source: fallbackUrl };\n}\nif (!(host === 'maps.google.com' || ((host === 'google.com' || host === 'www.google.com') && pathname.startsWith('/maps')))) {\n  return { success: false, status: 'page_not_ready', query, city: city || null, message: 'Google Maps page origin is not ready', source: fallbackUrl };\n}\nconst clean = v => String(v || '').replace(/\\s+/g, ' ').trim();\nconst doc = typeof document !== 'undefined' ? document : null;\nif (!doc || typeof doc.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, city: city || null, source: fallbackUrl };\n}\nlet links = [];\nlet bodyText = '';\nfor (let attempt = 0; attempt < 30; attempt += 1) {\n  const feed = doc.querySelector?.('[role=\"feed\"]');\n  links = Array.from((feed || doc).querySelectorAll('a[href*=\"/maps/place/\"]'));\n  bodyText = doc.body ? clean(doc.body.innerText || doc.body.textContent) : '';\n  if (feed && links.length && (links.length >= limit || attempt >= 6)) break;\n  if (/before you continue to google|google maps can.?t find|no results found|找不到/i.test(bodyText)) break;\n  if (!feed && doc.querySelector?.('h1.DUwDvf') && location.pathname.startsWith('/maps/place/') && doc.querySelector('[data-item-id=\"address\"]')) {\n    links = [{ getAttribute: key => key === 'href' ? location.href : doc.querySelector('h1.DUwDvf').innerText, closest: () => doc.querySelector('h1.DUwDvf').closest('[role=\"main\"]') }];\n    break;\n  }\n  if (links.length && !feed && !doc.querySelector) break;\n  if (attempt < 29) await new Promise(resolve => setTimeout(resolve, 200));\n}\nconst currentHref = String(location.href || fallbackUrl).split('#')[0];\nif (/before you continue to google/i.test(bodyText)) {\n  return { success: false, status: 'consent_required', query, city: city || null, source: currentHref };\n}\nconst readRating = block => {\n  const text = clean(block?.innerText || block?.textContent);\n  const labels = [block?.getAttribute?.('aria-label'), ...Array.from(block?.querySelectorAll?.('[aria-label]') || []).map(node => node.getAttribute('aria-label'))];\n  let rating = null;\n  let reviewCount = null;\n  for (const value of [text, ...labels].filter(Boolean)) {\n    const score = value.match(/(?:^|\\s)([0-5](?:[.,]\\d)?)(?=\\s*(?:\\(|stars?\\b|星|$)|\\s+\\d[\\d,. ]*\\s*(?:reviews?\\b|条))/i);\n    if (score && rating === null) rating = Number(score[1].replace(',', '.')) || null;\n    const count = value.match(/\\((\\d[\\d,. ]*)\\)|(?:^|[^\\d.,])(\\d{1,3}(?:[, .]\\d{3})+|\\d+)\\s*(?:Google\\s+reviews?\\b|reviews?\\b|条\\s*(?:Google\\s*)?(?:评价|评论)|则评论)/i);\n    const digits = count && (count[1] || count[2]).trim();\n    if (digits && /^(?:\\d+|\\d{1,3}(?:[, .]\\d{3})+)$/.test(digits)) {\n      const parsed = Number(digits.replace(/\\D/g, ''));\n      if (Number.isSafeInteger(parsed)) reviewCount ??= parsed;\n    }\n  }\n  return {rating, reviewCount};\n};\nconst seen = new Set();\nconst rawPlaces = [];\nfor (const link of links) {\n  const rawHref = link && link.getAttribute ? String(link.getAttribute('href') || '') : '';\n  if (!rawHref.includes('/maps/place/')) continue;\n  let parsedUrl = null;\n  try { parsedUrl = new URL(rawHref, 'https://www.google.com'); } catch { continue; }\n  if (!['https://www.google.com', 'https://google.com', 'https://maps.google.com'].includes(parsedUrl.origin) || !parsedUrl.pathname.startsWith('/maps/place/')) continue;\n  const placeIdMatch = rawHref.match(/!19s(ChIJ[A-Za-z0-9_-]+)/);\n  const cidMatch = rawHref.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i);\n  const coordMatch = rawHref.match(/!3d(-?\\d+(?:\\.\\d+)?)!4d(-?\\d+(?:\\.\\d+)?)/);\n  const placeId = placeIdMatch ? placeIdMatch[1] : null;\n  const cid = cidMatch ? cidMatch[1] : null;\n  const dedupeKey = placeId || cid || (parsedUrl.origin + parsedUrl.pathname);\n  if (seen.has(dedupeKey)) continue;\n  seen.add(dedupeKey);\n  const card = typeof link.closest === 'function' ? (link.closest('[role=\"article\"]') || link.parentElement) : null;\n  const cardText = clean(card && (card.innerText || card.textContent));\n  const ariaName = clean(link.getAttribute && link.getAttribute('aria-label'));\n  const pathNameMatch = parsedUrl.pathname.match(/\\/maps\\/place\\/([^/]+)/);\n  let pathName = '';\n  try { pathName = pathNameMatch ? decodeURIComponent(pathNameMatch[1].replace(/\\+/g, ' ')) : ''; } catch {}\n  const name = ariaName || clean(link.innerText || link.textContent) || pathName;\n  if (!name) continue;\n  const info = Array.from(card?.querySelectorAll?.('.W4Efsd') || []).filter(node => !node.querySelector?.('.W4Efsd')).map(node => clean(node.innerText || node.textContent));\n  const locationLine = info.find(value => value.includes('·') && !/^(?:open|closed|正在营业|已打烊)/i.test(value));\n  const fragments = (locationLine || '').split('·').map(value => clean(value.replace(/[\\ue000-\\uf8ff]/g,''))).filter(Boolean);\n  const category = fragments[0] || clean(card?.querySelector?.('button[jsaction*=\"category\"], .DkEaL')?.innerText) || null;\n  const address = (fragments.length > 1 && !/^[$€£¥₩]+$/.test(fragments.at(-1)) ? fragments.at(-1) : '') || clean(card?.querySelector?.('[data-item-id=\"address\"]')?.innerText) || null;\n  const { rating, reviewCount } = readRating(card?.querySelector?.('.F7nice, .MW4etd, .W4Efsd:has([role=\"img\"])'));\n  rawPlaces.push({\n    name,\n    category,\n    address,\n    placeId,\n    cid,\n    lat: coordMatch ? Number(coordMatch[1]) : null,\n    lng: coordMatch ? Number(coordMatch[2]) : null,\n    rating,\n    reviewCount,\n    snippet: cardText.slice(0, 260),\n    url: parsedUrl.href.split('#')[0]\n  });\n  if (rawPlaces.length >= limit) break;\n}\nif (rawPlaces.length > 0) {\n  const nameCounts = Object.create(null);\n  for (const p of rawPlaces) {\n    const k = p.name.toLowerCase();\n    nameCounts[k] = (nameCounts[k] || 0) + 1;\n  }\n  const places = rawPlaces.map(p => ({\n    ...p,\n    duplicateNameCount: nameCounts[p.name.toLowerCase()] || 1\n  }));\n  return {\n    success: true,\n    status: 'ok',\n    query,\n    city: city || null,\n    places,\n    sources: { page: currentHref }\n  };\n}\nif (/google maps can.?t find|no results found|找不到/i.test(bodyText)) {\n  return { success: true, status: 'empty', query, city: city || null, places: [], sources: { page: currentHref } };\n}\nif (doc.body && (!clean(doc.body.innerText || doc.body.textContent) || doc.querySelector?.('[role=\"progressbar\"], [aria-busy=\"true\"]'))) {\n  return { success: false, status: 'loading_timeout', query, source: currentHref };\n}\nreturn { success: false, status: 'schema_changed', query, city: city || null, message: 'No Google Maps place cards found in DOM.', source: currentHref };",
-        "timeoutMs": 12000
+        "code": "const pagination = (returnedCount, next, reason = 'end_of_results') => ({\n  requestedCount: limit,\n  returnedCount,\n  hasMore: Boolean(next),\n  ...(next ? { nextCursor: String(next) } : {}),\n  stopReason: next && returnedCount === limit ? 'limit' : reason\n});\nconst query = String(input.query || '').trim();\nconst city = String((input && input.city) || '').trim();\nconst fullQuery = city && !query.toLowerCase().includes(city.toLowerCase()) ? query + ' ' + city : query;\nconst limit = Math.max(1, Math.min(Math.floor(Number(input.limit) || 30), 100));\nconst fallbackUrl = 'https://www.google.com/maps/search/' + encodeURIComponent(fullQuery) + '/';\nconst host = typeof location !== 'undefined' && typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';\nconst pathname = typeof location !== 'undefined' && typeof location.pathname === 'string' ? location.pathname : '';\nif (/^\\/sorry(?:\\/|$)/i.test(pathname) || host.startsWith('consent.')) {\n  return { success: false, status: host.startsWith('consent.') ? 'consent_required' : 'bot_check', query, source: fallbackUrl };\n}\nif (!(host === 'maps.google.com' || ((host === 'google.com' || host === 'www.google.com') && pathname.startsWith('/maps')))) {\n  return { success: false, status: 'page_not_ready', query, city: city || null, message: 'Google Maps page origin is not ready', source: fallbackUrl };\n}\nconst clean = v => String(v || '').replace(/\\s+/g, ' ').trim();\nconst doc = typeof document !== 'undefined' ? document : null;\nif (!doc || typeof doc.querySelectorAll !== 'function') {\n  return { success: false, status: 'invalid_page', query, city: city || null, source: fallbackUrl };\n}\n// The feed is re-ranked between page visits. Carry identities across visits.\nconst prior = new Set(input.cursor?.startsWith('m:') ? input.cursor.slice(2).split(',') : []);\nconst offset = prior.size ? 0 : Number(input.cursor || 0);\nconst fingerprint = key => {\n  let hash = 0;\n  for (let i = 0; i < key.length; i++) hash = (Math.imul(hash, 31) + key.charCodeAt(i)) >>> 0;\n  return hash.toString(36);\n};\nlet links = [];\nlet bodyText = '';\nfor (let attempt = 0; attempt < 110; attempt += 1) {\n  const feed = doc.querySelector?.('[role=\"feed\"]');\n  links = Array.from((feed || doc).querySelectorAll('a[href*=\"/maps/place/\"]'));\n  bodyText = doc.body ? clean(doc.body.innerText || doc.body.textContent) : '';\n  if (feed && links.length) {\n    if (new Set(links.map(link => link.getAttribute('href')?.split('!8m')[0])).size >= prior.size + offset + limit + 5 || /reached the end|没有更多|到底了/i.test(bodyText)) break;\n    if (!feed.scrollTo) break;\n    if (attempt % 8 === 7) feed.scrollTo(0, Math.max(0, feed.scrollHeight - feed.clientHeight * 2));\n    else feed.scrollTo(0, feed.scrollHeight);\n  }\n  if (/before you continue to google|google maps can.?t find|no results found|找不到/i.test(bodyText)) break;\n  if (!feed && doc.querySelector?.('h1.DUwDvf') && location.pathname.startsWith('/maps/place/') && doc.querySelector('[data-item-id=\"address\"]')) {\n    links = [{ getAttribute: key => key === 'href' ? location.href : doc.querySelector('h1.DUwDvf').innerText, closest: () => doc.querySelector('h1.DUwDvf').closest('[role=\"main\"]') }];\n    break;\n  }\n  if (links.length && !feed && !doc.querySelector) break;\n  if (attempt < 109) await new Promise(resolve => setTimeout(resolve, 200));\n}\nconst currentHref = String(location.href || fallbackUrl).split('#')[0];\nif (/before you continue to google/i.test(bodyText)) {\n  return { success: false, status: 'consent_required', query, city: city || null, source: currentHref };\n}\nconst readRating = block => {\n  const text = clean(block?.innerText || block?.textContent);\n  const labels = [block?.getAttribute?.('aria-label'), ...Array.from(block?.querySelectorAll?.('[aria-label]') || []).map(node => node.getAttribute('aria-label'))];\n  let rating = null;\n  let reviewCount = null;\n  for (const value of [text, ...labels].filter(Boolean)) {\n    const score = value.match(/(?:^|\\s)([0-5](?:[.,]\\d)?)(?=\\s*(?:\\(|stars?\\b|星|$)|\\s+\\d[\\d,. ]*\\s*(?:reviews?\\b|条))/i);\n    if (score && rating === null) rating = Number(score[1].replace(',', '.')) || null;\n    const count = value.match(/\\((\\d[\\d,. ]*)\\)|(?:^|[^\\d.,])(\\d{1,3}(?:[, .]\\d{3})+|\\d+)\\s*(?:Google\\s+reviews?\\b|reviews?\\b|条\\s*(?:Google\\s*)?(?:评价|评论)|则评论)/i);\n    const digits = count && (count[1] || count[2]).trim();\n    if (digits && /^(?:\\d+|\\d{1,3}(?:[, .]\\d{3})+)$/.test(digits)) {\n      const parsed = Number(digits.replace(/\\D/g, ''));\n      if (Number.isSafeInteger(parsed)) reviewCount ??= parsed;\n    }\n  }\n  return {rating, reviewCount};\n};\nconst seen = new Set();\nconst rawPlaces = [];\nfor (const link of links) {\n  const rawHref = link && link.getAttribute ? String(link.getAttribute('href') || '') : '';\n  if (!rawHref.includes('/maps/place/')) continue;\n  let parsedUrl = null;\n  try { parsedUrl = new URL(rawHref, 'https://www.google.com'); } catch { continue; }\n  if (!['https://www.google.com', 'https://google.com', 'https://maps.google.com'].includes(parsedUrl.origin) || !parsedUrl.pathname.startsWith('/maps/place/')) continue;\n  const placeIdMatch = rawHref.match(/!19s(ChIJ[A-Za-z0-9_-]+)/);\n  const cidMatch = rawHref.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i);\n  const coordMatch = rawHref.match(/!3d(-?\\d+(?:\\.\\d+)?)!4d(-?\\d+(?:\\.\\d+)?)/);\n  const placeId = placeIdMatch ? placeIdMatch[1] : null;\n  const cid = cidMatch ? cidMatch[1] : null;\n  const dedupeKey = fingerprint(cid || placeId || parsedUrl.pathname);\n  if (seen.has(dedupeKey) || prior.has(dedupeKey)) continue;\n  const card = typeof link.closest === 'function' ? (link.closest('[role=\"article\"]') || link.parentElement) : null;\n  const cardText = clean(card && (card.innerText || card.textContent));\n  const ariaName = clean(link.getAttribute && link.getAttribute('aria-label'));\n  const pathNameMatch = parsedUrl.pathname.match(/\\/maps\\/place\\/([^/]+)/);\n  let pathName = '';\n  try { pathName = pathNameMatch ? decodeURIComponent(pathNameMatch[1].replace(/\\+/g, ' ')) : ''; } catch {}\n  const name = ariaName || clean(link.innerText || link.textContent) || pathName;\n  if (!name) continue;\n  seen.add(dedupeKey);\n  if (seen.size <= offset) continue;\n  const info = Array.from(card?.querySelectorAll?.('.W4Efsd') || []).filter(node => !node.querySelector?.('.W4Efsd')).map(node => clean(node.innerText || node.textContent));\n  const hours = /^(?:open\\b|closed\\b|closes\\b|temporarily closed|正在营业|营业中|已打烊|已休息|暂停营业|即将|永久停业)/i;\n  const locationLine = info.find(value => value.includes('·') && !hours.test(value) && !/^(?:\\d[.,\\d]*(?:\\s*\\(|\\s*·)|[$€£¥₩]|暂无评价|no reviews)/i.test(value));\n  const hoursLine = info.find(value => hours.test(value)) || '';\n  const phoneText = value => value.replace(/[\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]/g, '').replace(/[‐‑‒–]/g, '-').trim();\n  const phonePattern = /(?:^|\\s)(\\+\\d[\\d ()-]{6,}\\d)$/;\n  const phone = clean(card?.querySelector?.('[data-item-id^=\"phone:tel:\"]')?.getAttribute('data-item-id')?.slice(10)) || info.map(value => phoneText(value).match(phonePattern)?.[1]).find(Boolean) || null;\n  const openingStatus = phoneText(hoursLine).replace(phonePattern, '').replace(/\\s*·\\s*$/, '').trim() || null;\n  const fragments = (locationLine || '').split('·').map(value => clean(value.replace(/[\\ue000-\\uf8ff]/g,''))).filter(Boolean);\n  const category = fragments[0] || clean(card?.querySelector?.('button[jsaction*=\"category\"], .DkEaL')?.innerText) || null;\n  const address = (fragments.length > 1 && !/^[$€£¥₩]+$/.test(fragments.at(-1)) ? fragments.at(-1) : '') || clean(card?.querySelector?.('[data-item-id=\"address\"]')?.innerText) || null;\n  const { rating, reviewCount } = readRating(card?.querySelector?.('.F7nice, .MW4etd, .W4Efsd:has([role=\"img\"])'));\n  rawPlaces.push({\n    name,\n    category,\n    address,\n    openingStatus,\n    phone,\n    placeId,\n    cid,\n    lat: coordMatch ? Number(coordMatch[1]) : null,\n    lng: coordMatch ? Number(coordMatch[2]) : null,\n    rating,\n    reviewCount,\n    snippet: clean(cardText.replace(/[\\ue000-\\uf8ff]/g,'')).slice(0, 260),\n    url: parsedUrl.href.split('#')[0]\n  });\n  if (rawPlaces.length >= limit) break;\n}\nif (rawPlaces.length > 0) {\n  const nameCounts = Object.create(null);\n  for (const p of rawPlaces) {\n    const k = p.name.toLowerCase();\n    nameCounts[k] = (nameCounts[k] || 0) + 1;\n  }\n  const places = rawPlaces.map(p => ({\n    ...p,\n    duplicateNameCount: nameCounts[p.name.toLowerCase()] || 1\n  }));\n  const cursor = 'm:' + [...prior, ...seen].join(',');\n  const atEnd = /reached the end|没有更多|到底了/i.test(bodyText);\n  const next = (places.length === limit || (!atEnd && !!doc.querySelector?.('[role=\"feed\"]'))) && cursor.length <= 10000 && cursor;\n  return {\n    success: true,\n    status: 'ok',\n    query,\n    city: city || null,\n    ...pagination(places.length, next, atEnd ? 'end_of_results' : 'loading_stalled'),\n    places,\n    sources: { page: currentHref }\n  };\n}\nif ((input.cursor && seen.size + prior.size > 0 && /reached the end|没有更多|到底了/i.test(bodyText)) || /google maps can.?t find|no results found|找不到/i.test(bodyText)) {\n  return { success: true, status: 'empty', ...pagination(0), query, city: city || null, places: [], sources: { page: currentHref } };\n}\nif (doc.body && (!clean(doc.body.innerText || doc.body.textContent) || doc.querySelector?.('[role=\"progressbar\"], [aria-busy=\"true\"]'))) {\n  return { success: false, status: 'loading_timeout', query, source: currentHref };\n}\nreturn { success: false, status: 'schema_changed', query, city: city || null, message: 'No Google Maps place cards found in DOM.', source: currentHref };",
+        "timeoutMs": 35000,
+        "maxOutputBytes": 393216
       },
       "resultPath": "/result"
     }

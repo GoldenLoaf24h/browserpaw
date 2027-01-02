@@ -1,5 +1,6 @@
 import {
   SEARCH_CORE_MAX_QUERY_LENGTH,
+  isCustomSearchProviderId,
   type CallToolResult,
   type ParsedCommand,
 } from 'chrome-mcp-shared';
@@ -28,8 +29,11 @@ const LANG_PATTERN = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
 
 function parseProvider(value: unknown): WebsearchProviderSelection {
   if (value === undefined) return 'auto';
-  if (typeof value === 'string' && VALID_PROVIDERS.has(value.toLowerCase())) {
-    return value.toLowerCase() as WebsearchProviderSelection;
+  if (typeof value === 'string') {
+    const lowered = value.toLowerCase();
+    if (VALID_PROVIDERS.has(lowered) || isCustomSearchProviderId(lowered)) {
+      return lowered as WebsearchProviderSelection;
+    }
   }
   throw new CommandError(`--provider must be one of: auto, ${WEBSEARCH_PROVIDERS.join(', ')}.`);
 }
@@ -45,7 +49,10 @@ function parseProvidersList(value: unknown): WebsearchProviderName[] | undefined
   for (const raw of value.split(',')) {
     const name = raw.trim().toLowerCase();
     if (!name) continue;
-    if (!(WEBSEARCH_PROVIDERS as readonly string[]).includes(name)) {
+    if (
+      !(WEBSEARCH_PROVIDERS as readonly string[]).includes(name) &&
+      !isCustomSearchProviderId(name)
+    ) {
       throw new CommandError(
         `--providers entries must be drawn from: ${WEBSEARCH_PROVIDERS.join(', ')}.`,
       );
@@ -131,6 +138,10 @@ export async function dispatchWebsearch(
     command.options.limit === undefined
       ? undefined
       : integer(command.options.limit, 'Result limit', 1, WEBSEARCH_MAX_LIMIT);
+  const cursor =
+    typeof command.options.cursor === 'string' && command.options.cursor.trim()
+      ? command.options.cursor.trim()
+      : undefined;
   const provider = parseProvider(command.options.provider);
   const providers = parseProvidersList(command.options.providers);
   const sourcePolicy = parseSourcePolicy(command.options.sources);
@@ -163,6 +174,7 @@ export async function dispatchWebsearch(
     {
       query,
       limit,
+      ...(cursor ? { cursor } : {}),
       provider,
       ...(providers ? { providers } : {}),
       ...(sourcePolicy ? { sourcePolicy } : {}),

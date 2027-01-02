@@ -1013,7 +1013,7 @@ textarea {
 
 .toast-leave-to {
   opacity: 0;
-  transform: translateY(var(--distance-small));
+  transform: translateY(var(--distance-small)) scale(var(--scale-large));
 }
 
 /* ─── Skeleton ──────────────────────────────────────────────────── */

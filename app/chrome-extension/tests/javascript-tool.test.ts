@@ -5,6 +5,22 @@ import {
   wrapUserCode,
 } from '../entrypoints/background/tools/browser/javascript';
 import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { encodeEvaluationValue } from '../entrypoints/background/tools/browser/javascript-value';
+
+it('preserves nested arrays when the page overrides Array.prototype.push', () => {
+  const original = Array.prototype.push;
+  const result = { videos: [{ title: 'Example', tags: ['demo'] }] };
+  let encoded;
+  try {
+    Array.prototype.push = () => {
+      throw new Error('Page hook');
+    };
+    encoded = encodeEvaluationValue(result);
+  } finally {
+    Array.prototype.push = original;
+  }
+  expect(encoded.value).toEqual(result);
+});
 
 describe('wrapUserCode', () => {
   it('auto-returns a simple expression', () => {

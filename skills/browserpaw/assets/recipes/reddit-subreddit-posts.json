@@ -1,7 +1,7 @@
 {
   "id": "reddit-subreddit-posts",
   "name": "Reddit subreddit posts reader",
-  "description": "Read posts in a Reddit subreddit using Chrome session via same-origin JSON (with time window and after cursor pagination) and visible DOM fallback.",
+  "description": "Read paginated subreddit posts in Chrome, with sort and time window filters.",
   "source": {
     "type": "builtin",
     "urls": [
@@ -28,7 +28,7 @@
     "Reddit帖子",
     "版块热帖"
   ],
-  "startUrl": "https://www.reddit.com/r/{{subreddit}}/{{sort}}/",
+  "startUrl": "https://old.reddit.com/r/{{subreddit}}/{{sort}}/?limit=100",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -49,8 +49,8 @@
       "limit": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 20,
-        "default": 8
+        "maximum": 100,
+        "default": 30
       },
       "t": {
         "type": "string",
@@ -65,6 +65,11 @@
         "description": "Optional time window (used with sort=top or explicit listing filters)."
       },
       "after": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_]{1,32}$",
+        "description": "Optional Reddit pagination cursor (e.g. t3_abc123)."
+      },
+      "cursor": {
         "type": "string",
         "pattern": "^[A-Za-z0-9_]{1,32}$",
         "description": "Optional Reddit pagination cursor (e.g. t3_abc123)."
@@ -96,7 +101,7 @@
           "posts": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 20,
+            "maxItems": 100,
             "items": {
               "type": "object",
               "properties": {
@@ -191,6 +196,33 @@
               "string",
               "null"
             ]
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_]{1,32}$",
+            "description": "Optional Reddit pagination cursor (e.g. t3_abc123)."
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -203,7 +235,11 @@
           "sourceType",
           "timeWindow",
           "after",
-          "before"
+          "before",
+          "requestedCount",
+          "returnedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       },
@@ -276,6 +312,33 @@
               "string",
               "null"
             ]
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_]{1,32}$",
+            "description": "Optional Reddit pagination cursor (e.g. t3_abc123)."
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -288,7 +351,11 @@
           "sourceType",
           "timeWindow",
           "after",
-          "before"
+          "before",
+          "requestedCount",
+          "returnedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       }
@@ -298,8 +365,9 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const subreddit = String(input.subreddit || '').trim();\nconst rawSort = String((input && input.sort) || '').trim().toLowerCase();\nconst sort = ['hot', 'new', 'top', 'rising'].includes(rawSort) ? rawSort : 'hot';\nconst rawT = String((input && input.t) || '').trim().toLowerCase();\nconst validT = ['hour', 'day', 'week', 'month', 'year', 'all'].includes(rawT) ? rawT : '';\nconst timeWindow = validT || (sort === 'top' ? 'all' : null);\nconst afterCursor = String((input && input.after) || '').trim();\nconst validAfter = /^[A-Za-z0-9_]{1,32}$/.test(afterCursor) ? afterCursor : '';\nconst limit = Math.max(1, Math.min(Number(input.limit) || 8, 20));\nconst fallbackUrl = 'https://www.reddit.com/r/' + encodeURIComponent(subreddit) + '/' + encodeURIComponent(sort) + '/';\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/(?:(?:www|old|new|sh)\\.)?reddit\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', subreddit, sort, message: 'Reddit page origin is not ready', source: fallbackUrl };\n}\nconst pageUrlObj = new URL('/r/' + encodeURIComponent(subreddit) + '/' + encodeURIComponent(sort) + '/', origin);\nif (validT) pageUrlObj.searchParams.set('t', validT);\nif (validAfter) pageUrlObj.searchParams.set('after', validAfter);\nconst pageUrl = pageUrlObj.href;\nconst fetchLimit = Math.min(100, Math.max(limit * 2, 25));\nconst jsonUrlObj = new URL('/r/' + encodeURIComponent(subreddit) + '/' + encodeURIComponent(sort) + '.json', origin);\njsonUrlObj.searchParams.set('limit', String(fetchLimit));\njsonUrlObj.searchParams.set('raw_json', '1');\nif (validT) jsonUrlObj.searchParams.set('t', validT);\nif (validAfter) jsonUrlObj.searchParams.set('after', validAfter);\nconst jsonUrl = jsonUrlObj.href;\nconst redditPostUrlRe = /^https:\\/\\/(?:(?:www|old|sh|new)\\.)?reddit\\.com\\/r\\//i;\nlet blockedStatus = null;\ntry {\n  const response = await fetch(jsonUrl, { credentials: 'include', headers: { Accept: 'application/json' } });\n  if (response.status === 429) {\n    blockedStatus = { success: false, status: 'rate_limited', subreddit, sort, httpStatus: 429, source: response.url || jsonUrl };\n  } else if (response.status === 404) {\n    return { success: false, status: 'not_found', subreddit, sort, httpStatus: 404, source: response.url || jsonUrl };\n  } else if (response.status === 401) {\n    blockedStatus = { success: false, status: 'requires_auth', subreddit, sort, requiresLogin: true, httpStatus: 401, source: response.url || jsonUrl };\n  } else if (response.status === 403) {\n    let reason = '';\n    try {\n      const errBody = await response.json();\n      reason = String((errBody && (errBody.reason || errBody.message)) || '').toLowerCase();\n    } catch {}\n    if (reason.includes('quarantin') || reason.includes('over18')) {\n      blockedStatus = { success: false, status: 'over18_or_quarantined', subreddit, sort, httpStatus: 403, message: 'Reddit subreddit is quarantined or requires 18+ confirmation', source: response.url || jsonUrl };\n    } else if (reason.includes('private')) {\n      blockedStatus = { success: false, status: 'requires_auth', subreddit, sort, requiresLogin: true, httpStatus: 403, message: 'Reddit subreddit is private or requires authentication', source: response.url || jsonUrl };\n    } else {\n      blockedStatus = { success: false, status: 'blocked', subreddit, sort, httpStatus: 403, message: 'Reddit returned HTTP 403 for this subreddit', source: response.url || jsonUrl };\n    }\n  } else if (response.ok) {\n    const data = await response.json();\n    const reason = String((data && data.reason) || '').toLowerCase();\n    if (reason.includes('quarantin') || reason.includes('over18')) {\n      blockedStatus = { success: false, status: 'over18_or_quarantined', subreddit, sort, message: 'Reddit subreddit is quarantined or requires 18+ confirmation', source: response.url || jsonUrl };\n    }\n    const children = data && data.data && Array.isArray(data.data.children) ? data.data.children : null;\n    if (children) {\n      const nextAfter = data.data && typeof data.data.after === 'string' && data.data.after ? data.data.after : null;\n      const prevBefore = data.data && typeof data.data.before === 'string' && data.data.before ? data.data.before : null;\n      if (children.length === 0) {\n        return { success: true, status: 'empty', sourceType: 'api', subreddit, sort, timeWindow, after: nextAfter, before: prevBefore, posts: [], sources: { api: response.url || jsonUrl, page: pageUrl } };\n      }\n      const posts = children.map(entry => {\n        const d = (entry && entry.data) || {};\n        if (d.promoted) return null;\n        const permalink = String(d.permalink || '').trim();\n        return {\n          id: String(d.id || '').trim(),\n          title: String(d.title || '').trim(),\n          author: String(d.author || '').trim(),\n          score: Math.floor(Number(d.score) || 0),\n          commentsCount: Math.max(0, Math.floor(Number(d.num_comments) || 0)),\n          url: permalink ? new URL(permalink, 'https://www.reddit.com').href : '',\n          externalUrl: String(d.url || '').trim(),\n          createdUtc: Math.max(0, Math.floor(Number(d.created_utc) || 0))\n        };\n      }).filter(post => post && post.id && post.title && redditPostUrlRe.test(post.url)).slice(0, limit);\n      if (posts.length > 0) {\n        return { success: true, status: 'ok', sourceType: 'api', subreddit, sort, timeWindow, after: nextAfter, before: prevBefore, posts, sources: { api: response.url || jsonUrl, page: pageUrl } };\n      }\n    }\n  }\n} catch {\n  // Fall back to visible DOM below.\n}\nif (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {\n  const shredditPosts = Array.from(document.querySelectorAll('shreddit-post')).map(el => {\n    const hasPromoted = (typeof el.hasAttribute === 'function' && el.hasAttribute('promoted')) || (typeof el.getAttribute === 'function' && el.getAttribute('promoted') !== null);\n    if (hasPromoted) return null;\n    const permalink = String(el.getAttribute('permalink') || '').trim();\n    const title = String(el.getAttribute('post-title') || '').trim();\n    const id = String(el.getAttribute('id') || '').replace(/^t3_/, '').trim();\n    const url = permalink ? new URL(permalink, 'https://www.reddit.com').href : '';\n    const createdStr = String(el.getAttribute('created-timestamp') || '').trim();\n    const createdMs = createdStr ? Date.parse(createdStr) : NaN;\n    return {\n      id,\n      title,\n      author: String(el.getAttribute('author') || '').trim(),\n      score: Math.floor(Number(el.getAttribute('score')) || 0),\n      commentsCount: Math.max(0, Math.floor(Number(el.getAttribute('comment-count')) || 0)),\n      url,\n      externalUrl: String(el.getAttribute('content-href') || url).trim(),\n      createdUtc: Number.isFinite(createdMs) && createdMs > 0 ? Math.floor(createdMs / 1000) : 0\n    };\n  }).filter(post => post && post.id && post.title && redditPostUrlRe.test(post.url)).slice(0, limit);\n  if (shredditPosts.length > 0) {\n    return { success: true, status: 'ok', sourceType: 'dom', subreddit, sort, timeWindow, after: null, before: null, posts: shredditPosts, sources: { api: null, page: location.href || pageUrl } };\n  }\n  const oldPosts = Array.from(document.querySelectorAll('#siteTable .thing.link, .thing.link')).map(el => {\n    const classes = String((el.getAttribute && el.getAttribute('class')) || '');\n    if (/\\bpromoted\\b/i.test(classes)) return null;\n    const titleEl = el.querySelector('a.title');\n    const title = String((titleEl && (titleEl.innerText || titleEl.textContent)) || '').trim();\n    const permalink = String(el.getAttribute('data-permalink') || '').trim();\n    const id = String(el.getAttribute('data-fullname') || '').replace(/^t3_/, '').trim();\n    const url = permalink ? new URL(permalink, origin).href : '';\n    const tsMs = Number(el.getAttribute('data-timestamp'));\n    return {\n      id,\n      title,\n      author: String(el.getAttribute('data-author') || '').trim(),\n      score: Math.floor(Number(el.getAttribute('data-score')) || 0),\n      commentsCount: Math.max(0, Math.floor(Number(el.getAttribute('data-comments-count')) || 0)),\n      url,\n      externalUrl: String(el.getAttribute('data-url') || url).trim(),\n      createdUtc: Number.isFinite(tsMs) && tsMs > 0 ? Math.floor(tsMs / 1000) : 0\n    };\n  }).filter(post => post && post.id && post.title && redditPostUrlRe.test(post.url)).slice(0, limit);\n  if (oldPosts.length > 0) {\n    return { success: true, status: 'ok', sourceType: 'dom', subreddit, sort, timeWindow, after: null, before: null, posts: oldPosts, sources: { api: null, page: location.href || pageUrl } };\n  }\n}\nconst pathname = String(location.pathname || '');\nif (typeof document !== 'undefined' && document && typeof document.querySelector === 'function') {\n  if (/^\\/over18(?:\\/|$)/i.test(pathname) || document.querySelector('form[action*=\"/over18\"], shreddit-over18-interstitial, [data-testid=\"nsfw-interstitial\"], button[name=\"over18\"]')) {\n    return { success: false, status: 'over18_or_quarantined', subreddit, sort, message: 'Reddit requires NSFW (18+) confirmation for this subreddit', source: location.href || pageUrl };\n  }\n  if (document.querySelector('.quarantine-notice, form[action*=\"/quarantine\"], [data-testid=\"quarantine-interstitial\"]')) {\n    return { success: false, status: 'over18_or_quarantined', subreddit, sort, message: 'This Reddit community is quarantined', source: location.href || pageUrl };\n  }\n}\nif (blockedStatus) return blockedStatus;\nif (/^\\/login(?:\\/|$)/i.test(pathname) || (typeof document !== 'undefined' && document && typeof document.querySelector === 'function' && document.querySelector('form[action*=\"/login\"], input[name=\"username\"]'))) {\n  return { success: false, status: 'requires_auth', subreddit, sort, requiresLogin: true, message: 'Reddit requires authentication for this subreddit', source: location.href || pageUrl };\n}\nreturn { success: false, status: 'blocked', subreddit, sort, message: 'Reddit subreddit was not readable via JSON API or visible DOM', source: location.href || pageUrl };",
-        "timeoutMs": 25000
+        "code": "const pagination = (returnedCount, next, reason = 'end_of_results') => ({\n  requestedCount: limit,\n  returnedCount,\n  hasMore: Boolean(next),\n  ...(next ? { nextCursor: String(next) } : {}),\n  stopReason: next && returnedCount === limit ? 'limit' : reason\n});\nconst subreddit = String(input.subreddit || '').trim();\nconst rawSort = String((input && input.sort) || '').trim().toLowerCase();\nconst sort = ['hot', 'new', 'top', 'rising'].includes(rawSort) ? rawSort : 'hot';\nconst rawT = String((input && input.t) || '').trim().toLowerCase();\nconst validT = ['hour', 'day', 'week', 'month', 'year', 'all'].includes(rawT) ? rawT : '';\nconst timeWindow = validT || (sort === 'top' ? 'all' : null);\nconst afterCursor = String((input && (input.cursor || input.after)) || '').trim();\nconst domCursor = afterCursor.match(/^dom_(\\d+)$/);\nconst offset = Number(domCursor?.[1] || 0);\nconst validAfter = !domCursor && /^[A-Za-z0-9_]{1,32}$/.test(afterCursor) ? afterCursor : '';\nconst limit = Math.max(1, Math.min(Math.floor(Number(input.limit) || 30), 100));\nconst fallbackUrl = 'https://www.reddit.com/r/' + encodeURIComponent(subreddit) + '/' + encodeURIComponent(sort) + '/';\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/(?:(?:www|old|new|sh)\\.)?reddit\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', subreddit, sort, message: 'Reddit page origin is not ready', source: fallbackUrl };\n}\nconst pageUrlObj = new URL('/r/' + encodeURIComponent(subreddit) + '/' + encodeURIComponent(sort) + '/', origin);\nif (validT) pageUrlObj.searchParams.set('t', validT);\nif (validAfter) pageUrlObj.searchParams.set('after', validAfter);\nconst pageUrl = pageUrlObj.href;\nconst redditPostUrlRe = /^https:\\/\\/(?:(?:www|old|sh|new)\\.)?reddit\\.com\\/r\\//i;\nconst live = typeof document !== 'undefined' && document?.defaultView;\nif (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {\n  const readCards = () => Array.from(document.querySelectorAll('shreddit-post')).filter(card => !card.hasAttribute?.('promoted'));\n  let cards = readCards();\n  for (let attempt = 0; live && !document.querySelector('#siteTable') && attempt < 38 && cards.length < offset + limit + 1; attempt++) {\n    live.scrollTo(0, document.documentElement.scrollHeight);\n    await new Promise(resolve => setTimeout(resolve, 350));\n    cards = readCards();\n  }\n  const ids = new Set();\n  const shredditPosts = cards.map(el => {\n    const hasPromoted = (typeof el.hasAttribute === 'function' && el.hasAttribute('promoted')) || (typeof el.getAttribute === 'function' && el.getAttribute('promoted') !== null);\n    if (hasPromoted) return null;\n    const permalink = String(el.getAttribute('permalink') || '').trim();\n    const title = String(el.getAttribute('post-title') || '').trim();\n    const id = String(el.getAttribute('id') || '').replace(/^t3_/, '').trim();\n    const url = permalink ? new URL(permalink, 'https://www.reddit.com').href : '';\n    const createdStr = String(el.getAttribute('created-timestamp') || '').trim();\n    const createdMs = createdStr ? Date.parse(createdStr) : NaN;\n    return {\n      id,\n      title,\n      author: String(el.getAttribute('author') || '').trim(),\n      score: Math.floor(Number(el.getAttribute('score')) || 0),\n      commentsCount: Math.max(0, Math.floor(Number(el.getAttribute('comment-count')) || 0)),\n      url,\n      externalUrl: String(el.getAttribute('content-href') || url).trim(),\n      createdUtc: Number.isFinite(createdMs) && createdMs > 0 ? Math.floor(createdMs / 1000) : 0\n    };\n  }).filter(post => post && post.id && post.title && redditPostUrlRe.test(post.url) && !ids.has(post.id) && ids.add(post.id)).slice(offset, offset + limit);\n  if (shredditPosts.length > 0) {\n    return { success: true, status: 'ok', sourceType: 'dom', subreddit, sort, timeWindow, ...pagination(shredditPosts.length, shredditPosts.length === limit && 'dom_' + (offset + shredditPosts.length), 'loading_stalled'), after: shredditPosts.length === limit ? 't3_' + shredditPosts.at(-1).id : null, before: null, posts: shredditPosts, sources: { api: null, page: location.href || pageUrl } };\n  }\n  const oldPosts = Array.from(document.querySelectorAll('#siteTable .thing.link, .thing.link')).map(el => {\n    const classes = String((el.getAttribute && el.getAttribute('class')) || '');\n    if (/\\bpromoted\\b/i.test(classes)) return null;\n    const titleEl = el.querySelector('a.title');\n    const title = String((titleEl && (titleEl.innerText || titleEl.textContent)) || '').trim();\n    const permalink = String(el.getAttribute('data-permalink') || '').trim();\n    const id = String(el.getAttribute('data-fullname') || '').replace(/^t3_/, '').trim();\n    const url = permalink ? new URL(permalink, origin).href : '';\n    const tsMs = Number(el.getAttribute('data-timestamp'));\n    return {\n      id,\n      title,\n      author: String(el.getAttribute('data-author') || '').trim(),\n      score: Math.floor(Number(el.getAttribute('data-score')) || 0),\n      commentsCount: Math.max(0, Math.floor(Number(el.getAttribute('data-comments-count')) || 0)),\n      url,\n      externalUrl: String(el.getAttribute('data-url') || url).trim(),\n      createdUtc: Number.isFinite(tsMs) && tsMs > 0 ? Math.floor(tsMs / 1000) : 0\n    };\n  }).filter(post => post && post.id && post.title && redditPostUrlRe.test(post.url) && !ids.has(post.id) && ids.add(post.id));\n  if (oldPosts.length || document.querySelector?.('#siteTable .noresults')) {\n    const posts = oldPosts.slice(offset, offset + limit);\n    const more = posts.length && (offset + posts.length < oldPosts.length || document.querySelector?.('.next-button a'));\n    const after = more ? 't3_' + posts.at(-1).id : null;\n    return {\n      success: true, status: posts.length ? 'ok' : 'empty', sourceType: 'dom', subreddit, sort, timeWindow,\n      ...pagination(posts.length, after, after ? 'filtered' : 'end_of_results'),\n      after, before: null, posts, sources: { api: null, page: location.href || pageUrl }\n    };\n  }\n}\nconst pathname = String(location.pathname || '');\nif (typeof document !== 'undefined' && document && typeof document.querySelector === 'function') {\n  if (/^\\/over18(?:\\/|$)/i.test(pathname) || document.querySelector('form[action*=\"/over18\"], shreddit-over18-interstitial, [data-testid=\"nsfw-interstitial\"], button[name=\"over18\"]')) {\n    return { success: false, status: 'over18_or_quarantined', subreddit, sort, message: 'Reddit requires NSFW (18+) confirmation for this subreddit', source: location.href || pageUrl };\n  }\n  if (document.querySelector('.quarantine-notice, form[action*=\"/quarantine\"], [data-testid=\"quarantine-interstitial\"]')) {\n    return { success: false, status: 'over18_or_quarantined', subreddit, sort, message: 'This Reddit community is quarantined', source: location.href || pageUrl };\n  }\n}\nconst notice = String(typeof document !== 'undefined' && document?.querySelector?.('.errorpage-message, .content > .infobar, .content > .error')?.textContent || '');\nif (/too many requests|rate limit/i.test(notice)) return { success: false, status: 'rate_limited', subreddit, sort, source: pageUrl };\nif (/does not exist|not found/i.test(notice)) return { success: false, status: 'not_found', subreddit, sort, source: pageUrl };\nif (/private community/i.test(notice) || /^\\/login(?:\\/|$)/i.test(pathname) || (typeof document !== 'undefined' && document && typeof document.querySelector === 'function' && document.querySelector('form[action*=\"/login\"], input[name=\"username\"]'))) {\n  return { success: false, status: 'requires_auth', subreddit, sort, requiresLogin: true, message: 'Reddit requires authentication for this subreddit', source: location.href || pageUrl };\n}\nreturn { success: false, status: 'blocked', subreddit, sort, message: 'Reddit subreddit was not readable on the webpage', source: location.href || pageUrl };",
+        "timeoutMs": 35000,
+        "maxOutputBytes": 393216
       },
       "resultPath": "/result"
     }

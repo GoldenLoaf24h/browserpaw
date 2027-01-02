@@ -13,7 +13,7 @@ const douban = [
   'book.douban.com',
 ];
 const github = ['github.com'];
-const hackerNews = ['news.ycombinator.com', 'hacker-news.firebaseio.com'];
+const hackerNews = ['news.ycombinator.com'];
 const googleMaps = ['maps.google.com', 'www.google.com', 'google.com'];
 const linkedin = ['linkedin.com', 'www.linkedin.com'];
 const reddit = ['reddit.com', 'www.reddit.com', 'old.reddit.com'];
@@ -101,12 +101,7 @@ export const BUNDLED_RECIPE_ROUTES: Readonly<
   'hackernews-top-stories': [
     {
       hosts: hackerNews,
-      paths: [
-        '/news',
-        '/item?id={{storyId}}',
-        '/v0/{{feed}}stories.json',
-        '/v0/item/{{storyId}}.json',
-      ],
+      paths: ['/news', '/newest', '/best', '/item?id={{storyId}}'],
     },
   ],
   'mdn-search': [

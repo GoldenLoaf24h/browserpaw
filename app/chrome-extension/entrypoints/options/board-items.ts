@@ -131,10 +131,12 @@ export function rotateBoardSlots(
   {
     mode,
     pinnedWorkflowId,
+    lastSlotIndex,
     random = Math.random,
   }: {
     mode: 'auto' | 'manual';
     pinnedWorkflowId?: string | null;
+    lastSlotIndex?: number;
     random?: () => number;
   },
 ): BoardCard[] {
@@ -142,9 +144,24 @@ export function rotateBoardSlots(
   const free = cards.filter((card) => !isProtectedBoardCard(card, pinnedWorkflowId));
   const unseen = new Map(pool.map((card) => [cardGroupKey(card), card]));
   for (const card of cards) unseen.delete(cardGroupKey(card));
-  if (!free.length || !unseen.size) return next;
+  if (!free.length) return next;
+  if (!unseen.size) {
+    if (free.length < 2) return next;
+    // Cycle eligible cards across their slots so rotation still advances when every pool card is visible.
+    for (let index = 0; index < free.length; index++) {
+      const target = free[index];
+      const source = free[(index + 1) % free.length];
+      next[target.slotIndex] = { ...source, slotIndex: target.slotIndex };
+    }
+    return next;
+  }
   const choices = [...unseen.values()];
-  const targets = mode === 'auto' ? [free[Math.floor(random() * free.length)]] : free;
+  const autoCandidates =
+    mode === 'auto' && lastSlotIndex !== undefined && free.length > 1
+      ? free.filter((card) => card.slotIndex !== lastSlotIndex)
+      : free;
+  const targets =
+    mode === 'auto' ? [autoCandidates[Math.floor(random() * autoCandidates.length)]] : free;
   targets.forEach(({ slotIndex }, index) => {
     // Five guides occupy three slots; reuse a displaced card only in a different slot.
     const replacement = choices.length

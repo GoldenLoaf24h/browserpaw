@@ -18,6 +18,7 @@ import { DEFAULT_LOCAL_ONLY_TRANSPORT, Server, getBridgeToken } from './index';
 import { TOKEN_DIR } from './token';
 import {
   createGatewayClientRecord,
+  configureGatewayTailscale,
   configureGatewayAccess,
   revokeGatewayClientRecord,
   updateGatewayClientRecord,
@@ -2277,5 +2278,138 @@ describe('CLI host transport', () => {
 
     // Revoking a client cancels its in-flight requests cleanly via abortGatewayClientRequests.
     expect(server.abortGatewayClientRequests('nonexistent-client')).toBe(0);
+  }, 30_000);
+
+  it('enforces Tailscale remote boundaries and exposes browserpaw_command over MCP', async () => {
+    const homeDir = browserPawHome();
+    const internalToken = await getBridgeToken();
+    const port = server.port!;
+    const rawRequest = (
+      path: string,
+      method: string,
+      headers: Record<string, string>,
+      body?: string,
+    ) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, path, method, headers }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk) =>
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
+          );
+          res.on('end', () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+          );
+        });
+        req.on('error', reject);
+        if (body) req.write(body);
+        req.end();
+      });
+
+    configureGatewayAccess(homeDir, true);
+    configureGatewayTailscale(homeDir, { mode: 'serve', servePort: 8443 });
+    server.setTailscaleProbeForTests((activePort) => ({
+      cliAvailable: true,
+      connected: true,
+      backendState: 'Running',
+      tailscaleIp: '100.64.0.10',
+      dnsName: 'desktop.example.ts.net',
+      serveHttpsUrl: activePort > 0 ? 'https://desktop.example.ts.net:8443' : undefined,
+      servePort: 8443,
+    }));
+    const remoteClient = createGatewayClientRecord(
+      homeDir,
+      { name: 'Remote Tailscale Agent', scopes: ['observe', 'mcp'], mcpEnabled: true },
+      port,
+      true,
+    );
+    try {
+      const noBearer = await rawRequest('/v1/status', 'GET', {
+        host: 'desktop.example.ts.net:8443',
+        'tailscale-user-login': 'agent@example.com',
+        'x-browserpaw-token': internalToken,
+      });
+      expect(noBearer.status).toBe(401);
+
+      const remoteManage = await rawRequest('/manage', 'GET', {
+        host: 'desktop.example.ts.net:8443',
+        'tailscale-user-login': 'agent@example.com',
+        authorization: `Bearer ${remoteClient.token}`,
+      });
+      expect(remoteManage.status).toBe(403);
+
+      const remotePing = await rawRequest('/ping', 'GET', {
+        host: 'desktop.example.ts.net:8443',
+        'tailscale-user-login': 'agent@example.com',
+        authorization: `Bearer ${remoteClient.token}`,
+      });
+      expect(remotePing.status).toBe(403);
+
+      const remoteOrigin = await rawRequest('/v1/status', 'GET', {
+        host: 'desktop.example.ts.net:8443',
+        origin: 'https://evil.example',
+        authorization: `Bearer ${remoteClient.token}`,
+      });
+      expect(remoteOrigin.status).toBe(403);
+
+      const remoteStatus = await rawRequest('/v1/status', 'GET', {
+        host: 'desktop.example.ts.net:8443',
+        'tailscale-user-login': 'agent@example.com',
+        authorization: `Bearer ${remoteClient.token}`,
+      });
+      expect(remoteStatus.status).toBe(200);
+
+      dispatch.mockResolvedValueOnce({
+        content: [{ type: 'text', text: '{"tabs":[{"tabId":9,"title":"Docs"}]}' }],
+        structuredContent: { tabs: [{ tabId: 9, title: 'Docs' }] },
+      });
+      const mcpRun = await rawRequest(
+        '/mcp',
+        'POST',
+        {
+          host: 'desktop.example.ts.net:8443',
+          'tailscale-user-login': 'agent@example.com',
+          authorization: `Bearer ${remoteClient.token}`,
+          'content-type': 'application/json',
+        },
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 91,
+          method: 'tools/call',
+          params: { name: 'browserpaw_command', arguments: { argv: ['tabs'] } },
+        }),
+      );
+      expect(mcpRun.status).toBe(200);
+      const mcpRunJson = JSON.parse(mcpRun.body) as {
+        jsonrpc: string;
+        id: number;
+        result?: { content?: Array<{ type: string; text: string }> };
+      };
+      expect(mcpRunJson).toMatchObject({ jsonrpc: '2.0', id: 91 });
+      expect(JSON.parse(mcpRunJson.result?.content?.[0]?.text ?? '{}')).toMatchObject({
+        structuredContent: { tabs: [{ tabId: 9, title: 'Docs' }] },
+      });
+
+      const mcpDenied = await rawRequest(
+        '/mcp',
+        'POST',
+        {
+          host: 'desktop.example.ts.net:8443',
+          'tailscale-user-login': 'agent@example.com',
+          authorization: `Bearer ${remoteClient.token}`,
+          'content-type': 'application/json',
+        },
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 92,
+          method: 'tools/call',
+          params: { name: 'browserpaw_command', arguments: { argv: ['click', '@e1'] } },
+        }),
+      );
+      expect(mcpDenied.status).toBe(403);
+    } finally {
+      revokeGatewayClientRecord(homeDir, remoteClient.client.id, port, true);
+      configureGatewayTailscale(homeDir, { mode: 'disabled' });
+      server.setTailscaleProbeForTests(undefined);
+    }
   }, 30_000);
 });

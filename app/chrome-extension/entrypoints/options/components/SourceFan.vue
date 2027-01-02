@@ -8,10 +8,15 @@ import SiteIcon from './SiteIcon.vue';
 const props = defineProps<{ providers: SearchProviderConfigView[]; sites: PluginSite[] }>();
 const marks = computed(() =>
   props.providers.length
-    ? props.providers
+    ? props.providers.slice(0, 3).map((item) => ({
+        key: `provider:${item.provider}`,
+        provider: item.provider,
+        icon: item.customApi?.icon,
+        site: null,
+      }))
+    : props.sites
         .slice(0, 3)
-        .map((item) => ({ key: item.provider, provider: item.provider, site: null }))
-    : props.sites.slice(0, 3).map((site) => ({ key: site.key, provider: null, site })),
+        .map((site) => ({ key: `site:${site.key}`, provider: null, icon: undefined, site })),
 );
 
 function pileStyle(index: number, total: number) {
@@ -43,7 +48,12 @@ function pileStyle(index: number, total: number) {
         class="bp-brand-token"
         :style="pileStyle(idx, marks.length)"
       >
-        <ProviderBrandIcon v-if="item.provider" :provider="item.provider" compact />
+        <ProviderBrandIcon
+          v-if="item.provider"
+          :provider="item.provider"
+          :icon="item.icon"
+          compact
+        />
         <SiteIcon v-else-if="item.site" :site="item.site" />
       </span>
     </TransitionGroup>
@@ -121,17 +131,29 @@ function pileStyle(index: number, total: number) {
   transition-delay: var(--lag);
 }
 .bp-none-icon {
+  position: absolute;
   color: var(--ink-tertiary);
   width: 32px;
   height: 32px;
 }
 .fan-enter-from,
 .fan-leave-to {
-  scale: 0.78;
+  scale: 0.72;
   opacity: 0;
+  translate: 0 8px;
+}
+.fan-enter-active,
+.fan-leave-active {
+  transition:
+    transform 460ms cubic-bezier(0.18, 1.21, 0.29, 1),
+    scale 320ms var(--ease-out),
+    translate 320ms var(--ease-out),
+    opacity 220ms var(--ease-out);
 }
 @media (prefers-reduced-motion: reduce) {
-  .bp-brand-token {
+  .bp-brand-token,
+  .fan-enter-active,
+  .fan-leave-active {
     transition: none;
   }
 }

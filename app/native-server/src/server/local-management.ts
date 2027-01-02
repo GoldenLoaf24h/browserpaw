@@ -538,9 +538,14 @@ export function renderLocalManagementPage(
 
           const details = el('details', { className: 'panel' });
           const summary = el('summary');
-          const title = el('span', null, provider.provider.toUpperCase() + ' API Provider');
+          const title = el('span', null, (provider.displayName || provider.provider.toUpperCase()) + ' API Provider');
           const meta = el('span', { className: 'badges' });
           meta.appendChild(el('span', { className: 'badge ' + (provider.enabled ? 'ok' : '') }, provider.enabled ? 'Enabled' : 'Disabled'));
+          if (provider.verificationStatus === 'verified') {
+            meta.appendChild(el('span', { className: 'badge ok' }, 'Verified'));
+          } else if (provider.verificationStatus === 'failed') {
+            meta.appendChild(el('span', { className: 'badge err' }, 'Verify failed'));
+          }
           meta.appendChild(el('span', { className: 'badge' }, provider.keys.length + ' key(s)'));
           if (provider.hasEnvFallback && provider.envVar) {
             meta.appendChild(el('span', { className: 'badge accent' }, 'Env: ' + provider.envVar));
@@ -549,8 +554,13 @@ export function renderLocalManagementPage(
           summary.appendChild(meta);
           details.appendChild(summary);
 
+          const providerMsg = el('div', { className: 'status hidden' });
           const controls = el('div', { className: 'row' });
           const toggleBtn = el('button', { type: 'button', className: 'small' }, provider.enabled ? 'Disable provider' : 'Enable provider');
+          if (!provider.enabled && provider.canEnable === false) {
+            toggleBtn.disabled = true;
+            toggleBtn.title = 'Verify connection with a real search result before enabling.';
+          }
           toggleBtn.addEventListener('click', async () => {
             try {
               currentConfig = await manage('search_provider_set', {
@@ -559,10 +569,29 @@ export function renderLocalManagementPage(
               });
               renderSources();
             } catch (err) {
-              showStatus(searchStatus, err.message, 'error');
+              showStatus(providerMsg, err.message, 'error');
             }
           });
           controls.appendChild(toggleBtn);
+
+          const verifyBtn = el('button', { type: 'button', className: 'small' }, 'Verify connection');
+          verifyBtn.addEventListener('click', async () => {
+            verifyBtn.disabled = true;
+            try {
+              const res = await manage('search_provider_verify', { provider: provider.provider });
+              currentConfig = res.config;
+              if (res.verified) {
+                renderSources();
+              } else {
+                showStatus(providerMsg, res.error || 'Verification failed', 'error');
+              }
+            } catch (err) {
+              showStatus(providerMsg, err.message, 'error');
+            } finally {
+              verifyBtn.disabled = false;
+            }
+          });
+          controls.appendChild(verifyBtn);
 
           if (provider.keys.some((k) => k.storage === 'os_credential_store')) {
             const resetBtn = el('button', { type: 'button', className: 'small danger' }, 'Reset stored keys');
@@ -586,6 +615,7 @@ export function renderLocalManagementPage(
             controls.appendChild(resetBtn);
           }
           details.appendChild(controls);
+          details.appendChild(providerMsg);
 
           const keysWrap = el('div', { className: 'result-list mt-10' });
           for (const key of provider.keys) {

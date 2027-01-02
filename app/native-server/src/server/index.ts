@@ -23,6 +23,7 @@ import {
   type ParsedCommand,
   type GatewayClientView,
   type GatewayPermissionScope,
+  type GatewayTailscaleStatus,
   type ManagementRequestPayload,
   type SearchCoreRequest,
 } from 'chrome-mcp-shared';
@@ -39,10 +40,19 @@ import { listLearningSuggestions, summarizeLearningSuggestion } from '../activit
 import {
   authenticateGatewayClient,
   authorizeGatewayClientById,
+  getGatewayTailscaleConfig,
   isGatewayDomainAllowed,
+  isGatewayExternalEnabled,
   sameGatewayGrant,
   isGatewayWorkflowAllowed,
 } from '../gateway-clients';
+import {
+  allowedTailscaleHostsForStatus,
+  buildGatewayTailscaleStatus,
+  isTailscaleIpv4,
+  probeTailscaleRuntime,
+  type TailscaleProbeFn,
+} from '../gateway-tailscale';
 import { visibleWorkflowState, workflowExecutionContext } from '../workflow-store';
 import { continueWorkflow, dispatchWorkflow } from '../commands-workflow';
 import {
@@ -164,6 +174,7 @@ function parseSearchRequestBody(body: Record<string, unknown>): SearchCoreReques
     request.time = body.time;
   } else if (body.time !== undefined) throw new CommandError('Unsupported search time range.');
   if (typeof body.limit === 'number' && Number.isFinite(body.limit)) request.limit = body.limit;
+  if (typeof body.cursor === 'string' && body.cursor.trim()) request.cursor = body.cursor.trim();
   if (typeof body.fetchCount === 'number' && Number.isFinite(body.fetchCount)) {
     request.fetchCount = body.fetchCount;
   }
@@ -386,6 +397,11 @@ export class Server {
   private buildFingerprint?: string;
   private extensionStatus?: ExtensionStatusProbe;
   private readonly remoteTransport: RemoteAccessTransportHook = DEFAULT_LOCAL_ONLY_TRANSPORT;
+  private tailscaleServer?: ReturnType<typeof createServer>;
+  private tailscaleListenHost?: string;
+  private tailscaleBindError?: string;
+  private tailscaleProbeImpl: TailscaleProbeFn = probeTailscaleRuntime;
+  private tailscaleStatusCache?: { homeDir: string; at: number; status: GatewayTailscaleStatus };
   private readonly requests = new Map<string, RequestState>();
   private readonly context = new Set<string>();
   private readonly discoveryPath = join(TOKEN_DIR, 'host.json');
@@ -1083,6 +1099,25 @@ export class Server {
                 .map((item) => summarizeLearningSuggestion(item));
               return { ok: true, status: 200, payload: { suggestions }, requiredScopes };
             }
+            if (toolName === 'browserpaw_command') {
+              if (
+                !Array.isArray(args.argv) ||
+                args.argv.length < 1 ||
+                args.argv.length > 64 ||
+                !args.argv.every((item) => typeof item === 'string' && item.trim().length > 0)
+              ) {
+                return {
+                  ok: false,
+                  status: 400,
+                  rpcErrorCode: -32602,
+                  payload: {
+                    code: 'invalid_params',
+                    message: 'argv must be a non-empty array of 1 to 64 strings.',
+                  },
+                  requiredScopes: [],
+                };
+              }
+            }
             const cliArgv: string[] =
               toolName === 'browserpaw_tabs'
                 ? ['tabs']
@@ -1092,7 +1127,9 @@ export class Server {
                     ? ['open', String(args.url ?? '')]
                     : toolName === 'browserpaw_click'
                       ? ['click', String(args.target ?? ''), '--tab', String(args.tabId ?? '')]
-                      : [];
+                      : toolName === 'browserpaw_command'
+                        ? (args.argv as string[])
+                        : [];
             if (!cliArgv.length) {
               return {
                 ok: false,
@@ -1101,11 +1138,29 @@ export class Server {
                 requiredScopes: [],
               };
             }
-            const parsedCmd = parseCommand(cliArgv);
+            let parsedCmd: ParsedCommand;
             let policy;
             try {
+              parsedCmd = parseCommand(cliArgv);
               policy = await this.verifyGatewayCommands(liveClient, [parsedCmd], signal);
             } catch (error) {
+              if (error instanceof CommandError) {
+                return {
+                  ok: false,
+                  status: 400,
+                  rpcErrorCode: -32602,
+                  payload: { code: error.code, message: error.message },
+                  requiredScopes: [],
+                };
+              }
+              if (error instanceof GatewayDenied) {
+                return {
+                  ok: false,
+                  status: 403,
+                  payload: { code: error.code, message: error.message },
+                  requiredScopes: [],
+                };
+              }
               if (error instanceof CommandLockError) {
                 return {
                   ok: false,
@@ -1306,6 +1361,7 @@ export class Server {
       } finally {
         await rm(temporary, { force: true });
       }
+      await this.syncTailscaleListener().catch(() => undefined);
     } catch (error) {
       await this.closeServerConnections();
       throw error;
@@ -1343,6 +1399,7 @@ export class Server {
 
   private async closeServerConnections(): Promise<void> {
     this.requestedPortValue = undefined;
+    await this.closeTailscaleServer();
     if (!this.server.listening) return;
     await new Promise<void>((resolve, reject) => {
       this.server.close((error) => (error ? reject(error) : resolve()));
@@ -1620,8 +1677,13 @@ export class Server {
     }
   }
 
-  private async dispatch(request: IncomingMessage, reply: ServerResponse) {
+  private async dispatch(
+    request: IncomingMessage,
+    reply: ServerResponse,
+    transportSource: 'loopback' | 'tailscale_ip' = 'loopback',
+  ) {
     const host = request.headers.host;
+    const normalizedHost = typeof host === 'string' ? host.trim().toLowerCase() : '';
     const port = this.port ?? 0;
     const pathname = (() => {
       try {
@@ -1632,10 +1694,46 @@ export class Server {
     })();
     const allowedHosts =
       port === 80 ? ['127.0.0.1', '127.0.0.1:80'] : port > 0 ? [`127.0.0.1:${port}`] : [];
-    if (!host || !allowedHosts.includes(host))
-      return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
+    const remoteAddress = request.socket?.remoteAddress;
+    const isLoopbackPeer =
+      transportSource === 'loopback' &&
+      (!remoteAddress ||
+        remoteAddress === '127.0.0.1' ||
+        remoteAddress === '::1' ||
+        remoteAddress === '::ffff:127.0.0.1');
+    const hasTailscaleProxyHeaders =
+      request.headers['tailscale-user-login'] !== undefined ||
+      request.headers['x-forwarded-for'] !== undefined;
+    const isLocalHostMatch = Boolean(normalizedHost && allowedHosts.includes(normalizedHost));
+    let isRemoteRequest =
+      transportSource === 'tailscale_ip' || !isLoopbackPeer || hasTailscaleProxyHeaders;
+    if (!isLocalHostMatch || isRemoteRequest) {
+      const homeDir = browserPawHome();
+      const tailscaleStatus = this.getTailscaleStatus(homeDir);
+      const allowedRemoteHosts = allowedTailscaleHostsForStatus(tailscaleStatus, port);
+      const remoteAllowed =
+        tailscaleStatus.remoteApiBaseUrl &&
+        isGatewayExternalEnabled(homeDir) &&
+        ((transportSource === 'tailscale_ip' &&
+          tailscaleStatus.mode === 'tailnet_ip' &&
+          allowedRemoteHosts.has(normalizedHost)) ||
+          (transportSource === 'loopback' &&
+            tailscaleStatus.mode === 'serve' &&
+            (allowedRemoteHosts.has(normalizedHost) ||
+              (isLocalHostMatch && hasTailscaleProxyHeaders))));
+      if (!remoteAllowed) {
+        return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
+      }
+      isRemoteRequest = true;
+    }
     const originHeader = request.headers.origin;
     if (originHeader !== undefined) {
+      if (isRemoteRequest) {
+        return send(reply, 403, {
+          code: 'forbidden',
+          message: 'Browser cross-origin requests are not allowed over remote Tailscale transport.',
+        });
+      }
       const origin = Array.isArray(originHeader) ? '' : originHeader;
       const isManagePath = pathname === '/manage' || pathname === '/manage/';
       const originAllowed = isManagePath
@@ -1644,6 +1742,21 @@ export class Server {
       if (!originAllowed) {
         return send(reply, 403, { code: 'forbidden', message: 'Use the local BrowserPaw CLI.' });
       }
+    }
+    if (
+      isRemoteRequest &&
+      (pathname === '/manage' ||
+        pathname === '/manage/' ||
+        pathname === '/ping' ||
+        pathname === '/v1/management' ||
+        pathname === '/v1/restart' ||
+        pathname.startsWith('/v1/updater/'))
+    ) {
+      return send(reply, 403, {
+        code: 'forbidden',
+        message:
+          'Remote Tailscale clients cannot access local management, ping, or updater endpoints.',
+      });
     }
     if (request.method === 'GET' && (pathname === '/manage' || pathname === '/manage/')) {
       const fetchSite = request.headers['sec-fetch-site'];
@@ -1691,7 +1804,7 @@ export class Server {
     const token = request.headers['x-browserpaw-token'];
     const bearerToken = extractBearerToken(request.headers.authorization);
     let gatewayClient: GatewayClientView | undefined;
-    if (token !== undefined) {
+    if (token !== undefined && !isRemoteRequest) {
       if (typeof token !== 'string' || !isValidBridgeToken(token))
         return send(reply, 401, {
           code: 'unauthorized',
@@ -1716,7 +1829,9 @@ export class Server {
     } else {
       return send(reply, 401, {
         code: 'unauthorized',
-        message: 'Local BrowserPaw credentials are invalid.',
+        message: isRemoteRequest
+          ? 'Remote Tailscale access requires an authorized gateway client Bearer token.'
+          : 'Local BrowserPaw credentials are invalid.',
       });
     }
     if (pathname === '/mcp') {
@@ -2607,6 +2722,120 @@ export class Server {
         `Cannot resolve tab locks for ${name}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  public setTailscaleProbeForTests(probe?: TailscaleProbeFn): void {
+    this.tailscaleProbeImpl = probe ?? probeTailscaleRuntime;
+    this.tailscaleStatusCache = undefined;
+  }
+
+  public getTailscaleStatus(
+    homeDir = browserPawHome(),
+    options?: { fresh?: boolean; probeImpl?: TailscaleProbeFn },
+  ): GatewayTailscaleStatus {
+    const now = Date.now();
+    if (
+      !options?.fresh &&
+      !options?.probeImpl &&
+      this.tailscaleStatusCache &&
+      this.tailscaleStatusCache.homeDir === homeDir &&
+      now - this.tailscaleStatusCache.at < 5_000
+    ) {
+      return this.tailscaleStatusCache.status;
+    }
+    const port = this.port ?? 0;
+    const config = getGatewayTailscaleConfig(homeDir);
+    const probe = (options?.probeImpl ?? this.tailscaleProbeImpl)(port, config.servePort);
+    const status = buildGatewayTailscaleStatus({
+      config,
+      port,
+      running: this.isRunning,
+      probe,
+      activeRemoteListenHost: this.tailscaleListenHost,
+      bindError: this.tailscaleBindError,
+    });
+    if (!options?.probeImpl) {
+      this.tailscaleStatusCache = { homeDir, at: now, status };
+    }
+    return status;
+  }
+
+  private async closeTailscaleServer(): Promise<void> {
+    const server = this.tailscaleServer;
+    this.tailscaleServer = undefined;
+    this.tailscaleListenHost = undefined;
+    if (!server) return;
+    if (!server.listening) return;
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+  }
+
+  public async syncTailscaleListener(
+    homeDir = browserPawHome(),
+    options?: { probeImpl?: TailscaleProbeFn },
+  ): Promise<GatewayTailscaleStatus> {
+    this.tailscaleBindError = undefined;
+    this.tailscaleStatusCache = undefined;
+    const port = this.port ?? 0;
+    const config = getGatewayTailscaleConfig(homeDir);
+    const probe = (options?.probeImpl ?? this.tailscaleProbeImpl)(port, config.servePort);
+    const wantBind =
+      this.isRunning &&
+      port > 0 &&
+      isGatewayExternalEnabled(homeDir) &&
+      config.mode === 'tailnet_ip' &&
+      probe.connected &&
+      isTailscaleIpv4(probe.tailscaleIp);
+    if (!wantBind || !probe.tailscaleIp) {
+      await this.closeTailscaleServer();
+      return this.getTailscaleStatus(homeDir, { fresh: true, probeImpl: options?.probeImpl });
+    }
+    if (this.tailscaleServer?.listening && this.tailscaleListenHost === probe.tailscaleIp) {
+      return this.getTailscaleStatus(homeDir, { fresh: true, probeImpl: options?.probeImpl });
+    }
+    await this.closeTailscaleServer();
+    const remoteServer = createServer((request, reply) => {
+      void this.dispatch(request, reply, 'tailscale_ip').catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (reply.destroyed || reply.writableEnded) return;
+        if (error instanceof GatewayDenied) send(reply, 403, { code: error.code, message });
+        else if (error instanceof CommandLockError)
+          send(reply, error.status, { code: error.code, message });
+        else if (error instanceof CommandError) send(reply, 400, { code: error.code, message });
+        else send(reply, 500, { code: 'command_failed', message });
+      });
+    });
+    remoteServer.headersTimeout = 10_000;
+    remoteServer.requestTimeout = 300_000;
+    remoteServer.maxConnections = 64;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: unknown) => {
+          remoteServer.removeListener('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          remoteServer.removeListener('error', onError);
+          resolve();
+        };
+        remoteServer.once('error', onError);
+        remoteServer.once('listening', onListening);
+        remoteServer.listen(port, probe.tailscaleIp);
+      });
+      this.tailscaleServer = remoteServer;
+      this.tailscaleListenHost = probe.tailscaleIp;
+    } catch (error) {
+      this.tailscaleBindError =
+        error instanceof Error ? error.message : 'Failed to bind Tailscale listener.';
+      try {
+        remoteServer.close();
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    return this.getTailscaleStatus(homeDir, { fresh: true, probeImpl: options?.probeImpl });
   }
 }
 

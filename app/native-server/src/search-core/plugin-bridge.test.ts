@@ -643,7 +643,7 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
     >;
     expect(validateBridgePluginInputs(schema, { query: 'coffee' })).toEqual({
       ok: true,
-      inputs: { query: 'coffee', limit: 15, match: 'related' },
+      inputs: { query: 'coffee', limit: 30, match: 'related' },
     });
     const extra = validateBridgePluginInputs(schema, { query: 'coffee', injectedHeader: 'bad' });
     expect(extra.ok).toBe(false);
@@ -766,7 +766,7 @@ describe('Webfetch capability bridge (FX-08 & FX-09)', () => {
       requireOptedInResearch: true,
     });
     expect(afterOptIn.matchedPlugin?.id).toBe('xiaohongshu-visible-search');
-    expect(afterOptIn.derivedInputs).toEqual({ query: '咖啡', limit: 15, match: 'related' });
+    expect(afterOptIn.derivedInputs).toEqual({ query: '咖啡', limit: 30, match: 'related' });
   });
 
   it('blocks SSRF targets before plugin preflight or invocation', async () => {

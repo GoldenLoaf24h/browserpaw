@@ -314,31 +314,67 @@ async function executeInFrameMainWorld(
     await withTimeout(stamp, Math.max(1, deadline - performance.now()));
     const children = await cdpSessionManager.ensureFrameSessions(tabId);
     for (const sid of [undefined, ...children.map((child) => child.sessionId)]) {
-      await cdpSessionManager.sendFrameCommand(tabId, sid, 'DOM.getDocument', {
-        depth: 0,
-        pierce: true,
-      });
-      const search = await cdpSessionManager.sendFrameCommand(tabId, sid, 'DOM.performSearch', {
-        query: `[${marker}="1"]`,
-      });
+      assertEvaluationReady(deadline, options.signal);
+      await cdpSessionManager.sendFrameCommand(
+        tabId,
+        sid,
+        'DOM.getDocument',
+        {
+          depth: 0,
+          pierce: true,
+        },
+        Math.max(1, deadline - performance.now()),
+      );
+      assertEvaluationReady(deadline, options.signal);
+      const search = await cdpSessionManager.sendFrameCommand(
+        tabId,
+        sid,
+        'DOM.performSearch',
+        {
+          query: `[${marker}="1"]`,
+        },
+        Math.max(1, deadline - performance.now()),
+      );
       try {
         if (!search.resultCount) continue;
         if (search.resultCount !== 1 || remote)
           throw new Error('Ambiguous frame document identity');
-        const found = await cdpSessionManager.sendFrameCommand(tabId, sid, 'DOM.getSearchResults', {
-          searchId: search.searchId,
-          fromIndex: 0,
-          toIndex: 1,
-        });
-        const resolved = await cdpSessionManager.sendFrameCommand(tabId, sid, 'DOM.resolveNode', {
-          nodeId: found.nodeIds?.[0],
-        });
+        assertEvaluationReady(deadline, options.signal);
+        const found = await cdpSessionManager.sendFrameCommand(
+          tabId,
+          sid,
+          'DOM.getSearchResults',
+          {
+            searchId: search.searchId,
+            fromIndex: 0,
+            toIndex: 1,
+          },
+          Math.max(1, deadline - performance.now()),
+        );
+        assertEvaluationReady(deadline, options.signal);
+        const resolved = await cdpSessionManager.sendFrameCommand(
+          tabId,
+          sid,
+          'DOM.resolveNode',
+          {
+            nodeId: found.nodeIds?.[0],
+          },
+          Math.max(1, deadline - performance.now()),
+        );
         if (!resolved.object?.objectId) throw new Error('Frame document is no longer attached');
         remote = { sessionId: sid, objectId: resolved.object.objectId };
       } finally {
-        await cdpSessionManager.sendFrameCommand(tabId, sid, 'DOM.discardSearchResults', {
-          searchId: search.searchId,
-        });
+        await cdpSessionManager
+          .sendFrameCommand(
+            tabId,
+            sid,
+            'DOM.discardSearchResults',
+            {
+              searchId: search.searchId,
+            },
+            CLEANUP_TIMEOUT_MS,
+          )
+          .catch(() => {});
       }
     }
     if (!remote) throw new Error(`Frame ${frameId} is not in this tab's confirmed sessions`);

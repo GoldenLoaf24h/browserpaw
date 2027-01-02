@@ -1,28 +1,101 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
+  CUSTOM_SEARCH_API_ICON_PRESETS,
+  CUSTOM_SEARCH_PROVIDER_PREFIX,
   SEARCH_CORE_API_PROVIDERS,
   SEARCH_CORE_KEYLESS_PROVIDERS,
   SEARCH_CORE_PROVIDERS,
+  isCustomSearchProviderId,
   isSearchCoreApiProvider,
+  isSearchCoreApiProviderId,
+  isSearchCoreProviderId,
   isSearchCoreProviderName,
+  type CustomSearchApiAuthMode,
+  type CustomSearchApiDefinition,
+  type CustomSearchApiFieldMapping,
+  type CustomSearchApiIcon,
+  type CustomSearchApiIconPreset,
+  type CustomSearchApiTemplateId,
+  type CustomSearchProviderId,
   type LocalManagementBoundaryView,
   type SearchCoreApiProvider,
+  type SearchCoreApiProviderId,
   type SearchCoreConfigView,
   type SearchCoreErrorCode,
+  type SearchCoreProviderId,
   type SearchCoreProviderName,
   type SearchKeyHealthState,
   type SearchKeyProfileView,
   type SearchProviderConfigView,
 } from 'chrome-mcp-shared';
 import { atomicWrite, ensureDirectory, readJson } from '../cli-files';
+import { assertStaticSafeUrl } from '../webfetch/fetch';
+
+const FORBIDDEN_TEMPLATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export interface CustomApiTemplateVars {
+  query: string;
+  limit: number;
+  page: number;
+  offset: number;
+  site: string;
+  lang: string;
+  time: string;
+  apiKey: string;
+}
+
+export function interpolateTemplateString(template: string, vars: CustomApiTemplateVars): string {
+  return template.replace(
+    /\{\{\s*(query|limit|page|offset|site|lang|time|apiKey)\s*\}\}/g,
+    (_full, key: keyof CustomApiTemplateVars) => String(vars[key] ?? ''),
+  );
+}
+
+function substituteTemplateNode(node: unknown, vars: CustomApiTemplateVars): unknown {
+  if (typeof node === 'string') {
+    const exact = /^\{\{\s*(query|limit|page|offset|site|lang|time|apiKey)\s*\}\}$/.exec(
+      node.trim(),
+    );
+    if (exact) return vars[exact[1] as keyof CustomApiTemplateVars];
+    return interpolateTemplateString(node, vars);
+  }
+  if (Array.isArray(node)) return node.map((item) => substituteTemplateNode(item, vars));
+  if (node && typeof node === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (FORBIDDEN_TEMPLATE_KEYS.has(key)) continue;
+      out[key] = substituteTemplateNode(value, vars);
+    }
+    return out;
+  }
+  return node;
+}
+
+export function renderCustomApiBodyTemplate(
+  template: string | undefined,
+  vars: CustomApiTemplateVars,
+): Record<string, unknown> {
+  const trimmed = template?.trim();
+  if (!trimmed) return { query: vars.query, limit: vars.limit };
+  const preNormalized = trimmed.replace(
+    /(:\s*)\{\{\s*(limit|page|offset)\s*\}\}/g,
+    (_full, prefix: string, key: 'limit' | 'page' | 'offset') => `${prefix}${vars[key]}`,
+  );
+  const parsed = JSON.parse(preNormalized);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Custom API body template must be a JSON object.');
+  }
+  return substituteTemplateNode(parsed, vars) as Record<string, unknown>;
+}
 
 export const SEARCH_CORE_CONFIG_FILE = 'search-core.json';
 export const DEFAULT_MAX_CONCURRENT_SOURCES = 4;
 export const DEFAULT_SEARCH_TIMEOUT_MS = 12_000;
-export const DEFAULT_SEARCH_LIMIT = 8;
+export const DEFAULT_SEARCH_LIMIT = 30;
+export const SEARCH_CORE_MAX_DEFAULT_LIMIT = 100;
 export const DEFAULT_DOMAIN_DIVERSITY_CAP = 2;
 
 export const PROVIDER_ENV_VARS: Readonly<Record<SearchCoreApiProvider, string>> = {
@@ -46,6 +119,7 @@ export interface StoredProviderSettings {
   lastVerifiedAt?: string;
   lastVerificationError?: string;
   verifiedCredentialHash?: string;
+  checkedCredentialHash?: string;
 }
 
 export type LiveEnvEntry =
@@ -160,11 +234,11 @@ export function buildEffectiveProviderEnv(
 }
 
 export function computeProviderCredentialHash(
-  provider: SearchCoreProviderName,
+  provider: SearchCoreProviderId,
   config: StoredSearchCoreConfig,
   envValue?: string,
 ): string {
-  if (!isSearchCoreApiProvider(provider)) return 'keyless';
+  if (!isSearchCoreApiProviderId(provider)) return 'keyless';
   const enabledKeyIds = config.keys
     .filter((item) => item.provider === provider && item.enabled)
     .map((item) => `${item.id}:${item.maskedHint}`)
@@ -172,6 +246,36 @@ export function computeProviderCredentialHash(
   const envDigest = envValue?.trim()
     ? createHash('sha256').update(envValue.trim()).digest('hex').slice(0, 16)
     : 'no-env';
+  if (isCustomSearchProviderId(provider)) {
+    const customApi = config.customApis.find((item) => item.id === provider);
+    return createHash('sha256')
+      .update(
+        JSON.stringify({
+          provider,
+          keys: enabledKeyIds,
+          customApi: customApi
+            ? {
+                endpointUrl: customApi.endpointUrl,
+                method: customApi.method,
+                authMode: customApi.authMode,
+                authHeaderName: customApi.authHeaderName ?? '',
+                authQueryParam: customApi.authQueryParam ?? '',
+                authBodyField: customApi.authBodyField ?? '',
+                authPrefix: customApi.authPrefix ?? '',
+                queryParamName: customApi.queryParamName ?? '',
+                limitParamName: customApi.limitParamName ?? '',
+                pageParamName: customApi.pageParamName ?? '',
+                staticQueryParams: customApi.staticQueryParams ?? {},
+                headers: customApi.headers ?? {},
+                bodyTemplate: customApi.bodyTemplate ?? '',
+                mapping: customApi.mapping,
+              }
+            : null,
+        }),
+      )
+      .digest('hex')
+      .slice(0, 24);
+  }
   return createHash('sha256')
     .update(JSON.stringify({ provider, keys: enabledKeyIds, envDigest }))
     .digest('hex')
@@ -180,7 +284,7 @@ export function computeProviderCredentialHash(
 
 export interface StoredKeyProfileMetadata {
   id: string;
-  provider: SearchCoreApiProvider;
+  provider: SearchCoreApiProviderId;
   label: string;
   enabled: boolean;
   maskedHint: string;
@@ -199,8 +303,10 @@ export interface StoredSearchCoreConfig {
   maxConcurrentSources: number;
   defaultTimeoutMs: number;
   defaultLimit: number;
+  defaultLimitCustomized?: boolean;
   domainDiversityCap: number;
-  providers: Record<SearchCoreProviderName, StoredProviderSettings>;
+  providers: Record<string, StoredProviderSettings>;
+  customApis: CustomSearchApiDefinition[];
   keys: StoredKeyProfileMetadata[];
 }
 
@@ -213,17 +319,17 @@ export function searchCoreConfigPath(homeDir?: string): string {
   return join(resolveSearchCoreHome(homeDir), SEARCH_CORE_CONFIG_FILE);
 }
 
-export function defaultProviderSettings(provider: SearchCoreProviderName): StoredProviderSettings {
-  const isApi = isSearchCoreApiProvider(provider);
+export function defaultProviderSettings(provider: SearchCoreProviderId): StoredProviderSettings {
+  const isApi = isSearchCoreApiProviderId(provider);
   return {
-    enabled: true,
+    enabled: !isApi,
     weight: isApi ? 1.15 : 1.0,
     timeoutMs: provider === 'seznam' || provider === 'yahoo_jp' ? 8_000 : DEFAULT_SEARCH_TIMEOUT_MS,
   };
 }
 
 export function createDefaultSearchCoreConfig(): StoredSearchCoreConfig {
-  const providers = {} as Record<SearchCoreProviderName, StoredProviderSettings>;
+  const providers: Record<string, StoredProviderSettings> = {};
   for (const provider of SEARCH_CORE_PROVIDERS) {
     providers[provider] = defaultProviderSettings(provider);
   }
@@ -236,6 +342,7 @@ export function createDefaultSearchCoreConfig(): StoredSearchCoreConfig {
     defaultLimit: DEFAULT_SEARCH_LIMIT,
     domainDiversityCap: DEFAULT_DOMAIN_DIVERSITY_CAP,
     providers,
+    customApis: [],
     keys: [],
   };
 }
@@ -259,7 +366,212 @@ function sanitizePluginIds(value: unknown): string[] {
   return out;
 }
 
-function sanitizeKeyMetadata(value: unknown): StoredKeyProfileMetadata[] {
+const ALLOWED_AUTH_MODES = new Set<CustomSearchApiAuthMode>([
+  'none',
+  'bearer',
+  'header',
+  'query',
+  'body',
+]);
+const ALLOWED_TEMPLATE_IDS = new Set<CustomSearchApiTemplateId>([
+  'blank',
+  'brave',
+  'exa',
+  'tavily',
+  'serper',
+]);
+const ALLOWED_ICON_PRESETS = new Set<string>(CUSTOM_SEARCH_API_ICON_PRESETS);
+const SAFE_IMAGE_DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+const HEADER_NAME_PATTERN = /^[A-Za-z0-9-]+$/;
+const PARAM_NAME_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
+
+function sanitizeStringRecord(
+  value: unknown,
+  keyPattern: RegExp,
+  maxEntries = 16,
+): Record<string, string> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(value as Record<string, unknown>)) {
+    if (count >= maxEntries) break;
+    const key = rawKey.trim();
+    if (!key || !keyPattern.test(key) || typeof rawVal !== 'string') continue;
+    const cleaned = rawVal
+      .replace(/[\r\n]/g, '')
+      .trim()
+      .slice(0, 512);
+    if (!cleaned) continue;
+    out[key] = cleaned;
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
+export function sanitizeCustomApiIcon(value: unknown): CustomSearchApiIcon | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const rec = value as Record<string, unknown>;
+  if (
+    rec.kind === 'preset' &&
+    typeof rec.value === 'string' &&
+    ALLOWED_ICON_PRESETS.has(rec.value)
+  ) {
+    return { kind: 'preset', value: rec.value as CustomSearchApiIconPreset };
+  }
+  if (rec.kind === 'emoji' && typeof rec.value === 'string') {
+    const emoji = rec.value.trim().slice(0, 8);
+    if (emoji) return { kind: 'emoji', value: emoji };
+  }
+  if (rec.kind === 'image_url' && typeof rec.value === 'string') {
+    const rawUrl = rec.value.trim();
+    if (rawUrl.length > 65_536) return undefined;
+    if (SAFE_IMAGE_DATA_URL_PATTERN.test(rawUrl)) {
+      return { kind: 'image_url', value: rawUrl };
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:') {
+        assertStaticSafeUrl(parsed, false);
+        return { kind: 'image_url', value: parsed.toString() };
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function sanitizeMapping(value: unknown): CustomSearchApiFieldMapping | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const rec = value as Record<string, unknown>;
+  const resultsPath =
+    typeof rec.resultsPath === 'string' ? rec.resultsPath.trim().slice(0, 128) : '';
+  const titlePath = typeof rec.titlePath === 'string' ? rec.titlePath.trim().slice(0, 128) : '';
+  const urlPath = typeof rec.urlPath === 'string' ? rec.urlPath.trim().slice(0, 128) : '';
+  if (!titlePath || !urlPath) return undefined;
+  const snippetPath =
+    typeof rec.snippetPath === 'string' && rec.snippetPath.trim()
+      ? rec.snippetPath.trim().slice(0, 128)
+      : undefined;
+  const publishedAtPath =
+    typeof rec.publishedAtPath === 'string' && rec.publishedAtPath.trim()
+      ? rec.publishedAtPath.trim().slice(0, 128)
+      : undefined;
+  return {
+    resultsPath,
+    titlePath,
+    urlPath,
+    ...(snippetPath ? { snippetPath } : {}),
+    ...(publishedAtPath ? { publishedAtPath } : {}),
+  };
+}
+
+function sanitizeCustomApiRecord(raw: unknown): CustomSearchApiDefinition | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const item = raw as Record<string, unknown>;
+  if (!isCustomSearchProviderId(item.id)) return undefined;
+  const name = typeof item.name === 'string' ? item.name.trim().slice(0, 64) : '';
+  const endpointRaw = typeof item.endpointUrl === 'string' ? item.endpointUrl.trim() : '';
+  if (!name || !endpointRaw) return undefined;
+  let endpointUrl: string;
+  try {
+    const parsed = new URL(endpointRaw);
+    assertStaticSafeUrl(parsed, false);
+    endpointUrl = parsed.toString();
+  } catch {
+    return undefined;
+  }
+  const method = item.method === 'POST' ? 'POST' : 'GET';
+  const authMode: CustomSearchApiAuthMode =
+    typeof item.authMode === 'string' &&
+    ALLOWED_AUTH_MODES.has(item.authMode as CustomSearchApiAuthMode)
+      ? (item.authMode as CustomSearchApiAuthMode)
+      : 'none';
+  const mapping = sanitizeMapping(item.mapping);
+  if (!mapping) return undefined;
+  const templateId =
+    typeof item.templateId === 'string' &&
+    ALLOWED_TEMPLATE_IDS.has(item.templateId as CustomSearchApiTemplateId)
+      ? (item.templateId as CustomSearchApiTemplateId)
+      : undefined;
+  const icon = sanitizeCustomApiIcon(item.icon);
+  const authHeaderName =
+    typeof item.authHeaderName === 'string' && HEADER_NAME_PATTERN.test(item.authHeaderName.trim())
+      ? item.authHeaderName.trim().slice(0, 64)
+      : undefined;
+  const authQueryParam =
+    typeof item.authQueryParam === 'string' && PARAM_NAME_PATTERN.test(item.authQueryParam.trim())
+      ? item.authQueryParam.trim()
+      : undefined;
+  const authBodyField =
+    typeof item.authBodyField === 'string' && PARAM_NAME_PATTERN.test(item.authBodyField.trim())
+      ? item.authBodyField.trim()
+      : undefined;
+  const authPrefix =
+    typeof item.authPrefix === 'string'
+      ? item.authPrefix.replace(/[\r\n]/g, '').slice(0, 32)
+      : undefined;
+  const queryParamName =
+    typeof item.queryParamName === 'string' && PARAM_NAME_PATTERN.test(item.queryParamName.trim())
+      ? item.queryParamName.trim()
+      : undefined;
+  const limitParamName =
+    typeof item.limitParamName === 'string' && PARAM_NAME_PATTERN.test(item.limitParamName.trim())
+      ? item.limitParamName.trim()
+      : undefined;
+  const pageParamName =
+    typeof item.pageParamName === 'string' && PARAM_NAME_PATTERN.test(item.pageParamName.trim())
+      ? item.pageParamName.trim()
+      : undefined;
+  const staticQueryParams = sanitizeStringRecord(item.staticQueryParams, PARAM_NAME_PATTERN);
+  const headers = sanitizeStringRecord(item.headers, HEADER_NAME_PATTERN);
+  const bodyTemplate =
+    typeof item.bodyTemplate === 'string' && item.bodyTemplate.trim()
+      ? item.bodyTemplate.trim().slice(0, 4096)
+      : undefined;
+  const nowIso = new Date(0).toISOString();
+  return {
+    id: item.id,
+    name,
+    ...(templateId ? { templateId } : {}),
+    ...(icon ? { icon } : {}),
+    endpointUrl,
+    method,
+    authMode,
+    ...(authHeaderName ? { authHeaderName } : {}),
+    ...(authQueryParam ? { authQueryParam } : {}),
+    ...(authBodyField ? { authBodyField } : {}),
+    ...(authPrefix !== undefined ? { authPrefix } : {}),
+    ...(queryParamName ? { queryParamName } : {}),
+    ...(limitParamName ? { limitParamName } : {}),
+    ...(pageParamName ? { pageParamName } : {}),
+    ...(staticQueryParams ? { staticQueryParams } : {}),
+    ...(headers ? { headers } : {}),
+    ...(bodyTemplate ? { bodyTemplate } : {}),
+    mapping,
+    createdAt: typeof item.createdAt === 'string' && item.createdAt ? item.createdAt : nowIso,
+    updatedAt: typeof item.updatedAt === 'string' && item.updatedAt ? item.updatedAt : nowIso,
+  };
+}
+
+function sanitizeCustomApis(value: unknown): CustomSearchApiDefinition[] {
+  if (!Array.isArray(value)) return [];
+  const out: CustomSearchApiDefinition[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    const cleaned = sanitizeCustomApiRecord(raw);
+    if (!cleaned || seen.has(cleaned.id)) continue;
+    seen.add(cleaned.id);
+    out.push(cleaned);
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function sanitizeKeyMetadata(
+  value: unknown,
+  customApiIds: ReadonlySet<string>,
+): StoredKeyProfileMetadata[] {
   if (!Array.isArray(value)) return [];
   const out: StoredKeyProfileMetadata[] = [];
   const seen = new Set<string>();
@@ -267,7 +579,10 @@ function sanitizeKeyMetadata(value: unknown): StoredKeyProfileMetadata[] {
     if (!raw || typeof raw !== 'object') continue;
     const item = raw as Record<string, unknown>;
     if (typeof item.id !== 'string' || !item.id.trim() || seen.has(item.id)) continue;
-    if (!isSearchCoreApiProvider(item.provider)) continue;
+    const isKnownApi =
+      isSearchCoreApiProvider(item.provider) ||
+      (isCustomSearchProviderId(item.provider) && customApiIds.has(item.provider));
+    if (!isKnownApi) continue;
     seen.add(item.id);
     const health =
       item.health === 'healthy' ||
@@ -278,7 +593,7 @@ function sanitizeKeyMetadata(value: unknown): StoredKeyProfileMetadata[] {
         : 'healthy';
     out.push({
       id: item.id.trim(),
-      provider: item.provider,
+      provider: item.provider as SearchCoreApiProviderId,
       label:
         typeof item.label === 'string' && item.label.trim()
           ? item.label.trim().slice(0, 64)
@@ -318,36 +633,68 @@ export function loadSearchCoreConfig(homeDir?: string): StoredSearchCoreConfig {
   }
   if (!parsed || typeof parsed !== 'object') return defaults;
 
+  const customApis = sanitizeCustomApis(parsed.customApis);
+  const customApiIds = new Set<string>(customApis.map((item) => item.id));
+  const allProviderIds: SearchCoreProviderId[] = [
+    ...SEARCH_CORE_PROVIDERS,
+    ...customApis.map((item) => item.id),
+  ];
   const providers = { ...defaults.providers };
+  let needsMigration = false;
+  for (const custom of customApis) {
+    providers[custom.id] = defaultProviderSettings(custom.id);
+  }
   if (parsed.providers && typeof parsed.providers === 'object') {
-    for (const provider of SEARCH_CORE_PROVIDERS) {
+    for (const provider of allProviderIds) {
       const rawProvider = (parsed.providers as Record<string, unknown>)[provider];
       if (!rawProvider || typeof rawProvider !== 'object') continue;
       const rec = rawProvider as Record<string, unknown>;
-      const fallback = defaults.providers[provider];
-      providers[provider] = {
-        enabled: rec.enabled !== false,
-        weight: clampNumber(rec.weight, 0.1, 3.0, fallback.weight),
-        timeoutMs: Math.round(clampNumber(rec.timeoutMs, 1_000, 60_000, fallback.timeoutMs)),
-        ...(rec.verificationStatus === 'verified' ||
+      const fallback = providers[provider] ?? defaultProviderSettings(provider);
+      const isApi = isSearchCoreApiProviderId(provider);
+      const verificationStatus =
+        rec.verificationStatus === 'verified' ||
         rec.verificationStatus === 'failed' ||
         rec.verificationStatus === 'unverified'
-          ? { verificationStatus: rec.verificationStatus }
-          : {}),
+          ? rec.verificationStatus
+          : undefined;
+      const verifiedCredentialHash =
+        typeof rec.verifiedCredentialHash === 'string' && rec.verifiedCredentialHash.trim()
+          ? rec.verifiedCredentialHash.trim().slice(0, 64)
+          : undefined;
+      const checkedCredentialHash =
+        typeof rec.checkedCredentialHash === 'string' && rec.checkedCredentialHash.trim()
+          ? rec.checkedCredentialHash.trim().slice(0, 64)
+          : undefined;
+      // API providers cannot remain enabled without a verified credential hash.
+      const enabled = isApi
+        ? rec.enabled === true &&
+          verificationStatus === 'verified' &&
+          Boolean(verifiedCredentialHash)
+        : rec.enabled !== false;
+      if (isApi && rec.enabled === true && !enabled) needsMigration = true;
+      providers[provider] = {
+        enabled,
+        weight: clampNumber(rec.weight, 0.1, 3.0, fallback.weight),
+        timeoutMs: Math.round(clampNumber(rec.timeoutMs, 1_000, 60_000, fallback.timeoutMs)),
+        ...(verificationStatus ? { verificationStatus } : {}),
         ...(typeof rec.lastVerifiedAt === 'string' && rec.lastVerifiedAt.trim()
           ? { lastVerifiedAt: rec.lastVerifiedAt.trim().slice(0, 64) }
           : {}),
         ...(typeof rec.lastVerificationError === 'string' && rec.lastVerificationError.trim()
           ? { lastVerificationError: rec.lastVerificationError.trim().slice(0, 240) }
           : {}),
-        ...(typeof rec.verifiedCredentialHash === 'string' && rec.verifiedCredentialHash.trim()
-          ? { verifiedCredentialHash: rec.verifiedCredentialHash.trim().slice(0, 64) }
-          : {}),
+        ...(verifiedCredentialHash ? { verifiedCredentialHash } : {}),
+        ...(checkedCredentialHash ? { checkedCredentialHash } : {}),
       };
     }
   }
 
-  return {
+  const defaultLimitCustomized = parsed.defaultLimitCustomized === true;
+  const legacyDefaultLimit = parsed.defaultLimit === 8 && !defaultLimitCustomized;
+  if (legacyDefaultLimit) needsMigration = true;
+  const rawDefaultLimit = legacyDefaultLimit ? DEFAULT_SEARCH_LIMIT : parsed.defaultLimit;
+
+  const result: StoredSearchCoreConfig = {
     version: 1,
     autoAddResearchPlugins: parsed.autoAddResearchPlugins === true,
     researchPluginIds: sanitizePluginIds(parsed.researchPluginIds),
@@ -357,18 +704,48 @@ export function loadSearchCoreConfig(homeDir?: string): StoredSearchCoreConfig {
     defaultTimeoutMs: Math.round(
       clampNumber(parsed.defaultTimeoutMs, 1_000, 60_000, defaults.defaultTimeoutMs),
     ),
-    defaultLimit: Math.round(clampNumber(parsed.defaultLimit, 1, 20, defaults.defaultLimit)),
+    defaultLimit: Math.round(
+      clampNumber(rawDefaultLimit, 1, SEARCH_CORE_MAX_DEFAULT_LIMIT, defaults.defaultLimit),
+    ),
+    ...(defaultLimitCustomized ? { defaultLimitCustomized: true } : {}),
     domainDiversityCap: Math.round(
       clampNumber(parsed.domainDiversityCap, 1, 10, defaults.domainDiversityCap),
     ),
     providers,
-    keys: sanitizeKeyMetadata(parsed.keys),
+    customApis,
+    keys: sanitizeKeyMetadata(parsed.keys, customApiIds),
   };
+  if (needsMigration) {
+    try {
+      saveSearchCoreConfig(result, homeDir);
+    } catch {
+      // Keep in-memory migration usable when the config directory is read-only.
+    }
+  }
+  return result;
 }
 
 export function saveSearchCoreConfig(config: StoredSearchCoreConfig, homeDir?: string): void {
   const filePath = searchCoreConfigPath(homeDir);
   ensureDirectory(dirname(filePath));
+  const customApis = sanitizeCustomApis(config.customApis);
+  const customApiIds = new Set<string>(customApis.map((item) => item.id));
+  const cleanProviders: Record<string, StoredProviderSettings> = {};
+  for (const provider of [...SEARCH_CORE_PROVIDERS, ...customApis.map((item) => item.id)]) {
+    const raw = config.providers[provider];
+    if (raw) {
+      const isApi = isSearchCoreApiProviderId(provider);
+      cleanProviders[provider] = isApi
+        ? {
+            ...raw,
+            enabled:
+              raw.enabled === true &&
+              raw.verificationStatus === 'verified' &&
+              Boolean(raw.verifiedCredentialHash),
+          }
+        : raw;
+    }
+  }
   // Never persist raw secret material in config JSON; only opaque metadata is written.
   const clean: StoredSearchCoreConfig = {
     version: 1,
@@ -380,12 +757,16 @@ export function saveSearchCoreConfig(config: StoredSearchCoreConfig, homeDir?: s
     defaultTimeoutMs: Math.round(
       clampNumber(config.defaultTimeoutMs, 1_000, 60_000, DEFAULT_SEARCH_TIMEOUT_MS),
     ),
-    defaultLimit: Math.round(clampNumber(config.defaultLimit, 1, 20, DEFAULT_SEARCH_LIMIT)),
+    defaultLimit: Math.round(
+      clampNumber(config.defaultLimit, 1, SEARCH_CORE_MAX_DEFAULT_LIMIT, DEFAULT_SEARCH_LIMIT),
+    ),
+    ...(config.defaultLimitCustomized ? { defaultLimitCustomized: true } : {}),
     domainDiversityCap: Math.round(
       clampNumber(config.domainDiversityCap, 1, 10, DEFAULT_DOMAIN_DIVERSITY_CAP),
     ),
-    providers: { ...config.providers },
-    keys: sanitizeKeyMetadata(config.keys),
+    providers: cleanProviders,
+    customApis,
+    keys: sanitizeKeyMetadata(config.keys, customApiIds),
   };
   atomicWrite(filePath, JSON.stringify(clean, null, 2) + '\n');
 }
@@ -428,7 +809,12 @@ export function updateSearchCoreSettings(
         }
       : {}),
     ...(patch.defaultLimit !== undefined
-      ? { defaultLimit: Math.round(clampNumber(patch.defaultLimit, 1, 20, current.defaultLimit)) }
+      ? {
+          defaultLimit: Math.round(
+            clampNumber(patch.defaultLimit, 1, SEARCH_CORE_MAX_DEFAULT_LIMIT, current.defaultLimit),
+          ),
+          defaultLimitCustomized: true,
+        }
       : {}),
     ...(patch.domainDiversityCap !== undefined
       ? {
@@ -443,15 +829,24 @@ export function updateSearchCoreSettings(
 }
 
 export function updateSearchProviderSettings(
-  provider: SearchCoreProviderName,
+  provider: SearchCoreProviderId,
   patch: Partial<StoredProviderSettings>,
   homeDir?: string,
 ): StoredSearchCoreConfig {
-  if (!isSearchCoreProviderName(provider)) {
+  const current = loadSearchCoreConfig(homeDir);
+  const isRegisteredCustom =
+    isCustomSearchProviderId(provider) && current.customApis.some((item) => item.id === provider);
+  if (!isSearchCoreProviderName(provider) && !isRegisteredCustom) {
     throw new Error(`Unsupported search provider: ${String(provider)}`);
   }
-  const current = loadSearchCoreConfig(homeDir);
   const existing = current.providers[provider] ?? defaultProviderSettings(provider);
+  if (
+    patch.enabled &&
+    isSearchCoreApiProviderId(provider) &&
+    (existing.verificationStatus !== 'verified' || !existing.verifiedCredentialHash)
+  ) {
+    throw new Error('Verify the API provider before enabling it.');
+  }
   current.providers[provider] = {
     ...existing,
     enabled: typeof patch.enabled === 'boolean' ? patch.enabled : existing.enabled,
@@ -469,21 +864,25 @@ export function updateSearchProviderSettings(
 }
 
 export function updateProviderVerificationMetadata(options: {
-  provider: SearchCoreProviderName;
+  provider: SearchCoreProviderId;
   status: 'unverified' | 'verified' | 'failed';
   error?: string;
   credentialHash?: string;
   homeDir?: string;
   nowMs?: number;
 }): StoredSearchCoreConfig {
-  if (!isSearchCoreProviderName(options.provider)) {
+  const current = loadSearchCoreConfig(options.homeDir);
+  const isRegisteredCustom =
+    isCustomSearchProviderId(options.provider) &&
+    current.customApis.some((item) => item.id === options.provider);
+  if (!isSearchCoreProviderName(options.provider) && !isRegisteredCustom) {
     throw new Error(`Unsupported search provider: ${String(options.provider)}`);
   }
-  const current = loadSearchCoreConfig(options.homeDir);
   const existing = current.providers[options.provider] ?? defaultProviderSettings(options.provider);
+  const isApi = isSearchCoreApiProviderId(options.provider);
   const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
   current.providers[options.provider] = {
-    enabled: existing.enabled,
+    enabled: options.status === 'verified' ? existing.enabled : isApi ? false : existing.enabled,
     weight: existing.weight,
     timeoutMs: existing.timeoutMs,
     verificationStatus: options.status,
@@ -491,10 +890,224 @@ export function updateProviderVerificationMetadata(options: {
     ...(options.status === 'failed' && options.error?.trim()
       ? { lastVerificationError: options.error.trim().slice(0, 240) }
       : {}),
-    ...(options.credentialHash ? { verifiedCredentialHash: options.credentialHash } : {}),
+    ...(options.status === 'verified' && options.credentialHash
+      ? { verifiedCredentialHash: options.credentialHash }
+      : {}),
+    ...(options.status !== 'unverified' && options.credentialHash
+      ? { checkedCredentialHash: options.credentialHash }
+      : {}),
   };
   saveSearchCoreConfig(current, options.homeDir);
   return current;
+}
+
+export function invalidateProviderVerification(
+  provider: SearchCoreProviderId,
+  homeDir?: string,
+): StoredSearchCoreConfig {
+  const current = loadSearchCoreConfig(homeDir);
+  const existing = current.providers[provider];
+  if (!existing) return current;
+  const isApi = isSearchCoreApiProviderId(provider);
+  current.providers[provider] = {
+    enabled: isApi ? false : existing.enabled,
+    weight: existing.weight,
+    timeoutMs: existing.timeoutMs,
+    verificationStatus: 'unverified',
+  };
+  saveSearchCoreConfig(current, homeDir);
+  return current;
+}
+
+export function isProviderVerified(options: {
+  provider: SearchCoreProviderId;
+  config: StoredSearchCoreConfig;
+  env: NodeJS.ProcessEnv;
+  availableIds?: ReadonlySet<string>;
+}): boolean {
+  const { provider, config, env } = options;
+  if (!isSearchCoreApiProviderId(provider)) return true;
+  const settings = config.providers[provider];
+  if (!settings || settings.verificationStatus !== 'verified' || !settings.verifiedCredentialHash) {
+    return false;
+  }
+  const storedKeys = config.keys.filter((item) => item.provider === provider && item.enabled);
+  const unavailable =
+    options.availableIds !== undefined &&
+    storedKeys.some((item) => !options.availableIds!.has(item.id));
+  if (unavailable) return false;
+  if (isCustomSearchProviderId(provider)) {
+    const def = config.customApis.find((item) => item.id === provider);
+    if (!def) return false;
+    if (def.authMode !== 'none' && storedKeys.length === 0) return false;
+    return settings.verifiedCredentialHash === computeProviderCredentialHash(provider, config);
+  }
+  const envVar = PROVIDER_ENV_VARS[provider];
+  const envVal = typeof env[envVar] === 'string' ? env[envVar]!.trim() : '';
+  if (storedKeys.length === 0 && !envVal) return false;
+  return (
+    settings.verifiedCredentialHash ===
+    computeProviderCredentialHash(provider, config, envVal || undefined)
+  );
+}
+
+export interface UpsertCustomSearchApiInput {
+  id?: string;
+  name: string;
+  templateId?: CustomSearchApiTemplateId;
+  icon?: CustomSearchApiIcon;
+  endpointUrl: string;
+  method: 'GET' | 'POST';
+  authMode: CustomSearchApiAuthMode;
+  authHeaderName?: string;
+  authQueryParam?: string;
+  authBodyField?: string;
+  authPrefix?: string;
+  queryParamName?: string;
+  limitParamName?: string;
+  pageParamName?: string;
+  staticQueryParams?: Record<string, string>;
+  headers?: Record<string, string>;
+  bodyTemplate?: string;
+  mapping: CustomSearchApiFieldMapping;
+}
+
+function generateCustomApiId(
+  name: string,
+  existingIds: ReadonlySet<string>,
+): CustomSearchProviderId {
+  const baseSlug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  const candidateBase = `${CUSTOM_SEARCH_PROVIDER_PREFIX}${baseSlug || 'api'}`;
+  if (isCustomSearchProviderId(candidateBase) && !existingIds.has(candidateBase)) {
+    return candidateBase;
+  }
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const suffix = randomBytes(3).toString('hex');
+    const id = `${CUSTOM_SEARCH_PROVIDER_PREFIX}${(baseSlug || 'api').slice(0, 24)}-${suffix}`;
+    if (isCustomSearchProviderId(id) && !existingIds.has(id)) return id;
+  }
+  return `${CUSTOM_SEARCH_PROVIDER_PREFIX}${randomBytes(6).toString('hex')}` as CustomSearchProviderId;
+}
+
+export function upsertCustomSearchApi(
+  input: UpsertCustomSearchApiInput,
+  homeDir?: string,
+  nowMs?: number,
+): { definition: CustomSearchApiDefinition; config: StoredSearchCoreConfig; invalidated: boolean } {
+  const name = typeof input.name === 'string' ? input.name.trim().slice(0, 64) : '';
+  if (!name) throw new Error('Custom API name is required.');
+  const endpointRaw = typeof input.endpointUrl === 'string' ? input.endpointUrl.trim() : '';
+  if (!endpointRaw) throw new Error('Custom API endpoint URL is required.');
+  let endpointUrl: string;
+  try {
+    const parsed = new URL(endpointRaw);
+    assertStaticSafeUrl(parsed, false);
+    endpointUrl = parsed.toString();
+  } catch (error) {
+    throw new Error(
+      `Custom API endpoint URL is invalid or blocked: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const method = input.method === 'POST' ? 'POST' : 'GET';
+  if (!ALLOWED_AUTH_MODES.has(input.authMode)) {
+    throw new Error('Unsupported authentication mode for custom API.');
+  }
+  const mapping = sanitizeMapping(input.mapping);
+  if (!mapping) {
+    throw new Error('Field mapping requires non-empty titlePath and urlPath.');
+  }
+  if (method === 'POST' && input.bodyTemplate?.trim()) {
+    try {
+      renderCustomApiBodyTemplate(input.bodyTemplate, {
+        query: 'test',
+        limit: 5,
+        page: 1,
+        offset: 0,
+        site: '',
+        lang: '',
+        time: '',
+        apiKey: 'sample',
+      });
+    } catch (error) {
+      throw new Error(
+        `Invalid POST body template JSON: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  const current = loadSearchCoreConfig(homeDir);
+  const existingIds = new Set<string>(current.customApis.map((item) => item.id));
+  const existingIndex = input.id
+    ? current.customApis.findIndex((item) => item.id === input.id)
+    : -1;
+  if (input.id && existingIndex === -1 && !isCustomSearchProviderId(input.id)) {
+    throw new Error('Invalid custom API provider identifier.');
+  }
+  if (existingIndex === -1 && current.customApis.length >= 24) {
+    throw new Error('Maximum of 24 custom search APIs reached.');
+  }
+  const existing = existingIndex >= 0 ? current.customApis[existingIndex] : undefined;
+  const id = existing
+    ? existing.id
+    : input.id && isCustomSearchProviderId(input.id)
+      ? input.id
+      : generateCustomApiId(name, existingIds);
+  const nowIso = new Date(nowMs ?? Date.now()).toISOString();
+  const cleaned = sanitizeCustomApiRecord({
+    ...input,
+    id,
+    name,
+    endpointUrl,
+    method,
+    mapping,
+    createdAt: existing?.createdAt ?? nowIso,
+    updatedAt: nowIso,
+  });
+  if (!cleaned) {
+    throw new Error('Custom API configuration failed validation.');
+  }
+
+  const beforeHash = existing ? computeProviderCredentialHash(id, current) : undefined;
+  if (existingIndex >= 0) current.customApis[existingIndex] = cleaned;
+  else current.customApis.push(cleaned);
+  if (!current.providers[id]) {
+    current.providers[id] = defaultProviderSettings(id);
+  }
+  const afterHash = computeProviderCredentialHash(id, current);
+  const invalidated = !existing || beforeHash !== afterHash;
+  if (invalidated) {
+    current.providers[id] = {
+      ...current.providers[id],
+      enabled: false,
+      verificationStatus: 'unverified',
+      lastVerifiedAt: undefined,
+      lastVerificationError: undefined,
+      verifiedCredentialHash: undefined,
+      checkedCredentialHash: undefined,
+    };
+  }
+  saveSearchCoreConfig(current, homeDir);
+  return { definition: cleaned, config: current, invalidated };
+}
+
+export function deleteCustomSearchApi(
+  id: CustomSearchProviderId,
+  homeDir?: string,
+): { deleted: boolean; config: StoredSearchCoreConfig } {
+  const current = loadSearchCoreConfig(homeDir);
+  const nextCustomApis = current.customApis.filter((item) => item.id !== id);
+  if (nextCustomApis.length === current.customApis.length) {
+    return { deleted: false, config: current };
+  }
+  current.customApis = nextCustomApis;
+  delete current.providers[id];
+  current.keys = current.keys.filter((item) => item.provider !== id);
+  saveSearchCoreConfig(current, homeDir);
+  return { deleted: true, config: current };
 }
 
 export function toggleResearchPluginCandidate(
@@ -515,11 +1128,11 @@ export function toggleResearchPluginCandidate(
 export function exportSearchCoreConfigForBackup(homeDir?: string): Record<string, unknown> {
   const current = loadSearchCoreConfig(homeDir);
   // Backup flows strictly exclude key profiles and secret material.
-  const sanitizedProviders = {} as Record<
-    SearchCoreProviderName,
+  const sanitizedProviders: Record<
+    string,
     { enabled: boolean; weight: number; timeoutMs: number }
-  >;
-  for (const provider of SEARCH_CORE_PROVIDERS) {
+  > = {};
+  for (const provider of [...SEARCH_CORE_PROVIDERS, ...current.customApis.map((item) => item.id)]) {
     const entry = current.providers[provider] ?? defaultProviderSettings(provider);
     sanitizedProviders[provider] = {
       enabled: entry.enabled,
@@ -536,6 +1149,7 @@ export function exportSearchCoreConfigForBackup(homeDir?: string): Record<string
     defaultLimit: current.defaultLimit,
     domainDiversityCap: current.domainDiversityCap,
     providers: sanitizedProviders,
+    customApis: current.customApis,
   };
 }
 
@@ -546,7 +1160,7 @@ export function buildSearchCoreConfigView(options: {
   envLookup?: LiveEnvLookupFn;
   freshEnv?: boolean;
   nowMs?: number;
-  getCircuitStatus?: (provider: SearchCoreProviderName) => { open: boolean; openUntil?: number };
+  getCircuitStatus?: (provider: SearchCoreProviderId) => { open: boolean; openUntil?: number };
   getEnvHealth?: (provider: SearchCoreApiProvider) => Partial<SearchKeyProfileView> | undefined;
   availableIds?: ReadonlySet<string>;
 }): SearchCoreConfigView {
@@ -559,11 +1173,22 @@ export function buildSearchCoreConfigView(options: {
       });
   const env = resolved.env;
   const nowMs = options.nowMs ?? Date.now();
-  const providers: SearchProviderConfigView[] = SEARCH_CORE_PROVIDERS.map((provider) => {
+  const customById = new Map<string, CustomSearchApiDefinition>(
+    options.config.customApis.map((item) => [item.id, item]),
+  );
+  const allProviderIds: SearchCoreProviderId[] = [
+    ...SEARCH_CORE_PROVIDERS,
+    ...options.config.customApis.map((item) => item.id),
+  ];
+  const providers: SearchProviderConfigView[] = allProviderIds.map((provider) => {
     const settings = options.config.providers[provider] ?? defaultProviderSettings(provider);
-    const isApi = isSearchCoreApiProvider(provider);
-    const envVar = isApi ? PROVIDER_ENV_VARS[provider] : undefined;
-    const envVarStatus: 'present' | 'missing' | 'unknown' | undefined = isApi
+    const isCustom = isCustomSearchProviderId(provider);
+    const customApi = isCustom ? customById.get(provider) : undefined;
+    const isBuiltInApi = isSearchCoreApiProvider(provider);
+    const isApi = isBuiltInApi || isCustom;
+    const requiresKey = isBuiltInApi || (isCustom && customApi?.authMode !== 'none');
+    const envVar = isBuiltInApi ? PROVIDER_ENV_VARS[provider] : undefined;
+    const envVarStatus: 'present' | 'missing' | 'unknown' | undefined = isBuiltInApi
       ? (resolved.statuses[provider] ??
         (envVar && typeof env[envVar] === 'string' && env[envVar]?.trim() ? 'present' : 'missing'))
       : undefined;
@@ -606,31 +1231,43 @@ export function buildSearchCoreConfigView(options: {
     const unavailable = storedKeys.some((item) => item.health === 'unavailable');
     const effectiveKeySource: SearchProviderConfigView['effectiveKeySource'] = !isApi
       ? 'keyless'
-      : hasEnabledSavedKey && envKeyPresent
-        ? 'both'
-        : hasEnabledSavedKey
-          ? 'saved_key'
-          : envKeyPresent
-            ? 'env_var'
-            : unavailable || envVarStatus === 'unknown'
-              ? 'unknown'
-              : 'none';
+      : !requiresKey
+        ? 'keyless'
+        : hasEnabledSavedKey && envKeyPresent
+          ? 'both'
+          : hasEnabledSavedKey
+            ? 'saved_key'
+            : envKeyPresent
+              ? 'env_var'
+              : unavailable || envVarStatus === 'unknown'
+                ? 'unknown'
+                : 'none';
 
     const currentCredentialHash = computeProviderCredentialHash(
       provider,
       options.config,
       envVar && envKeyPresent ? env[envVar] : undefined,
     );
-    const verificationMatches =
-      settings.verificationStatus &&
-      settings.verificationStatus !== 'unverified' &&
+    const verifiedMatches =
+      settings.verificationStatus === 'verified' &&
+      Boolean(settings.verifiedCredentialHash) &&
       settings.verifiedCredentialHash === currentCredentialHash &&
+      !unavailable &&
+      (!requiresKey || hasEnabledSavedKey || envKeyPresent);
+    const failedMatches =
+      settings.verificationStatus === 'failed' &&
+      (settings.checkedCredentialHash ?? settings.verifiedCredentialHash) ===
+        currentCredentialHash &&
       !unavailable;
-    const verificationStatus: SearchProviderConfigView['verificationStatus'] = verificationMatches
-      ? settings.verificationStatus
-      : 'unverified';
+    const verificationStatus: SearchProviderConfigView['verificationStatus'] = verifiedMatches
+      ? 'verified'
+      : failedMatches
+        ? 'failed'
+        : 'unverified';
+    const canEnable = !isApi || verifiedMatches;
+    const effectiveEnabled = isApi ? settings.enabled && canEnable : settings.enabled;
 
-    if (isApi && envKeyPresent && envVar) {
+    if (isBuiltInApi && envKeyPresent && envVar) {
       storedKeys.push({
         id: `env:${provider}`,
         provider,
@@ -649,18 +1286,19 @@ export function buildSearchCoreConfigView(options: {
     return {
       provider,
       kind: isApi ? 'api' : 'keyless',
-      enabled: settings.enabled,
+      ...(customApi ? { displayName: customApi.name, isCustom: true, customApi } : {}),
+      ...(isApi ? { requiresKey } : {}),
+      canEnable,
+      enabled: effectiveEnabled,
       weight: settings.weight,
       timeoutMs: settings.timeoutMs,
       ...(envVar ? { envVar, hasEnvFallback: envKeyPresent, envVarStatus } : {}),
       effectiveKeySource,
       verificationStatus,
-      ...(verificationMatches && settings.lastVerifiedAt
+      ...((verifiedMatches || failedMatches) && settings.lastVerifiedAt
         ? { lastVerifiedAt: settings.lastVerifiedAt }
         : {}),
-      ...(verificationMatches &&
-      settings.verificationStatus === 'failed' &&
-      settings.lastVerificationError
+      ...(failedMatches && settings.lastVerificationError
         ? { lastVerificationError: settings.lastVerificationError }
         : {}),
       keys: storedKeys,
@@ -682,6 +1320,15 @@ export function buildSearchCoreConfigView(options: {
     providers,
     localManagement: LOCAL_MANAGEMENT_BOUNDARY,
   };
+}
+
+export function isRegisteredSearchProvider(
+  provider: unknown,
+  config: StoredSearchCoreConfig,
+): provider is SearchCoreProviderId {
+  if (!isSearchCoreProviderId(provider)) return false;
+  if (isSearchCoreProviderName(provider)) return true;
+  return config.customApis.some((item) => item.id === provider);
 }
 
 export { SEARCH_CORE_API_PROVIDERS, SEARCH_CORE_KEYLESS_PROVIDERS };

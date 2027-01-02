@@ -393,6 +393,26 @@ describe('verified browser skills', () => {
     expect(jest.mocked(browser.call).mock.calls.length - before).toBe(1);
   });
 
+  it.each([{ truncated: true }, { resultMeta: { structuralTruncated: true } }])(
+    'rejects incomplete output even when the surviving fields pass validation: %j',
+    async (flags) => {
+      await store.propose(definition());
+      await store.validate('example-search');
+      jest.mocked(browser.call).mockResolvedValueOnce(
+        result({
+          success: true,
+          ...flags,
+          result: {
+            success: true,
+            fields: { title: 'gamma' },
+            sources: { page: 'https://example.com/' },
+          },
+        }),
+      );
+      await expect(store.run('example-search', { query: 'gamma' })).rejects.toThrow(/truncated/);
+    },
+  );
+
   it('does not enable a workflow whose nested result reports a failed business state', async () => {
     await store.propose(definition());
     jest.mocked(browser.call).mockResolvedValueOnce(
@@ -641,6 +661,7 @@ describe('verified browser skills', () => {
           ],
           requestedCount: input.limit,
           returnedCount: 1,
+          hasMore: false,
           stopReason: 'end_of_results',
           sources: {
             page:
@@ -655,12 +676,12 @@ describe('verified browser skills', () => {
     await store.validate(name);
     expect(observations).toBe(3);
     expect(calls).toHaveLength(2);
-    for (const limit of [51, 0, 0.5])
+    for (const limit of [101, 0, 0.5])
       await expect(store.run(name, { query: 'coffee', limit })).rejects.toThrow(/input/i);
     await expect(store.run(name, { query: '  ' })).rejects.toThrow(/input/i);
     expect(browser.start).toHaveBeenCalledTimes(2);
     await store.run(name, { query: 'coffee' });
-    expect(calls.at(-1)).toMatchObject({ limit: 15, match: 'related' });
+    expect(calls.at(-1)).toMatchObject({ limit: 30, match: 'related' });
     await store.run(name, { query: 'coffee', limit: 50, match: 'site' });
     expect(calls.at(-1)).toMatchObject({ limit: 50, match: 'site' });
     const fresh = new BrowserSkillStore({ root: path.join(root, 'fresh'), browser });
@@ -707,6 +728,10 @@ describe('verified browser skills', () => {
           status: 'ok',
           subreddit,
           sort,
+          requestedCount: parsed.limit,
+          returnedCount: 1,
+          hasMore: false,
+          stopReason: 'end_of_results',
           posts: [
             {
               id: 'post-1',
@@ -720,10 +745,10 @@ describe('verified browser skills', () => {
             },
           ],
           sources: {
-            api: `https://www.reddit.com/r/${subreddit}/${sort}.json`,
-            page: `https://www.reddit.com/r/${subreddit}/${sort}/`,
+            api: null,
+            page: openedUrls.at(-1),
           },
-          sourceType: 'api',
+          sourceType: 'dom',
           timeWindow: null,
           after: null,
           before: null,
@@ -735,8 +760,8 @@ describe('verified browser skills', () => {
     await store.validate('reddit-subreddit-posts');
 
     const runResult = await store.run('reddit-subreddit-posts', { subreddit: 'typescript' });
-    expect(openedUrls.at(-1)).toBe('https://www.reddit.com/r/typescript/hot/');
-    expect(jsInputs.at(-1)).toEqual({ subreddit: 'typescript', sort: 'hot', limit: 8 });
+    expect(openedUrls.at(-1)).toBe('https://old.reddit.com/r/typescript/hot/?limit=100');
+    expect(jsInputs.at(-1)).toEqual({ subreddit: 'typescript', sort: 'hot', limit: 30 });
     expect(runResult.output).toMatchObject({
       success: true,
       status: 'ok',

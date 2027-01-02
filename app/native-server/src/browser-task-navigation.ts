@@ -7,8 +7,7 @@ const DELAYED_NAVIGATION_TIMEOUT_MS = 10_000;
 const DELAYED_NAVIGATION_POLL_MS = 100;
 
 export type EvalNavigationEvidence =
-  | { status: 'committed'; documentId: string; url: string }
-  | { status: 'pending'; url: string };
+  { status: 'committed'; documentId: string; url: string } | { status: 'pending'; url: string };
 
 export function evalNavigationEvidence(
   payload: Record<string, unknown> | null,
@@ -88,13 +87,25 @@ export async function waitForInitialOpenNavigation(
       );
       if (read.kind === 'stopped') return inventory;
       if (read.kind === 'error') throw read.error;
+      const previous = inventory.tabs.find((candidate) => candidate.tabId === tabId);
       inventory = read.inventory;
       const observed = inventory.tabs.find((candidate) => candidate.tabId === tabId);
       if (
         !observed ||
         inventory.browserInstanceId !== initial.browserInstanceId ||
         observed.browserInstanceId !== initial.browserInstanceId ||
-        !isInitialOpenNavigationPending(observed)
+        !observed.isAgentManaged
+      ) {
+        return inventory;
+      }
+      if (isInitialOpenNavigationPending(observed)) continue;
+      // Tab and main-frame snapshots can straddle a commit. Confirm an error
+      // against the same settled document before reporting it to the caller.
+      if (
+        !observed.navigationError ||
+        (observed.status !== 'loading' &&
+          previous?.navigationError &&
+          previous.documentId === observed.documentId)
       ) {
         return inventory;
       }

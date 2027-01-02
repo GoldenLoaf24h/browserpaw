@@ -8,7 +8,7 @@ import {
   type SearchCoreFallbackHint,
   type SearchCoreFetchFormat,
   type SearchCoreIntent,
-  type SearchCoreProviderName,
+  type SearchCoreProviderId,
   type SearchCoreProviderSelection,
   type SearchCoreRequest,
   type SearchCoreResponse,
@@ -19,7 +19,7 @@ import {
   type SearchFetchedPage,
 } from '../search-core/types';
 
-export type WebsearchProviderName = SearchCoreProviderName;
+export type WebsearchProviderName = SearchCoreProviderId;
 export type WebsearchProviderSelection = SearchCoreProviderSelection;
 export type WebsearchTimeRange = SearchCoreTimeRange;
 export type WebsearchFetchFormat = SearchCoreFetchFormat;
@@ -77,6 +77,11 @@ export interface WebsearchResult {
   attemptedProviders: WebsearchProviderAttempt[];
   results: WebsearchResultItem[];
   citations: WebsearchCitation[];
+  requestedCount?: number;
+  returnedCount?: number;
+  hasMore?: boolean;
+  nextCursor?: string;
+  stopReason?: SearchCoreResponse['stopReason'];
   fetchedCount: number;
   fallbackUrls: WebsearchFallbackHint[];
   durationMs: number;

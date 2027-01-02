@@ -56,7 +56,7 @@ const decodeInput = (code: string): { input: JsonObject; body: string } => {
 
 interface FakePage {
   location: JsonObject;
-  fetch: (url: string) => Promise<JsonObject>;
+  fetch: (url: string, init?: unknown) => Promise<JsonObject>;
   document?: JsonObject;
   DOMParser?: new () => JsonObject;
   globalThis?: JsonObject;
@@ -273,8 +273,8 @@ const searchFixtures = [
     id: 'x-search-thread',
     resultKey: 'posts',
     coverage: 'visible_only',
-    defaultLimit: 8,
-    maxLimit: 20,
+    defaultLimit: 30,
+    maxLimit: 100,
     page: (count: number) =>
       xPage(
         Array.from({ length: count }, (_, index) =>
@@ -287,8 +287,8 @@ const searchFixtures = [
     id: 'youtube-search-videos',
     resultKey: 'videos',
     coverage: 'loaded_results',
-    defaultLimit: 5,
-    maxLimit: 15,
+    defaultLimit: 30,
+    maxLimit: 100,
     page: (count: number) =>
       youtubeSearchPage(
         Array.from({ length: count }, (_, index) => ({
@@ -303,8 +303,8 @@ const searchFixtures = [
     id: 'github-repo-search',
     resultKey: 'repositories',
     coverage: 'api_page',
-    defaultLimit: 5,
-    maxLimit: 10,
+    defaultLimit: 30,
+    maxLimit: 100,
     page: (count: number) =>
       apiSearchPage(githubSearchUrl, {
         total_count: count,
@@ -317,8 +317,8 @@ const searchFixtures = [
     id: 'mdn-search',
     resultKey: 'documents',
     coverage: 'api_page',
-    defaultLimit: 5,
-    maxLimit: 10,
+    defaultLimit: 30,
+    maxLimit: 100,
     page: (count: number) =>
       apiSearchPage(mdnSearchUrl, {
         metadata: { total: { value: count } },
@@ -437,7 +437,7 @@ describe('bundled recipe production contracts', () => {
       success: true,
       status: 'empty',
       coverage: 'api_page',
-      limit: 5,
+      limit: 30,
       returnedCount: 0,
       repositories: [],
     });
@@ -445,7 +445,7 @@ describe('bundled recipe production contracts', () => {
       success: true,
       status: 'empty',
       coverage: 'api_page',
-      limit: 5,
+      limit: 30,
       returnedCount: 0,
       documents: [],
     });
@@ -456,7 +456,7 @@ describe('bundled recipe production contracts', () => {
       github,
       apiSearchPage(githubSearchUrl, { items: [], total_count: 0, incomplete_results: true }),
     );
-    expect(incomplete).toMatchObject({ success: false, status: 'incomplete_results', limit: 5 });
+    expect(incomplete).toMatchObject({ success: false, status: 'incomplete_results', limit: 30 });
     expect(incomplete).not.toHaveProperty('returnedCount');
 
     const failures = [
@@ -481,7 +481,7 @@ describe('bundled recipe production contracts', () => {
       ),
     ];
     for (const failure of failures) {
-      expect(failure).toMatchObject({ success: false, status: 'schema_changed', limit: 5 });
+      expect(failure).toMatchObject({ success: false, status: 'schema_changed', limit: 30 });
       expect(failure).not.toHaveProperty('returnedCount');
     }
   });
@@ -506,14 +506,14 @@ describe('bundled recipe production contracts', () => {
       youtubeSearchPage([emptyState], 'https://www.youtube.com/results?search_query=previous'),
     ]) {
       const pending = await runSearchFixture(definition, fixture);
-      expect(pending).toMatchObject({ success: false, status: 'loading_timeout', limit: 5 });
+      expect(pending).toMatchObject({ success: false, status: 'loading_timeout', limit: 30 });
       expect(pending).not.toHaveProperty('returnedCount');
     }
     const unreadable = await runSearchFixture(
       definition,
       youtubeSearchPage([{ videoRenderer: { videoId: 'invalid' } }]),
     );
-    expect(unreadable).toMatchObject({ success: false, status: 'unreadable', limit: 5 });
+    expect(unreadable).toMatchObject({ success: false, status: 'unreadable', limit: 30 });
     expect(unreadable).not.toHaveProperty('returnedCount');
   });
 
@@ -523,7 +523,7 @@ describe('bundled recipe production contracts', () => {
       definition,
       xPage([xArticle('test', '42', 'Stale result')], 'https://x.com/search?q=previous'),
     );
-    expect(mismatched).toMatchObject({ success: false, status: 'page_not_ready', limit: 8 });
+    expect(mismatched).toMatchObject({ success: false, status: 'page_not_ready', limit: 30 });
     expect(mismatched).not.toHaveProperty('returnedCount');
 
     const login = await runSearchFixture(definition, xPage([], 'https://x.com/i/flow/login'));
@@ -531,7 +531,7 @@ describe('bundled recipe production contracts', () => {
       success: false,
       status: 'requires_auth',
       requiresLogin: true,
-      limit: 8,
+      limit: 30,
     });
     expect(login).not.toHaveProperty('returnedCount');
   });
@@ -763,7 +763,7 @@ describe('bundled recipe production contracts', () => {
       const fetch = async (url: string) => response(url, npmResponse(url));
       const run = (inputs: JsonObject) =>
         runPageCode(`const input = ${JSON.stringify(inputs)};\n${definition.steps[0].args.code}`, {
-          location: pageLocation(`https://registry.npmjs.org/${inputs.left}`),
+          location: pageLocation(definition.startUrl),
           fetch,
         });
       const reactVue = await run({ left: 'react', right: 'vue' });
@@ -1175,7 +1175,10 @@ describe('bundled recipe production contracts', () => {
         coverage: 'visible_only',
         query: 'from:MDNWebDocs',
         limit: 8,
+        requestedCount: 8,
         returnedCount: 0,
+        hasMore: false,
+        stopReason: 'end_of_results',
         posts: [],
         sources: { page: href },
       });
@@ -1254,7 +1257,16 @@ describe('bundled recipe production contracts', () => {
       url: 'https://x.com/example/status/123',
       publishedAt: '2026-10-27T00:00:00.000Z',
     };
-    const base = { success: true, query, sources, limit: 8, coverage: 'visible_only' };
+    const base = {
+      success: true,
+      query,
+      sources,
+      limit: 8,
+      requestedCount: 8,
+      hasMore: false,
+      stopReason: 'end_of_results',
+      coverage: 'visible_only',
+    };
     expect(validate({ ...base, status: 'ok', posts: [post], returnedCount: 1 }).valid).toBe(true);
     expect(validate({ ...base, status: 'empty', posts: [], returnedCount: 0 }).valid).toBe(true);
     expect(validate({ ...base, status: 'ok', posts: [], returnedCount: 0 }).valid).toBe(false);
@@ -1581,6 +1593,130 @@ describe('bundled recipe production contracts', () => {
     });
   });
 
+  it('paginates x-visible-thread with cursor while keeping the focal post and ending cleanly', async () => {
+    const definition = recipe('x-visible-thread');
+    const url = 'https://x.com/Ytautomation6/status/2115063899267478012';
+    const page = xPage(
+      [
+        xArticle('Ytautomation6', '2115063899267478012', '1/3 root'),
+        xArticle('Ytautomation6', '2115063899267478013', '2/3 second', '2115063899267478012'),
+        xArticle('Ytautomation6', '2115063899267478014', '3/3 third', '2115063899267478013'),
+      ],
+      url,
+    );
+    const first = await runPageCode(
+      `const input = ${JSON.stringify({ author: 'Ytautomation6', postId: '2115063899267478012', limit: 2 })};\n${definition.steps[0].args.code}`,
+      page,
+    );
+    expect(first).toMatchObject({
+      success: true,
+      requestedCount: 2,
+      returnedCount: 2,
+      hasMore: true,
+      stopReason: 'limit',
+    });
+    expect(first.focal.postId).toBe('2115063899267478012');
+    expect(first.posts.map((p: { postId: string }) => p.postId)).toEqual([
+      '2115063899267478012',
+      '2115063899267478013',
+    ]);
+    const second = await runPageCode(
+      `const input = ${JSON.stringify({ author: 'Ytautomation6', postId: '2115063899267478012', limit: 2, cursor: first.nextCursor })};\n${definition.steps[0].args.code}`,
+      page,
+    );
+    expect(second).toMatchObject({
+      success: true,
+      requestedCount: 2,
+      returnedCount: 1,
+      hasMore: false,
+    });
+    expect(second.focal.postId).toBe('2115063899267478012');
+    expect(second.posts.map((p: { postId: string }) => p.postId)).toEqual(['2115063899267478014']);
+    const endCursor = `${first.nextCursor},2115063899267478014`;
+    const third = await runPageCode(
+      `const input = ${JSON.stringify({ author: 'Ytautomation6', postId: '2115063899267478012', limit: 2, cursor: endCursor })};\n${definition.steps[0].args.code}`,
+      page,
+    );
+    expect(third).toMatchObject({
+      success: true,
+      requestedCount: 2,
+      returnedCount: 0,
+      hasMore: false,
+      stopReason: 'end_of_results',
+      posts: [],
+    });
+    expect(third.focal.postId).toBe('2115063899267478012');
+  });
+
+  it('paginates youtube-video-read DOM fallback comments with comma cursor and reports empty API ok', async () => {
+    const ytDef = recipe('youtube-video-read');
+    const mkThread = (cid: string, text: string) => ({
+      querySelector: (sel: string) => {
+        if (sel === '#author-text') return { innerText: 'User', textContent: 'User' };
+        if (sel === '#content-text') return { innerText: text, textContent: text };
+        if (sel.includes('published-time-text'))
+          return {
+            innerText: '1 day ago',
+            textContent: '1 day ago',
+            getAttribute: () => `/watch?v=dQw4w9WgXcQ&lc=${cid}`,
+          };
+        if (sel === '#vote-count-middle') return { innerText: '2', textContent: '2' };
+        return null;
+      },
+      querySelectorAll: () => [],
+      scrollIntoView: () => {},
+    });
+    const threads = [mkThread('c1', 'First'), mkThread('c2', 'Second')];
+    const basePage = {
+      location: pageLocation('https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+      document: {
+        querySelector: () => null,
+        querySelectorAll: (sel: string) =>
+          sel.includes('ytd-comment-thread-renderer') ? threads : [],
+        defaultView: { scrollBy: () => {} },
+      },
+      globalThis: {
+        ytInitialPlayerResponse: {
+          playabilityStatus: { status: 'OK' },
+          videoDetails: {
+            videoId: 'dQw4w9WgXcQ',
+            title: 'Track',
+            author: 'Ch',
+            lengthSeconds: '10',
+          },
+        },
+      },
+      setTimeout: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      clearTimeout: () => {},
+    };
+    const page1 = await runPageCode(
+      `const input = ${JSON.stringify({ videoId: 'dQw4w9WgXcQ', includeComments: true, commentLimit: 1 })};\n${ytDef.steps[0].args.code}`,
+      {
+        ...basePage,
+        fetch: async () => {
+          throw new Error('offline');
+        },
+      },
+    );
+    expect(page1).toMatchObject({ commentsState: 'ok', hasMore: true, nextCursor: 'c1' });
+    expect(page1.comments.map((c: { id: string }) => c.id)).toEqual(['c1']);
+
+    const page2 = await runPageCode(
+      `const input = ${JSON.stringify({ videoId: 'dQw4w9WgXcQ', includeComments: true, commentLimit: 1, cursor: page1.nextCursor })};\n${ytDef.steps[0].args.code}`,
+      {
+        ...basePage,
+        fetch: async () => {
+          throw new Error('offline');
+        },
+      },
+    );
+    expect(page2).toMatchObject({ commentsState: 'ok', hasMore: false });
+    expect(page2.comments.map((c: { id: string }) => c.id)).toEqual(['c2']);
+  });
+
   it('validates GitHub search, README, and issue recipes including microsoft/TypeScript sanitization and /repositories/ redirects', async () => {
     const searchDef = recipe('github-repo-search');
     const searchResult = await validateWithFixture(
@@ -1788,7 +1924,7 @@ describe('bundled recipe production contracts', () => {
           ]);
         },
       }),
-      (input) => [{ id: Number(input.topicId), title: `Topic ${input.topicId}` }],
+      (input) => (input.topicId === 1 ? 'Introducing Project Babel 2.0' : '访问速度？'),
     );
     expect(topicResult.outputs[0].topic.id).toBe(1);
     expect(topicResult.outputs[1].topic.id).toBe(2);
@@ -1804,23 +1940,41 @@ describe('bundled recipe production contracts', () => {
           response(target, {
             code: 0,
             data: {
-              list: [
-                {
-                  bvid: 'BV1xx411c7mD',
-                  title: 'Popular Video',
-                  owner: { name: 'Uploader' },
-                  tname: 'Tech',
-                  duration: 120,
-                  pubdate: 1700000000,
-                  stat: { view: 5000, like: 300, danmaku: 40 },
-                },
-              ],
+              list: Array.from({ length: 10 }, (_, index) => ({
+                bvid: 'BV1xx411c7m' + index,
+                title: 'Popular Video',
+                owner: { name: 'Uploader' },
+                tname: 'Tech',
+                duration: 120,
+                pubdate: 1700000000,
+                stat: { view: 5000, like: 300, danmaku: 40 },
+              })),
             },
           }),
       }),
       () => ({ code: 0, data: { list: [{ bvid: 'BV1xx411c7mD' }] } }),
     );
-    expect(popularResult.outputs[0].videos[0].bvid).toBe('BV1xx411c7mD');
+    expect(popularResult.outputs[0].videos[0].bvid).toBe('BV1xx411c7m0');
+    expect(popularResult.outputs[1].videos[0].bvid).toBe('BV1xx411c7m5');
+    const cursor = popularResult.outputs[0].nextCursor;
+    const continued = await runPageCode(
+      `const input = ${JSON.stringify({ limit: 3, cursor })};\n${popularDef.steps[0].args.code}`,
+      {
+        location: pageLocation('https://www.bilibili.com/v/popular/all'),
+        fetch: async (target) =>
+          response(target, {
+            code: 0,
+            data: {
+              list: [2, 3, 0, 4, 5].map((i) => ({ bvid: 'BV1xx411c7m' + i, title: 'Video' })),
+            },
+          }),
+      },
+    );
+    expect(continued.videos.map((video: JsonObject) => video.bvid)).toEqual([
+      'BV1xx411c7m3',
+      'BV1xx411c7m4',
+      'BV1xx411c7m5',
+    ]);
 
     const rateLimited = await runPageCode(
       `const input = ${JSON.stringify({ limit: 3, page: 1 })};\n${popularDef.steps[0].args.code}`,
@@ -2152,33 +2306,49 @@ describe('bundled recipe production contracts', () => {
       subDef,
       (url) => ({
         location: pageLocation(url),
-        fetch: async (target) =>
-          response(target, {
-            data: {
-              children: [
-                {
-                  data: {
-                    id: 'abc123',
-                    subreddit: 'programming',
-                    title: 'Programming systems discussion',
-                    author: 'coder',
-                    score: 420,
-                    num_comments: 35,
-                    permalink: '/r/programming/comments/abc123/programming_systems/',
-                    url: 'https://example.com/article',
-                    is_self: false,
-                    selftext: '',
+        fetch: jest.fn<FakePage['fetch']>(),
+        document: {
+          querySelector: () => null,
+          querySelectorAll: (selector: string) =>
+            selector.includes('#siteTable')
+              ? ['abc123', 'abc123', 'second', 'third', 'fourth'].map((id) => ({
+                  querySelector: () => ({ textContent: 'Programming systems discussion' }),
+                  getAttribute: (name: string) => {
+                    const values: Record<string, string> = {
+                      'data-fullname': 't3_' + id,
+                      'data-permalink': '/r/programming/comments/' + id + '/discussion/',
+                      'data-author': 'coder',
+                      'data-score': '420',
+                      'data-comments-count': '35',
+                    };
+                    return values[name] ?? null;
                   },
-                },
-              ],
-            },
-          }),
+                }))
+              : [],
+        },
       }),
       () => 'r/programming Reddit',
     );
+    expect(subResult.outputs[0]).toMatchObject({
+      sourceType: 'dom',
+      returnedCount: 3,
+      nextCursor: 't3_third',
+    });
     expect(subResult.outputs[0].posts[0].id).toBe('abc123');
 
     const postDef = recipe('reddit-post-read');
+    expect(
+      resolveBundledStartUrl(
+        postDef,
+        'https://old.reddit.com/r/programming/comments/f9ut5f/?limit=500',
+        {
+          sort: 'new',
+          commentId: 'fiufpgf',
+        },
+      ),
+    ).toBe(
+      'https://old.reddit.com/r/programming/comments/f9ut5f/_/fiufpgf/?limit=500&sort=new&context=0',
+    );
     const postResult = await validateWithFixture(
       postDef,
       (url) => ({
@@ -2221,6 +2391,59 @@ describe('bundled recipe production contracts', () => {
     );
     expect(postResult.outputs[0].post.id).toBe('f9ut5f');
     expect(postResult.outputs[0].comments[0].id).toBe('c1');
+
+    const readTreePage = (treeCursor?: string) =>
+      runPageCode(
+        `const input = ${JSON.stringify({ subreddit: 'programming', postId: 'f9ut5f', treeCursor })};\n${postDef.steps[0].args.code}`,
+        {
+          location: pageLocation('https://old.reddit.com/r/programming/comments/f9ut5f/'),
+          fetch: async (target) =>
+            response(target, [
+              {
+                data: {
+                  children: [
+                    { data: { id: 'f9ut5f', title: 'Many replies', subreddit: 'programming' } },
+                  ],
+                },
+              },
+              {
+                data: {
+                  children: [
+                    {
+                      kind: 't1',
+                      data: {
+                        id: 'root',
+                        body: 'Root',
+                        replies: {
+                          data: {
+                            children: Array.from({ length: 205 }, (_, i) => ({
+                              kind: 't1',
+                              data: { id: 'r' + i, body: 'Reply' },
+                            })),
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            ]),
+        },
+      );
+    const firstTree = await readTreePage();
+    expect(firstTree).toMatchObject({
+      hasMore: false,
+      nextTreeCursor: '200',
+      omittedTreeNodes: 6,
+      hasMoreBranches: true,
+    });
+    const lastTree = await readTreePage(firstTree.nextTreeCursor);
+    expect(lastTree).toMatchObject({ omittedTreeNodes: 0, hasMoreBranches: false });
+    expect(lastTree.nextTreeCursor).toBeUndefined();
+    expect(lastTree.commentTree).toHaveLength(6);
+    expect(
+      new Set([...firstTree.commentTree, ...lastTree.commentTree].map((node) => node.id)).size,
+    ).toBe(206);
 
     const profileDef = recipe('x-profile-posts');
     const profileResult = await validateWithFixture(
@@ -2358,7 +2581,10 @@ describe('bundled recipe production contracts', () => {
             selector.includes('.thing.link') ? oldPostLinkEl : null,
           querySelectorAll: (selector: string) => {
             if (selector === '.commentarea > .sitetable > .thing.comment') {
-              return [oldDeletedCommentEl, oldCommentEl];
+              return [oldDeletedCommentEl, oldCommentEl, oldCommentEl];
+            }
+            if (selector === '.commentarea .thing.comment, .commentarea .morechildren a') {
+              return [oldDeletedCommentEl, oldCommentEl, oldCommentEl, oldNestedChildCommentEl];
             }
             if (selector === '.commentarea .thing.comment') {
               return [oldDeletedCommentEl, oldCommentEl, oldNestedChildCommentEl];
@@ -2369,6 +2595,8 @@ describe('bundled recipe production contracts', () => {
       },
     );
     expect(validator.getValidator(postDef.outputSchema)(oldRedditFallback).valid).toBe(true);
+    expect(oldRedditFallback.commentTree).toEqual([expect.objectContaining({ id: 'fiufpgf' })]);
+    expect(oldRedditFallback.omittedTreeNodes).toBe(0);
     expect(oldRedditFallback).toMatchObject({
       success: true,
       status: 'ok',
@@ -2667,48 +2895,35 @@ describe('bundled recipe production contracts', () => {
 
   it('hardens Reddit, V2EX, Bilibili, and YouTube edge cases (defaults, 403/412, fallbacks, consent/bot walls)', async () => {
     const subDef = recipe('reddit-subreddit-posts');
-    const sub403 = await runPageCode(
-      `const input = ${JSON.stringify({ subreddit: 'nsfw_sub' })};\n${subDef.steps[0].args.code}`,
+    const quarantined = await runPageCode(
+      `const input = {"subreddit":"nsfw_sub"};\n${subDef.steps[0].args.code}`,
       {
         location: pageLocation('https://www.reddit.com/r/nsfw_sub/hot/'),
-        fetch: async (target) => response(target, { reason: 'quarantined' }, false, 403),
+        fetch: jest.fn<FakePage['fetch']>(),
+        document: { querySelector: (selector: string) => selector.includes('.quarantine-notice') },
       },
     );
-    expect(sub403).toMatchObject({
-      success: false,
-      status: 'over18_or_quarantined',
-      httpStatus: 403,
-    });
+    expect(quarantined).toMatchObject({ success: false, status: 'over18_or_quarantined' });
 
     const subFiltered = await runPageCode(
-      `const input = ${JSON.stringify({ subreddit: 'typescript', limit: 1 })};\n${subDef.steps[0].args.code}`,
+      `const input = {"subreddit":"typescript","limit":1};\n${subDef.steps[0].args.code}`,
       {
         location: pageLocation('https://sh.reddit.com/r/typescript/hot/'),
-        fetch: async (target) =>
-          response(target, {
-            data: {
-              children: [
-                {
-                  data: {
-                    id: 'ad1',
-                    title: 'Promoted',
-                    promoted: true,
-                    permalink: '/r/typescript/comments/ad1/x/',
-                  },
-                },
-                {
-                  data: {
-                    id: 'p1',
-                    title: 'TS 6.0',
-                    author: 'dev',
-                    score: 50,
-                    num_comments: 3,
-                    permalink: '/r/typescript/comments/p1/ts/',
-                  },
-                },
-              ],
-            },
-          }),
+        fetch: jest.fn<FakePage['fetch']>(),
+        document: {
+          querySelectorAll: () =>
+            ['ad1', 'p1'].map((id) => ({
+              hasAttribute: (name: string) => name === 'promoted' && id === 'ad1',
+              getAttribute: (name: string) => {
+                const values: Record<string, string> = {
+                  id: 't3_' + id,
+                  'post-title': 'TS 6.0',
+                  permalink: '/r/typescript/comments/' + id + '/ts/',
+                };
+                return values[name] ?? null;
+              },
+            })),
+        },
       },
     );
     expect(subFiltered).toMatchObject({ success: true, status: 'ok', sort: 'hot' });
@@ -2920,70 +3135,43 @@ describe('expanded read-only marketplace recipes', () => {
     return { ...pageLocation(href), hostname: url.hostname };
   };
 
-  it('reads Hacker News feeds, explicit empty results, and the visible .athing fallback', async () => {
+  it('reads ranked Hacker News pages and skips stories already returned after a reorder', async () => {
     const definition = recipe('hackernews-top-stories');
     const page = siteLocation('https://news.ycombinator.com/news');
-    const fetch = async (target: string) => {
-      const parsed = new URL(target);
-      if (parsed.pathname === '/v0/topstories.json') return response(target, [101, 102]);
-      if (parsed.pathname === '/v0/item/101.json') {
-        return response(target, {
-          id: 101,
-          title: 'First   story',
-          url: 'https://example.com/first',
-          by: 'alice',
-          score: 42,
-          descendants: 7,
-        });
-      }
-      if (parsed.pathname === '/v0/item/102.json') {
-        return response(target, {
-          id: 102,
-          title: 'Second story',
-          by: 'bob',
-          score: 9,
-          descendants: 3,
-        });
-      }
-      return response(target, {}, false, 404);
-    };
-    const output = await runPageCode(
-      `const input = ${JSON.stringify({ feed: 'top', limit: 2 })};\n${definition.steps[0].args.code}`,
-      { location: page, fetch },
-    );
+    const read = (ids: number[], cursor?: string) =>
+      runPageCode(
+        `const input = ${JSON.stringify({ feed: 'top', limit: 2, cursor })};\n${definition.steps[0].args.code}`,
+        {
+          location: page,
+          fetch: jest.fn<FakePage['fetch']>(),
+          document: {
+            querySelectorAll: () =>
+              ids.map((id) => ({
+                getAttribute: () => String(id),
+                querySelector: (selector: string) =>
+                  selector === '.titleline a' ? { innerText: 'Story ' + id } : null,
+              })),
+          },
+        },
+      );
+    const output = await read([101, 102, 103]);
     expect(validator.getValidator(definition.outputSchema)(output).valid).toBe(true);
     expect(output).toMatchObject({
-      success: true,
       status: 'ok',
-      feed: 'top',
-      sources: { api: 'https://hacker-news.firebaseio.com/v0/topstories.json' },
+      stories: [{ id: 101 }, { id: 102 }],
+      sources: { api: null, page: page.href },
+      hasMore: true,
     });
-    expect(output.stories).toEqual([
-      {
-        id: 101,
-        title: 'First story',
-        url: 'https://example.com/first',
-        hnUrl: 'https://news.ycombinator.com/item?id=101',
-        author: 'alice',
-        score: 42,
-        comments: 7,
-      },
-      {
-        id: 102,
-        title: 'Second story',
-        url: 'https://news.ycombinator.com/item?id=102',
-        hnUrl: 'https://news.ycombinator.com/item?id=102',
-        author: 'bob',
-        score: 9,
-        comments: 3,
-      },
-    ]);
-
+    expect(await read([103, 101, 102, 104], output.nextCursor)).toMatchObject({
+      stories: [{ id: 103 }, { id: 104 }],
+      hasMore: false,
+    });
     const empty = await runPageCode(
       `const input = ${JSON.stringify({ feed: 'new', limit: 5 })};\n${definition.steps[0].args.code}`,
       {
-        location: page,
-        fetch: async (target) => response(target, []),
+        location: siteLocation('https://news.ycombinator.com/newest'),
+        fetch: jest.fn<FakePage['fetch']>(),
+        document: { querySelectorAll: () => [], body: { innerText: 'No stories' } },
       },
     );
     expect(empty).toMatchObject({
@@ -3045,7 +3233,7 @@ describe('expanded read-only marketplace recipes', () => {
     });
   });
 
-  it('fetches the matching Hacker News feed page on API failure and reports HTTP errors', async () => {
+  it('fetches the matching Hacker News feed page and reports HTTP errors', async () => {
     const definition = recipe('hackernews-top-stories');
     const makeRow = (id: string, title: string) => ({
       getAttribute: (name: string) => (name === 'id' ? id : null),
@@ -3078,7 +3266,6 @@ describe('expanded read-only marketplace recipes', () => {
         DOMParser: parserFor({ NEW_HTML: [makeRow('301', 'Newest story')] }),
         fetch: async (target) => {
           requested.push(target);
-          if (target.includes('firebaseio.com')) throw new Error('api down');
           return response(target, 'NEW_HTML');
         },
       },
@@ -3099,7 +3286,6 @@ describe('expanded read-only marketplace recipes', () => {
         document: doc,
         DOMParser: parserFor({ BEST_HTML: [makeRow('401', 'Best story')] }),
         fetch: async (target) => {
-          if (target.includes('firebaseio.com')) throw new Error('api down');
           return response(target, 'BEST_HTML');
         },
       },
@@ -3119,7 +3305,6 @@ describe('expanded read-only marketplace recipes', () => {
         document: doc,
         DOMParser: parserFor({}),
         fetch: async (target) => {
-          if (target.includes('firebaseio.com')) throw new Error('api down');
           return response(target, 'too many', false, 429);
         },
       },
@@ -3133,7 +3318,6 @@ describe('expanded read-only marketplace recipes', () => {
         document: doc,
         DOMParser: parserFor({}),
         fetch: async (target) => {
-          if (target.includes('firebaseio.com')) throw new Error('api down');
           return response(target, 'unavailable', false, 503);
         },
       },
@@ -3362,7 +3546,7 @@ describe('expanded read-only marketplace recipes', () => {
         document: {
           querySelectorAll: () => [],
           querySelector: () => null,
-          body: { innerText: '登录知乎' },
+          body: { innerText: '登录/注册\n未搜索到相关内容' },
         },
       },
     );
@@ -3926,6 +4110,146 @@ describe('expanded read-only marketplace recipes', () => {
     ).resolves.toMatchObject({ success: false, status: 'requires_auth' });
   });
 
+  it('paginates YouTube comments with continuation cursors across mid-page splits and stops DOM fallback on cursor errors', async () => {
+    const videoId = 'jNQXAC9IVRw';
+    const def = recipe('youtube-video-read');
+    const makePage = (ids: string[], nextToken?: string) => ({
+      onResponseReceivedEndpoints: [
+        {
+          appendContinuationItemsAction: {
+            continuationItems: [
+              ...ids.map((id) => ({
+                commentThreadRenderer: {
+                  commentViewModel: { commentViewModel: { commentId: id } },
+                },
+              })),
+              ...(nextToken
+                ? [
+                    {
+                      continuationItemRenderer: {
+                        continuationEndpoint: { continuationCommand: { token: nextToken } },
+                      },
+                    },
+                  ]
+                : []),
+            ],
+          },
+        },
+      ],
+      frameworkUpdates: {
+        entityBatchUpdate: {
+          mutations: ids.map((id) => ({
+            payload: {
+              commentEntityPayload: {
+                properties: {
+                  commentId: id,
+                  content: { content: 'comment ' + id },
+                  publishedTime: '1 day ago',
+                },
+                author: { displayName: 'User ' + id },
+                toolbar: { likeCountNotliked: '1', replyCount: '0' },
+              },
+            },
+          })),
+        },
+      },
+    });
+    const pages: Record<string, ReturnType<typeof makePage>> = {
+      TOK_PAGE_1: makePage(['c1', 'c2', 'c3'], 'TOK_PAGE_2'),
+      TOK_PAGE_2: makePage(['c4']),
+    };
+    const runRead = (extra: JsonObject, failApi = false) =>
+      runPageCode(
+        'const input = ' +
+          JSON.stringify({
+            videoId,
+            includeSubtitles: false,
+            includeComments: true,
+            commentLimit: 2,
+            ...extra,
+          }) +
+          ';\n' +
+          def.steps[0].args.code,
+        {
+          location: pageLocation('https://www.youtube.com/watch?v=' + videoId),
+          fetch: async (_url, init) => {
+            if (failApi) throw new Error('network error');
+            const body = JSON.parse(String((init as { body?: string } | undefined)?.body || '{}'));
+            const data = pages[body.continuation];
+            if (!data) throw new Error('unexpected token: ' + body.continuation);
+            return response('https://www.youtube.com/youtubei/v1/next', data);
+          },
+          globalThis: {
+            ytcfg: { get: (k: string) => (k === 'INNERTUBE_CONTEXT' ? { client: {} } : undefined) },
+            ytInitialData: {
+              contents: {
+                twoColumnWatchNextResults: {
+                  results: {
+                    results: {
+                      contents: [
+                        {
+                          itemSectionRenderer: {
+                            targetId: 'comments-section',
+                            contents: [
+                              {
+                                continuationItemRenderer: {
+                                  continuationEndpoint: {
+                                    continuationCommand: { token: 'TOK_PAGE_1' },
+                                  },
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+          setTimeout: (cb) => {
+            cb();
+            return 1;
+          },
+          clearTimeout: () => {},
+          document: {
+            scripts: [
+              {
+                textContent:
+                  'var ytInitialPlayerResponse = ' +
+                  JSON.stringify({
+                    videoDetails: { videoId, title: 'Video', author: 'Author' },
+                    playabilityStatus: { status: 'OK' },
+                  }) +
+                  ';',
+              },
+            ],
+            querySelector: () => null,
+            querySelectorAll: () => [],
+          },
+        },
+      );
+
+    const p1 = await runRead({});
+    expect(p1.commentsState).toBe('ok');
+    expect(p1.comments.map((c: { id: string }) => c.id)).toEqual(['c1', 'c2']);
+    expect(p1.hasMore).toBe(true);
+    expect(String(p1.nextCursor)).toMatch(/^ytc1_[A-Za-z0-9_-]+$/);
+    expect(validator.getValidator(def.outputSchema)(p1).valid).toBe(true);
+
+    const p2 = await runRead({ cursor: p1.nextCursor });
+    expect(p2.commentsState).toBe('ok');
+    expect(p2.comments.map((c: { id: string }) => c.id)).toEqual(['c3', 'c4']);
+    expect(p2.hasMore).toBe(false);
+    expect(validator.getValidator(def.outputSchema)(p2).valid).toBe(true);
+
+    const failed = await runRead({ cursor: p1.nextCursor }, true);
+    expect(failed.commentsState).toBe('unavailable');
+    expect(failed.comments).toEqual([]);
+    expect(failed.hasMore).toBe(false);
+  });
+
   it('spot-checks npm 404, sanitized YouTube subtitle sources, LinkedIn auth gate, GitHub REST releases, and Reddit search', async () => {
     const npmDef = recipe('npm-compare');
     const npmMissing = await runPageCode(
@@ -4002,7 +4326,7 @@ describe('expanded read-only marketplace recipes', () => {
     expect(liUnauth).toMatchObject({
       success: false,
       status: 'requires_authorization',
-      requiresAuthorization: '<redacted>',
+      requiresAuthorization: true,
     });
 
     const ghDef = recipe('github-releases');
@@ -4141,7 +4465,7 @@ describe('expanded read-only marketplace recipes', () => {
       expect(Object.keys(entry).sort()).toEqual(expectedKeys);
       expect(entry.category).toBe(expectedCategories[String(entry.id)]);
       expect(entry.iconKey).toBe(`cat-${entry.category}`);
-      expect(entry.version).toBe('5.2.0');
+      expect(entry.version).toBe('5.2.1');
       expect(entry.recipePath).toBe(`skills/browserpaw/assets/recipes/${entry.id}.json`);
       expect(String(entry.nameZh || '')).not.toBe('');
       expect(String(entry.descriptionZh || '')).not.toBe('');

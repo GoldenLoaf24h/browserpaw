@@ -25,6 +25,7 @@ import type {
   DiagnosticsTaskFilesPreviewPayload,
   GatewayPermissionScope,
   GatewayStatusPayload,
+  GatewayTailscaleMode,
   InsightsPayload,
   LearningStatus,
   MarketplaceCapabilitySummary,
@@ -39,9 +40,14 @@ import type {
   OverviewCanvasSnapshot,
   RebuildableCacheCategoryId,
   SearchCoreApiProvider,
+  SearchCoreApiProviderId,
   SearchCoreConfigView,
-  SearchCoreProviderName,
+  SearchCoreProviderId,
   SearchProviderConfigView,
+  CustomSearchApiAuthMode,
+  CustomSearchApiFieldMapping,
+  CustomSearchApiIcon,
+  CustomSearchApiTemplateId,
   XiaohongshuQrHandoffUserSurface,
 } from 'chrome-mcp-shared';
 import { assertAgentSiteUrl, normalizeAgentSitePolicy } from '@/common/agent-policy';
@@ -101,10 +107,20 @@ export interface CreatedGatewayClientToken {
   token: string;
 }
 
+export const TOAST_DURATION_MS = 3_000;
+
+export function formatToastMessage(message: string): string {
+  return message
+    .trim()
+    .replace(/。+(?=\S)/g, '，')
+    .replace(/[。.]+$/g, '');
+}
+
 export function isSearchProviderReady(item: SearchProviderConfigView): boolean {
   if (!item.enabled || item.circuitState === 'open' || item.verificationStatus === 'failed')
     return false;
   if (item.kind === 'keyless') return true;
+  if (item.requiresKey === false) return item.verificationStatus === 'verified';
   if (item.effectiveKeySource === 'none' || item.effectiveKeySource === 'unknown') return false;
   if (item.keys.length) return item.keys.some((key) => key.enabled && key.health === 'healthy');
   return item.envVarStatus === 'present' || item.effectiveKeySource === 'env_var';
@@ -231,6 +247,7 @@ function createOptionsCenter() {
   const searchCoreConfig = ref<SearchCoreConfigView | null>(null);
   const searchCoreLoading = ref(false);
   const searchCoreError = ref('');
+  const searchProviderErrors = ref<Record<string, string>>({});
   const verifyingProvider = ref('');
   const learningSummary = ref<{ patterns: number; review: number; processing: number } | null>(
     null,
@@ -662,12 +679,12 @@ function createOptionsCenter() {
   }
 
   function notify(message: string) {
-    toast.value = message;
+    toast.value = formatToastMessage(message);
     if (toastTimer !== undefined) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toast.value = '';
       toastTimer = undefined;
-    }, 4200);
+    }, TOAST_DURATION_MS);
   }
 
   function unsupported(response: { code?: string }): boolean {
@@ -1292,10 +1309,26 @@ function createOptionsCenter() {
     searchCoreLoading.value = false;
   }
 
-  async function verifySearchProvider(provider: SearchCoreProviderName) {
+  function setSearchProviderError(provider: string, message: string) {
+    if (!message) {
+      if (!(provider in searchProviderErrors.value)) return;
+      const next = { ...searchProviderErrors.value };
+      delete next[provider];
+      searchProviderErrors.value = next;
+      return;
+    }
+    searchProviderErrors.value = { ...searchProviderErrors.value, [provider]: message };
+  }
+
+  function clearSearchCoreError(provider?: string) {
+    if (provider) setSearchProviderError(provider, '');
+    else searchCoreError.value = '';
+  }
+
+  async function verifySearchProvider(provider: SearchCoreProviderId) {
     if (verifyingProvider.value) return;
     verifyingProvider.value = provider;
-    searchCoreError.value = '';
+    setSearchProviderError(provider, '');
     const response = await callManagement<{
       config?: SearchCoreConfigView;
       verified?: boolean;
@@ -1304,10 +1337,13 @@ function createOptionsCenter() {
     verifyingProvider.value = '';
     if (response.ok && response.data?.config) applySearchConfig(response.data.config);
     if (response.ok && response.data?.verified === true) {
+      setSearchProviderError(provider, '');
       notify(t('searchVerifiedOk'));
     } else {
-      searchCoreError.value =
-        (response.ok && response.data?.error) || responseError(response, t('searchVerifiedFail'));
+      setSearchProviderError(
+        provider,
+        (response.ok && response.data?.error) || responseError(response, t('searchVerifiedFail')),
+      );
     }
   }
 
@@ -1623,7 +1659,8 @@ function createOptionsCenter() {
       | 'gateway_client_create'
       | 'gateway_client_update'
       | 'gateway_client_revoke'
-      | 'gateway_configure',
+      | 'gateway_configure'
+      | 'gateway_tailscale_configure',
     params: Record<string, unknown>,
   ) {
     if (gatewayBusy.value || overviewOffline.value) return false;
@@ -1682,6 +1719,11 @@ function createOptionsCenter() {
   const revokeGatewayClient = (id: string) => mutateGateway('gateway_client_revoke', { id });
   const configureGatewayAccess = (enabled: boolean) =>
     mutateGateway('gateway_configure', { enabled });
+  const configureGatewayTailscale = (mode: GatewayTailscaleMode, servePort?: number) =>
+    mutateGateway('gateway_tailscale_configure', {
+      mode,
+      ...(servePort !== undefined ? { servePort } : {}),
+    });
 
   function dismissGatewayToken() {
     if (latestGatewayToken.value?.token === copiedCommand.value) copiedCommand.value = '';
@@ -1803,8 +1845,9 @@ function createOptionsCenter() {
     syncOverviewPolling();
   }
 
-  async function toggleSearchProvider(provider: SearchCoreProviderName, enabled: boolean) {
+  async function toggleSearchProvider(provider: SearchCoreProviderId, enabled: boolean) {
     searchCoreError.value = '';
+    setSearchProviderError(provider, '');
     const response = await callManagement<SearchCoreConfigView>('search_provider_set', {
       provider,
       enabled,
@@ -1813,16 +1856,21 @@ function createOptionsCenter() {
       applySearchConfig(response.data);
       notify(t('settingsSaved'));
     } else {
-      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+      const message = responseError(response, t('settingSaveFailed'));
+      const isApi = searchCoreConfig.value?.providers.some(
+        (item) => item.provider === provider && item.kind === 'api',
+      );
+      if (isApi) setSearchProviderError(provider, message);
+      else searchCoreError.value = message;
     }
   }
 
   async function addSearchApiKey(
-    provider: SearchCoreApiProvider,
+    provider: SearchCoreApiProviderId | SearchCoreApiProvider,
     label: string,
     secret: string,
   ): Promise<boolean> {
-    searchCoreError.value = '';
+    setSearchProviderError(provider, '');
     const response = await callManagement<{ config: SearchCoreConfigView }>('search_key_add', {
       provider,
       label,
@@ -1833,12 +1881,13 @@ function createOptionsCenter() {
       notify(t('searchHubKeyAdded'));
       return true;
     }
-    searchCoreError.value = responseError(response, t('settingSaveFailed'));
+    setSearchProviderError(provider, responseError(response, t('settingSaveFailed')));
     return false;
   }
 
-  async function toggleSearchApiKey(keyId: string, enabled: boolean) {
-    searchCoreError.value = '';
+  async function toggleSearchApiKey(keyId: string, enabled: boolean, provider?: string) {
+    if (provider) setSearchProviderError(provider, '');
+    else searchCoreError.value = '';
     const response = await callManagement<{ config: SearchCoreConfigView }>('search_key_toggle', {
       id: keyId,
       enabled,
@@ -1847,12 +1896,15 @@ function createOptionsCenter() {
       applySearchConfig(response.data.config);
       notify(t('settingsSaved'));
     } else {
-      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+      const message = responseError(response, t('settingSaveFailed'));
+      if (provider) setSearchProviderError(provider, message);
+      else searchCoreError.value = message;
     }
   }
 
-  async function removeSearchApiKey(keyId: string) {
-    searchCoreError.value = '';
+  async function removeSearchApiKey(keyId: string, provider?: string) {
+    if (provider) setSearchProviderError(provider, '');
+    else searchCoreError.value = '';
     const response = await callManagement<{ config: SearchCoreConfigView }>('search_key_remove', {
       id: keyId,
     });
@@ -1860,12 +1912,14 @@ function createOptionsCenter() {
       applySearchConfig(response.data.config);
       notify(t('searchHubKeyRemoved'));
     } else {
-      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+      const message = responseError(response, t('settingSaveFailed'));
+      if (provider) setSearchProviderError(provider, message);
+      else searchCoreError.value = message;
     }
   }
 
-  async function resetSearchProvider(provider: SearchCoreApiProvider) {
-    searchCoreError.value = '';
+  async function resetSearchProvider(provider: SearchCoreApiProviderId | SearchCoreApiProvider) {
+    setSearchProviderError(provider, '');
     const response = await callManagement<{ config: SearchCoreConfigView }>(
       'search_provider_reset',
       { provider, confirm: true },
@@ -1874,8 +1928,57 @@ function createOptionsCenter() {
       applySearchConfig(response.data.config);
       notify(t('settingsSaved'));
     } else {
-      searchCoreError.value = responseError(response, t('settingSaveFailed'));
+      setSearchProviderError(provider, responseError(response, t('settingSaveFailed')));
     }
+  }
+
+  async function saveCustomSearchApi(input: {
+    id?: string;
+    name: string;
+    templateId?: CustomSearchApiTemplateId;
+    icon?: CustomSearchApiIcon;
+    endpointUrl: string;
+    method: 'GET' | 'POST';
+    authMode: CustomSearchApiAuthMode;
+    authHeaderName?: string;
+    authQueryParam?: string;
+    authBodyField?: string;
+    authPrefix?: string;
+    queryParamName?: string;
+    limitParamName?: string;
+    pageParamName?: string;
+    staticQueryParams?: Record<string, string>;
+    headers?: Record<string, string>;
+    bodyTemplate?: string;
+    mapping: CustomSearchApiFieldMapping;
+  }): Promise<{ ok: true; provider: string } | { ok: false; error: string }> {
+    const response = await callManagement<{
+      provider?: { id: string };
+      config?: SearchCoreConfigView;
+    }>('search_custom_api_save', input);
+    if (response.ok && response.data?.config && response.data.provider?.id) {
+      applySearchConfig(response.data.config);
+      setSearchProviderError(response.data.provider.id, '');
+      notify(t('searchCustomSaved'));
+      return { ok: true, provider: response.data.provider.id };
+    }
+    return { ok: false, error: responseError(response, t('settingSaveFailed')) };
+  }
+
+  async function deleteCustomSearchApi(provider: string): Promise<boolean> {
+    setSearchProviderError(provider, '');
+    const response = await callManagement<{ deleted?: boolean; config?: SearchCoreConfigView }>(
+      'search_custom_api_delete',
+      { provider },
+    );
+    if (response.ok && response.data?.config) {
+      applySearchConfig(response.data.config);
+      setSearchProviderError(provider, '');
+      notify(t('searchCustomDeleted'));
+      return true;
+    }
+    setSearchProviderError(provider, responseError(response, t('settingSaveFailed')));
+    return false;
   }
 
   async function setAutoAddResearchPlugins(enabled: boolean) {
@@ -2743,6 +2846,7 @@ function createOptionsCenter() {
     searchCoreConfig,
     searchCoreLoading,
     searchCoreError,
+    searchProviderErrors,
     verifyingProvider,
     readySearchSourceCount,
     learningSummary,
@@ -2867,16 +2971,20 @@ function createOptionsCenter() {
     loadGatewayStatus,
     createGatewayClient,
     configureGatewayAccess,
+    configureGatewayTailscale,
     updateGatewayClient,
     revokeGatewayClient,
     dismissGatewayToken,
     loadSearchCoreConfig,
+    clearSearchCoreError,
     toggleSearchProvider,
     addSearchApiKey,
     toggleSearchApiKey,
     removeSearchApiKey,
     resetSearchProvider,
     verifySearchProvider,
+    saveCustomSearchApi,
+    deleteCustomSearchApi,
     setAutoAddResearchPlugins,
     toggleResearchPlugin,
     loadChromeProfiles,

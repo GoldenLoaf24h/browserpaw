@@ -5,6 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { parseCommand } from 'chrome-mcp-shared';
 import { dispatchCommand } from '../command-dispatch';
 import { recordSiteOutcome } from '../site-memory';
+import {
+  computeProviderCredentialHash,
+  loadSearchCoreConfig,
+  updateProviderVerificationMetadata,
+  updateSearchProviderSettings,
+} from '../search-core';
 import { WebfetchError } from '../webfetch/fetch';
 import type { WebfetchResult } from '../webfetch';
 import { resetThrottleRegistry } from '../webfetch/throttle-registry';
@@ -294,12 +300,25 @@ describe('websearch URL ranking, canonicalization, and diversity', () => {
 });
 
 describe('websearch parsers and provider orchestration', () => {
+  let tempHome: string;
+  function enableApi(provider: Parameters<typeof computeProviderCredentialHash>[0], key?: string) {
+    updateProviderVerificationMetadata({
+      provider,
+      status: 'verified',
+      credentialHash: computeProviderCredentialHash(provider, loadSearchCoreConfig(tempHome), key),
+      homeDir: tempHome,
+    });
+    updateSearchProviderSettings(provider, { enabled: true }, tempHome);
+  }
+
   beforeEach(() => {
+    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-websearch-'));
     resetThrottleRegistry();
     websearchModule.resetWebsearchStateForTests();
   });
 
   afterEach(() => {
+    fs.rmSync(tempHome, { recursive: true, force: true });
     jest.restoreAllMocks();
   });
 
@@ -359,7 +378,7 @@ describe('websearch parsers and provider orchestration', () => {
         EXA_API_KEY: 'exa-key',
         BRAVE_SEARCH_API_KEY: 'brave-key',
       }),
-    ).toEqual(['brave', 'exa', 'bing', 'duckduckgo', 'yahoo_jp', 'seznam']);
+    ).toEqual(['bing', 'duckduckgo', 'yahoo_jp', 'seznam']);
     expect(resolveProviderOrder('duckduckgo', { BRAVE_SEARCH_API_KEY: 'brave-key' })).toEqual([
       'duckduckgo',
     ]);
@@ -564,13 +583,20 @@ describe('websearch parsers and provider orchestration', () => {
   ])(
     'executes API provider %s and parses structured results',
     async (provider, env, body, title) => {
+      enableApi(provider, Object.values(env)[0]);
       const fetchImpl = fetchMock(async () =>
         makeResponse(body, 200, { 'content-type': 'application/json' }),
       );
       const result = await websearchModule.runWebsearch(
         { query: 'api search', provider, time: 'week', lang: 'en-US', noThrottle: true },
         new AbortController().signal,
-        { fetchImpl, lookupImpl: publicLookup, env, now: () => Date.parse('2026-12-05T12:00Z') },
+        {
+          homeDir: tempHome,
+          fetchImpl,
+          lookupImpl: publicLookup,
+          env,
+          now: () => Date.parse('2026-12-05T12:00Z'),
+        },
       );
 
       expect(result.ok).toBe(true);
@@ -595,13 +621,19 @@ describe('websearch parsers and provider orchestration', () => {
       'Auth failed for <redacted>',
     );
 
+    enableApi('tavily', secret);
     const leakedFetch = fetchMock(async () =>
       makeResponse(`Invalid key ${secret} rejected`, 401, { 'content-type': 'text/plain' }),
     );
     const failed = await websearchModule.runWebsearch(
       { query: 'test', provider: 'tavily', noThrottle: true },
       new AbortController().signal,
-      { fetchImpl: leakedFetch, lookupImpl: publicLookup, env: { TAVILY_API_KEY: secret } },
+      {
+        homeDir: tempHome,
+        fetchImpl: leakedFetch,
+        lookupImpl: publicLookup,
+        env: { TAVILY_API_KEY: secret },
+      },
     );
     expect(failed.ok).toBe(false);
     expect(failed.error).not.toContain(secret);
@@ -613,10 +645,16 @@ describe('websearch parsers and provider orchestration', () => {
     const fetchImpl = fetchMock(async () =>
       makeResponse('Too Many Requests', 429, { 'retry-after': '2' }),
     );
+    enableApi('exa', 'exa-key-1234');
     const result = await websearchModule.runWebsearch(
       { query: 'rate limited', provider: 'exa', noThrottle: true },
       new AbortController().signal,
-      { fetchImpl, lookupImpl: publicLookup, env: { EXA_API_KEY: 'exa-key-1234' } },
+      {
+        homeDir: tempHome,
+        fetchImpl,
+        lookupImpl: publicLookup,
+        env: { EXA_API_KEY: 'exa-key-1234' },
+      },
     );
     expect(result.ok).toBe(false);
     expect(result.code).toBe('RATE_LIMITED');
@@ -626,10 +664,16 @@ describe('websearch parsers and provider orchestration', () => {
     const fetchImpl = fetchMock(async () =>
       makeResponse('Service unavailable, retry shortly', 503, { 'retry-after': '7' }),
     );
+    enableApi('exa', 'exa-key-1234');
     const result = await websearchModule.runWebsearch(
       { query: 'temporarily throttled', provider: 'exa', noThrottle: true },
       new AbortController().signal,
-      { fetchImpl, lookupImpl: publicLookup, env: { EXA_API_KEY: 'exa-key-1234' } },
+      {
+        homeDir: tempHome,
+        fetchImpl,
+        lookupImpl: publicLookup,
+        env: { EXA_API_KEY: 'exa-key-1234' },
+      },
     );
     expect(result.ok).toBe(false);
     expect(result.code).toBe('RATE_LIMITED');
@@ -642,10 +686,16 @@ describe('websearch parsers and provider orchestration', () => {
 
   it('keeps a plain HTTP 503 without rate-limit semantics as HTTP_ERROR', async () => {
     const fetchImpl = fetchMock(async () => makeResponse('upstream broke', 503));
+    enableApi('exa', 'exa-key-1234');
     const result = await websearchModule.runWebsearch(
       { query: 'broken upstream', provider: 'exa', noThrottle: true },
       new AbortController().signal,
-      { fetchImpl, lookupImpl: publicLookup, env: { EXA_API_KEY: 'exa-key-1234' } },
+      {
+        homeDir: tempHome,
+        fetchImpl,
+        lookupImpl: publicLookup,
+        env: { EXA_API_KEY: 'exa-key-1234' },
+      },
     );
     expect(result.ok).toBe(false);
     expect(result.code).toBe('HTTP_ERROR');
@@ -768,6 +818,15 @@ describe('websearch parsers and provider orchestration', () => {
 
   it('opens a provider circuit after three failures, skips it, then half-opens and resets', async () => {
     websearchModule.resetWebsearchStateForTests();
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-websearch-circuit-'));
+    const cfg = loadSearchCoreConfig(tempHome);
+    updateProviderVerificationMetadata({
+      provider: 'exa',
+      status: 'verified',
+      credentialHash: computeProviderCredentialHash('exa', cfg, 'exa-key-1234'),
+      homeDir: tempHome,
+    });
+    updateSearchProviderSettings('exa', { enabled: true }, tempHome);
     let clock = 3_000_000;
     let exaCalls = 0;
     let exaHealthy = false;
@@ -791,51 +850,55 @@ describe('websearch parsers and provider orchestration', () => {
       fetchImpl,
       lookupImpl: publicLookup,
       env: { EXA_API_KEY: 'exa-key-1234' },
+      homeDir: tempHome,
       now: () => clock,
       enableCircuitBreaker: true,
     };
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const failed = await websearchModule.runWebsearch(
+          { query: `circuit query ${attempt}`, provider: 'exa', noThrottle: true },
+          new AbortController().signal,
+          deps,
+        );
+        expect(failed.code).toBe('HTTP_ERROR');
+      }
+      expect(exaCalls).toBe(3);
 
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const failed = await websearchModule.runWebsearch(
-        { query: `circuit query ${attempt}`, provider: 'exa', noThrottle: true },
+      const skipped = await websearchModule.runWebsearch(
+        { query: 'circuit auto skip', noThrottle: true },
         new AbortController().signal,
         deps,
       );
-      expect(failed.code).toBe('HTTP_ERROR');
+      expect(skipped.provider).toBe('duckduckgo');
+      expect(skipped.attemptedProviders[0]).toMatchObject({
+        provider: 'exa',
+        code: 'CIRCUIT_OPEN',
+      });
+      expect(exaCalls).toBe(3);
+
+      clock += 60_001;
+      exaHealthy = true;
+      const probe = await websearchModule.runWebsearch(
+        { query: 'circuit auto probe', noThrottle: true },
+        new AbortController().signal,
+        deps,
+      );
+      expect(probe.provider).toBe('multi');
+      expect(probe.providersUsed).toContain('exa');
+      expect(exaCalls).toBe(4);
+
+      const afterReset = await websearchModule.runWebsearch(
+        { query: 'circuit closed again', noThrottle: true },
+        new AbortController().signal,
+        deps,
+      );
+      expect(afterReset.provider).toBe('multi');
+      expect(afterReset.attemptedProviders[0]).toMatchObject({ provider: 'exa', ok: true });
+      expect(exaCalls).toBe(5);
+    } finally {
+      fs.rmSync(tempHome, { recursive: true, force: true });
     }
-    expect(exaCalls).toBe(3);
-
-    const skipped = await websearchModule.runWebsearch(
-      { query: 'circuit auto skip', noThrottle: true },
-      new AbortController().signal,
-      deps,
-    );
-    expect(skipped.provider).toBe('duckduckgo');
-    expect(skipped.attemptedProviders[0]).toMatchObject({
-      provider: 'exa',
-      code: 'CIRCUIT_OPEN',
-    });
-    expect(exaCalls).toBe(3);
-
-    clock += 60_001;
-    exaHealthy = true;
-    const probe = await websearchModule.runWebsearch(
-      { query: 'circuit auto probe', noThrottle: true },
-      new AbortController().signal,
-      deps,
-    );
-    expect(probe.provider).toBe('multi');
-    expect(probe.providersUsed).toContain('exa');
-    expect(exaCalls).toBe(4);
-
-    const afterReset = await websearchModule.runWebsearch(
-      { query: 'circuit closed again', noThrottle: true },
-      new AbortController().signal,
-      deps,
-    );
-    expect(afterReset.provider).toBe('multi');
-    expect(afterReset.attemptedProviders[0]).toMatchObject({ provider: 'exa', ok: true });
-    expect(exaCalls).toBe(5);
   });
 });
 
@@ -1190,7 +1253,7 @@ describe('websearch dispatch integration and option validation', () => {
     [['websearch', 'q', '--lang', '12345'], '--lang must be a valid language tag'],
     [['websearch', 'q', '--format', 'html'], '--format must be markdown or text'],
     [['websearch', 'q', '--limit', '0'], 'Result limit'],
-    [['websearch', 'q', '--limit', '21'], 'Result limit'],
+    [['websearch', 'q', '--limit', '101'], 'Result limit'],
     [['websearch', 'q', '--fetch', '9'], 'Fetch count'],
     [['websearch', 'q', '--fetch-chars', '100'], 'Fetch character limit'],
     [['websearch', 'q', '--timeout', '500'], 'Timeout'],

@@ -142,11 +142,18 @@ async function readList(input, tools, author) {
   } = tools;
   const query = line(input.query);
   const userId = id(input.userId);
-  const limit = input.limit ?? 15;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 50) return failed('invalid_limit');
+  const limit = input.limit ?? 30;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) return failed('invalid_limit');
   if (author ? !userId : !query) return failed(author ? 'invalid_user' : 'invalid_query');
   const normalize = (value) => line(value).normalize('NFKC').toLowerCase();
   const matchMode = input.match ?? 'related';
+  const prefix = author
+    ? 'author:' + userId + ':'
+    : matchMode + ':' + encodeURIComponent(query) + ':';
+  if (input.cursor && !input.cursor.startsWith(prefix)) return failed('invalid_cursor');
+  const prior = input.cursor ? input.cursor.slice(prefix.length).split(',') : [];
+  if (prior.length > 300 || prior.some((key) => !id(key))) return failed('invalid_cursor');
+  const seen = new Set(prior.map((key) => id(key)));
   const termPattern = /[a-z0-9]+(?:[.][a-z0-9]+)*|[\p{Script=Han}]+|[\p{L}\p{N}]+/gu;
   const tokens = normalize(query).match(termPattern) || [];
   const terms = new Set();
@@ -195,7 +202,11 @@ async function readList(input, tools, author) {
   let filtered = 0;
   const found = new Map();
   function collect(noteId, card, node) {
-    if (!noteId || found.has(noteId) || found.size >= limit) return;
+    if (!noteId || found.has(noteId) || found.size > limit) return;
+    if (seen.has(noteId)) {
+      scanned.add(noteId);
+      return;
+    }
     const child = (sel) => node?.querySelector?.(sel);
     const title = line(
       card?.displayTitle ||
@@ -352,7 +363,7 @@ async function readList(input, tools, author) {
       !author &&
       matchMode !== 'site' &&
       !done &&
-      (scanned.size >= Math.max(28, limit * 4) ||
+      (scanned.size >= seen.size + Math.max(28, limit * 4) ||
         (scanned.size >= 15 && found.size === 0 && filtered === scanned.size));
     const timedOut = examined || attempt === 39 || (stable >= 9 && scanned.size > 0 && scrolls > 0);
     if (
@@ -360,9 +371,15 @@ async function readList(input, tools, author) {
       (reached || done || timedOut || (!document.scrollingElement && found.size))
     ) {
       if (!found.size && !done && !filtered) return failed('loading_timeout');
-      if (!found.size && !filtered && feed?.some?.((item) => item?.noteCard) && !explicitEmpty)
+      if (!scanned.size && feed?.some?.((item) => item?.noteCard) && !explicitEmpty)
         return failed('unreadable');
-      const notes = [...found.values()];
+      const notes = [...found.values()].slice(0, limit);
+      const ids = [...seen, ...notes.map((note) => note.noteId)];
+      const hasMore =
+        ids.length <= 300 &&
+        (prefix + ids.join(',')).length <= 10000 &&
+        (found.size > limit ||
+          (!done && reached && (available === true || Boolean(document.scrollingElement))));
       const source = author
         ? userUrl(userId)
         : root + '/search_result?keyword=' + encodeURIComponent(query);
@@ -374,6 +391,8 @@ async function readList(input, tools, author) {
             : coverage(),
         ...(profile || { query, match: matchMode, filteredCount: filtered }),
         notes,
+        hasMore,
+        ...(hasMore ? { nextCursor: prefix + ids.join(',') } : {}),
         requestedCount: limit,
         returnedCount: notes.length,
         stopReason: reached
@@ -389,7 +408,7 @@ async function readList(input, tools, author) {
     if (
       attempt >= 1 &&
       !done &&
-      scrolls < 6 &&
+      scrolls < 15 &&
       stable % 3 === 1 &&
       document.scrollingElement &&
       (feed?.length || found.size)
@@ -426,8 +445,19 @@ async function readNote(input, tools, mediaOnly) {
   if (!noteId) return failed('invalid_note');
   const sourceId = id(input.authorId);
   const sourceQuery = line(input.fromQuery);
-  const maxComments = mediaOnly ? 0 : (input.maxComments ?? 10);
-  const maxItems = input.maxItems ?? 12;
+  const rawCursor = input.cursor === undefined || input.cursor === null ? '' : String(input.cursor);
+  if (rawCursor && !/^\d+$/.test(rawCursor)) return failed('invalid_cursor');
+  const offset = rawCursor ? Number(rawCursor) : 0;
+  if (!Number.isSafeInteger(offset) || offset < 0) return failed('invalid_cursor');
+  const maxComments = mediaOnly ? 0 : (input.maxComments ?? 30);
+  const maxItems = input.maxItems ?? 30;
+  function pagination(returnedCount, hasMore) {
+    return {
+      returnedCount,
+      hasMore,
+      ...(hasMore ? { nextCursor: String(offset + returnedCount) } : {}),
+    };
+  }
   const sourceMissing = () =>
     failed('note_source_missing', {
       recovery:
@@ -581,15 +611,24 @@ async function readNote(input, tools, mediaOnly) {
   async function readComments() {
     const comments = [];
     const seen = new Set();
-    if (!maxComments) return { comments, commentStatus: 'not_requested' };
+    function completed(commentStatus, more = false) {
+      const hasMore = comments.length > maxComments || (more && comments.length > 0);
+      const pageComments = comments.slice(0, maxComments);
+      return {
+        comments: pageComments,
+        commentStatus: hasMore ? 'limit' : commentStatus,
+        ...pagination(pageComments.length, hasMore),
+      };
+    }
+    if (!maxComments) return completed('not_requested');
     function push(item) {
       const key = item.id || [item.author, item.content].join('\u0000');
-      if (seen.has(key) || !item.content || comments.length >= maxComments) return;
+      if (seen.has(key) || !item.content || comments.length > maxComments) return;
       seen.add(key);
-      comments.push(item);
+      if (seen.size > offset) comments.push(item);
     }
     let misses = 0;
-    for (let attempt = 0; attempt < 22; attempt++) {
+    for (let attempt = 0; attempt < 50; attempt++) {
       const record = current()?.comments;
       if (!record) {
         for (const item of many('.comments-container .comment-item, [data-testid=note-comment]')) {
@@ -606,12 +645,9 @@ async function readNote(input, tools, mediaOnly) {
           );
           push({ author, content, ...(likes ? { likes } : {}) });
         }
-        return {
-          comments,
-          commentStatus: comments.length === maxComments ? 'limit' : 'visible_only',
-        };
+        return completed('visible_only');
       }
-      const previous = comments.length;
+      const previous = seen.size;
       for (const entry of Array.isArray(record.list) ? record.list : []) {
         if (!entry || entry.invalid || (entry.noteId && id(entry.noteId) !== noteId)) continue;
         const row = { author: line(entry.userInfo?.nickname), content: clean(entry.content) };
@@ -622,23 +658,26 @@ async function readNote(input, tools, mediaOnly) {
         if (count(entry.subCommentCount)) row.replyCount = count(entry.subCommentCount);
         push(row);
       }
-      if (comments.length >= maxComments) return { comments, commentStatus: 'limit' };
+      if (comments.length > maxComments || (comments.length === maxComments && record.hasMore))
+        return completed('limit', true);
       if (
         record.hasMore === false &&
         !record.loading &&
         (record.firstRequestFinish || record.list?.length)
       )
-        return { comments, commentStatus: 'end_of_results' };
-      misses = comments.length === previous ? misses + 1 : 0;
+        return completed('end_of_results');
+      misses = seen.size === previous && !record.loading ? misses + 1 : 0;
       if (misses >= 10) break;
       if (record.hasMore && !record.loading) {
         const container = single('.note-container .note-scroller, .note-scroller');
         if (container) container.scrollTop = container.scrollHeight;
+        else if (document.scrollingElement)
+          document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
       }
       await wait();
       if (gate() || !page().pathname.toLowerCase().endsWith(noteId)) break;
     }
-    return { comments, commentStatus: 'loading_stalled' };
+    return completed('loading_stalled');
   }
   for (let attempt = 0; attempt < 32; attempt++) {
     const problem = gate();
@@ -691,7 +730,7 @@ async function readNote(input, tools, mediaOnly) {
       sources: { page: noteUrl(noteId) },
     };
     if (mediaOnly && items.length) {
-      const media = items.slice(0, maxItems);
+      const media = items.slice(offset, offset + maxItems);
       const recommendedTools = [];
       if (media.some((item) => item.kind === 'image')) recommendedTools.push('gallery-dl');
       if (media.some((item) => item.kind === 'video' || item.motionUrl))
@@ -701,7 +740,7 @@ async function readNote(input, tools, mediaOnly) {
         media,
         recommendedTools,
         availableCount: items.length,
-        returnedCount: media.length,
+        ...pagination(media.length, offset + media.length < items.length),
       };
     }
     if (!mediaOnly && (title || content || items.length || hasVideo)) {
@@ -753,7 +792,7 @@ async function readNote(input, tools, mediaOnly) {
         if (count(value)) stats[key] = count(value);
       }
       const imageItems = items.filter((item) => item.kind === 'image');
-      const images = imageItems.slice(0, 20).map((item) => item.url);
+      const images = imageItems.map((item) => item.url);
       const contentLimit = 16_000;
       const contentTruncated = content.length > contentLimit;
       // Avoid splitting a surrogate pair at the output boundary.
@@ -771,9 +810,8 @@ async function readNote(input, tools, mediaOnly) {
         author,
         publishedAt,
         ...(updatedAt ? { updatedAt } : {}),
-        tags,
+        ...(offset === 0 ? { tags, images } : {}),
         stats,
-        images,
         imageCount: imageItems.length,
         hasVideo,
         ...(hasVideo && items.find((item) => item.posterUrl)
@@ -816,7 +854,20 @@ async function readDots(input, tools) {
     );
   const query = normalize(input.query);
   if (!query) return failed('invalid_query');
-  const maxSources = input.maxSources ?? 12;
+  const maxSources = input.maxSources ?? 30;
+  // A new Dots conversation can reorder cards and omit their note links.
+  const fingerprint = (value) => {
+    let hash = 2166136261;
+    for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+    return (hash >>> 0).toString(36);
+  };
+  const prefix = 'dots:' + fingerprint(query) + ':';
+  const cursor = input.cursor || '';
+  const legacy = /^\d+$/.test(cursor);
+  if (cursor && !legacy && !cursor.startsWith(prefix)) return failed('invalid_cursor');
+  const offset = legacy ? Number(cursor) : 0;
+  const prior = new Set(cursor.startsWith(prefix) ? cursor.slice(prefix.length).split(',') : []);
+  const target = offset + prior.size + maxSources + 1;
   const budget = input.maxWaitMs ?? 25000;
   const end = Date.now() + budget;
   const sources = { page: root + '/ai_chat_tab?searchKeyWord=' + encodeURIComponent(query) };
@@ -905,7 +956,7 @@ async function readDots(input, tools) {
         if (!previous.authorId && authorId) previous.authorId = authorId;
         return;
       }
-      if (results.length >= maxSources) return;
+      if (results.length >= target) return;
       const webId = line(raw.entity_id || raw.id);
       const citation = {
         index: results.length + 1,
@@ -947,7 +998,45 @@ async function readDots(input, tools) {
     });
     return stripHtml(answer);
   }
-  async function referenceCards(container, allowance) {
+  async function loadedReferences(ai) {
+    if (!ai?.conversationId || !ai.msgId || Date.now() >= end) return [];
+    try {
+      const endpoint = 'https://so.xiaohongshu.com/api/sns/web/v1/search/dqa/onebox/detail';
+      for (const entry of performance.getEntriesByType('resource').reverse()) {
+        if (!entry.name.startsWith(endpoint + '?')) continue;
+        const url = new URL(entry.name);
+        const messageId = url.searchParams.get('message_id');
+        if (
+          !messageId ||
+          ai.msgId !== 'ai-' + messageId ||
+          ai.conversationId !== url.searchParams.get('conversation_id')
+        )
+          continue;
+        // The drawer omits note links and can return fewer items than its requested size.
+        url.searchParams.set('size', '100');
+        const response = await fetch(url.href, {
+          credentials: 'include',
+          redirect: 'error',
+          signal: AbortSignal.timeout(Math.max(1, Math.min(3000, end - Date.now()))),
+        });
+        if (!response.ok) break;
+        const body = await response.json();
+        if (body?.code !== 0 || !Array.isArray(body.data?.items)) break;
+        return body.data.items
+          .filter((item) => item?.type === 'note' && id(item.id))
+          .map((item) => ({
+            noteId: item.id,
+            title: line(item.title) || line(item.content).slice(0, 100),
+            authorId: id(item.user_id),
+            author: line(item.nick_name),
+          }));
+      }
+    } catch {
+      // Keep the visible cards when the page request is unavailable.
+    }
+    return [];
+  }
+  async function referenceCards(container, allowance, ai) {
     const toggle = container?.querySelector?.('.progress-wrapper');
     const result = [];
     if (!allowance || Date.now() + 150 >= end) return result;
@@ -958,15 +1047,24 @@ async function readDots(input, tools) {
       if (!toggle) return result;
       if (!single(selector)) toggle.click();
     }
-    for (let poll = 0; poll < 12 && Date.now() < end; poll++) {
+    const seen = new Set();
+    let pendingCount = 0;
+    for (let poll = 0; poll < 20 && Date.now() < end; poll++) {
       if (issue() || !currentRound()) break;
       const scoped = localCards();
       const cards = scoped.length ? scoped : many(selector);
-      if (!cards.length) {
+      if (cards.length <= pendingCount) {
         await wait(120);
         continue;
       }
-      const seen = new Set();
+      if (!pendingCount) {
+        for (const row of await loadedReferences(ai)) {
+          if (seen.has(row.noteId)) continue;
+          seen.add(row.noteId);
+          result.push(row);
+          if (result.length >= allowance) return result;
+        }
+      }
       for (const card of cards) {
         const title = line(text(card.querySelector('.xhs-sq-source-card__title')));
         const author = card.querySelector('a.xhs-sq-source-card__author');
@@ -992,9 +1090,17 @@ async function readDots(input, tools) {
           ...(authorId ? { authorId, authorUrl: userUrl(authorId) } : {}),
           ...(text(author) ? { author: line(text(author)) } : {}),
         });
-        if (result.length >= 30) break;
+        if (result.length >= allowance) return result;
       }
-      break;
+      const more = cards
+        .at(-1)
+        ?.closest?.('.xhs-sq-source-panel')
+        ?.querySelector('.xhs-sq-source-panel__more');
+      if (!more || more.disabled) break;
+      pendingCount = cards.length;
+      more.click();
+      poll = 0;
+      await wait(120);
     }
     return result;
   }
@@ -1006,10 +1112,10 @@ async function readDots(input, tools) {
         ...(Array.isArray(f?.referenceNoteList) ? f.referenceNoteList : []),
         ...(Array.isArray(f?.noteList) ? f.noteList : []),
       ]);
-    const { results, add } = buildSources(refs, blocks);
+    const { results: linked, add } = buildSources(refs, blocks);
     const cards =
       finished && ai
-        ? await referenceCards(many('.ai-message').at(-1), maxSources - results.length)
+        ? await referenceCards(many('.ai-message').at(-1), target - linked.length, ai)
         : [];
     const error = issue();
     if (error) return error;
@@ -1026,15 +1132,32 @@ async function readDots(input, tools) {
         );
       else related.push(card);
     }
-    const sourceCards = related
-      .filter(
-        (card) =>
-          !results.some(
-            (entry) =>
-              card.authorId && entry.authorId === card.authorId && entry.title === card.title,
-          ),
-      )
-      .slice(0, maxSources - results.length);
+    const unlinked = related.filter(
+      (card) =>
+        !linked.some(
+          (entry) =>
+            card.authorId && entry.authorId === card.authorId && entry.title === card.title,
+        ),
+    );
+    const keys = (row) => {
+      const ids = row.url ? [fingerprint(row.url)] : [];
+      if (row.title) ids.push(fingerprint((row.authorId || row.author || '') + '\n' + row.title));
+      return ids;
+    };
+    const fresh = (row) => !keys(row).some((key) => prior.has(key));
+    const available = linked.filter(fresh);
+    const remaining = unlinked.filter(fresh);
+    const results = available.slice(offset, offset + maxSources);
+    const cardOffset = Math.max(0, offset - available.length);
+    const sourceCards = remaining.slice(cardOffset, cardOffset + maxSources - results.length);
+    const returnedCount = results.length + sourceCards.length;
+    for (const row of [...available, ...remaining].slice(0, offset + returnedCount)) {
+      for (const key of keys(row)) prior.add(key);
+    }
+    const hasMore =
+      prior.size <= 1000 &&
+      (prefix + [...prior].join(',')).length <= 10000 &&
+      available.length + remaining.length > offset + returnedCount;
     const answer = formatAnswer(raw, results);
     if (!answer) return failed('loading_timeout');
     const media = buildSources([], []);
@@ -1048,7 +1171,9 @@ async function readDots(input, tools) {
       finished,
       answer,
       requestedCount: maxSources,
-      returnedCount: results.length + sourceCards.length,
+      returnedCount,
+      hasMore,
+      ...(hasMore ? { nextCursor: prefix + [...prior].join(',') } : {}),
       citationCoverage: results.length
         ? sourceCards.length
           ? 'mixed'

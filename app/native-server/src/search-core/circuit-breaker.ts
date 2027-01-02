@@ -1,4 +1,4 @@
-import type { SearchCoreErrorCode, SearchCoreProviderName } from './types';
+import type { SearchCoreErrorCode, SearchCoreProviderId } from './types';
 
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_BASE_OPEN_MS = 30_000;
@@ -18,37 +18,37 @@ interface ProviderCircuitState {
 }
 
 export class SearchCircuitBreaker {
-  private readonly states = new Map<SearchCoreProviderName, ProviderCircuitState>();
+  private readonly states = new Map<SearchCoreProviderId, ProviderCircuitState>();
 
   clear(): void {
     this.states.clear();
   }
 
-  openRemainingMs(provider: SearchCoreProviderName, nowMs: number): number {
+  openRemainingMs(provider: SearchCoreProviderId, nowMs: number): number {
     const state = this.states.get(provider);
     if (!state?.openUntil) return 0;
     const remaining = state.openUntil - nowMs;
     return remaining > 0 ? remaining : 0;
   }
 
-  status(provider: SearchCoreProviderName, nowMs: number): { open: boolean; openUntil?: number } {
+  status(provider: SearchCoreProviderId, nowMs: number): { open: boolean; openUntil?: number } {
     const remaining = this.openRemainingMs(provider, nowMs);
     if (remaining <= 0) return { open: false };
     return { open: true, openUntil: this.states.get(provider)?.openUntil };
   }
 
-  healthFactor(provider: SearchCoreProviderName, nowMs: number): number {
+  healthFactor(provider: SearchCoreProviderId, nowMs: number): number {
     if (this.openRemainingMs(provider, nowMs) > 0) return 0.5;
     const failures = this.states.get(provider)?.failures ?? 0;
     return Math.max(0.65, 1 - failures * 0.1);
   }
 
-  recordSuccess(provider: SearchCoreProviderName): void {
+  recordSuccess(provider: SearchCoreProviderId): void {
     this.states.delete(provider);
   }
 
   recordFailure(
-    provider: SearchCoreProviderName,
+    provider: SearchCoreProviderId,
     code: SearchCoreErrorCode,
     nowMs: number,
     retryAfterMs?: number,

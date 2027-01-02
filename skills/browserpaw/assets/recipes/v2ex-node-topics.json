@@ -1,10 +1,11 @@
 {
   "id": "v2ex-node-topics",
   "name": "V2EX hot or node topics reader",
-  "description": "Read V2EX hot topics, latest topics, or topics in a specific node via V2EX's same-origin public JSON API.",
+  "description": "Read V2EX hot, latest or node topics from paginated browser pages with a public JSON fallback.",
   "source": {
     "type": "builtin",
     "urls": [
+      "https://www.v2ex.com/?tab=hot",
       "https://www.v2ex.com/api/topics/hot.json",
       "https://www.v2ex.com/api/topics/show.json?node_name=python"
     ]
@@ -28,7 +29,7 @@
     "V2EX热门",
     "V2EX话题"
   ],
-  "startUrl": "https://www.v2ex.com/api/topics/hot.json",
+  "startUrl": "https://www.v2ex.com/?tab=hot",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -40,8 +41,12 @@
       "limit": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 20,
-        "default": 10
+        "maximum": 100,
+        "default": 30
+      },
+      "cursor": {
+        "type": "string",
+        "pattern": "^[0-9]{1,6}$"
       }
     },
     "required": [],
@@ -65,7 +70,7 @@
           "topics": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 20,
+            "maxItems": 100,
             "items": {
               "type": "object",
               "properties": {
@@ -120,7 +125,10 @@
             "type": "object",
             "properties": {
               "api": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "pattern": "^https://(?:www\\.)?v2ex\\.com/api/topics/"
               },
               "page": {
@@ -133,6 +141,32 @@
               "page"
             ],
             "additionalProperties": false
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^[0-9]{1,6}$"
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -140,7 +174,11 @@
           "status",
           "node",
           "topics",
-          "sources"
+          "sources",
+          "requestedCount",
+          "returnedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       },
@@ -166,7 +204,10 @@
             "type": "object",
             "properties": {
               "api": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "pattern": "^https://(?:www\\.)?v2ex\\.com/api/topics/"
               },
               "page": {
@@ -179,6 +220,32 @@
               "page"
             ],
             "additionalProperties": false
+          },
+          "requestedCount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "returnedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": "string",
+            "pattern": "^[0-9]{1,6}$"
+          },
+          "stopReason": {
+            "enum": [
+              "limit",
+              "end_of_results",
+              "loading_stalled",
+              "filtered",
+              "visible_cards"
+            ]
           }
         },
         "required": [
@@ -186,7 +253,11 @@
           "status",
           "node",
           "topics",
-          "sources"
+          "sources",
+          "requestedCount",
+          "returnedCount",
+          "hasMore",
+          "stopReason"
         ],
         "additionalProperties": false
       }
@@ -196,8 +267,9 @@
     {
       "tool": "chrome_javascript",
       "args": {
-        "code": "const node = String(input.node || 'hot').trim() || 'hot';\nconst limit = Math.max(1, Math.min(Number(input.limit) || 10, 20));\nconst lower = node.toLowerCase();\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/(?:www\\.)?v2ex\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', node, message: 'V2EX page origin is not ready', source: 'https://www.v2ex.com/' };\n}\nconst endpoint = lower === 'hot'\n  ? new URL('/api/topics/hot.json', origin)\n  : lower === 'latest'\n    ? new URL('/api/topics/latest.json', origin)\n    : new URL('/api/topics/show.json?node_name=' + encodeURIComponent(node), origin);\nconst pageUrl = lower === 'hot' || lower === 'latest'\n  ? new URL('/', origin)\n  : new URL('/go/' + encodeURIComponent(node), origin);\nlet response;\ntry {\n  response = await fetch(endpoint.href, { credentials: 'include', headers: { Accept: 'application/json' } });\n} catch (error) {\n  return { success: false, status: 'fetch_error', node, message: String(error && error.message || error), source: endpoint.href };\n}\nif (response.status === 403) {\n  return { success: false, status: 'requires_auth', node, requiresLogin: true, httpStatus: 403, message: 'V2EX node requires authentication or is restricted', source: response.url || endpoint.href };\n}\nif (response.status === 429) {\n  return { success: false, status: 'rate_limited', node, httpStatus: 429, source: response.url || endpoint.href };\n}\nif (response.status === 404) {\n  return { success: false, status: 'not_found', node, httpStatus: 404, source: response.url || endpoint.href };\n}\nif (!response.ok) {\n  return { success: false, status: 'http_error', node, httpStatus: response.status, source: response.url || endpoint.href };\n}\nlet data;\ntry {\n  data = await response.json();\n} catch {\n  return { success: false, status: 'invalid_json', node, source: response.url || endpoint.href };\n}\nif (!Array.isArray(data)) {\n  return { success: false, status: 'schema_changed', node, source: response.url || endpoint.href };\n}\nif (lower !== 'hot' && lower !== 'latest') {\n  const mismatched = data.some(item => !item || !item.node || typeof item.node.name !== 'string' || item.node.name.toLowerCase() !== lower);\n  if (mismatched) {\n    return { success: false, status: 'schema_changed', node, message: 'V2EX returned topics outside the requested node', source: response.url || endpoint.href };\n  }\n}\nif (data.length === 0) {\n  return {\n    success: true,\n    status: 'empty',\n    node,\n    topics: [],\n    sources: { api: response.url || endpoint.href, page: pageUrl.href }\n  };\n}\nconst topics = data\n  .map(item => {\n    const id = Math.floor(Number(item && item.id) || 0);\n    const title = String((item && item.title) || '').trim();\n    const url = String((item && item.url) || (id > 0 ? 'https://www.v2ex.com/t/' + id : '')).trim();\n    return {\n      id,\n      title,\n      url,\n      node: String((item && item.node && item.node.name) || '').trim(),\n      nodeTitle: String((item && item.node && item.node.title) || '').trim(),\n      author: String((item && item.member && item.member.username) || '').trim(),\n      replies: Math.max(0, Math.floor(Number(item && item.replies) || 0)),\n      created: Math.max(0, Math.floor(Number(item && item.created) || 0)),\n      excerpt: String((item && item.content) || '').replace(/\\s+/g, ' ').trim().slice(0, 300)\n    };\n  })\n  .filter(item => item.id > 0 && item.title && /^https:\\/\\/(?:www\\.)?v2ex\\.com\\/t\\/\\d+/.test(item.url))\n  .slice(0, limit);\nif (!topics.length) {\n  return { success: false, status: 'schema_changed', node, source: response.url || endpoint.href };\n}\nreturn {\n  success: true,\n  status: 'ok',\n  node,\n  topics,\n  sources: { api: response.url || endpoint.href, page: pageUrl.href }\n};",
-        "timeoutMs": 30000
+        "code": "const pagination = (returnedCount, next, reason = 'end_of_results') => ({\n  requestedCount: limit,\n  returnedCount,\n  hasMore: Boolean(next),\n  ...(next ? { nextCursor: String(next) } : {}),\n  stopReason: next && returnedCount === limit ? 'limit' : reason\n});\nconst node = String(input.node || 'hot').trim() || 'hot';\nconst limit = Math.max(1, Math.min(Math.floor(Number(input.limit) || 30), 100));\nconst lower = node.toLowerCase();\nconst origin = typeof location !== 'undefined' && typeof location.origin === 'string' && /^https:\\/\\/(?:www\\.)?v2ex\\.com$/i.test(location.origin) ? location.origin : '';\nif (!origin) {\n  return { success: false, status: 'page_not_ready', node, message: 'V2EX page origin is not ready', source: 'https://www.v2ex.com/' };\n}\nconst offset = Number(input.cursor || 0);\nconst firstLinks = typeof document !== 'undefined' && document?.querySelectorAll?.('.item_title a[href^=\"/t/\"]');\nif (firstLinks?.length) {\n  const topics = [];\n  const seen = new Set();\n  const deadline = Date.now() + 18000;\n  let page = document;\n  let links = firstLinks;\n  let more = false;\n  for (let number = 1; ; number++) {\n    const before = seen.size;\n    for (const link of links) {\n      const id = Number(link.getAttribute('href').match(/^\\/t\\/(\\d+)/)?.[1]);\n      const title = link.textContent.trim();\n      const cell = link.closest('.cell');\n      if (!id || seen.has(id) || !title || !cell) continue;\n      seen.add(id);\n      if (seen.size <= offset) continue;\n      const info = cell.querySelector('.topic_info');\n      const nodeLink = info?.querySelector('a.node');\n      const date = info?.querySelector('span[title]')?.title;\n      topics.push({\n        id, title, url: origin + '/t/' + id,\n        node: nodeLink?.getAttribute('href')?.split('/').pop() || node,\n        nodeTitle: nodeLink?.textContent.trim() || page.querySelector('#Main .header')?.textContent.split('›').pop().trim() || node,\n        author: info?.querySelector('a[href^=\"/member/\"]')?.textContent.trim() || '',\n        replies: Number(cell.querySelector('a[class^=\"count_\"]')?.textContent) || 0,\n        created: Math.floor(Date.parse(date) / 1000) || 0,\n        excerpt: cell.querySelector('.topic_content')?.textContent.trim().slice(0, 300) || ''\n      });\n      if (topics.length === limit) {\n        more = link !== links[links.length - 1];\n        break;\n      }\n    }\n    const path = location.pathname + '?p=' + (number + 1);\n    const next = lower !== 'hot' && page.querySelector('a[href=\"' + path + '\"]');\n    more ||= Boolean(next);\n    if (!next || topics.length === limit || before === seen.size || Date.now() > deadline) break;\n    try {\n      const response = await fetch(origin + path, { signal: AbortSignal.timeout(5000) });\n      if (!response.ok) break;\n      page = new DOMParser().parseFromString(await response.text(), 'text/html');\n      links = page.querySelectorAll('.item_title a[href^=\"/t/\"]');\n      if (!links.length) break;\n      more = false;\n    } catch { break; }\n  }\n  if (topics.length || !more) {\n    return {\n      success: true, status: topics.length ? 'ok' : 'empty', node, topics,\n      ...pagination(topics.length, more && offset + topics.length, more ? 'loading_stalled' : 'end_of_results'),\n      sources: { api: null, page: location.href }\n    };\n  }\n}\nconst endpoint = lower === 'hot'\n  ? new URL('/api/topics/hot.json', origin)\n  : lower === 'latest'\n    ? new URL('/api/topics/latest.json', origin)\n    : new URL('/api/topics/show.json?node_name=' + encodeURIComponent(node), origin);\nconst pageUrl = lower === 'hot' || lower === 'latest'\n  ? new URL('/', origin)\n  : new URL('/go/' + encodeURIComponent(node), origin);\nlet response;\ntry {\n  response = await fetch(endpoint.href, { credentials: 'include', headers: { Accept: 'application/json' } });\n} catch (error) {\n  return { success: false, status: 'fetch_error', node, message: String(error && error.message || error), source: endpoint.href };\n}\nif (response.status === 403) {\n  return { success: false, status: 'requires_auth', node, requiresLogin: true, httpStatus: 403, message: 'V2EX node requires authentication or is restricted', source: response.url || endpoint.href };\n}\nif (response.status === 429) {\n  return { success: false, status: 'rate_limited', node, httpStatus: 429, source: response.url || endpoint.href };\n}\nif (response.status === 404) {\n  return { success: false, status: 'not_found', node, httpStatus: 404, source: response.url || endpoint.href };\n}\nif (!response.ok) {\n  return { success: false, status: 'http_error', node, httpStatus: response.status, source: response.url || endpoint.href };\n}\nlet data;\ntry {\n  data = await response.json();\n} catch {\n  return { success: false, status: 'invalid_json', node, source: response.url || endpoint.href };\n}\nif (!Array.isArray(data)) {\n  return { success: false, status: 'schema_changed', node, source: response.url || endpoint.href };\n}\nif (lower !== 'hot' && lower !== 'latest') {\n  const mismatched = data.some(item => !item || !item.node || typeof item.node.name !== 'string' || item.node.name.toLowerCase() !== lower);\n  if (mismatched) {\n    return { success: false, status: 'schema_changed', node, message: 'V2EX returned topics outside the requested node', source: response.url || endpoint.href };\n  }\n}\nif (data.length === 0) {\n  return {\n    success: true,\n    status: 'empty', ...pagination(0),\n    node,\n    topics: [],\n    sources: { api: response.url || endpoint.href, page: pageUrl.href }\n  };\n}\nconst available = data\n  .map(item => {\n    const id = Math.floor(Number(item && item.id) || 0);\n    const title = String((item && item.title) || '').trim();\n    const url = String((item && item.url) || (id > 0 ? 'https://www.v2ex.com/t/' + id : '')).trim();\n    return {\n      id,\n      title,\n      url,\n      node: String((item && item.node && item.node.name) || '').trim(),\n      nodeTitle: String((item && item.node && item.node.title) || '').trim(),\n      author: String((item && item.member && item.member.username) || '').trim(),\n      replies: Math.max(0, Math.floor(Number(item && item.replies) || 0)),\n      created: Math.max(0, Math.floor(Number(item && item.created) || 0)),\n      excerpt: String((item && item.content) || '').replace(/\\s+/g, ' ').trim().slice(0, 300)\n    };\n  })\n  .filter(item => item.id > 0 && item.title && /^https:\\/\\/(?:www\\.)?v2ex\\.com\\/t\\/\\d+/.test(item.url))\n  .filter((item, index, all) => all.findIndex(other => other.id === item.id) === index);\nconst topics = available.slice(offset, offset + limit);\nif (!topics.length) {\n  return { success: false, status: 'schema_changed', node, source: response.url || endpoint.href };\n}\nreturn {\n  success: true,\n  status: 'ok',\n  node,\n  ...pagination(topics.length, offset + topics.length < available.length && offset + topics.length),\n  topics,\n  sources: { api: response.url || endpoint.href, page: pageUrl.href }\n};",
+        "timeoutMs": 35000,
+        "maxOutputBytes": 393216
       },
       "resultPath": "/result"
     }

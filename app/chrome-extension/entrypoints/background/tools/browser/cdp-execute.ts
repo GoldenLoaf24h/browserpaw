@@ -3,7 +3,7 @@ import { assertAgentSiteUrl, readAgentControl, type AgentSitePolicy } from '@/co
 import { createErrorResponse, type ToolCallContext, type ToolResult } from '@/common/tool-handler';
 import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
-import { cdpSessionManager } from '@/utils/cdp-session-manager';
+import { cdpSessionManager, isReadOnlyCdpMethod } from '@/utils/cdp-session-manager';
 import { tabFaviconManager } from './tab-favicon';
 import { tabGroupManager } from './tab-group-manager';
 
@@ -479,7 +479,12 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
           try {
             await cdpSessionManager.attach(targetTabId, standardTabOwner);
             if (isTimedOut) return undefined;
-            return await cdpSessionManager.sendCommand<unknown>(targetTabId, method, commandParams);
+            return await cdpSessionManager.sendCommand<unknown>(
+              targetTabId,
+              method,
+              commandParams,
+              timeoutMs,
+            );
           } finally {
             await releaseStandardTabLease(false);
           }
@@ -488,7 +493,17 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
         if (specificTargetId) {
           await acquireSpecificTargetLease(specificTargetId);
         }
-        return await chrome.debugger.sendCommand(debuggee, method, commandParams);
+        try {
+          return await chrome.debugger.sendCommand(debuggee, method, commandParams);
+        } catch (err) {
+          if (!isReadOnlyCdpMethod(method)) {
+            const msg = err instanceof Error ? err.message : String(err);
+            throw new Error(
+              `CDP ${method} outcome unknown: command failed after dispatch (${msg}). The command may have executed; inspect page state before retrying.`,
+            );
+          }
+          throw err;
+        }
       })();
 
       const timeoutPromise = new Promise((_, reject) => {
@@ -505,7 +520,14 @@ export class CdpExecuteTool extends BaseBrowserToolExecutor {
           if (specificTargetId && args.preserveDebuggerOnTimeout !== true) {
             await releaseSpecificTargetLease(specificTargetId, true);
           }
-          reject(new Error(`Timed out after ${timeoutMs}ms waiting for CDP command "${method}".`));
+          const suffix = isReadOnlyCdpMethod(method)
+            ? ''
+            : ' outcome unknown: inspect page state before retrying.';
+          reject(
+            new Error(
+              `Timed out after ${timeoutMs}ms waiting for CDP command "${method}".${suffix}`,
+            ),
+          );
         }, timeoutMs);
       });
 

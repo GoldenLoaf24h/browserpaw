@@ -460,7 +460,8 @@ export function buildMcpToolsForClient(client: GatewayClientView): McpToolDefini
         properties: {
           query: { type: 'string' },
           site: { type: 'string' },
-          limit: { type: 'integer', minimum: 1, maximum: 20 },
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+          cursor: { type: 'string' },
           time: { type: 'string', enum: ['day', 'week', 'month', 'year'] },
           lang: { type: 'string' },
           ...(scopes.has('webfetch')
@@ -593,6 +594,31 @@ export function buildMcpToolsForClient(client: GatewayClientView): McpToolDefini
       name: 'browserpaw_learning_suggest',
       description: 'Read sanitized local learning evidence suggestions.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    });
+  }
+  if (
+    scopes.has('observe') ||
+    scopes.has('interact') ||
+    scopes.has('plugins') ||
+    scopes.has('search') ||
+    scopes.has('webfetch')
+  ) {
+    tools.push({
+      name: 'browserpaw_command',
+      description: `Execute any authorized BrowserPaw CLI command argv (snapshot, nav, click, fill, press, scroll, extract, screenshot, tab, task, run, websearch, webfetch).${domainHint}`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          argv: {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            maxItems: 64,
+          },
+        },
+        required: ['argv'],
+        additionalProperties: false,
+      },
     });
   }
   return tools;

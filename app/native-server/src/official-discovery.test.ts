@@ -170,4 +170,34 @@ describe('Lightweight workflow routing', () => {
     expect(indexedRouteHints(url, home)).toEqual([]);
     expect(resolvePluginRoute(url, [], id, home).preview).not.toHaveProperty('preflight');
   });
+
+  it('honors same-appVersion withdrawals only when cached plugin versions are not older', () => {
+    syncLearnedRouting(home);
+    const { entries, version: appVersion } = loadTrustedOfficialCatalogEntries(home);
+    const cache = path.join(home, 'marketplace-cache');
+    fs.mkdirSync(cache);
+    const catalogFile = path.join(cache, 'catalog.json');
+    fs.writeFileSync(
+      catalogFile,
+      JSON.stringify({
+        version: 1,
+        appVersion,
+        updatedAt: Date.now(),
+        plugins: entries
+          .filter((entry) => entry.id !== id)
+          .map((entry) => ({ ...entry, version: '0.0.1' })),
+      }),
+    );
+    expect(indexedRouteHints(url, home)).toMatchObject([{ id }]);
+    fs.writeFileSync(
+      catalogFile,
+      JSON.stringify({
+        version: 1,
+        appVersion,
+        updatedAt: Date.now(),
+        plugins: entries.filter((entry) => entry.id !== id),
+      }),
+    );
+    expect(indexedRouteHints(url, home)).toEqual([]);
+  });
 });

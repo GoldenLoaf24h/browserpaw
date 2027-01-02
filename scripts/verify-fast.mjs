@@ -103,7 +103,7 @@ export function selectFastChecks(changedFiles, explicitScopes = []) {
       cmd: 'pnpm',
       args: ['--filter', 'browserpaw', 'exec', 'tsc', '--noEmit'],
     });
-    const jestArgs = ['--filter', 'browserpaw', 'test', '--', '--runInBand'];
+    const jestArgs = ['--filter', 'browserpaw', 'test'];
     if (!scopes.has('shared') && nativeTestTargets.size > 0) {
       jestArgs.push(...[...nativeTestTargets].sort());
     }

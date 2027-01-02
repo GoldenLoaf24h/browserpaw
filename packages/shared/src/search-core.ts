@@ -7,11 +7,203 @@ export const SEARCH_CORE_PROVIDERS = [
   ...SEARCH_CORE_KEYLESS_PROVIDERS,
   ...SEARCH_CORE_API_PROVIDERS,
 ] as const;
+export const CUSTOM_SEARCH_PROVIDER_PREFIX = 'custom_' as const;
+export const CUSTOM_SEARCH_PROVIDER_PATTERN = /^custom_[a-z0-9][a-z0-9_-]{1,39}$/;
+export const CUSTOM_SEARCH_API_ICON_PRESETS = [
+  'globe',
+  'search',
+  'sparkles',
+  'database',
+  'compass',
+  'bolt',
+  'terminal',
+  'layers',
+] as const;
 
 export type SearchCoreKeylessProvider = (typeof SEARCH_CORE_KEYLESS_PROVIDERS)[number];
 export type SearchCoreApiProvider = (typeof SEARCH_CORE_API_PROVIDERS)[number];
 export type SearchCoreProviderName = (typeof SEARCH_CORE_PROVIDERS)[number];
-export type SearchCoreProviderSelection = 'auto' | SearchCoreProviderName;
+export type CustomSearchProviderId = `${typeof CUSTOM_SEARCH_PROVIDER_PREFIX}${string}`;
+export type SearchCoreApiProviderId = SearchCoreApiProvider | CustomSearchProviderId;
+export type SearchCoreProviderId = SearchCoreProviderName | CustomSearchProviderId;
+export type SearchCoreProviderSelection = 'auto' | SearchCoreProviderId;
+export type CustomSearchApiTemplateId = 'blank' | SearchCoreApiProvider;
+export type CustomSearchApiAuthMode = 'none' | 'bearer' | 'header' | 'query' | 'body';
+export type CustomSearchApiIconPreset = (typeof CUSTOM_SEARCH_API_ICON_PRESETS)[number];
+export type CustomSearchApiIcon =
+  | { kind: 'preset'; value: CustomSearchApiIconPreset }
+  | { kind: 'emoji'; value: string }
+  | { kind: 'image_url'; value: string };
+
+export interface CustomSearchApiFieldMapping {
+  resultsPath: string;
+  titlePath: string;
+  urlPath: string;
+  snippetPath?: string;
+  publishedAtPath?: string;
+}
+
+export interface CustomSearchApiDefinition {
+  id: CustomSearchProviderId;
+  name: string;
+  templateId?: CustomSearchApiTemplateId;
+  icon?: CustomSearchApiIcon;
+  endpointUrl: string;
+  method: 'GET' | 'POST';
+  authMode: CustomSearchApiAuthMode;
+  authHeaderName?: string;
+  authQueryParam?: string;
+  authBodyField?: string;
+  authPrefix?: string;
+  queryParamName?: string;
+  limitParamName?: string;
+  pageParamName?: string;
+  staticQueryParams?: Record<string, string>;
+  headers?: Record<string, string>;
+  bodyTemplate?: string;
+  mapping: CustomSearchApiFieldMapping;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomSearchApiTemplate {
+  id: CustomSearchApiTemplateId;
+  label: string;
+  description: string;
+  icon: CustomSearchApiIcon;
+  endpointUrl: string;
+  method: 'GET' | 'POST';
+  authMode: CustomSearchApiAuthMode;
+  authHeaderName?: string;
+  authQueryParam?: string;
+  authBodyField?: string;
+  authPrefix?: string;
+  queryParamName?: string;
+  limitParamName?: string;
+  pageParamName?: string;
+  staticQueryParams?: Record<string, string>;
+  headers?: Record<string, string>;
+  bodyTemplate?: string;
+  mapping: CustomSearchApiFieldMapping;
+}
+
+export const CUSTOM_SEARCH_API_TEMPLATES: readonly CustomSearchApiTemplate[] = [
+  {
+    id: 'blank',
+    label: 'Custom HTTP JSON',
+    description: 'Start from a clean GET/POST JSON endpoint with custom field mapping.',
+    icon: { kind: 'preset', value: 'globe' },
+    endpointUrl: '',
+    method: 'GET',
+    authMode: 'bearer',
+    queryParamName: 'q',
+    limitParamName: 'limit',
+    mapping: {
+      resultsPath: 'results',
+      titlePath: 'title',
+      urlPath: 'url',
+      snippetPath: 'snippet',
+      publishedAtPath: 'publishedAt',
+    },
+  },
+  {
+    id: 'brave',
+    label: 'Brave-compatible GET',
+    description: 'GET search endpoint using X-Subscription-Token and web.results mapping.',
+    icon: { kind: 'preset', value: 'compass' },
+    endpointUrl: 'https://api.search.brave.com/res/v1/web/search',
+    method: 'GET',
+    authMode: 'header',
+    authHeaderName: 'X-Subscription-Token',
+    queryParamName: 'q',
+    limitParamName: 'count',
+    pageParamName: 'offset',
+    mapping: {
+      resultsPath: 'web.results',
+      titlePath: 'title',
+      urlPath: 'url',
+      snippetPath: 'description',
+      publishedAtPath: 'age',
+    },
+  },
+  {
+    id: 'exa',
+    label: 'Exa-compatible POST',
+    description: 'POST JSON endpoint using x-api-key and results[] mapping.',
+    icon: { kind: 'preset', value: 'sparkles' },
+    endpointUrl: 'https://api.exa.ai/search',
+    method: 'POST',
+    authMode: 'header',
+    authHeaderName: 'x-api-key',
+    bodyTemplate: JSON.stringify(
+      {
+        query: '{{query}}',
+        numResults: '{{limit}}',
+        contents: { text: { maxCharacters: 400 } },
+      },
+      null,
+      2,
+    ),
+    mapping: {
+      resultsPath: 'results',
+      titlePath: 'title',
+      urlPath: 'url',
+      snippetPath: 'text',
+      publishedAtPath: 'publishedDate',
+    },
+  },
+  {
+    id: 'tavily',
+    label: 'Tavily-compatible POST',
+    description: 'POST JSON endpoint using Bearer auth and results[] content mapping.',
+    icon: { kind: 'preset', value: 'search' },
+    endpointUrl: 'https://api.tavily.com/search',
+    method: 'POST',
+    authMode: 'bearer',
+    bodyTemplate: JSON.stringify(
+      {
+        query: '{{query}}',
+        max_results: '{{limit}}',
+        search_depth: 'basic',
+      },
+      null,
+      2,
+    ),
+    mapping: {
+      resultsPath: 'results',
+      titlePath: 'title',
+      urlPath: 'url',
+      snippetPath: 'content',
+      publishedAtPath: 'published_date',
+    },
+  },
+  {
+    id: 'serper',
+    label: 'Serper-compatible POST',
+    description: 'POST JSON endpoint using X-API-KEY and organic[] link mapping.',
+    icon: { kind: 'preset', value: 'bolt' },
+    endpointUrl: 'https://google.serper.dev/search',
+    method: 'POST',
+    authMode: 'header',
+    authHeaderName: 'X-API-KEY',
+    bodyTemplate: JSON.stringify(
+      {
+        q: '{{query}}',
+        num: '{{limit}}',
+        page: '{{page}}',
+      },
+      null,
+      2,
+    ),
+    mapping: {
+      resultsPath: 'organic',
+      titlePath: 'title',
+      urlPath: 'link',
+      snippetPath: 'snippet',
+      publishedAtPath: 'date',
+    },
+  },
+] as const;
 
 export type SearchCoreIntent = 'auto' | 'research' | 'site' | 'url' | 'download';
 export type SearchCoreTimeRange = 'day' | 'week' | 'month' | 'year';
@@ -33,6 +225,8 @@ export type SearchCoreErrorCode =
   | 'INVALID_QUERY'
   | 'INVALID_INPUT'
   | 'MISSING_API_KEY'
+  | 'UNVERIFIED_API'
+  | 'DISABLED_API'
   | 'CREDENTIAL_UNAVAILABLE'
   | 'AUTH_FAILED'
   | 'ANTI_BOT'
@@ -57,7 +251,7 @@ export type SearchKeyStorageKind = 'os_credential_store' | 'env_fallback';
 
 export interface SearchKeyProfileView {
   id: string;
-  provider: SearchCoreApiProvider;
+  provider: SearchCoreApiProviderId;
   label: string;
   enabled: boolean;
   storage: SearchKeyStorageKind;
@@ -71,8 +265,13 @@ export interface SearchKeyProfileView {
 }
 
 export interface SearchProviderConfigView {
-  provider: SearchCoreProviderName;
+  provider: SearchCoreProviderId;
   kind: 'keyless' | 'api';
+  displayName?: string;
+  isCustom?: boolean;
+  customApi?: CustomSearchApiDefinition;
+  requiresKey?: boolean;
+  canEnable?: boolean;
   enabled: boolean;
   weight: number;
   timeoutMs: number;
@@ -89,9 +288,9 @@ export interface SearchProviderConfigView {
 }
 
 export interface LocalManagementBoundaryView {
-  listenHost: '127.0.0.1';
-  remoteTransportEnabled: false;
-  remoteTransportInterface: 'reserved_v1';
+  listenHost: string;
+  remoteTransportEnabled: boolean;
+  remoteTransportInterface: 'reserved_v1' | 'tailscale_v1';
 }
 
 export interface SearchCoreConfigView {
@@ -113,12 +312,13 @@ export interface SearchCoreRequest {
   lang?: string;
   time?: SearchCoreTimeRange;
   limit?: number;
+  cursor?: string;
   fetchCount?: number;
   fetchChars?: number;
   format?: SearchCoreFetchFormat;
   sourcePolicy?: SearchCoreSourcePolicy;
   provider?: SearchCoreProviderSelection;
-  providers?: SearchCoreProviderName[];
+  providers?: SearchCoreProviderId[];
   timeoutMs?: number;
   browserEscalationPolicy?: SearchCoreEscalationPolicy;
   pluginCandidatePolicy?: SearchCorePluginCandidatePolicy;
@@ -203,12 +403,20 @@ export interface SearchCoreResponse {
   selectedPath: SearchCoreSelectedPath;
   provider?: string;
   providersUsed: string[];
-  skippedSources?: Array<{ provider: SearchCoreProviderName; code: 'MISSING_API_KEY' }>;
+  skippedSources?: Array<{
+    provider: SearchCoreProviderId;
+    code: 'MISSING_API_KEY' | 'UNVERIFIED_API' | 'DISABLED_API';
+  }>;
   pluginCapabilityUsed?: SearchCorePluginCapabilityRef;
   attemptedSources: SearchCoreSourceAttempt[];
   attemptedProviders: SearchCoreSourceAttempt[];
   results: SearchCoreResultItem[];
   citations: SearchCoreCitation[];
+  requestedCount?: number;
+  returnedCount?: number;
+  hasMore?: boolean;
+  nextCursor?: string;
+  stopReason?: 'limit_reached' | 'exhausted' | 'timeout' | 'aborted' | 'partial_sources';
   fetchedCount: number;
   fallbackUrls: SearchCoreFallbackHint[];
   durationMs: number;
@@ -304,6 +512,18 @@ export function isSearchCoreKeylessProvider(value: unknown): value is SearchCore
     typeof value === 'string' &&
     (SEARCH_CORE_KEYLESS_PROVIDERS as readonly string[]).includes(value)
   );
+}
+
+export function isCustomSearchProviderId(value: unknown): value is CustomSearchProviderId {
+  return typeof value === 'string' && CUSTOM_SEARCH_PROVIDER_PATTERN.test(value);
+}
+
+export function isSearchCoreApiProviderId(value: unknown): value is SearchCoreApiProviderId {
+  return isSearchCoreApiProvider(value) || isCustomSearchProviderId(value);
+}
+
+export function isSearchCoreProviderId(value: unknown): value is SearchCoreProviderId {
+  return isSearchCoreProviderName(value) || isCustomSearchProviderId(value);
 }
 
 export function maskSecretHint(secret: string): string {

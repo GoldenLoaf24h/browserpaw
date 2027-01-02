@@ -37,7 +37,7 @@ The following must equal the canonical version in the same release:
 - `plugins/browserpaw-claude/.claude-plugin/plugin.json`
 - `plugins/browserpaw-dsh/package.json` (`version` and `dependencies.browserpaw` range)
 - `plugins/browserpaw-hermes/plugin.yaml`
-- `skills/browserpaw/assets/marketplace/catalog.json` (`appVersion` and every plugin entry `version`)
+- `skills/browserpaw/assets/marketplace/catalog.json` (`appVersion`; each official site plugin entry carries its own independent semantic version `X.Y.Z` with single-digit major so site adapters can upgrade while the core BrowserPaw version stays frozen)
 - Plugin READMEs, install examples, release notes, git tag, GitHub release, npm package, Chrome Web Store package, and Edge Add-ons package
 
 External ecosystem catalogs must be updated to the same release version before announcement. This includes the Hermes plugin catalog entry (`version` and `sha` pin to the release commit), the DeepSeek Harness registry or marketplace entry, and any other registry that lists BrowserPaw plugins. A catalog entry that pins an older BrowserPaw commit or version is a release blocker.
